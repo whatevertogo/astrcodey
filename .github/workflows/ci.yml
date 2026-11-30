@@ -107,9 +107,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Prepare desktop sidecar
+      - name: Prepare desktop sidecar stub
         if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs
+        run: node frontend/scripts/prepare-sidecar.mjs --stub
       - name: Run Clippy
         run: cargo clippy ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features -- -D warnings
 
@@ -136,9 +136,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Prepare desktop sidecar
+      - name: Prepare desktop sidecar stub
         if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs
+        run: node frontend/scripts/prepare-sidecar.mjs --stub
       - name: Build s5r guest binary (E2E)
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
         run: cargo build --release --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml
@@ -169,10 +169,7 @@ jobs:
     if: needs.impact.outputs.run_audit == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
       - run: cargo audit --deny unsound
@@ -187,7 +184,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
       - run: cargo deny check
@@ -206,7 +203,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -219,9 +216,9 @@ jobs:
         with:
           key: msrv-${{ matrix.os }}
           cache-on-failure: true
-      - name: Prepare desktop sidecar
+      - name: Prepare desktop sidecar stub
         if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs
+        run: node frontend/scripts/prepare-sidecar.mjs --stub
       - run: cargo check ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
       - name: Check s5r guest crate on MSRV
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
@@ -249,9 +246,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Prepare desktop sidecar
+      - name: Prepare desktop sidecar stub
         if: needs.impact.outputs.needs_desktop == 'true'
-        run: node frontend/scripts/prepare-sidecar.mjs
+        run: node frontend/scripts/prepare-sidecar.mjs --stub
       - run: cargo check ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
 
   # ── Python SDK ────────────────────────────────────────────────────

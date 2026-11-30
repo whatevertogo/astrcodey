@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn visible_message_text_replaces_inline_image_tool_result_with_placeholder() {
-        let payload = ReadToolInlinePayload::image("image/png", &"aGVsbG8=".repeat(128))
+        let payload = ReadToolInlinePayload::image("image/png", "aGVsbG8=".repeat(128))
             .to_content_string()
             .expect("serialize inline image");
         let tool_msg = LlmMessage::tool("read", "call-img", payload, false);

@@ -458,7 +458,7 @@ mod tests {
 
         let failed = evaluate_command("exit 7", 0, dir.path()).await;
         assert!(
-            matches!(failed, Verdict::Fail { reason } if reason.contains("exited with 7")),
+            matches!(&failed, Verdict::Fail { reason } if reason.contains("exited with 7")),
             "{failed:?}"
         );
     }
