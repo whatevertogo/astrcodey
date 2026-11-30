@@ -91,9 +91,8 @@ mod tests {
     fn tool_inline_limit_is_tool_agnostic() {
         let below = ToolResult::success("x".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES));
         let above = ToolResult::success("x".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES + 1));
-        let maximum_artifact_page = ToolResult::success(
-            "x".repeat(astrcode_extension_sdk::host::HOST_TOOL_RESULT_MAX_BYTES),
-        );
+        let maximum_artifact_page =
+            ToolResult::success("x".repeat(astrcode_core::tool::HOST_TOOL_RESULT_MAX_BYTES));
         assert!(!should_auto_persist_tool_result(&below));
         assert!(should_auto_persist_tool_result(&above));
         assert!(!should_auto_persist_tool_result(&maximum_artifact_page));

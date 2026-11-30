@@ -11,28 +11,29 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use astrcode_core::{event::EventPayload, tool::SessionOperations};
-use astrcode_extension_sdk::{
-    extension::{
-        internal::{
-            RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
-            RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
-            RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
-            RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
-            activate_extension_tasks, append_provider_messages, append_user_message_text,
-            author_hook_context, author_provider_settlement_context, extension_config,
-            extension_start_context, replace_post_tool_result, replace_pre_tool_input,
-            replace_provider_messages, replace_user_message_text, retain_call_cancellation,
-            suspended_extension_tasks,
-        },
-        *,
-    },
+use astrcode_core::{
+    event::{EventPayload, EventSender},
     runtime_ports::{
         PromptContributor, ProviderRequestAcknowledgements, ProviderRequestPreparation,
-        RuntimeSnapshotProvider, RuntimeSnapshotState, SessionOperationsProvider,
+        RuntimePortError, RuntimeSnapshotProvider, RuntimeSnapshotState, SessionOperationsProvider,
         ToolCatalogProvider, TurnExtensionView as RuntimeTurnExtensionView,
         TurnExtensionViewProvider, TurnHooks,
     },
+    tool::SessionOperations,
+};
+use astrcode_extension_sdk::extension::{
+    internal::{
+        RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
+        RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
+        RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
+        RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
+        activate_extension_tasks, append_provider_messages, append_user_message_text,
+        author_hook_context, author_provider_settlement_context, extension_config,
+        extension_start_context, replace_post_tool_result, replace_pre_tool_input,
+        replace_provider_messages, replace_user_message_text, retain_call_cancellation,
+        suspended_extension_tasks,
+    },
+    *,
 };
 use futures_util::FutureExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, Semaphore, mpsc};
@@ -178,9 +179,84 @@ struct HostBindings {
     /// 会话原子操作能力（在 bind_session_ops() 调用前为 None）。
     session_ops: Arc<StdRwLock<Option<Arc<dyn SessionOperations>>>>,
     /// 扩展 `start()` 阶段取得的进程级事件通道。
-    startup_event_tx: Option<astrcode_core::event::EventSender>,
+    startup_event_tx: Option<EventSender>,
     /// 进程内 SDK host 与磁盘扩展共同使用的能力路由。
     host_router: Arc<crate::host_router::HostRouter>,
+}
+
+/// Builder for configuring host bindings before constructing an [`ExtensionRunner`].
+pub struct ExtensionRunnerBuilder {
+    operation_timeout: Duration,
+    runtime_change_publisher: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    session_ops: Option<Arc<dyn SessionOperations>>,
+    startup_event_tx: Option<EventSender>,
+    host_router: Option<Arc<crate::host_router::HostRouter>>,
+}
+
+impl ExtensionRunnerBuilder {
+    pub fn with_host_router(mut self, router: Arc<crate::host_router::HostRouter>) -> Self {
+        self.host_router = Some(router);
+        self
+    }
+
+    pub fn with_runtime_change_publisher(
+        mut self,
+        publish: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Self {
+        self.runtime_change_publisher = Some(Arc::new(publish));
+        self
+    }
+
+    pub fn with_session_ops(mut self, ops: Arc<dyn SessionOperations>) -> Self {
+        self.session_ops = Some(ops);
+        self
+    }
+
+    pub fn with_startup_event_channel(
+        mut self,
+        event_tx: mpsc::UnboundedSender<EventPayload>,
+    ) -> Self {
+        self.startup_event_tx = Some(event_tx.into());
+        self
+    }
+
+    pub fn build(self) -> ExtensionRunner {
+        let host_router = self.host_router.unwrap_or_else(|| {
+            Arc::new(crate::host_router::HostRouter::from_backends(
+                crate::host_router::HostBackends::default(),
+            ))
+        });
+        ExtensionRunner {
+            coordination: LifecycleCoordination {
+                registry: AsyncMutex::new(()),
+                source_reconcile: Arc::new(AsyncMutex::new(())),
+                shutdown: AsyncMutex::new(()),
+            },
+            registry: RuntimeRegistry {
+                blocked: parking_lot::RwLock::new(Vec::new()),
+                extensions: RwLock::new(Vec::new()),
+                index: ArcSwap::from_pointee(HandlerIndex::default()),
+                publication: parking_lot::Mutex::new(RuntimePublication::default()),
+                publication_stable: Notify::new(),
+            },
+            bindings: parking_lot::RwLock::new(HostBindings {
+                runtime_change_publisher: self.runtime_change_publisher,
+                session_ops: Arc::new(StdRwLock::new(self.session_ops)),
+                startup_event_tx: self.startup_event_tx,
+                host_router,
+            }),
+            diagnostics: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+            operation_timeout: self.operation_timeout,
+            retirements: RetirementSupervisor::new(),
+            failure_observers: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
+            custom_event_permits: Arc::new(Semaphore::new(CUSTOM_EVENT_CONCURRENCY)),
+            custom_event_lanes: Arc::new(CustomEventLanes::default()),
+            custom_event_quiescing: Arc::new(CustomEventQuiescing::default()),
+            custom_event_metrics: CustomEventConsumerMetricsMap::default(),
+            shutting_down: AtomicBool::new(false),
+            command_surface_cache: CommandSurfaceCache::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -520,37 +596,17 @@ impl Drop for PreparedExtensionGeneration {
 impl ExtensionRunner {
     /// 创建新的扩展运行器。
     pub fn new(operation_timeout: Duration) -> Self {
-        Self {
-            coordination: LifecycleCoordination {
-                registry: AsyncMutex::new(()),
-                source_reconcile: Arc::new(AsyncMutex::new(())),
-                shutdown: AsyncMutex::new(()),
-            },
-            registry: RuntimeRegistry {
-                blocked: parking_lot::RwLock::new(Vec::new()),
-                extensions: RwLock::new(Vec::new()),
-                index: ArcSwap::from_pointee(HandlerIndex::default()),
-                publication: parking_lot::Mutex::new(RuntimePublication::default()),
-                publication_stable: Notify::new(),
-            },
-            bindings: parking_lot::RwLock::new(HostBindings {
-                runtime_change_publisher: None,
-                session_ops: Arc::new(StdRwLock::new(None)),
-                startup_event_tx: None,
-                host_router: Arc::new(crate::host_router::HostRouter::from_backends(
-                    crate::host_router::HostBackends::default(),
-                )),
-            }),
-            diagnostics: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+        Self::builder(operation_timeout).build()
+    }
+
+    /// 创建配置好宿主绑定的扩展运行器构建器。
+    pub fn builder(operation_timeout: Duration) -> ExtensionRunnerBuilder {
+        ExtensionRunnerBuilder {
             operation_timeout,
-            retirements: RetirementSupervisor::new(),
-            failure_observers: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
-            custom_event_permits: Arc::new(Semaphore::new(CUSTOM_EVENT_CONCURRENCY)),
-            custom_event_lanes: Arc::new(CustomEventLanes::default()),
-            custom_event_quiescing: Arc::new(CustomEventQuiescing::default()),
-            custom_event_metrics: CustomEventConsumerMetricsMap::default(),
-            shutting_down: AtomicBool::new(false),
-            command_surface_cache: CommandSurfaceCache::default(),
+            runtime_change_publisher: None,
+            session_ops: None,
+            startup_event_tx: None,
+            host_router: None,
         }
     }
 
@@ -990,6 +1046,15 @@ impl ExtensionRunner {
                 errors.push(error.to_string());
             }
         }
+        let session_ops = {
+            let mut bindings = self.bindings.write();
+            bindings.runtime_change_publisher = None;
+            bindings.startup_event_tx = None;
+            Arc::clone(&bindings.session_ops)
+        };
+        *session_ops
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         errors
     }
 
@@ -1967,9 +2032,10 @@ impl ExtensionView {
                 continue;
             };
             let (contribution_id, effect) = contribution.into_parts();
+            let handler: Arc<dyn ProviderContributionHandler> = Arc::clone(handler);
             acknowledgements.push_runtime(
                 extension_id.clone(),
-                Arc::clone(handler),
+                Arc::new(handler) as Arc<dyn std::any::Any + Send + Sync>,
                 contribution_id,
             );
             match effect {
@@ -2006,9 +2072,14 @@ impl ExtensionView {
         &self,
         ctx: RuntimeProviderSettlementContext,
         acknowledgements: ProviderRequestAcknowledgements,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<(), RuntimePortError> {
         let mut first_error = None;
         for (extension_id, handler, contribution_id) in acknowledgements.into_runtime_entries() {
+            let handler = handler
+                .downcast::<Arc<dyn ProviderContributionHandler>>()
+                .map_err(|_| {
+                    RuntimePortError::internal("invalid provider acknowledgement handler type")
+                })?;
             let result = match self.make_hook_call_context(&extension_id, ctx.call()) {
                 Ok((call, cancellation)) => {
                     let handler_ctx =
@@ -2030,7 +2101,7 @@ impl ExtensionView {
                     "provider contribution acknowledgement failed"
                 );
                 if first_error.is_none() {
-                    first_error = Some(error);
+                    first_error = Some(RuntimePortError::from(error));
                 }
             }
         }
@@ -2402,81 +2473,101 @@ impl TurnHooks for ExtensionView {
     async fn transform_tool_input(
         &self,
         ctx: RuntimePreToolUseContext,
-    ) -> Result<serde_json::Value, ExtensionError> {
-        ExtensionView::transform_tool_input(self, ctx).await
+    ) -> Result<serde_json::Value, RuntimePortError> {
+        ExtensionView::transform_tool_input(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn emit_pre_tool_use(
         &self,
         ctx: RuntimePreToolUseContext,
-    ) -> Result<PreToolUseAdmission, ExtensionError> {
-        ExtensionView::emit_pre_tool_use(self, ctx).await
+    ) -> Result<PreToolUseAdmission, RuntimePortError> {
+        ExtensionView::emit_pre_tool_use(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn emit_post_tool_use(
         &self,
         ctx: RuntimePostToolUseContext,
-    ) -> Result<PostToolUseResult, ExtensionError> {
-        ExtensionView::emit_post_tool_use(self, ctx).await
+    ) -> Result<PostToolUseResult, RuntimePortError> {
+        ExtensionView::emit_post_tool_use(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn emit_provider(
         &self,
         event: ProviderEvent,
         ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, ExtensionError> {
-        ExtensionView::emit_provider(self, event, ctx).await
+    ) -> Result<ProviderResult, RuntimePortError> {
+        ExtensionView::emit_provider(self, event, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn prepare_provider_request(
         &self,
         ctx: RuntimeProviderContext,
-    ) -> Result<ProviderRequestPreparation, ExtensionError> {
-        ExtensionView::prepare_provider_request(self, ctx).await
+    ) -> Result<ProviderRequestPreparation, RuntimePortError> {
+        ExtensionView::prepare_provider_request(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn acknowledge_provider_request(
         &self,
         ctx: RuntimeProviderSettlementContext,
         acknowledgements: ProviderRequestAcknowledgements,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<(), RuntimePortError> {
         ExtensionView::acknowledge_provider_request(self, ctx, acknowledgements).await
     }
 
     async fn collect_pre_compact(
         &self,
         ctx: RuntimePreCompactContext,
-    ) -> Result<PreCompactResult, ExtensionError> {
-        ExtensionView::collect_pre_compact(self, ctx).await
+    ) -> Result<PreCompactResult, RuntimePortError> {
+        ExtensionView::collect_pre_compact(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn notify_post_compact(
         &self,
         ctx: RuntimePostCompactContext,
-    ) -> Result<(), ExtensionError> {
-        ExtensionView::notify_post_compact(self, ctx).await
+    ) -> Result<(), RuntimePortError> {
+        ExtensionView::notify_post_compact(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn emit_continue_after_stop(
         &self,
         ctx: RuntimeContinueAfterStopContext,
-    ) -> Result<ContinueAfterStopResult, ExtensionError> {
-        ExtensionView::emit_continue_after_stop(self, ctx).await
+    ) -> Result<ContinueAfterStopResult, RuntimePortError> {
+        ExtensionView::emit_continue_after_stop(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn emit_user_message_envelope(
         &self,
         ctx: RuntimeUserMessageEnvelopeContext,
-    ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
-        ExtensionView::emit_user_message_envelope(self, ctx).await
+    ) -> Result<UserMessageEnvelopeResult, RuntimePortError> {
+        ExtensionView::emit_user_message_envelope(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 
     async fn emit_lifecycle(
         &self,
         event: LifecycleEvent,
         ctx: RuntimeLifecycleContext,
-    ) -> Result<(), ExtensionError> {
-        ExtensionView::emit_lifecycle(self, event, ctx).await
+    ) -> Result<(), RuntimePortError> {
+        ExtensionView::emit_lifecycle(self, event, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 }
 
@@ -2485,8 +2576,10 @@ impl PromptContributor for ExtensionView {
     async fn collect_prompt_contributions(
         &self,
         ctx: RuntimePromptBuildContext,
-    ) -> Result<PromptContributions, ExtensionError> {
-        ExtensionView::collect_prompt_contributions_typed(self, ctx).await
+    ) -> Result<PromptContributions, RuntimePortError> {
+        ExtensionView::collect_prompt_contributions_typed(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
     }
 }
 

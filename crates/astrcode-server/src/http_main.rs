@@ -11,7 +11,7 @@ use astrcode_extension_sdk::transport::{TransportFeature, TransportProfile};
 
 #[tokio::main]
 async fn main() {
-    let _guard = astrcode_log::init();
+    let _guard = astrcode_infra::log::init();
     tracing::info!("astrcode-http-server starting");
 
     let server_app = match astrcode_server::bootstrap::bootstrap_with(

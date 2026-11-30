@@ -109,7 +109,7 @@ pub fn parse(input: &str, extension_command_names: &[String]) -> Option<SlashCom
         Some((c, a)) => (c, a.trim()),
         None => (&input[1..], ""),
     };
-    let cmd = astrcode_extension_sdk::wire::normalize_slash_command_name(cmd);
+    let cmd = astrcode_core::command::normalize_slash_command_name(cmd);
 
     match cmd.as_str() {
         "new" => Some(SlashCommand::New),

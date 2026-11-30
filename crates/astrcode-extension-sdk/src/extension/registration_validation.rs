@@ -11,13 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CustomEventSourceFilter, CustomEventSubscription, HookMode,
+    CustomEventSourceFilter, CustomEventSubscription, HookMode, LifecycleEvent,
     MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN,
 };
-use crate::wire::{
-    extension_http::{ExtensionHttpRoute, MAX_EXTENSION_HTTP_BODY_BYTES},
-    manifest::LifecycleEvent,
-};
+use crate::wire::extension_http::{ExtensionHttpRoute, MAX_EXTENSION_HTTP_BODY_BYTES};
 
 /// Normalize an extension-author-provided registration name to its trimmed form.
 ///

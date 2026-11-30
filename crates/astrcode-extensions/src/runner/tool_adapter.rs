@@ -4,18 +4,20 @@ use std::{
     time::Duration,
 };
 
-use astrcode_core::tool::{
-    Tool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolExecutionResult,
-    ToolPlanningContext,
+use astrcode_core::{
+    runtime_ports::{
+        RuntimePortError, ToolCatalogCompleteness, ToolCatalogDiagnostic, ToolCatalogMode,
+        ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot,
+    },
+    tool::{
+        Tool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolExecutionResult,
+        ToolPlanningContext,
+    },
 };
 use astrcode_extension_sdk::{
     extension::{
         internal::{tool_context, tool_discovery_context, tool_plan_context},
         *,
-    },
-    runtime_ports::{
-        ToolCatalogCompleteness, ToolCatalogDiagnostic, ToolCatalogMode, ToolCatalogProvider,
-        ToolCatalogScope, ToolCatalogSnapshot,
     },
     tool::{ToolDefinition, ToolPlan, ToolResult},
 };
@@ -157,7 +159,7 @@ impl ToolCatalogProvider for ExtensionView {
     async fn tool_catalog(
         &self,
         scope: &ToolCatalogScope,
-    ) -> Result<ToolCatalogSnapshot, ExtensionError> {
+    ) -> Result<ToolCatalogSnapshot, RuntimePortError> {
         Ok(self.tool_catalog_snapshot_for_scope(scope).await)
     }
 }

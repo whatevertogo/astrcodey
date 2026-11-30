@@ -7,8 +7,10 @@ use std::{
     time::Duration,
 };
 
-use astrcode_extension_sdk::wire::{WireErrorCode, protocol::ErrorPayload};
-use astrcode_s5r_runtime::InvocationCancellation;
+use astrcode_s5r_runtime::{
+    InvocationCancellation,
+    wire::{ErrorPayload, WireErrorCode},
+};
 use parking_lot::RwLock;
 
 use crate::{

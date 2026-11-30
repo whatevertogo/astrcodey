@@ -1,12 +1,12 @@
 //! Session-scoped persisted tool-result wire contract.
 
+pub use astrcode_core::tool::HOST_TOOL_RESULT_MAX_BYTES;
 use serde::{Deserialize, Serialize};
 
 use super::deserialize_bounded_usize;
 
 pub const HOST_TOOL_RESULT_DEFAULT_MAX_BYTES: usize = 20_000;
 pub const HOST_TOOL_RESULT_MIN_BYTES: usize = 4;
-pub const HOST_TOOL_RESULT_MAX_BYTES: usize = 20_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

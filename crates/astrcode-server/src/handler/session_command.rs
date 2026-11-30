@@ -2,14 +2,12 @@
 
 use astrcode_core::types::SessionId;
 use astrcode_protocol::events::ClientNotification;
+use astrcode_runtime::session_command_contract::{CommandList, ParsedSlashCommand};
 
 use super::{
     CommandHandler, CommandInvocation, CommandOutcome, HandlerError, PromptSubmission, slash,
 };
-use crate::{
-    protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_info_dto},
-    session_command_contract::{CommandList, ParsedSlashCommand},
-};
+use crate::protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_info_dto};
 
 impl CommandHandler {
     pub(super) async fn send_extension_command_list(&self) {

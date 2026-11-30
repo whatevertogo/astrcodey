@@ -93,33 +93,36 @@ impl ProjectRecallStore {
         Ok(Self { root })
     }
 
-    fn replace(&self, lines: Vec<String>) -> Result<(), ExtensionError> {
+    async fn replace(&self, lines: Vec<String>) -> Result<(), ExtensionError> {
         let state = ProjectRecallState {
             pending: (!lines.is_empty()).then(|| PendingProjectRecall {
                 id: uuid::Uuid::new_v4().to_string(),
                 lines,
             }),
         };
-        astrcode_extension_sdk::hostpaths::write_json_state(
-            &self.root.join(PROJECT_RECALL_STATE_FILE),
+        astrcode_extension_sdk::hostpaths::write_json_state_async(
+            self.root.join(PROJECT_RECALL_STATE_FILE),
             &state,
         )
+        .await
         .map_err(|error| ExtensionError::Internal(format!("save project recall: {error}")))
     }
 
-    fn pending(&self) -> Result<Option<PendingProjectRecall>, ExtensionError> {
-        let state = astrcode_extension_sdk::hostpaths::read_json_state(
-            &self.root.join(PROJECT_RECALL_STATE_FILE),
+    async fn pending(&self) -> Result<Option<PendingProjectRecall>, ExtensionError> {
+        let state = astrcode_extension_sdk::hostpaths::read_json_state_async(
+            self.root.join(PROJECT_RECALL_STATE_FILE),
         )
+        .await
         .map_err(|error| ExtensionError::Internal(format!("read project recall: {error}")))?;
         Ok(state.and_then(|state: ProjectRecallState| state.pending))
     }
 
-    fn acknowledge(&self, contribution_id: &str) -> Result<(), ExtensionError> {
+    async fn acknowledge(&self, contribution_id: &str) -> Result<(), ExtensionError> {
         let path = self.root.join(PROJECT_RECALL_STATE_FILE);
-        astrcode_extension_sdk::hostpaths::update_json_state(
-            &path,
-            |state: Option<ProjectRecallState>| {
+        let contribution_id = contribution_id.to_owned();
+        astrcode_extension_sdk::hostpaths::update_json_state_async(
+            path,
+            move |state: Option<ProjectRecallState>| {
                 let Some(mut state) = state else {
                     return Ok((None, ()));
                 };
@@ -134,6 +137,7 @@ impl ProjectRecallStore {
                 Ok((Some(state), ()))
             },
         )
+        .await
         .map_err(|error| ExtensionError::Internal(format!("ack project recall: {error}")))
     }
 }
@@ -176,7 +180,9 @@ impl LifecycleHandler for MemoryProjectRecallTurnEndHandler {
         .map_err(|e| ExtensionError::Internal(e.to_string()))?
         .map_err(|e| ExtensionError::Internal(e.to_string()))?;
 
-        ProjectRecallStore::from_paths(ctx.paths())?.replace(lines)?;
+        ProjectRecallStore::from_paths(ctx.paths())?
+            .replace(lines)
+            .await?;
         Ok(HookResult::Allow)
     }
 }
@@ -195,7 +201,10 @@ impl ProviderContributionHandler for MemoryProjectRecallDeliveryProvider {
         if !self.config.read().inject_project_memories_per_turn {
             return Ok(None);
         }
-        let Some(pending) = ProjectRecallStore::from_paths(ctx.paths())?.pending()? else {
+        let Some(pending) = ProjectRecallStore::from_paths(ctx.paths())?
+            .pending()
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(PreparedProviderContribution::new(
@@ -207,7 +216,9 @@ impl ProviderContributionHandler for MemoryProjectRecallDeliveryProvider {
     }
 
     async fn acknowledge(&self, ctx: ProviderSettlementContext) -> Result<(), ExtensionError> {
-        ProjectRecallStore::from_paths(ctx.paths())?.acknowledge(ctx.contribution_id().as_str())
+        ProjectRecallStore::from_paths(ctx.paths())?
+            .acknowledge(ctx.contribution_id().as_str())
+            .await
     }
 }
 
@@ -262,25 +273,25 @@ mod tests {
     use super::*;
     use crate::index::{MemoryIndex, MemorySource};
 
-    #[test]
-    fn project_recall_survives_reload_and_acknowledges_exact_revision() {
+    #[tokio::test]
+    async fn project_recall_survives_reload_and_acknowledges_exact_revision() {
         let root = TempDir::new().unwrap();
         let store = ProjectRecallStore {
             root: root.path().to_path_buf(),
         };
-        store.replace(vec!["first".into()]).unwrap();
-        let first = store.pending().unwrap().unwrap();
+        store.replace(vec!["first".into()]).await.unwrap();
+        let first = store.pending().await.unwrap().unwrap();
 
         let reloaded = ProjectRecallStore {
             root: root.path().to_path_buf(),
         };
-        assert_eq!(reloaded.pending().unwrap().unwrap(), first);
-        reloaded.replace(vec!["newer".into()]).unwrap();
-        let newer = reloaded.pending().unwrap().unwrap();
-        reloaded.acknowledge(&first.id).unwrap();
-        assert_eq!(reloaded.pending().unwrap().as_ref(), Some(&newer));
-        reloaded.acknowledge(&newer.id).unwrap();
-        assert!(reloaded.pending().unwrap().is_none());
+        assert_eq!(reloaded.pending().await.unwrap().unwrap(), first);
+        reloaded.replace(vec!["newer".into()]).await.unwrap();
+        let newer = reloaded.pending().await.unwrap().unwrap();
+        reloaded.acknowledge(&first.id).await.unwrap();
+        assert_eq!(reloaded.pending().await.unwrap().as_ref(), Some(&newer));
+        reloaded.acknowledge(&newer.id).await.unwrap();
+        assert!(reloaded.pending().await.unwrap().is_none());
     }
 
     #[test]

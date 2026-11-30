@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::ModelSelection, event::SystemPromptSource, tool::SessionToolSelection, types::*,
-};
-use astrcode_extension_sdk::{
-    extension::internal::RuntimeHookCallContext,
+    config::ModelSelection,
+    event::SystemPromptSource,
+    hooks::RuntimeHookCallContext,
     runtime_ports::{ToolCatalogMode, ToolCatalogScope, TurnExtensionView},
+    tool::SessionToolSelection,
+    types::*,
 };
 use astrcode_session_projection::SessionReadModel;
 

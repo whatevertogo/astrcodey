@@ -7,8 +7,10 @@ mod prepare;
 
 use std::sync::Arc;
 
-use astrcode_core::tool::{ToolDefinition, ToolResultArtifactReader};
-use astrcode_extension_sdk::runtime_ports::TurnHooks;
+use astrcode_core::{
+    runtime_ports::TurnHooks,
+    tool::{ToolDefinition, ToolResultArtifactReader},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{

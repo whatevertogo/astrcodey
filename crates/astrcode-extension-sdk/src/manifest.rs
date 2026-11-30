@@ -6,7 +6,7 @@ use crate::{extension::ExtensionCapability, transport::TransportFeature};
 ///
 /// One of three manifest layers: this is the bundled authoring identity;
 /// [`crate::extension::ExtensionPackageManifest`] is the package-file discovery
-/// metadata, and [`crate::wire::manifest::InitializeManifest`] is the S5R
+/// metadata, and `astrcode_s5r_runtime::wire::manifest::InitializeManifest` is the S5R
 /// handshake declaration.
 ///
 /// Fields stay private so adding optional display metadata does not turn downstream struct

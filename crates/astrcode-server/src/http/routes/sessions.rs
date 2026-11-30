@@ -14,6 +14,9 @@ use astrcode_protocol::http::{
     SessionListItemDto, SessionListResponseDto, SlashCommandListResponseDto, ToolApprovalRequest,
     ToolSelectionDto,
 };
+use astrcode_runtime::session_command_contract::{
+    CommandInvocation, HandlerError, PromptSubmission,
+};
 use astrcode_session::compaction::ManualCompactionOutcome;
 use astrcode_session_projection::SessionSummary;
 use axum::{
@@ -37,10 +40,7 @@ use super::super::{
     },
     session_read_error_response,
 };
-use crate::{
-    protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_dto},
-    session_command_contract::{CommandInvocation, HandlerError, PromptSubmission},
-};
+use crate::protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_dto};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

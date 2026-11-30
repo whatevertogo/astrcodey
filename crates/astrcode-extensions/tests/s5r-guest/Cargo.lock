@@ -6,8 +6,9 @@ version = 4
 name = "astrcode-core"
 version = "0.3.20"
 dependencies = [
- "astrcode-paths",
+ "astrcode-infra",
  "async-trait",
+ "base64",
  "fs2",
  "jiff",
  "serde",
@@ -15,6 +16,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
  "windows-sys",
 ]
@@ -51,7 +53,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "astrcode-paths"
+name = "astrcode-infra"
 version = "0.3.20"
 dependencies = [
  "dirs",
@@ -65,6 +67,7 @@ dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
  "futures-util",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

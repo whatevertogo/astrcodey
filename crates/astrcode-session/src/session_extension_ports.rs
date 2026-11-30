@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use astrcode_extension_sdk::runtime_ports::{
+use astrcode_core::runtime_ports::{
     NoopRuntimePorts, PromptContributor, RuntimeSnapshotProvider, RuntimeSnapshotState,
     SessionOperationsProvider, ToolCatalogProvider, TurnExtensionView, TurnExtensionViewProvider,
     TurnHooks,

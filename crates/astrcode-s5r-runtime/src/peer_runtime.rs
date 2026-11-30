@@ -9,13 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use astrcode_extension_sdk::wire::{
-    FrameTransport, TerminalStream, WireErrorCode,
-    protocol::{
-        ErrorPayload, FeatureName, InvokeMsg, ModelStreamEvent, ResultKind, ResultMsg, StreamMsg,
-        WireMessage, encode_wire_message, parse_wire_message,
-    },
-};
+use astrcode_extension_sdk::wire::TerminalStream;
 use futures_util::Stream;
 use serde_json::Value;
 use tokio::{
@@ -28,6 +22,14 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     frame::{read_traced_frame, write_traced_frame},
     peer::{PeerError, Ready},
+    wire::{
+        FrameTransport, WireErrorCode,
+        frame::FrameError,
+        protocol::{
+            CancelMsg, ErrorPayload, FeatureName, InvokeMsg, ModelStreamEvent, ResultKind,
+            ResultMsg, StreamMsg, WireMessage, encode_wire_message, parse_wire_message,
+        },
+    },
 };
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
@@ -764,12 +766,10 @@ where
                     return Ok(());
                 }
                 cancelled.insert(id.clone());
-                self.write_pump.try_write(WireMessage::Cancel(
-                    astrcode_extension_sdk::wire::protocol::CancelMsg {
-                        id,
-                        reason: reason.into(),
-                    },
-                ))?;
+                self.write_pump.try_write(WireMessage::Cancel(CancelMsg {
+                    id,
+                    reason: reason.into(),
+                }))?;
             },
         }
         Ok(())
@@ -856,9 +856,7 @@ where
     }
 }
 
-async fn read_next_frame<T>(
-    transport: Arc<T>,
-) -> Result<Vec<u8>, astrcode_extension_sdk::wire::frame::FrameError>
+async fn read_next_frame<T>(transport: Arc<T>) -> Result<Vec<u8>, FrameError>
 where
     T: FrameTransport + 'static,
 {
@@ -1380,17 +1378,21 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize},
     };
 
-    use astrcode_extension_sdk::wire::{
-        PeerInfo,
-        frame::FrameError,
-        manifest::InitializeManifest,
-        protocol::{FeatureName, InvokeMsg, ModelStreamEvent, WireMessage, encode_wire_message},
-    };
     use futures_util::StreamExt;
     use tokio::sync::{Mutex as AsyncMutex, Notify};
 
     use super::*;
-    use crate::{HostInitialization, Peer, WorkerInitialization};
+    use crate::{
+        HostInitialization, Peer, WorkerInitialization,
+        wire::{
+            PeerInfo,
+            frame::FrameError,
+            manifest::InitializeManifest,
+            protocol::{
+                FeatureName, InvokeMsg, ModelStreamEvent, WireMessage, encode_wire_message,
+            },
+        },
+    };
 
     struct WriteGate {
         armed: AtomicBool,

@@ -3,10 +3,10 @@
 //! 集中定义配置常量和 serde 默认值函数，便于统一管理和修改。
 //!
 //! 进程级路径原语（`user_home_dir` / `astrcode_dir` / `extension_data_dir`）
-//! 由 [`astrcode_paths`] 提供，这里为保持 `config::defaults` 作为逻辑归属地
+//! 由 [`astrcode_infra::paths`] 提供，这里为保持 `config::defaults` 作为逻辑归属地
 //! 继续 re-export。
 
-pub use astrcode_paths::{astrcode_dir, extension_data_dir, user_home_dir};
+pub use astrcode_infra::paths::{astrcode_dir, extension_data_dir, user_home_dir};
 
 
 // ── 配置文件版本与默认选项 ──────────────────────────────────────────────

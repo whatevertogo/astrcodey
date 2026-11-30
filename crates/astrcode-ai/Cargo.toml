@@ -16,6 +16,4 @@ futures-util = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
-astrcode-bundled-extensions = { path = "../astrcode-bundled-extensions" }
-astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros", "net"] }

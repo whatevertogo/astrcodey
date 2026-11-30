@@ -10,7 +10,7 @@ use astrcode_core::{
     config::OpenAiApiMode,
     event::stable_hash_hex,
     llm::{
-        LlmMessage, LlmRole, PromptCacheRetention,
+        LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver,
         thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping},
     },
     tool::ToolDefinition,
@@ -100,8 +100,11 @@ fn build_chat_request_body(
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
 ) -> serde_json::Value {
-    let messages_json: Vec<serde_json::Value> =
-        messages.iter().map(|m| chat_message_to_json(m)).collect();
+    let mut call_ids = ProviderCallIdResolver::new();
+    let messages_json: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| chat_message_to_json(m.as_ref(), &mut call_ids))
+        .collect();
 
     let mut body = serde_json::json!({
         "model": config.model_id,
@@ -154,10 +157,11 @@ fn build_responses_body(
     tools: &[ToolDefinition],
     system: &str,
 ) -> serde_json::Value {
+    let mut call_ids = ProviderCallIdResolver::new();
     let input: Vec<serde_json::Value> = messages
         .iter()
         .filter(|m| !matches!(m.role, LlmRole::System))
-        .flat_map(|m| responses_input_items(m))
+        .flat_map(|m| responses_input_items(m.as_ref(), &mut call_ids))
         .collect();
 
     let mut body = serde_json::json!({
@@ -589,5 +593,70 @@ mod tests {
             "astrcode-9c44520b23fa5dcf"
         );
         assert_eq!(chat_body["prompt_cache_key"], "astrcode-08191e4b2a01666b");
+    }
+
+    #[test]
+    fn remaps_provider_call_ids_across_chat_responses_and_count_bodies() {
+        use astrcode_core::llm::{LlmContent, thinking::ThinkingConfig};
+
+        let messages = [
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    call_id: "r0".into(),
+                    provider_call_id: Some("w0".into()),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage::tool("read", "r0", "first", false)),
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    call_id: "r0".into(),
+                    provider_call_id: Some("r0".into()),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "b.rs"}),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage::tool("read", "r0", "second", false)),
+        ];
+        let thinking = ThinkingConfig::default();
+        let base_config = OpenAiRequestConfig {
+            api_mode: OpenAiApiMode::ChatCompletions,
+            model_id: "gpt-test",
+            max_output_tokens: 1024,
+            supports_stream_usage: false,
+            supports_prompt_cache_key: false,
+            supports_strict_tool_use: false,
+            prompt_cache_retention: None,
+            thinking: &thinking,
+            thinking_capability: None,
+        };
+
+        let chat_body = build_chat_request_body(base_config, &messages, &[]);
+        assert_eq!(chat_body["messages"][0]["tool_calls"][0]["id"], "w0");
+        assert_eq!(chat_body["messages"][1]["tool_call_id"], "w0");
+        assert_eq!(chat_body["messages"][2]["tool_calls"][0]["id"], "r0");
+        assert_eq!(chat_body["messages"][3]["tool_call_id"], "r0");
+
+        let responses_config = OpenAiRequestConfig {
+            api_mode: OpenAiApiMode::Responses,
+            ..base_config
+        };
+        let responses_body = build_responses_request_body(responses_config, &messages, &[]);
+        let count_body = build_input_token_count_body(responses_config, &messages, &[]);
+        for body in [&responses_body, &count_body] {
+            assert_eq!(body["input"][0]["call_id"], "w0");
+            assert_eq!(body["input"][1]["call_id"], "w0");
+            assert_eq!(body["input"][2]["call_id"], "r0");
+            assert_eq!(body["input"][3]["call_id"], "r0");
+        }
     }
 }

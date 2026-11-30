@@ -5,9 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "Agent task evaluation framework: benchmark runner, scoring judge, metrics collection, and report generation"
 
+[[bin]]
+name = "astrcode-eval"
+path = "src/main.rs"
+
 [dependencies]
+astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
 astrcode-core = { path = "../astrcode-core" }
 astrcode-protocol = { path = "../astrcode-protocol" }
+clap = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "process", "rt-multi-thread", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

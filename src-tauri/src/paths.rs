@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 pub fn astrcode_home() -> PathBuf {
-    astrcode_paths::astrcode_dir()
+    astrcode_infra::astrcode_dir()
 }
 
 pub fn instance_lock_path() -> PathBuf {

@@ -29,6 +29,9 @@ pub mod selection;
 use access::{ResourceLease, ToolPlan};
 pub use selection::{EmptyToolNameError, SessionToolSelection, validated_tool_names};
 
+/// Maximum bytes returned by a single persisted tool-result chunk read.
+pub const HOST_TOOL_RESULT_MAX_BYTES: usize = 20_000;
+
 /// 工具来源分类，影响诊断日志和策略优先级，不改变执行路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

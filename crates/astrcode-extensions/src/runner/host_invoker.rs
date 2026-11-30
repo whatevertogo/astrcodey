@@ -266,7 +266,7 @@ impl ExtensionCallContextFactory {
                     | ExtensionCapability::InputDelivery
             )
         }) {
-            // 不变式：锁保护的 Option<Arc> 只在绑定时单次赋值，赋值本身不会 panic，
+            // 不变式：锁保护的 Option<Arc> 只在绑定与 shutdown 时整体替换，替换本身不会 panic，
             // 因此 poison 不可能留下不一致状态，直接取回内部值是安全的。
             self.session_ops
                 .read()

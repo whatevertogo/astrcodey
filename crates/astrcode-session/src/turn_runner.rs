@@ -15,19 +15,18 @@ use astrcode_core::{
         AssistantAttemptOutcome, DurableEventPayload, StepEndReason, TurnCompletionReason,
         TurnEndReason,
     },
+    hooks::{
+        ContinueAfterStopResult, LifecycleEvent, ProviderEvent, ProviderRequestId, ProviderResult,
+        RuntimeLifecycleContext, runtime_continue_after_stop_context,
+        runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
+    },
     llm::{
         LlmContent, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmRole, LlmTokenUsage,
         LlmTokenUsageSource, provider_visible_messages, provider_visible_shared_messages,
     },
+    runtime_ports::{ProviderRequestAcknowledgements, TurnHooks},
     tool::ToolDefinition,
     types::*,
-};
-use astrcode_extension_sdk::extension::{
-    ContinueAfterStopResult, LifecycleEvent, ProviderEvent, ProviderRequestId, ProviderResult,
-    internal::{
-        RuntimeLifecycleContext, runtime_continue_after_stop_context,
-        runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
-    },
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -75,13 +74,13 @@ pub(crate) struct TurnLoop {
     llm: Arc<dyn astrcode_core::llm::LlmProvider>,
     runtime_generation: RuntimeGenerationView,
     cancellation_token: CancellationToken,
-    extension_hooks: Arc<dyn astrcode_extension_sdk::runtime_ports::TurnHooks>,
+    extension_hooks: Arc<dyn TurnHooks>,
     tools: ToolCalls,
 }
 
 /// Step 阶段间共享的 hook/publisher/lifecycle 上下文。
 struct StepHooks<'a> {
-    extension_runner: &'a dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+    extension_runner: &'a dyn TurnHooks,
     lifecycle_ctx: &'a RuntimeLifecycleContext,
     publisher: &'a Arc<TurnEvents>,
 }
@@ -93,7 +92,7 @@ const FROZEN_INPUT_TOKENS_STREAK_WARN: u32 = 3;
 struct LlmRequestSnapshot {
     request_id: ProviderRequestId,
     messages: Vec<Arc<LlmMessage>>,
-    acknowledgements: astrcode_extension_sdk::runtime_ports::ProviderRequestAcknowledgements,
+    acknowledgements: ProviderRequestAcknowledgements,
 }
 
 impl TurnLoop {
@@ -109,10 +108,7 @@ impl TurnLoop {
         self.tools.shared()
     }
 
-    fn compaction_host<'a>(
-        &'a self,
-        extension_runner: &'a dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
-    ) -> CompactionHost<'a> {
+    fn compaction_host<'a>(&'a self, extension_runner: &'a dyn TurnHooks) -> CompactionHost<'a> {
         CompactionHost {
             session: &self.session,
             llm: &self.llm,
@@ -125,7 +121,7 @@ impl TurnLoop {
 
     async fn recover_context_overflow(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         state: &mut TurnState,
         publisher: &TurnEvents,
     ) -> Result<bool, TurnError> {
@@ -143,7 +139,7 @@ impl TurnLoop {
         llm: Arc<dyn astrcode_core::llm::LlmProvider>,
         turn: TurnToolContext,
         tool_registry: Arc<crate::ToolRegistry>,
-        extension_hooks: Arc<dyn astrcode_extension_sdk::runtime_ports::TurnHooks>,
+        extension_hooks: Arc<dyn TurnHooks>,
         runtime_generation: RuntimeGenerationView,
     ) -> Result<Self, TurnError> {
         let cancellation_token = turn.shared.cancellation_token.clone();
@@ -203,10 +199,7 @@ impl TurnLoop {
     }
 
     /// Turn 失败时统一补发 `TurnEnd`，避免 `?` 旁路错误漏掉扩展生命周期钩子。
-    async fn finalize_turn_on_error(
-        &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
-    ) {
+    async fn finalize_turn_on_error(&self, extension_runner: &dyn TurnHooks) {
         if let Err(hook_error) = extension_runner
             .emit_lifecycle(LifecycleEvent::TurnEnd, self.shared().lifecycle_ctx())
             .await
@@ -275,7 +268,7 @@ impl TurnLoop {
     async fn run_one_step(
         &mut self,
         state: &mut TurnState,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         lifecycle_ctx: &RuntimeLifecycleContext,
         publisher: &Arc<TurnEvents>,
         user_text: &str,
@@ -320,7 +313,7 @@ impl TurnLoop {
     async fn step_body(
         &mut self,
         state: &mut TurnState,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         lifecycle_ctx: &RuntimeLifecycleContext,
         publisher: &Arc<TurnEvents>,
         user_text: &str,
@@ -486,7 +479,7 @@ impl TurnLoop {
     /// 上下文溢出恢复：reactive compaction 成功则继续 step，否则返回 `CompactExhausted`。
     async fn recover_or_fail(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         state: &mut TurnState,
         publisher: &TurnEvents,
     ) -> Result<StepOutcome, TurnError> {
@@ -502,7 +495,7 @@ impl TurnLoop {
 
     async fn prepare_stage(
         &mut self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         state: &TurnState,
         visible_tools: &[ToolDefinition],
         publisher: &Arc<TurnEvents>,
@@ -681,10 +674,10 @@ impl TurnLoop {
 
     async fn acknowledge_provider_request(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         publisher: &TurnEvents,
         request_id: &ProviderRequestId,
-        acknowledgements: &astrcode_extension_sdk::runtime_ports::ProviderRequestAcknowledgements,
+        acknowledgements: &ProviderRequestAcknowledgements,
     ) -> Result<(), TurnError> {
         if acknowledgements.is_empty() {
             return Ok(());
@@ -832,7 +825,7 @@ impl TurnLoop {
 
     async fn postprocess_complete_stage(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         request_id: ProviderRequestId,
         user_text: String,
         state: &mut TurnState,
@@ -860,16 +853,10 @@ impl TurnLoop {
     /// 扩展的 Replace/Append 输出保持 owned 契约，在边界处包 `Arc`。
     async fn apply_before_provider_request_hook(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         request_id: ProviderRequestId,
         send_messages: Vec<Arc<LlmMessage>>,
-    ) -> Result<
-        (
-            Vec<Arc<LlmMessage>>,
-            astrcode_extension_sdk::runtime_ports::ProviderRequestAcknowledgements,
-        ),
-        TurnError,
-    > {
+    ) -> Result<(Vec<Arc<LlmMessage>>, ProviderRequestAcknowledgements), TurnError> {
         let preparation = extension_runner
             .prepare_provider_request(
                 self.shared()
@@ -931,7 +918,7 @@ impl TurnLoop {
 
     async fn dispatch_after_provider_response(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         request_id: ProviderRequestId,
         messages: Vec<Arc<LlmMessage>>,
         state: &mut TurnState,
@@ -1018,7 +1005,7 @@ impl TurnLoop {
 
     async fn should_continue_after_stop(
         &self,
-        extension_runner: &dyn astrcode_extension_sdk::runtime_ports::TurnHooks,
+        extension_runner: &dyn TurnHooks,
         assistant_text: &str,
         finish_reason: &str,
         state: &mut TurnState,

@@ -8,10 +8,10 @@ use std::{
     sync::Arc,
 };
 
-use astrcode_extension_sdk::{
-    builder::ExtensionToolDefinition,
-    config::ModelSelection,
-    wire::manifest::{
+use astrcode_extension_sdk::{builder::ExtensionToolDefinition, config::ModelSelection};
+use astrcode_s5r_runtime::wire::{
+    ErrorPayload, HandlerEffect, HandlerId, HandlerInvokeRequest, HandlerKind, HandlerResult,
+    manifest::{
         InitializeManifest, ManifestHook, ManifestHookEvent, ManifestHookOptions,
         ManifestHttpRoute, ManifestTool, ManifestToolMode,
     },
@@ -36,9 +36,6 @@ use crate::{
             normalize_custom_event_subscription, validate_custom_event_subscription,
             validate_extension_http_route,
         },
-    },
-    wire::{
-        ErrorPayload, HandlerEffect, HandlerId, HandlerInvokeRequest, HandlerKind, HandlerResult,
     },
 };
 
@@ -952,7 +949,7 @@ impl HandlerRegistry {
 
     async fn dispatch_handler(
         &self,
-        handler_id: &astrcode_extension_sdk::wire::HandlerId,
+        handler_id: &HandlerId,
         event: Value,
         token: CancelToken,
     ) -> Result<HandlerResult, ErrorPayload> {
@@ -971,7 +968,7 @@ impl HandlerRegistry {
         let facts =
             || WorkerCallFacts::from_event(self.extension_id.clone(), token.clone(), &event);
         match kind {
-            astrcode_extension_sdk::wire::HandlerKind::Tool => {
+            HandlerKind::Tool => {
                 let facts = facts()?;
                 let tool = self.tools.get(name).ok_or_else(|| {
                     ErrorPayload::new(
@@ -1004,7 +1001,7 @@ impl HandlerRegistry {
                     },
                 }
             },
-            astrcode_extension_sdk::wire::HandlerKind::Hook => {
+            HandlerKind::Hook => {
                 let facts = facts()?;
                 if let Some(handler) = self.hooks.get(name) {
                     handler(event, facts.into_invocation("hook")?).await
@@ -1017,7 +1014,7 @@ impl HandlerRegistry {
                     ))
                 }
             },
-            astrcode_extension_sdk::wire::HandlerKind::Command => {
+            HandlerKind::Command => {
                 let facts = facts()?;
                 let handler = self.commands.get(name).ok_or_else(|| {
                     ErrorPayload::new(
@@ -1027,7 +1024,7 @@ impl HandlerRegistry {
                 })?;
                 handler(facts.into_command(event, name)?).await
             },
-            astrcode_extension_sdk::wire::HandlerKind::Service => {
+            HandlerKind::Service => {
                 let handler = self.services.get(name).ok_or_else(|| {
                     ErrorPayload::new(WireErrorCode::UnknownHandler, "unknown service")
                 })?;
@@ -1047,7 +1044,7 @@ impl HandlerRegistry {
                 let result = handler(request.input, context).await?;
                 Ok(HandlerResult::effect(HandlerEffect::Ok, result))
             },
-            astrcode_extension_sdk::wire::HandlerKind::Http => {
+            HandlerKind::Http => {
                 let facts = facts()?;
                 let handler = self.http_routes.get(name).ok_or_else(|| {
                     ErrorPayload::new(
@@ -1070,7 +1067,7 @@ impl HandlerRegistry {
                 })?;
                 Ok(HandlerResult::effect(HandlerEffect::HttpResponse, data))
             },
-            astrcode_extension_sdk::wire::HandlerKind::Event => {
+            HandlerKind::Event => {
                 let facts = facts()?;
                 let handler = self.custom_events.get(name).ok_or_else(|| {
                     ErrorPayload::new(

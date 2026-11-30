@@ -6,9 +6,9 @@ use astrcode_protocol::{
     commands::UiResponseValue,
     events::{ClientNotification, UiRequestKind},
 };
+use astrcode_runtime::config_manager::{ConfigManager, ConfigUpdateError};
 
 use super::HandlerError;
-use crate::config_manager::{ConfigManager, ConfigUpdateError};
 
 const TARGET_REQUEST_ID: &str = "model.target";
 const MODEL_REQUEST_ID: &str = "model.model";

@@ -28,7 +28,6 @@ pub(crate) mod viewport;
 
 use std::{io, sync::Arc};
 
-use astrcode_client::client::AstrcodeClient;
 use astrcode_protocol::{
     commands::{ClientCommand, UiResponseValue},
     wire::ApprovalDecisionDto,
@@ -44,26 +43,18 @@ use self::{
     terminal::TerminalSession,
     theme::Theme,
 };
-use crate::transport::InProcessTransport;
+use crate::transport::{InProcessClient, NotificationStream};
 
-type Client = AstrcodeClient<InProcessTransport>;
+type Client = InProcessClient;
 
 /// TUI entry point — called from main.rs.
 pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -> io::Result<()> {
-    let client = Arc::new(AstrcodeClient::new(InProcessTransport::start_with(
-        bootstrap_opts,
-    )));
-    let server_stream = match client.subscribe_events().await {
-        Ok(stream) => stream,
-        Err(error) => {
-            client.transport().shutdown().await;
-            return Err(io_error(error));
-        },
-    };
+    let client = Arc::new(InProcessClient::start_with(bootstrap_opts));
+    let server_stream = client.subscribe_events();
     let mut terminal = match TerminalSession::enter() {
         Ok(terminal) => terminal,
         Err(error) => {
-            client.transport().shutdown().await;
+            client.shutdown().await;
             return Err(error);
         },
     };
@@ -71,7 +62,7 @@ pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -
     let result = run_tui_loop(&client, server_stream, &mut terminal).await;
 
     drop(terminal);
-    client.transport().shutdown().await;
+    client.shutdown().await;
 
     if let Some(reason) = result? {
         eprintln!("[TUI] exited abnormally: {reason}");
@@ -82,7 +73,7 @@ pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -
 
 async fn run_tui_loop(
     client: &Arc<Client>,
-    mut server_stream: astrcode_client::stream::ConversationStream,
+    mut server_stream: NotificationStream,
     terminal: &mut TerminalSession,
 ) -> io::Result<Option<String>> {
     let theme = Theme::detect();
@@ -102,7 +93,7 @@ async fn run_tui_loop(
 
     // Query extension commands
     client
-        .send_command(&ClientCommand::ListExtensionCommands)
+        .send_command(ClientCommand::ListExtensionCommands)
         .await
         .map_err(io_error)?;
 
@@ -164,7 +155,7 @@ async fn run_tui_loop(
             app.needs_extension_refresh = false;
             if app.active_session_id.is_some() {
                 client
-                    .send_command(&ClientCommand::ListExtensionCommands)
+                    .send_command(ClientCommand::ListExtensionCommands)
                     .await
                     .map_err(io_error)?;
             }
@@ -210,7 +201,7 @@ async fn handle_key(
         };
         if let Some(decision) = decision {
             client
-                .send_command(&ClientCommand::ResolveToolApproval {
+                .send_command(ClientCommand::ResolveToolApproval {
                     call_id: pending.call_id.clone(),
                     decision,
                 })
@@ -238,7 +229,7 @@ async fn handle_key(
             KeyCode::Enter => {
                 if let Some((request_id, selected)) = app.ui_picker_accept() {
                     client
-                        .send_command(&ClientCommand::UiResponse {
+                        .send_command(ClientCommand::UiResponse {
                             request_id,
                             value: UiResponseValue::Select { selected },
                         })
@@ -267,7 +258,7 @@ async fn handle_key(
             KeyCode::Enter => {
                 if let Some(sid) = app.session_picker_accept() {
                     client
-                        .send_command(&ClientCommand::ResumeSession { session_id: sid })
+                        .send_command(ClientCommand::ResumeSession { session_id: sid })
                         .await
                         .map_err(io_error)?;
                     app.status_text = "Resuming session".into();
@@ -286,10 +277,7 @@ async fn handle_key(
     match key.code {
         KeyCode::Esc => {
             if app.is_streaming {
-                client
-                    .send_command(&ClientCommand::Abort)
-                    .await
-                    .map_err(io_error)?;
+                client.abort().await.map_err(io_error)?;
                 app.status_text = "Stopping turn".into();
             } else if app.show_slash_palette {
                 app.close_slash();
@@ -468,7 +456,7 @@ async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result
         app.remember_input(&input);
         app.push_user(&input);
         client
-            .send_command(&ClientCommand::InjectMessage { text: input })
+            .send_command(ClientCommand::InjectMessage { text: input })
             .await
             .map_err(io_error)?;
         return Ok(());
@@ -480,7 +468,7 @@ async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result
     app.push_user(&input);
 
     client
-        .send_command(&ClientCommand::SubmitPrompt {
+        .send_command(ClientCommand::SubmitPrompt {
             text: input,
             attachments,
         })
@@ -501,7 +489,7 @@ async fn execute_slash_command(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| ".".into());
             client
-                .send_command(&ClientCommand::CreateSession { working_dir })
+                .send_command(ClientCommand::CreateSession { working_dir })
                 .await
                 .map_err(io_error)?;
             app.status_text = "Creating session".into();
@@ -510,14 +498,14 @@ async fn execute_slash_command(
             if session_id.trim().is_empty() {
                 // 无参数：打开 session picker
                 client
-                    .send_command(&ClientCommand::ListSessions)
+                    .send_command(ClientCommand::ListSessions)
                     .await
                     .map_err(io_error)?;
                 app.open_session_picker();
             } else {
                 let sid = app.resolve_session_id(&session_id);
                 client
-                    .send_command(&ClientCommand::ResumeSession { session_id: sid })
+                    .send_command(ClientCommand::ResumeSession { session_id: sid })
                     .await
                     .map_err(io_error)?;
                 app.status_text = "Resuming session".into();
@@ -525,7 +513,7 @@ async fn execute_slash_command(
         },
         SlashCommand::Recap => {
             client
-                .send_command(&ClientCommand::Recap)
+                .send_command(ClientCommand::Recap)
                 .await
                 .map_err(io_error)?;
             app.status_text = "Generating recap...".into();
@@ -555,7 +543,7 @@ async fn execute_slash_command(
         },
         SlashCommand::Extension { name, arguments } => {
             client
-                .send_command(&ClientCommand::ExecuteExtensionCommand {
+                .send_command(ClientCommand::ExecuteExtensionCommand {
                     command_name: name,
                     arguments,
                 })
@@ -571,7 +559,7 @@ async fn execute_slash_command(
 async fn dispatch_keybinding(key_id: &str, app: &mut App, client: &Arc<Client>) -> io::Result<()> {
     if let Some((command, arguments)) = keybinding::find_command_for_key(&app.keybindings, key_id) {
         client
-            .send_command(&ClientCommand::ExecuteExtensionCommand {
+            .send_command(ClientCommand::ExecuteExtensionCommand {
                 command_name: command.to_string(),
                 arguments: arguments.to_string(),
             })

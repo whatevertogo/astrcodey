@@ -2,16 +2,17 @@
 """Check workspace crate dependency direction rules.
 
 Layer hierarchy:
-  L1 Foundation:   astrcode-core, astrcode-paths
+  L1 Foundation:   astrcode-infra, astrcode-core
   L2 Primitives:   astrcode-session-projection
-  L3 Services:     astrcode-extension-sdk, astrcode-ai, astrcode-context,
-                   astrcode-log, astrcode-storage, astrcode-s5r-runtime
-  L4 Integration:  astrcode-protocol, astrcode-extensions,
+  L3 Services:     astrcode-ai, astrcode-context, astrcode-storage,
+                   astrcode-extension-sdk, astrcode-s5r-runtime
+  L4 Engines/Exts: astrcode-protocol, astrcode-session, astrcode-extensions,
+                   astrcode-extension-worker, astrcode-builtin-extensions,
                    astrcode-extension-*
-  L5 Runtime:      astrcode-session, astrcode-client, astrcode-bundled-extensions,
-                   astrcode-eval
-  L6 Server:       astrcode-server
-  L7 Entrypoints:  astrcode-cli, astrcode-desktop
+  L5 Bundled:      astrcode-bundled-extensions
+  L6 Runtime:      astrcode-runtime
+  L7 Server:       astrcode-server
+  L8 Entrypoints:  astrcode-cli, astrcode-desktop, astrcode-eval
 
 Rule: a crate may only depend on crates at a strictly lower layer.
 Concrete first-party extensions may only depend on astrcode-extension-sdk inside
@@ -30,89 +31,97 @@ from pathlib import Path
 
 LAYERS: dict[str, int] = {
     # L1 – Foundation
+    "astrcode-infra": 1,
     "astrcode-core": 1,
-    "astrcode-paths": 1,
     # L2 – Primitive contracts
     "astrcode-session-projection": 2,
     # L3 – Services
-    # The SDK contains both the author API and its logically isolated wire module.
-    "astrcode-extension-sdk": 3,
     "astrcode-ai": 3,
     "astrcode-context": 3,
-    "astrcode-log": 3,
     "astrcode-storage": 3,
+    "astrcode-extension-sdk": 3,
     "astrcode-s5r-runtime": 3,
-    # L4 – Integration and extension implementations
+    # L4 – Domain engines, wire contracts, and concrete extensions
     "astrcode-protocol": 4,
+    "astrcode-session": 4,
     "astrcode-extensions": 4,
-    "astrcode-extension-coding": 4,
     "astrcode-extension-worker": 4,
-    "astrcode-extension-goal": 4,
-    "astrcode-extension-agent-tools": 4,
+    "astrcode-builtin-extensions": 4,
+    "astrcode-extension-coding": 4,
     "astrcode-extension-mcp": 4,
-    "astrcode-extension-skill": 4,
-    "astrcode-extension-todo-tool": 4,
-    "astrcode-extension-mode": 4,
-    "astrcode-extension-ask-user": 4,
     "astrcode-extension-memory": 4,
     "astrcode-extension-channels": 4,
     "astrcode-extension-web-tools": 4,
-    "astrcode-extension-session-commands": 4,
-    # L5 – Runtime and composition
-    "astrcode-client": 5,
+    # L5 – First-party extension composition
     "astrcode-bundled-extensions": 5,
-    "astrcode-eval": 5,
-    "astrcode-session": 5,
-    # L6 – Server
-    "astrcode-server": 6,
-    # L7 – Entrypoints (CLI and Desktop shell)
-    "astrcode-cli": 7,
-    "astrcode-desktop": 7,
+    # L6 – Transport-agnostic application kernel
+    "astrcode-runtime": 6,
+    # L7 – Protocol gateway (HTTP/SSE, stdio JSON-RPC, ACP)
+    "astrcode-server": 7,
+    # L8 – Binary entrypoints & standalone evaluation harness
+    "astrcode-cli": 8,
+    "astrcode-desktop": 8,
+    "astrcode-eval": 8,
 }
 
 LAYER_NAMES: dict[int, str] = {
     1: "Foundation",
     2: "Primitives",
     3: "Services",
-    4: "Integration",
-    5: "Runtime",
-    6: "Server",
-    7: "Entrypoints",
+    4: "Engines & Extensions",
+    5: "Bundled Extensions",
+    6: "Runtime Kernel",
+    7: "Server Gateway",
+    8: "Entrypoints",
 }
 
 # Same-layer exceptions: (dependent, dependency). Each entry states the
 # invariant that the strict layer numbering cannot express.
 ALLOWED_SAME_LAYER: set[tuple[str, str]] = {
-    # astrcode-paths is a leaf path primitive re-exported by astrcode-core.
-    ("astrcode-core", "astrcode-paths"),
-    # astrcode-s5r-runtime is the s5r subprocess runtime shared by host and
-    # worker; it sits beside the SDK layer it is written against.
+    # astrcode-infra is the zero-domain directory/logging leaf re-exported by astrcode-core.
+    ("astrcode-core", "astrcode-infra"),
+    # astrcode-s5r-runtime is the s5r subprocess wire & peer runtime shared by host and
+    # worker; it sits beside the SDK layer it bridges.
     ("astrcode-s5r-runtime", "astrcode-extension-sdk"),
 }
 
 FORBIDDEN_DEPS: dict[str, set[str]] = {
-    # Session owns prompt lifecycle and intentionally depends on context's
-    # concrete prompt implementation. It must not depend on higher layers.
-    "astrcode-session": {
+    # astrcode-ai is a leaf provider service depending solely on astrcode-core across all sections.
+    "astrcode-ai": {
+        "astrcode-extension-sdk",
         "astrcode-extensions",
         "astrcode-bundled-extensions",
+        "astrcode-runtime",
         "astrcode-server",
+    },
+    # Session executes against astrcode-core runtime_ports without touching SDK or host crates.
+    "astrcode-session": {
+        "astrcode-extension-sdk",
+        "astrcode-extensions",
+        "astrcode-bundled-extensions",
+        "astrcode-runtime",
+        "astrcode-server",
+    },
+    # Application kernel must stay free of wire/gateway/CLI crates.
+    "astrcode-runtime": {
+        "astrcode-protocol",
+        "astrcode-server",
+        "astrcode-cli",
+    },
+    # CLI uses core transport/command primitives directly without depending on extension-sdk.
+    "astrcode-cli": {
+        "astrcode-extension-sdk",
+        "astrcode-eval",
     },
 }
 
 CONCRETE_EXTENSION_CRATES: frozenset[str] = frozenset(
     {
-        "astrcode-extension-agent-tools",
-        "astrcode-extension-ask-user",
+        "astrcode-builtin-extensions",
         "astrcode-extension-channels",
         "astrcode-extension-coding",
-        "astrcode-extension-goal",
         "astrcode-extension-mcp",
         "astrcode-extension-memory",
-        "astrcode-extension-mode",
-        "astrcode-extension-skill",
-        "astrcode-extension-session-commands",
-        "astrcode-extension-todo-tool",
         "astrcode-extension-web-tools",
     }
 )
@@ -270,7 +279,7 @@ def main() -> None:
     discovered_concrete_extensions = {
         name
         for name in all_names
-        if name.startswith("astrcode-extension-")
+        if (name.startswith("astrcode-extension-") or name == "astrcode-builtin-extensions")
         and name not in EXTENSION_INFRASTRUCTURE_CRATES
     }
     undeclared_extensions = discovered_concrete_extensions - CONCRETE_EXTENSION_CRATES

@@ -9,13 +9,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use astrcode_core::config::defaults::astrcode_dir;
+use astrcode_core::{
+    config::defaults::astrcode_dir,
+    transport::{TransportFeature, TransportProfile},
+};
 use astrcode_extension_sdk::{
     extension::{Extension, ExtensionPackageManifest},
     manifest::validate_extension_id,
-    transport::{TransportFeature, TransportProfile},
-    wire::protocol::S5R_VERSION,
 };
+use astrcode_s5r_runtime::wire::protocol::S5R_VERSION;
 use sha2::{Digest, Sha256};
 
 use crate::{

@@ -1113,10 +1113,10 @@ mod host_tests {
     }
 
     #[async_trait]
-    impl astrcode_extension_sdk::wire::FrameTransport for DuplexTransport {
+    impl astrcode_s5r_runtime::wire::FrameTransport for DuplexTransport {
         async fn read_frame(
             &self,
-        ) -> Result<Vec<u8>, astrcode_extension_sdk::wire::frame::FrameError> {
+        ) -> Result<Vec<u8>, astrcode_s5r_runtime::wire::frame::FrameError> {
             use tokio::io::AsyncReadExt;
             let mut header = Vec::new();
             let mut reader = self.reader.lock().await;
@@ -1139,7 +1139,7 @@ mod host_tests {
         async fn write_frame(
             &self,
             payload: &[u8],
-        ) -> Result<(), astrcode_extension_sdk::wire::frame::FrameError> {
+        ) -> Result<(), astrcode_s5r_runtime::wire::frame::FrameError> {
             use tokio::io::AsyncWriteExt;
             let mut writer = self.writer.lock().await;
             writer
@@ -1161,10 +1161,7 @@ mod host_tests {
         async fn invoke(
             &self,
             invocation: astrcode_s5r_runtime::InboundInvoke,
-        ) -> Result<
-            astrcode_s5r_runtime::InvocationResponse,
-            astrcode_extension_sdk::wire::protocol::ErrorPayload,
-        > {
+        ) -> Result<astrcode_s5r_runtime::InvocationResponse, ErrorPayload> {
             self.parents
                 .lock()
                 .unwrap()
@@ -1187,11 +1184,8 @@ mod host_tests {
         async fn invoke(
             &self,
             _invocation: astrcode_s5r_runtime::InboundInvoke,
-        ) -> Result<
-            astrcode_s5r_runtime::InvocationResponse,
-            astrcode_extension_sdk::wire::protocol::ErrorPayload,
-        > {
-            Err(astrcode_extension_sdk::wire::protocol::ErrorPayload::new(
+        ) -> Result<astrcode_s5r_runtime::InvocationResponse, ErrorPayload> {
+            Err(ErrorPayload::new(
                 WireErrorCode::UnknownHandler,
                 "unexpected host invoke",
             ))
@@ -1200,8 +1194,10 @@ mod host_tests {
 
     #[tokio::test]
     async fn background_host_invokes_over_real_peer_without_parent_invoke_id() {
-        use astrcode_extension_sdk::wire::{FeatureName, PeerInfo, manifest::InitializeManifest};
-        use astrcode_s5r_runtime::{HostInitialization, Peer, WorkerInitialization};
+        use astrcode_s5r_runtime::{
+            HostInitialization, Peer, WorkerInitialization,
+            wire::{FeatureName, InitializeManifest, PeerInfo},
+        };
 
         let features = std::collections::BTreeSet::from([
             FeatureName::nested_invoke_v1(),

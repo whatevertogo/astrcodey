@@ -13,7 +13,7 @@ use astrcode_extension_sdk::{
         ExtensionHttpMethod, ExtensionHttpResponse, ExtensionHttpRoute,
     },
     tool::ExecutionMode,
-    wire::{CallContinuation, ErrorPayload, HandlerEffect, HandlerResult},
+    wire::ErrorPayload,
 };
 use astrcode_extension_worker::worker_prelude::*;
 use futures_util::StreamExt;

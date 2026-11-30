@@ -4,18 +4,15 @@ use std::{path::PathBuf, sync::Arc};
 
 use astrcode_core::{
     event::{DurableEventPayload, LiveEventPayload, Phase, ToolCallOutcome, TurnEndReason},
+    hooks::{
+        RuntimeHookCallContext, UserMessageEnvelopeResult, runtime_user_message_envelope_context,
+    },
     llm::{LlmRole, TranscriptMessageOrigin},
     message_attachment::MessageAttachment,
+    runtime_ports::TurnExtensionView,
     tool::SessionToolSelection,
     types::*,
     user_input::UserInput,
-};
-use astrcode_extension_sdk::{
-    extension::{
-        UserMessageEnvelopeResult,
-        internal::{RuntimeHookCallContext, runtime_user_message_envelope_context},
-    },
-    runtime_ports::TurnExtensionView,
 };
 use astrcode_session_projection::SessionReadModel;
 use parking_lot::Mutex;
@@ -531,16 +528,14 @@ mod tests {
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
-    use astrcode_extension_sdk::{
-        extension::{
-            ExtensionError, LifecycleEvent, PromptContributions, UserMessageEnvelopeResult,
-            internal::{
-                RuntimeLifecycleContext, RuntimePromptBuildContext,
-                RuntimeUserMessageEnvelopeContext,
-            },
+    use astrcode_core::{
+        hooks::{
+            LifecycleEvent, PromptContributions, RuntimeLifecycleContext,
+            RuntimePromptBuildContext, RuntimeUserMessageEnvelopeContext,
+            UserMessageEnvelopeResult,
         },
         runtime_ports::{
-            PromptContributor, RuntimeSnapshotProvider, RuntimeSnapshotState,
+            PromptContributor, RuntimePortError, RuntimeSnapshotProvider, RuntimeSnapshotState,
             SessionOperationsProvider, ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot,
             TurnExtensionView, TurnExtensionViewProvider, TurnHooks,
         },
@@ -646,7 +641,7 @@ mod tests {
         async fn tool_catalog(
             &self,
             _scope: &ToolCatalogScope,
-        ) -> Result<ToolCatalogSnapshot, ExtensionError> {
+        ) -> Result<ToolCatalogSnapshot, RuntimePortError> {
             self.record("tool_catalog");
             Ok(ToolCatalogSnapshot::complete(self.generation, Vec::new()))
         }
@@ -657,7 +652,7 @@ mod tests {
         async fn collect_prompt_contributions(
             &self,
             ctx: RuntimePromptBuildContext,
-        ) -> Result<PromptContributions, ExtensionError> {
+        ) -> Result<PromptContributions, RuntimePortError> {
             self.record_hook("prompt", ctx.call());
             Ok(PromptContributions::default())
         }
@@ -668,7 +663,7 @@ mod tests {
         async fn emit_user_message_envelope(
             &self,
             ctx: RuntimeUserMessageEnvelopeContext,
-        ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
+        ) -> Result<UserMessageEnvelopeResult, RuntimePortError> {
             self.record_hook("envelope", ctx.call());
             self.state.current_generation.store(2, Ordering::Release);
             if !self.state.runtime_published.swap(true, Ordering::AcqRel) {
@@ -694,7 +689,7 @@ mod tests {
             &self,
             event: LifecycleEvent,
             ctx: RuntimeLifecycleContext,
-        ) -> Result<(), ExtensionError> {
+        ) -> Result<(), RuntimePortError> {
             self.record_hook(
                 match event {
                     LifecycleEvent::TurnStart => "turn_start",
@@ -705,7 +700,9 @@ mod tests {
                 ctx.call(),
             );
             if event == LifecycleEvent::TurnStart {
-                Err(ExtensionError::Internal("stop before provider call".into()))
+                Err(RuntimePortError::Internal(
+                    "stop before provider call".into(),
+                ))
             } else {
                 Ok(())
             }

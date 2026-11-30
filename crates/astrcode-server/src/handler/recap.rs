@@ -27,7 +27,7 @@ impl CommandHandler {
 
         let session = self
             .runtime
-            .session_manager
+            .session_manager()
             .open(sid.clone())
             .await
             .map_err(|e| HandlerError::SessionNotFound(e.to_string()))?;

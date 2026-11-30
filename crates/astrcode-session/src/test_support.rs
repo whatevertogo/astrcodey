@@ -13,10 +13,10 @@ use astrcode_core::{
         StoredEvent, SystemPromptSource,
     },
     llm::{LlmProvider, testing::NeverLlm},
+    runtime_ports::{NoopRuntimePorts, TurnHooks},
     tool::SessionToolSelection,
     types::SessionId,
 };
-use astrcode_extension_sdk::runtime_ports::{NoopRuntimePorts, TurnHooks};
 use astrcode_session_projection::{SessionReadModel, replay};
 use tokio::sync::mpsc;
 

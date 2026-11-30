@@ -4,14 +4,15 @@ use astrcode_core::{
     event::{DurableEventPayload, Event, Phase},
     types::SessionId,
 };
-use astrcode_protocol::{agent_session_link::AgentSessionUpdateDto, http::ConversationDeltaDto};
+use astrcode_protocol::http::ConversationDeltaDto;
+use astrcode_runtime::runtime_event_bus::{AgentSessionProgressView, agent_session_progress};
 
-use crate::server_event_bus::agent_session_progress;
+use crate::protocol_mapping::agent_session_progress_to_dto;
 
 /// Tracks the initial child session shown by the parent and its current compacted leaf.
 pub(super) struct ChildSessionTracker {
     initial_by_leaf: HashMap<SessionId, SessionId>,
-    last_progress: HashMap<SessionId, (Phase, Option<String>)>,
+    last_progress: HashMap<SessionId, AgentSessionProgressView>,
 }
 
 impl ChildSessionTracker {
@@ -27,7 +28,15 @@ impl ChildSessionTracker {
             initial_by_leaf,
             last_progress: last_phase
                 .into_iter()
-                .map(|(session_id, phase)| (session_id, (phase, None)))
+                .map(|(session_id, phase)| {
+                    (
+                        session_id,
+                        AgentSessionProgressView {
+                            phase,
+                            current_tool: None,
+                        },
+                    )
+                })
                 .collect(),
         }
     }
@@ -42,8 +51,13 @@ impl ChildSessionTracker {
             } => {
                 self.initial_by_leaf
                     .insert(child_session_id.clone(), child_session_id.clone());
-                self.last_progress
-                    .insert(child_session_id.clone(), (Phase::Thinking, None));
+                self.last_progress.insert(
+                    child_session_id.clone(),
+                    AgentSessionProgressView {
+                        phase: Phase::Thinking,
+                        current_tool: None,
+                    },
+                );
             },
             DurableEventPayload::AgentSessionSettled {
                 child_session_id, ..
@@ -69,14 +83,9 @@ impl ChildSessionTracker {
         }
         self.last_progress
             .insert(initial_child_id.clone(), progress.clone());
-        let (phase, current_tool) = progress;
 
         Some(ConversationDeltaDto::AgentSessionUpdated {
-            agent_session: AgentSessionUpdateDto::Progress {
-                child_session_id: initial_child_id.to_string(),
-                phase: phase.into(),
-                current_tool,
-            },
+            agent_session: agent_session_progress_to_dto(&initial_child_id, progress),
         })
     }
 }

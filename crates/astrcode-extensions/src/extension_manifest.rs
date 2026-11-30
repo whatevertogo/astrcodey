@@ -11,13 +11,12 @@ use astrcode_extension_sdk::{
         internal::{fixed_hook_mode, hook_mode_is_supported},
     },
     tool::{ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolOrigin},
-    wire::{
-        FeatureName, HandlerId,
-        manifest::{
-            InitializeManifest, ManifestHook, ManifestHookEvent, ManifestHttpRoute, ManifestTool,
-            ManifestToolMode, ToolHookManifest,
-        },
-        protocol::PeerInfo,
+};
+use astrcode_s5r_runtime::wire::{
+    FeatureName, HandlerId, HandlerKind, PeerInfo,
+    manifest::{
+        InitializeManifest, ManifestHook, ManifestHookEvent, ManifestHttpRoute, ManifestTool,
+        ManifestToolMode, ToolHookManifest,
     },
 };
 
@@ -244,7 +243,7 @@ fn registration_from_manifest(
 fn parse_handler_id<'a>(
     extension_id: &str,
     handler_id: &'a HandlerId,
-) -> Result<(astrcode_extension_sdk::wire::HandlerKind, &'a str), String> {
+) -> Result<(HandlerKind, &'a str), String> {
     let (owner, kind, name) = handler_id
         .parts()
         .ok_or_else(|| format!("invalid handler id {handler_id}"))?;
@@ -259,7 +258,7 @@ fn parse_handler_id<'a>(
 fn validate_handler_id_kind(
     extension_id: &str,
     handler_id: &HandlerId,
-    expected_kind: astrcode_extension_sdk::wire::HandlerKind,
+    expected_kind: HandlerKind,
 ) -> Result<(), String> {
     let (kind, _) = parse_handler_id(extension_id, handler_id)?;
     if kind != expected_kind {
@@ -414,11 +413,7 @@ fn normalize_http_route(
     route: ManifestHttpRoute,
 ) -> Result<RegisteredHttpRoute, String> {
     astrcode_extension_sdk::extension::internal::validate_extension_http_route(&route.route)?;
-    validate_handler_id_kind(
-        extension_id,
-        &route.handler_id,
-        astrcode_extension_sdk::wire::HandlerKind::Http,
-    )?;
+    validate_handler_id_kind(extension_id, &route.handler_id, HandlerKind::Http)?;
     Ok(RegisteredHttpRoute {
         route: route.route,
         handler_id: route.handler_id,
@@ -431,7 +426,8 @@ fn s5r_unsupported_typed_hook(event: &LifecycleEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use astrcode_extension_sdk::{tool::ExecutionMode, wire::manifest::ManifestHookOptions};
+    use astrcode_extension_sdk::tool::ExecutionMode;
+    use astrcode_s5r_runtime::wire::manifest::ManifestHookOptions;
     use serde_json::json;
 
     use super::*;

@@ -11,15 +11,10 @@ use astrcode_context::prompt_engine::{
 };
 use astrcode_core::{
     event::system_prompt_fingerprint,
-    tool::{ToolDefinition, ToolPromptMetadata},
-};
-use astrcode_extension_sdk::{
-    extension::{
-        ExtensionError,
-        internal::{RuntimeHookCallContext, runtime_prompt_build_context},
-    },
-    runtime_ports::{PromptContributor, ToolCatalogProvider, ToolCatalogScope},
+    hooks::{RuntimeHookCallContext, runtime_prompt_build_context},
+    runtime_ports::{PromptContributor, RuntimePortError, ToolCatalogProvider, ToolCatalogScope},
     shell::resolve_shell,
+    tool::{ToolDefinition, ToolPromptMetadata},
 };
 
 use crate::ToolRegistry;
@@ -36,7 +31,7 @@ pub(crate) struct BuiltBaseToolRegistry {
 pub(crate) async fn build_base_tool_registry(
     tool_catalog: &dyn ToolCatalogProvider,
     scope: &ToolCatalogScope,
-) -> Result<BuiltBaseToolRegistry, ExtensionError> {
+) -> Result<BuiltBaseToolRegistry, RuntimePortError> {
     let mut tool_registry = ToolRegistry::new();
     let catalog = tool_catalog.tool_catalog(scope).await?;
     for diagnostic in &catalog.diagnostics {
@@ -50,10 +45,10 @@ pub(crate) async fn build_base_tool_registry(
     for tool in catalog.tools {
         // `ToolRegistryError` 只有工具名，不携带扩展来源（catalog 是合并后的基础表，
         // 此处无法填 ToolConflict/InvalidRegistration 所需的 extension_id），且调用方
-        // 通过 `ExtensionError` 传播——压平为 Internal 是有意的边界转换。
+        // 通过 `RuntimePortError` 传播——压平为 Internal 是有意的边界转换。
         tool_registry
             .register(tool)
-            .map_err(|error| ExtensionError::Internal(error.to_string()))?;
+            .map_err(|error| RuntimePortError::Internal(error.to_string()))?;
     }
 
     Ok(BuiltBaseToolRegistry {
@@ -77,7 +72,7 @@ pub(crate) struct SystemPromptSnapshotInput<'a> {
 /// 直接使用调用方提供的 hook call，避免在 prompt 层重新构造并丢失 turn 归属或取消信号。
 async fn collect_extension_prompt_blocks(
     input: &SystemPromptSnapshotInput<'_>,
-) -> Result<Vec<ExtensionPromptBlock>, ExtensionError> {
+) -> Result<Vec<ExtensionPromptBlock>, RuntimePortError> {
     let prompt_ctx = runtime_prompt_build_context(input.call.clone(), input.tools.to_vec());
     let contributions = input
         .prompt_contributor
@@ -113,7 +108,7 @@ async fn collect_extension_prompt_blocks(
 /// 调用方决定是否要把结果写成 `SystemPromptConfigured` 事件。
 pub(crate) async fn build_system_prompt_snapshot(
     input: SystemPromptSnapshotInput<'_>,
-) -> Result<(String, String), ExtensionError> {
+) -> Result<(String, String), RuntimePortError> {
     let extension_blocks = collect_extension_prompt_blocks(&input).await?;
 
     let SystemPromptSnapshotInput {

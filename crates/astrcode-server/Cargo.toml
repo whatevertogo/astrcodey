@@ -3,7 +3,7 @@ name = "astrcode-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Backend server: session manager, agent loop, JSON-RPC handler, config service"
+description = "Protocol gateway: HTTP/SSE, stdio JSON-RPC, and ACP server adapters"
 
 [[bin]]
 name = "astrcode-server"
@@ -16,12 +16,12 @@ path = "src/http_main.rs"
 [features]
 # 启用测试辅助路径：内存事件存储 + bootstrap_with 的测试起动模式。
 # 仅应用于集成测试，不应进入生产二进制。
-testing = ["astrcode-storage/testing"]
+testing = ["astrcode-runtime/testing", "astrcode-storage/testing"]
 
 [dependencies]
 astrcode-core = { path = "../astrcode-core" }
 astrcode-protocol = { path = "../astrcode-protocol" }
-astrcode-ai = { path = "../astrcode-ai" }
+astrcode-runtime = { path = "../astrcode-runtime" }
 astrcode-storage = { path = "../astrcode-storage" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-context = { path = "../astrcode-context" }
@@ -29,45 +29,33 @@ astrcode-session = { path = "../astrcode-session" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-bundled-extensions = { path = "../astrcode-bundled-extensions" }
-astrcode-log = { path = "../astrcode-log" }
+astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
 tokio = { workspace = true, features = ["sync", "time", "fs", "net", "rt-multi-thread", "macros", "process", "io-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-parking_lot = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
-tokio-util = { workspace = true, features = ["rt", "compat"] }
+tokio-util = { workspace = true, features = ["compat"] }
 tower-http = { workspace = true }
 uuid = { workspace = true }
 agent-client-protocol = { workspace = true }
 tempfile = { workspace = true }
-base64 = { workspace = true }
-image = { workspace = true, features = ["jpeg", "webp", "gif"] }
 
 [[test]]
 name = "http_routes"
 required-features = ["testing"]
 
-[[test]]
-name = "session_operations_test"
-required-features = ["testing"]
-
-[[test]]
-name = "turn_scheduler_behavior_test"
-required-features = ["testing"]
-
 [dev-dependencies]
+base64 = { workspace = true }
 http-body-util = { workspace = true }
+image = { workspace = true, features = ["jpeg", "webp", "gif"] }
+parking_lot = { workspace = true }
 tower = { workspace = true }
-astrcode-extension-skill = { path = "../astrcode-extension-skill", default-features = false }
-# 测试时启用内存存储；Cargo 会把 testing feature 合并到正常依赖里，
-# 使 #[cfg(test)] 块和 tests/ 里的集成测试都能访问 in_memory 模块。
+astrcode-builtin-extensions = { path = "../astrcode-builtin-extensions", default-features = false, features = ["skill"] }
+astrcode-runtime = { path = "../astrcode-runtime", features = ["testing"] }
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }
-# 同理：合并 astrcode-extensions 的 testing feature,使 cfg(test) 与 tests/
-# 能访问 gated 的 runner register 与 testing::extension_runner_with_extensions。
 astrcode-extensions = { path = "../astrcode-extensions", features = ["testing"] }
-# 同理：启用 core 的 llm::testing 测试脚手架。
 astrcode-core = { path = "../astrcode-core", features = ["testing"] }

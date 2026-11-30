@@ -5,12 +5,11 @@
 
 use std::io::Write;
 
-use astrcode_client::{client::AstrcodeClient, error::ClientError, stream::StreamError};
 use astrcode_core::event::{DurableEventPayload, EventPayload, LiveEventPayload};
 use astrcode_protocol::{commands::ClientCommand, events::ClientNotification};
 use thiserror::Error;
 
-use crate::transport::InProcessTransport;
+use crate::transport::{ClientError, InProcessClient, StreamError};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -39,24 +38,24 @@ pub async fn run(
     timeout_secs: u64,
     bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions,
 ) -> Result<(), ExecError> {
-    let client = AstrcodeClient::new(InProcessTransport::start_with(bootstrap_opts));
+    let client = InProcessClient::start_with(bootstrap_opts);
     let result = run_prompt(&client, prompt, jsonl, timeout_secs).await;
-    client.transport().shutdown().await;
+    client.shutdown().await;
     result
 }
 
 async fn run_prompt(
-    client: &AstrcodeClient<InProcessTransport>,
+    client: &InProcessClient,
     prompt: &str,
     jsonl: bool,
     timeout_secs: u64,
 ) -> Result<(), ExecError> {
     let _sid = client.create_session(".").await?;
 
-    let mut stream = client.subscribe_events().await?;
+    let mut stream = client.subscribe_events();
 
     client
-        .send_command(&ClientCommand::SubmitPrompt {
+        .send_command(ClientCommand::SubmitPrompt {
             text: prompt.into(),
             attachments: vec![],
         })

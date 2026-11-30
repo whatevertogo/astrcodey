@@ -17,9 +17,9 @@ use astrcode_core::{
         LlmError, LlmEvent, LlmMessage, LlmProvider, LlmProviderBindings, LlmRequest, ModelLimits,
         ProviderInputTokenCount,
     },
+    runtime_ports::{RuntimeSnapshotState, TurnExtensionView},
     tool::ToolDefinition,
 };
-use astrcode_extension_sdk::runtime_ports::{RuntimeSnapshotState, TurnExtensionView};
 
 use crate::{
     SessionExtensionPorts, SessionResourceStore,
@@ -315,10 +315,10 @@ mod tests {
     use astrcode_core::{
         config::ContextSettings,
         llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, ModelLimits, testing::NeverLlm},
-    };
-    use astrcode_extension_sdk::runtime_ports::{
-        NoopRuntimePorts, RuntimeSnapshotProvider, SessionOperationsProvider, TurnExtensionView,
-        TurnExtensionViewProvider,
+        runtime_ports::{
+            NoopRuntimePorts, RuntimeSnapshotProvider, SessionOperationsProvider,
+            TurnExtensionView, TurnExtensionViewProvider,
+        },
     };
     use tokio::sync::mpsc;
 

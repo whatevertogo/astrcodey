@@ -196,14 +196,14 @@ allowedChatIds = ["123456789"]
 | 扩展 | Crate | 说明 |
 |---|---|---|
 | **Coding** | `astrcode-extension-coding` | 9 个第一方工作区与受监管 shell 工具（`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`） |
-| **Agent Tools** | `astrcode-extension-agent-tools` | 子 Agent 委派、Agent 发现 |
+| **Agent Tools** | `astrcode-builtin-extensions`（`agent_tools`） | 子 Agent 委派、Agent 发现 |
 | **MCP** | `astrcode-extension-mcp` | MCP 协议客户端（常驻进程池、后台预热、并发合并） |
-| **Skill** | `astrcode-extension-skill` | 斜杠命令技能发现与调度 |
-| **Session Commands** | `astrcode-extension-session-commands` | 声明式 `/compact` 与 `/model` 宿主会话命令 |
-| **Todo Tool** | `astrcode-extension-todo-tool` | 进度追踪 Todo 工具 |
-| **Mode** | `astrcode-extension-mode` | Agent 运行模式切换（Code / Plan），含 Exit Gate、计划 Artifact 持久化、快捷键与状态栏注册 |
-| **Ask User** | `astrcode-extension-ask-user` | 结构化用户交互提问（`askUser`）与挂起状态恢复 |
-| **Goal** | `astrcode-extension-goal` | Codex 风格会话目标、Token 预算、自动延续 |
+| **Skill** | `astrcode-builtin-extensions`（`skill`） | 斜杠命令技能发现与调度 |
+| **Session Commands** | `astrcode-builtin-extensions`（`session_commands`） | 声明式 `/compact` 与 `/model` 宿主会话命令 |
+| **Todo Tool** | `astrcode-builtin-extensions`（`todo_tool`） | 进度追踪 Todo 工具 |
+| **Mode** | `astrcode-builtin-extensions`（`mode`） | Agent 运行模式切换（Code / Plan），含 Exit Gate、计划 Artifact 持久化、快捷键与状态栏注册 |
+| **Ask User** | `astrcode-builtin-extensions`（`ask_user`） | 结构化用户交互提问（`askUser`）与挂起状态恢复 |
+| **Goal** | `astrcode-builtin-extensions`（`goal`） | Codex 风格会话目标、Token 预算、自动延续 |
 | **Memory** | `astrcode-extension-memory` | 项目作用域的 Markdown 记忆存储（默认关闭） |
 | **Channels** | `astrcode-extension-channels` | Telegram 通道桥接，可从外部聊天使用 AstrCode（默认关闭） |
 | **Web Tools** | `astrcode-extension-web-tools` | 内置 `web-search` 与 `fetch-url` 工具（默认 DuckDuckGo；可选 Brave/Serper/DeepSeek） |
@@ -270,8 +270,8 @@ cd frontend && npm ci && npm run dev
 # Tauri 桌面应用（开发模式）
 cd frontend && npm ci && npm run tauri:dev
 
-# 评测框架（需要 dev-mode feature）
-cargo run --features dev-mode -- eval
+# 独立评测框架
+cargo run -p astrcode-eval --
 ```
 
 ## 配置
@@ -295,16 +295,21 @@ AstrCode 使用存储在 `~/.astrcode/config.toml` 的 TOML 配置系统。配�
           │   TUI    │  │  Web / Tauri 前端      │  │ ACP 客户端 │
           │ (ratatui)│  │  React 19 + TypeScript │  │  (stdio)  │
           └────┬─────┘  └────────┬──────────────┘  └─────┬─────┘
-               │                  │ SSE / JSON-RPC        │ ACP JSON-RPC
-               │    stdio         │                       │ over stdio
+               │ 进程内直连       │ HTTP / SSE            │ ACP JSON-RPC
+               │                 │                       │ over stdio
                └────────┬────────┘───────────────────────┘
                    ┌─────┴──────┐
-                   │astrcode-cli│  TUI / exec / server 启动器
+                   │astrcode-cli│  TUI / exec / server / acp 启动器
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
-                   │astrcode-   │  会话管理、JSON-RPC + HTTP 处理器
-                   │server      │  ACP 适配器、transport、并发控制
+                   │astrcode-   │  HTTP/SSE（Axum）、stdio JSON-RPC、
+                   │server      │  ACP 协议网关、ServerEventBus
+                   └─────┬──────┘
+                         │
+                   ┌─────┴──────┐
+                   │astrcode-   │  无传输层应用内核：SessionManager、
+                   │runtime     │  TurnScheduler、ConfigManager、RuntimeEventBus
                    └─────┬──────┘
                          │
                    ┌─────┴───────┐
@@ -325,87 +330,84 @@ AstrCode 使用存储在 `~/.astrcode/config.toml` 的 TOML 配置系统。配�
                    ┌──────────────────┴─────────┐
                    │ 扩展层                       │
                    │ bundled-extensions          │
-                   │ astrcode-extension-coding   │
-                   │ mode · goal · skill · todo  │
-                   │ agent-tools · mcp · memory  │
+                   │ builtin-extensions（7 模块） │
+                   │ coding · mcp · memory       │
                    │ channels · web-tools + IPC  │
                    └────────────────────────────┘
         ┌─────────────────────────────────────┐
         │              共享基础层               │
-        │ core · protocol · storage · log     │
-        │ client                              │
+        │ infra · core · session-projection   │
+        │ storage · protocol                  │
         └─────────────────────────────────────┘
 ```
 
 ## Crate 一览
 
-Cargo workspace 在 [`crates/`](crates/) 下包含 **30 个 crate**，另有 [`src-tauri/`](src-tauri/) 作为桌面壳（workspace 共 **31 个成员**）。按架构分层如下（详见[架构设计](docs/architecture.md)）。
+Cargo workspace 在 [`crates/`](crates/) 下包含 **23 个 crate**，另有 [`src-tauri/`](src-tauri/) 作为桌面壳（workspace 共 **24 个成员**）。按 [`scripts/check-deps.py`](scripts/check-deps.py) 强制约束的 8 层架构组织如下（详见[架构设计](docs/architecture.md)与[Crate 指南](docs/crates.md)）。
 
-### Layer 0：基础契约层
+### L1：基础设施与根契约层（Foundation）
 
 | Crate | 说明 |
 |---|---|
-| [`astrcode-paths`](crates/astrcode-paths) | 进程级产品用户目录与数据路径叶子原语 |
-| [`astrcode-core`](crates/astrcode-core) | 共享领域类型、trait、配置系统与提示词组合 |
-| [`astrcode-session-projection`](crates/astrcode-session-projection) | 纯 durable-event reducer 与 session read model |
-| [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 线协议类型、命令、事件与 HTTP/UI DTO |
+| [`astrcode-infra`](crates/astrcode-infra) | 进程级目录路径原语（`paths`）与可选 `log` feature 日志初始化 |
+| [`astrcode-core`](crates/astrcode-core) | 共享领域契约、完整配置解析与 `provider_catalog`、`hooks` 与 `runtime_ports`、`transport`、`command` |
 
-### Layer 1：基础能力实现层
+### L2：基础原语层（Primitives）
+
+| Crate | 说明 |
+|---|---|
+| [`astrcode-session-projection`](crates/astrcode-session-projection) | 纯 durable-event reducer 与 session read model |
+
+### L3：基础服务层（Services）
 
 | Crate | 说明 |
 |---|---|
 | [`astrcode-ai`](crates/astrcode-ai) | 多 Provider LLM 层（Anthropic 与 OpenAI 兼容 Provider）、SSE 流式与重试 |
-| [`astrcode-storage`](crates/astrcode-storage) | JSONL 事件日志、快照、配置持久化与文件锁 |
 | [`astrcode-context`](crates/astrcode-context) | Token 估算、上下文窗口预算、自动压缩与提示词引擎 |
-| [`astrcode-log`](crates/astrcode-log) | 文件轮转、stderr 输出与 env-filter 日志 |
+| [`astrcode-storage`](crates/astrcode-storage) | JSONL 事件日志、快照、配置持久化与文件锁 |
+| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | 纯扩展作者与宿主域 API，以及共享的跨边界 Host operation 契约 |
+| [`astrcode-s5r-runtime`](crates/astrcode-s5r-runtime) | S5R 3.0 子进程线缆帧、manifest/协议消息、hook/plan DTO、Peer 状态机与多路复用 I/O driver |
 
-### Layer 2：会话运行时层
-
-| Crate | 说明 |
-|---|---|
-| [`astrcode-session`](crates/astrcode-session) | Agent 循环：turn runner、工具管线、LLM 流、压缩编排与运行时服务 |
-
-### Layer 3：扩展系统层
+### L4：领域引擎、线协议与具体扩展层（Engines, Wire Contracts & Extensions）
 
 | Crate | 说明 |
 |---|---|
-| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | 扩展作者 API，以及共享的 S5R wire DTO 与 Host operation 契约 |
-| [`astrcode-s5r-runtime`](crates/astrcode-s5r-runtime) | S5R 子进程帧传输、Peer 握手状态机、I/O driver 与 conformance 运行器 |
-| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 子进程 worker 运行时、handler 分发与远程类型化 `HostClient` |
+| [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 线协议类型、命令、事件与 HTTP/UI DTO |
+| [`astrcode-session`](crates/astrcode-session) | 面向 `astrcode-core::runtime_ports` 执行的 Agent 循环：turn runner、工具管线、LLM 流与压缩编排 |
 | [`astrcode-extensions`](crates/astrcode-extensions) | 宿主侧扩展生命周期、钩子分发、能力门控与磁盘 IPC 加载 |
-| [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：注册全部第一方扩展 crate |
-| [`astrcode-extension-agent-tools`](crates/astrcode-extension-agent-tools) | 子 Agent 委派与 Agent 发现（兼容 Claude Code 格式） |
+| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 子进程 worker 运行时、handler 分发与远程类型化 `HostClient` |
+| [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 合并 7 个轻量纯 SDK 内置扩展模块（`agent_tools`、`ask_user`、`goal`、`mode`、`session_commands`、`skill`、`todo_tool`） |
 | [`astrcode-extension-coding`](crates/astrcode-extension-coding) | 只通过 SDK Host 能力实现的 9 个第一方工具：read、read_tool_result、write、edit、patch、glob、grep、shell、shell_poll |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP 客户端：stdio/HTTP 传输、常驻进程池、预热与健康检查 |
-| [`astrcode-extension-skill`](crates/astrcode-extension-skill) | 斜杠命令技能发现与 Skill 工具调度 |
-| [`astrcode-extension-session-commands`](crates/astrcode-extension-session-commands) | 声明式 `/compact` 与 `/model` 宿主会话命令 |
-| [`astrcode-extension-todo-tool`](crates/astrcode-extension-todo-tool) | 进度追踪 Todo 工具 |
-| [`astrcode-extension-mode`](crates/astrcode-extension-mode) | Code / Plan 模式切换、Exit Gate、计划 Artifact、快捷键与状态栏 |
-| [`astrcode-extension-ask-user`](crates/astrcode-extension-ask-user) | 结构化用户提问、挂起交互状态与受保护回复 |
-| [`astrcode-extension-goal`](crates/astrcode-extension-goal) | Codex 风格会话目标、Token 预算与自动延续 |
 | [`astrcode-extension-memory`](crates/astrcode-extension-memory) | 项目作用域 Markdown 记忆（默认关闭） |
 | [`astrcode-extension-channels`](crates/astrcode-extension-channels) | Telegram 通道桥接（默认关闭） |
 | [`astrcode-extension-web-tools`](crates/astrcode-extension-web-tools) | Web 搜索与 URL 抓取工具（含 SSRF 防护与抓取缓存） |
 
-### Layer 4：服务与客户端层
+### L5：内置扩展组合层（Bundled Extensions）
 
 | Crate | 说明 |
 |---|---|
-| [`astrcode-server`](crates/astrcode-server) | 会话管理、JSON-RPC/HTTP/ACP、transport、HTTP 投影与 SSE |
-| [`astrcode-client`](crates/astrcode-client) | 类型化 JSON-RPC 客户端、传输抽象与流订阅 |
+| [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：按配置与 feature 注册全部第一方扩展 |
 
-### Layer 5：用户入口层
-
-| Crate | 说明 |
-|---|---|
-| [`astrcode-cli`](crates/astrcode-cli) | CLI 入口：TUI（ratatui）、无头 exec 与 server 启动器 |
-| [`src-tauri/`](src-tauri) | Tauri v2 桌面壳：sidecar 管理、单实例协调与原生对话框 |
-
-### Layer 6：辅助评测层
+### L6：应用内核层（Application Kernel）
 
 | Crate | 说明 |
 |---|---|
-| [`astrcode-eval`](crates/astrcode-eval) | 评测运行器：HTTP 服务器控制、事件日志指标与结构化报告 |
+| [`astrcode-runtime`](crates/astrcode-runtime) | 无传输层应用内核：`bootstrap`、`config_manager`、`session_manager`、`turn_scheduler`、`child_session`、`session_operations`、`session_command_service`、`runtime_event_bus` |
+
+### L7：协议网关层（Protocol Gateway）
+
+| Crate | 说明 |
+|---|---|
+| [`astrcode-server`](crates/astrcode-server) | 基于 `astrcode-runtime` 的 Axum HTTP/SSE、stdio JSON-RPC 与 ACP 协议网关 |
+
+### L8：入口与评测层（Entrypoints）
+
+| Crate | 说明 |
+|---|---|
+| [`astrcode-cli`](crates/astrcode-cli) | CLI 入口：进程内直连 TUI（ratatui）、无头 exec、server 与 ACP 启动器 |
+| [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 桌面壳：sidecar 管理、单实例协调与原生对话框 |
+| [`astrcode-eval`](crates/astrcode-eval) | 独立 `astrcode-eval` 评测与 SWE-bench 运行器：HTTP 服务器控制、事件日志指标与结构化报告 |
 
 ## 核心设计
 
@@ -509,7 +511,7 @@ Identity → System → Task Guidelines → Communication → Environment
 | **Exec** | `cargo run -- exec "提示词"` | 无头单次执行，支持 `--jsonl` |
 | **Server** | `cargo run -- server [--addr 0.0.0.0:3847]` | HTTP/SSE 服务器，支持 JSON-RPC、会话管理、实时事件流 |
 | **ACP** | `cargo run -- acp` | ACP stdio 适配器，用于 IDE/编辑器集成 |
-| **Eval** | `cargo run --features dev-mode -- eval` | 运行评测基准（需要 `dev-mode` feature） |
+| **Eval** | `cargo run -p astrcode-eval --` | 独立评测基准与 SWE-bench 运行器 |
 | **Web** | `cd frontend && npm run dev` | 浏览器聊天界面，通过 SSE 连接后端 |
 | **Desktop** | `cd frontend && npm run tauri:dev` | Tauri 桌面应用（自动启动 server 作为 sidecar） |
 

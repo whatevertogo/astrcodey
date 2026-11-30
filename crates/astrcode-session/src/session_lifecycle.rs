@@ -4,10 +4,10 @@ use std::{collections::HashSet, panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
     event::{DurableEvent, DurableEventPayload, ParentSessionRef, SessionStarted},
+    hooks::LifecycleEvent,
     tool::SessionToolSelection,
     types::*,
 };
-use astrcode_extension_sdk::extension::LifecycleEvent;
 use astrcode_session_projection::SessionReadModel;
 use futures_util::FutureExt;
 

@@ -10,20 +10,13 @@ default-run = "astrcode"
 name = "astrcode"
 path = "src/main.rs"
 
-[features]
-dev-mode = ["dep:astrcode-eval"]
-
 [dependencies]
 astrcode-server = { path = "../astrcode-server" }
-astrcode-client = { path = "../astrcode-client" }
 astrcode-core = { path = "../astrcode-core" }
-astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-protocol = { path = "../astrcode-protocol" }
-astrcode-eval = { path = "../astrcode-eval", optional = true }
-astrcode-log = { path = "../astrcode-log" }
+astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 serde_json = { workspace = true }
-async-trait = { workspace = true }
 clap = { workspace = true }
 ratatui = { workspace = true }
 ratatui-crossterm = { workspace = true }

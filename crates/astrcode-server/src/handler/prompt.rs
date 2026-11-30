@@ -3,12 +3,12 @@
 use astrcode_core::{
     message_attachment::MessageAttachment, types::SessionId, user_input::UserInput,
 };
-
-use super::{CommandHandler, HandlerError, PromptSubmission, slash};
-use crate::{
+use astrcode_runtime::{
     session_command_contract::{ParsedSlashCommand, parse_slash_command},
     turn_scheduler::InputDelivery,
 };
+
+use super::{CommandHandler, HandlerError, PromptSubmission, slash};
 
 impl CommandHandler {
     /// 发送错误通知并原样返回错误，供 handler 的 `send_error + return Err` 两步合并。

@@ -3,7 +3,9 @@
 use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
+    hooks::ProviderRequestId,
     llm::{LlmContent, LlmMessage, LlmRole, provider_visible_shared_messages},
+    runtime_ports::ProviderRequestAcknowledgements,
     tool::ToolDefinition,
 };
 use astrcode_session_projection::ActiveStepView;
@@ -311,11 +313,10 @@ fn build_visible_tool_defs(
 
 pub(crate) struct PreparedProviderRequest {
     pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
-    pub(crate) request_id: astrcode_extension_sdk::extension::ProviderRequestId,
+    pub(crate) request_id: ProviderRequestId,
     pub(crate) messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
     pub(crate) max_output_tokens: usize,
-    pub(crate) acknowledgements:
-        astrcode_extension_sdk::runtime_ports::ProviderRequestAcknowledgements,
+    pub(crate) acknowledgements: ProviderRequestAcknowledgements,
 }
 
 #[cfg(test)]

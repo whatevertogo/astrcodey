@@ -25,7 +25,7 @@ pub struct EffectiveConfig {
 
 /// 已解析的 LLM 提供者配置。
 ///
-/// 所有字段均为具体值（非 Option），由 [`crate::config::resolve::Config::into_effective()`]
+/// 所有字段均为具体值（非 Option），由 [`crate::config::Config::into_effective()`]
 /// 从原始配置解析并填充默认值后生成。
 #[derive(Debug, Clone)]
 pub struct LlmSettings {
