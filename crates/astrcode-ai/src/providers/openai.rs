@@ -120,12 +120,7 @@ impl LlmProvider for StandardProvider {
         spawn_stream_task(
             tx,
             openai_wire::transport::stream_request(
-                client,
-                endpoint,
-                snapshot,
-                body,
-                api_mode,
-                tx_stream,
+                client, endpoint, snapshot, body, api_mode, tx_stream,
             ),
         );
 

@@ -29,11 +29,17 @@ pub fn estimate_request_tokens<M: std::borrow::Borrow<LlmMessage>>(
     apply_request_padding(raw_total)
 }
 
+pub(crate) fn estimate_raw_message_tokens<'a>(
+    messages: impl IntoIterator<Item = &'a LlmMessage>,
+) -> usize {
+    messages.into_iter().map(estimate_message_tokens).sum()
+}
+
 /// 估算一组已经按 provider 线缆形状构造好的消息。
 pub fn estimate_provider_message_tokens<'a>(
     messages: impl IntoIterator<Item = &'a LlmMessage>,
 ) -> usize {
-    apply_request_padding(messages.into_iter().map(estimate_message_tokens).sum())
+    apply_request_padding(estimate_raw_message_tokens(messages))
 }
 
 /// 估算 provider 请求中的工具定义 token。
@@ -59,7 +65,7 @@ pub fn estimate_provider_request_tokens(
         .saturating_add(estimate_tool_definition_tokens(tools))
 }
 
-fn apply_request_padding(raw_total: usize) -> usize {
+pub(crate) fn apply_request_padding(raw_total: usize) -> usize {
     raw_total
         .saturating_mul(REQUEST_PADDING_NUMERATOR)
         .div_ceil(REQUEST_PADDING_DENOMINATOR)

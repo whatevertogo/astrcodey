@@ -447,7 +447,10 @@ activeModel = "missing-model"
         .expect("bootstrap should succeed using fallback effective config");
 
         assert_eq!(
-            runtime.config_manager().raw_config_snapshot().active_profile,
+            runtime
+                .config_manager()
+                .raw_config_snapshot()
+                .active_profile,
             "missing-profile"
         );
         assert_eq!(

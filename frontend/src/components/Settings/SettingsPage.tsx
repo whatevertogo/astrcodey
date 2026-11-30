@@ -165,9 +165,7 @@ export default function SettingsPage({
         )
         const nextConfig = await api.getConfig()
         setConfigView(nextConfig)
-        setSelection(
-          modelSelectionFromConfig(nextConfig, nextConfig.profiles)
-        )
+        setSelection(modelSelectionFromConfig(nextConfig, nextConfig.profiles))
         bumpModelRefreshKey()
         setFeedback({ kind: 'success', message: '已保存' })
       } catch (error) {

@@ -260,9 +260,7 @@ for (const chunk of streamingChunks) {
   assert.equal(model.finalReplyBlock?.id, 'a-stream')
 }
 assert.equal(
-  assistantVisibleText(
-    assistant('a-stream', streamingChunks[2], 'streaming')
-  ),
+  assistantVisibleText(assistant('a-stream', streamingChunks[2], 'streaming')),
   'hello world'
 )
 

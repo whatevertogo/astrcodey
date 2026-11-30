@@ -11,7 +11,7 @@ pub use crate::token_estimate::{
 };
 use crate::{
     prompt_engine::system_messages_from_prompt,
-    token_estimate::{estimate_char_budget, estimate_provider_message_tokens},
+    token_estimate::{apply_request_padding, estimate_char_budget, estimate_raw_message_tokens},
 };
 
 /// 一次 provider 请求的 token 快照。
@@ -53,7 +53,9 @@ pub(crate) fn estimate_request_tokens_with_prompt<'a>(
     let system_messages = system_prompt
         .map(system_messages_from_prompt)
         .unwrap_or_default();
-    estimate_provider_message_tokens(system_messages.iter().chain(messages))
+    let raw_total = estimate_raw_message_tokens(&system_messages)
+        .saturating_add(estimate_raw_message_tokens(messages));
+    apply_request_padding(raw_total)
 }
 
 /// 根据模型输入窗口和百分比阈值计算 compact 触发 token。

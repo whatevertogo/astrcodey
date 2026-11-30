@@ -372,7 +372,10 @@ mod tests {
         let fork_transport =
             StubTransport::new(vec![child_event, make_started("forked-session", None)]);
         let fork_client = AstrcodeClient::new(fork_transport);
-        let forked_id = fork_client.fork_session("root-session", None).await.unwrap();
+        let forked_id = fork_client
+            .fork_session("root-session", None)
+            .await
+            .unwrap();
         assert_eq!(forked_id, "forked-session");
     }
 }

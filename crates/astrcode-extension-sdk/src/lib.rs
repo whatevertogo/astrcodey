@@ -15,8 +15,8 @@ pub mod config {
 
     /// Resolve a secret string from an inline config value or an environment variable reference.
     ///
-    /// - Non-empty `inline` values take precedence; an `"env:<VAR>"` prefix reads `<VAR>` from
-    ///   the process environment instead of treating the string as a literal secret.
+    /// - Non-empty `inline` values take precedence; an `"env:<VAR>"` prefix reads `<VAR>` from the
+    ///   process environment instead of treating the string as a literal secret.
     /// - When `inline` is absent, blank, or points to an unset/blank environment variable,
     ///   `env_var` is consulted (tolerating an optional `"env:"` prefix).
     pub fn resolve_secret_value(inline: Option<&str>, env_var: Option<&str>) -> Option<String> {

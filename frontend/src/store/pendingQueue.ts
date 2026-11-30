@@ -145,9 +145,7 @@ export class PendingQueueFlusher<S extends StoreStateSlice = AppState> {
         if (!head) break
 
         const message: PendingMessage =
-          head.delivery === 'inject'
-            ? { ...head, delivery: 'queued' }
-            : head
+          head.delivery === 'inject' ? { ...head, delivery: 'queued' } : head
 
         this.deps.set(
           (state) =>

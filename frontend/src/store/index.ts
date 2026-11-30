@@ -45,9 +45,7 @@ let pendingAskRefreshGeneration = 0
 let pendingAskUserPoller: PendingAskUserPoller | null = null
 let pendingQueueFlusher: PendingQueueFlusher | null = null
 
-function createPromptSubmitFollowUp(
-  get: () => AppState
-): PromptSubmitFollowUp {
+function createPromptSubmitFollowUp(get: () => AppState): PromptSubmitFollowUp {
   return {
     refreshSessions: () => get().refreshSessions(),
     rehydrateSameSession: () => get().returnToLatestConversation(),
@@ -766,7 +764,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (get().activeSessionId === sessionId) {
         set((current) => ({
           pendingMessages: [...current.pendingMessages, message],
-          transientHint: err instanceof Error ? err.message : '重发失败，请重试',
+          transientHint:
+            err instanceof Error ? err.message : '重发失败，请重试',
         }))
       } else {
         revokeAttachmentPreviews(message.attachments)

@@ -1,7 +1,4 @@
-import type {
-  ConversationBlockDto,
-  ConversationDeltaDto,
-} from './generated'
+import type { ConversationBlockDto, ConversationDeltaDto } from './generated'
 import {
   AGENT_SESSION_STATUSES,
   APPROVAL_DECISIONS,

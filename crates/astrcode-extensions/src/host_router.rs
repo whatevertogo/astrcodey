@@ -78,10 +78,7 @@ where
     })
 }
 
-pub(super) fn parse_owned_wire_request<T>(
-    input: Value,
-    capability: &str,
-) -> Result<T, ErrorPayload>
+pub(super) fn parse_owned_wire_request<T>(input: Value, capability: &str) -> Result<T, ErrorPayload>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -436,9 +433,10 @@ impl HostRouter {
             HostOperationGroup::Context => {
                 context::invoke(operation, &input, context, &self.session_state_writes).await
             },
-            HostOperationGroup::Workspace => {
-                Err(invalid_group_operation(operation, HostOperationGroup::Workspace))
-            },
+            HostOperationGroup::Workspace => Err(invalid_group_operation(
+                operation,
+                HostOperationGroup::Workspace,
+            )),
             HostOperationGroup::ToolResult => tool_result::invoke(operation, input, context).await,
             HostOperationGroup::Process => self.process.invoke(operation, input, context).await,
             HostOperationGroup::Network => {
