@@ -110,7 +110,6 @@ impl ProviderContributionHandler for TodoReminderHandler {
         let root = todo_root(ctx.paths())?;
         ProgressReminder::new(root)
             .prepare_provider_request()
-            .map(Some)
             .map_err(ExtensionError::Internal)
     }
 
@@ -325,14 +324,16 @@ impl ProgressReminder {
         Self { root }
     }
 
-    fn prepare_provider_request(&self) -> Result<PreparedProviderContribution, String> {
+    fn prepare_provider_request(&self) -> Result<Option<PreparedProviderContribution>, String> {
+        let items = ProgressListStore::new(self.root.clone()).load_items()?;
+        if items.is_empty() {
+            return Ok(None);
+        }
         let state = self.load_state()?;
         let next_todo_cycles = state.assistant_cycles_since_todo_write.saturating_add(1);
         let next_reminder_cycles = state.assistant_cycles_since_reminder.saturating_add(1);
-        let items = ProgressListStore::new(self.root.clone()).load_items()?;
-        let should_remind = !items.is_empty()
-            && next_todo_cycles >= REMINDER_THRESHOLD
-            && next_reminder_cycles >= REMINDER_THRESHOLD;
+        let should_remind =
+            next_todo_cycles >= REMINDER_THRESHOLD && next_reminder_cycles >= REMINDER_THRESHOLD;
         let effect = if should_remind {
             PreparedProviderEffect::AppendMessages(vec![
                 astrcode_extension_sdk::llm::LlmMessage::user(reminder_message(&items)),
@@ -340,10 +341,10 @@ impl ProgressReminder {
         } else {
             PreparedProviderEffect::Unchanged
         };
-        Ok(PreparedProviderContribution::new(
+        Ok(Some(PreparedProviderContribution::new(
             ProviderContributionId::new(format!("todo-cycle:{}", state.revision)),
             effect,
-        ))
+        )))
     }
 
     fn acknowledge_provider_cycle(&self, contribution_id: &str) -> Result<(), String> {
@@ -868,8 +869,8 @@ mod tests {
             })
             .unwrap();
 
-        let first = reminder.prepare_provider_request().unwrap();
-        let retry = reminder.prepare_provider_request().unwrap();
+        let first = reminder.prepare_provider_request().unwrap().unwrap();
+        let retry = reminder.prepare_provider_request().unwrap().unwrap();
         let (first_id, effect) = first.into_parts();
         let (retry_id, _) = retry.into_parts();
         assert_eq!(retry_id, first_id, "failure must leave the cycle retryable");
@@ -902,8 +903,9 @@ mod tests {
             "an old ack must not clear or advance state updated in flight"
         );
 
-        let current = reminder.prepare_provider_request().unwrap();
-        let (current_id, _) = current.into_parts();
+        let current = reminder.prepare_provider_request().unwrap().unwrap();
+        let (current_id, current_effect) = current.into_parts();
+        assert!(matches!(current_effect, PreparedProviderEffect::Unchanged));
         reminder
             .acknowledge_provider_cycle(current_id.as_str())
             .unwrap();
@@ -924,9 +926,16 @@ mod tests {
             })
             .unwrap();
 
-        let (_, effect) = reminder.prepare_provider_request().unwrap().into_parts();
+        assert!(reminder.prepare_provider_request().unwrap().is_none());
+    }
 
-        assert!(matches!(effect, PreparedProviderEffect::Unchanged));
+    #[test]
+    fn empty_session_returns_none_without_creating_reminder_state() {
+        let root = reminder_root("fresh-empty");
+        let reminder = ProgressReminder::new(root.clone());
+
+        assert!(reminder.prepare_provider_request().unwrap().is_none());
+        assert!(!root.join(REMINDER_STATE_FILE).exists());
     }
 
     #[test]

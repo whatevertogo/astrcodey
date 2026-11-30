@@ -514,7 +514,6 @@ impl ChildSessionCoordinator {
     ) -> Result<String, SessionApiError> {
         let guard_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
         let owner_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
-        self.prepare_turn_target(target_sid).await?;
         let operation = scheduler
             .begin_session_operation(target_sid)
             .await
@@ -525,7 +524,7 @@ impl ChildSessionCoordinator {
                 astrcode_core::user_input::UserInput::text_only(user_prompt),
             )
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_start_turn_error)?;
         let config = ChildSessionCompletionConfig {
             child_session_id: target_sid.clone(),
             parent_session_id: caller_sid.clone(),
@@ -574,7 +573,6 @@ impl ChildSessionCoordinator {
         tool_call_id: Option<String>,
     ) -> Result<(TurnId, SessionId), SessionApiError> {
         let guard_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
-        self.prepare_turn_target(target_sid).await?;
         let operation = scheduler
             .begin_session_operation(target_sid)
             .await
@@ -585,7 +583,7 @@ impl ChildSessionCoordinator {
                 astrcode_core::user_input::UserInput::text_only(user_prompt),
             )
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(map_start_turn_error)?;
 
         let turn_id = started.turn_id.clone();
         let config = ChildSessionCompletionConfig {
@@ -1311,14 +1309,6 @@ impl ChildSessionCoordinator {
         Ok(guarded_children)
     }
 
-    async fn prepare_turn_target(&self, target_sid: &SessionId) -> Result<(), SessionApiError> {
-        self.session_manager
-            .open(target_sid.clone())
-            .await
-            .map_err(|e| SessionApiError::NotFound(e.to_string()))?;
-        Ok(())
-    }
-
     async fn write_terminal_for_guard(
         &self,
         guard: &ChildSessionCompletionGuard,
@@ -1593,23 +1583,23 @@ impl ChildSessionCoordinator {
     ) -> Result<bool, TurnScheduleError> {
         let mut pending: Vec<(SessionId, SessionId)> = Vec::new();
         let mut stack = vec![root_sid.clone()];
+        let mut visited = HashSet::from([root_sid.clone()]);
 
         while let Some(current) = stack.pop() {
             let Ok(model) = self.session_manager.read_model(&current).await else {
                 continue;
             };
-            let current_parent = current.clone();
             for link in model
                 .agent_sessions
                 .iter()
                 .filter(|link| link.status == AgentSessionStatus::Running)
             {
                 let child_sid = link.child_session_id.clone();
-                if current_parent == *root_sid && guarded_children.contains(&child_sid) {
+                if guarded_children.contains(&child_sid) || !visited.insert(child_sid.clone()) {
                     continue;
                 }
                 stack.push(child_sid.clone());
-                pending.push((current_parent.clone(), child_sid));
+                pending.push((current.clone(), child_sid));
             }
         }
 
@@ -1649,6 +1639,16 @@ fn parent_chain_walk_api_error(error: ParentChainWalkError<SessionApiError>) -> 
     match error {
         ParentChainWalkError::Cycle(cycle) => SessionApiError::internal_msg(cycle.to_string()),
         ParentChainWalkError::Resolve(error) => error,
+    }
+}
+
+fn map_start_turn_error(error: TurnScheduleError) -> SessionApiError {
+    match error {
+        TurnScheduleError::SessionNotFound(message) => SessionApiError::NotFound(message),
+        TurnScheduleError::SessionManager(error) if error.is_not_found() => {
+            SessionApiError::NotFound(error.to_string())
+        },
+        error => SessionApiError::internal(error),
     }
 }
 

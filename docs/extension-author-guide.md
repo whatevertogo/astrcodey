@@ -2,19 +2,19 @@
 
 面向通过 **s5r 子进程** 接入 AstrCode 的扩展作者（非进程内 bundled 扩展）。
 
-## 我该用哪个 prelude？
+## 我该用哪个导入入口？
 
 | 模块 | 运行边界 | 注册与上下文 | 宿主调用与错误 |
 |------|----------|--------------|----------------|
-| `astrcode_extension_sdk::prelude` | 仓库内、**进程内** bundled Rust 扩展 | 实现 `Extension`；用 `manifest()` + `Registrar`；handler 接收宿主构造的 `ToolContext` / hook context | `ctx.host()` 返回 owned typed domain clients；返回 `ExtensionError` / lossless `HostError` |
+| `astrcode_extension_sdk::{builder, extension, host, tool}` | 仓库内、**进程内** bundled Rust 扩展 | 实现 `Extension`；用 `manifest()` + `Registrar`；handler 接收宿主构造的 `ToolContext` / hook context | `ctx.host()` 返回 owned typed domain clients；返回 `ExtensionError` / lossless `HostError` |
 | `astrcode_extension_worker::worker_prelude` | `extension.json` 启动的**磁盘**独立进程 | `Worker` 同时生成握手 manifest 与 handler registry；handler 接收按入口拆分的强类型 context | task-local 静态 `HostClient` 经 S5R invoke；返回 `ErrorPayload` |
 
-边界由 SDK re-export 强制：bundled prelude 不导出 `Worker`、静态 `HostClient` 或 S5R wire 类型；
-worker prelude 不导出 `Extension`、`Registrar` 或 bundled 的生产 context。共享 DTO 从 SDK 稳定模块
+边界由 crate 依赖与导出面强制：`astrcode-extension-sdk` 不导出 `Worker` 或静态 `HostClient`；
+`worker_prelude` 不导出 `Extension`、`Registrar` 或 bundled 的生产 context。共享 DTO 从 SDK 稳定模块
 re-export，但两套 runtime 入口、context 和错误返回类型不能互换。
 
-测试入口也分开：bundled 使用 `astrcode_extension_sdk::testing` 的 context builders、
-`MockExtensionHost`、`RegistrationHarness` 与 `ExtensionLifecycleHarness`；worker 单元测试通过
+测试入口也分开：bundled 使用 `astrcode_extension_sdk::testing` 的 context builders 与
+`MockExtensionHost`（注册校验直接构造 `Registrar::new()`）；worker 单元测试通过
 `astrcode_extension_worker::testing::with_host_api` 在异步作用域内注入 `HostApi`，协议验收使用真实子进程 E2E。
 两者都只在对应 crate 的 `testing` feature 开启时导出，生产依赖无需携带测试构造入口。
 
@@ -319,9 +319,9 @@ bundled handler 则读取 `ctx.cancellation()`，后台循环使用 `ctx.tasks()
 ```rust
 use std::time::Duration;
 
-worker_tool("deploy")
+tool("deploy")
     .description("Deploy the current release")
-    .parameters(json!({"type": "object"}))
+    .parameters(serde_json::json!({"type": "object"}))
     .timeout(Duration::from_secs(600))
     .build()
 ```
@@ -585,7 +585,7 @@ const fn default_true() -> bool { true }
 注册（**并行**执行，避免阻塞其它 tool）：
 
 ```rust
-use astrcode_extension_sdk::tool::ExecutionMode;
+use astrcode_extension_sdk::tool::{ExecutionMode, HostResource};
 
 worker.tool(
     tool("agent")
@@ -593,6 +593,9 @@ worker.tool(
         .parameters(/* 与内置 AGENT_TOOL_PARAMETERS 相同 */)
         .execution_mode(ExecutionMode::Parallel)
         .build(),
+    tool_planner_args(|_args: AgentArgs, _ctx| async move {
+        Ok(ToolPlan::host(HostResource::SessionControl))
+    }),
     tool_handler_args(|args: AgentArgs, ctx| async move {
         run_agent_via_host(&args, &ctx).await
     }),
@@ -667,6 +670,7 @@ tokio::spawn(async move {
     let root = sessions
         .create_root(HostCreateRootSessionRequest {
             working_dir: Some("/path/to/worktree".into()),
+            ..Default::default()
         })
         .await?;
     // 默认 wait_for_result: true,同步等待 turn 完成,结果文本随响应返回;

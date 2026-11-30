@@ -4,14 +4,9 @@
 
 use astrcode_core::tool::read_image::ReadToolInlinePayload;
 
-/// 解析 read 工具的图片结果；非图片或格式无效时返回 `None`。
-pub(crate) fn parse_read_tool_image(content: &str) -> Option<(String, String)> {
-    ReadToolInlinePayload::parse_image(content)
-}
-
 /// Anthropic `tool_result.content`：图片为 content 数组中的 image 块。
 pub(crate) fn anthropic_tool_result_content(content: &str) -> serde_json::Value {
-    if let Some((base64, media_type)) = parse_read_tool_image(content) {
+    if let Some((base64, media_type)) = ReadToolInlinePayload::parse_image(content) {
         return serde_json::json!([{
             "type": "image",
             "source": {
@@ -26,7 +21,7 @@ pub(crate) fn anthropic_tool_result_content(content: &str) -> serde_json::Value 
 
 /// OpenAI Responses `function_call_output.output`（支持 input_text + input_image 数组）。
 pub(crate) fn openai_responses_tool_result_output(content: &str) -> serde_json::Value {
-    if let Some((base64, media_type)) = parse_read_tool_image(content) {
+    if let Some((base64, media_type)) = ReadToolInlinePayload::parse_image(content) {
         return serde_json::json!([
             {"type": "input_text", "text": "Read image file."},
             {
@@ -40,7 +35,7 @@ pub(crate) fn openai_responses_tool_result_output(content: &str) -> serde_json::
 
 /// OpenAI Chat Completions `role: tool` 的 content（支持 text + image_url 数组）。
 pub(crate) fn openai_chat_tool_result_content(content: &str) -> serde_json::Value {
-    if let Some((base64, media_type)) = parse_read_tool_image(content) {
+    if let Some((base64, media_type)) = ReadToolInlinePayload::parse_image(content) {
         return serde_json::json!([
             {"type": "text", "text": "Read image file."},
             {
@@ -56,26 +51,12 @@ pub(crate) fn openai_chat_tool_result_content(content: &str) -> serde_json::Valu
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::tool::read_image::ReadToolInlinePayload;
-
     use super::*;
 
     fn sample_image_json() -> String {
         ReadToolInlinePayload::image("image/png", "aGVsbG8=")
             .to_content_string()
             .expect("serialize sample image")
-    }
-
-    #[test]
-    fn parse_read_tool_image_accepts_valid_payload() {
-        let (data, media) = parse_read_tool_image(&sample_image_json()).expect("image");
-        assert_eq!(data, "aGVsbG8=");
-        assert_eq!(media, "image/png");
-    }
-
-    #[test]
-    fn parse_read_tool_image_rejects_plain_text() {
-        assert!(parse_read_tool_image("line 1\nline 2").is_none());
     }
 
     #[test]

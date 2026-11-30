@@ -12,7 +12,6 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use fs2::FileExt;
-use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -60,7 +59,7 @@ pub struct InstanceCoordinator {
 
 impl InstanceCoordinator {
     pub fn bootstrap() -> Result<InstanceBootstrap> {
-        let lock_path = instance_lock_path()?;
+        let lock_path = instance_lock_path();
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("创建实例目录失败: {}", parent.display()))?;
@@ -94,14 +93,14 @@ impl InstanceCoordinator {
             .context("绑定实例监听端口失败")?;
         listener.set_nonblocking(true)?;
 
-        let info_path = instance_info_path()?;
+        let info_path = instance_info_path();
         if let Some(parent) = info_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
         let info = InstanceInfo {
             port: listener.local_addr()?.port(),
-            token: random_hex_token(),
+            token: random_hex_token()?,
             pid: std::process::id(),
         };
 
@@ -143,7 +142,7 @@ impl InstanceCoordinator {
     }
 
     fn notify_existing() -> Result<()> {
-        let info_path = instance_info_path()?;
+        let info_path = instance_info_path();
         let deadline = std::time::Instant::now() + ACTIVATION_TIMEOUT;
 
         loop {
@@ -167,6 +166,7 @@ impl InstanceCoordinator {
     pub fn attach_app_handle(&self, handle: AppHandle) {
         let mut slot = self.app_handle.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(handle);
+        drop(slot);
         self.flush_pending_focus();
     }
 
@@ -301,8 +301,8 @@ fn trigger_focus(
     }
 }
 
-fn random_hex_token() -> String {
+fn random_hex_token() -> Result<String> {
     let mut bytes = [0u8; 32];
-    rand::rng().fill(&mut bytes[..]);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("生成实例随机令牌失败: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

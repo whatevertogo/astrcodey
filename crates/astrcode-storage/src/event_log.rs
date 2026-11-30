@@ -570,7 +570,9 @@ enum WriteCommand {
     FailNextSync {
         done: oneshot::Sender<()>,
     },
-    Shutdown,
+    Shutdown {
+        done: Option<oneshot::Sender<()>>,
+    },
 }
 
 struct WriterState {
@@ -745,7 +747,16 @@ impl WriterState {
     }
 }
 
-fn apply_write_command(cmd: WriteCommand, state: &mut WriterState, next_seq: &AtomicU64) -> bool {
+enum LoopControl {
+    Continue,
+    Shutdown(Option<oneshot::Sender<()>>),
+}
+
+fn apply_write_command(
+    cmd: WriteCommand,
+    state: &mut WriterState,
+    next_seq: &AtomicU64,
+) -> LoopControl {
     match cmd {
         #[cfg(test)]
         WriteCommand::AppendBatch { events, done } => {
@@ -770,9 +781,9 @@ fn apply_write_command(cmd: WriteCommand, state: &mut WriterState, next_seq: &At
             state.fail_next_sync = true;
             let _ = done.send(());
         },
-        WriteCommand::Shutdown => return true,
+        WriteCommand::Shutdown { done } => return LoopControl::Shutdown(done),
     }
-    false
+    LoopControl::Continue
 }
 
 async fn write_loop(
@@ -780,17 +791,19 @@ async fn write_loop(
     mut state: WriterState,
     next_seq: Arc<AtomicU64>,
 ) {
+    let mut shutdown_ack = None;
     while let Some(cmd) = rx.recv().await {
         let path = state.path.clone();
         let next_seq = Arc::clone(&next_seq);
         let operation = tokio::task::spawn_blocking(move || {
-            let shutdown = apply_write_command(cmd, &mut state, &next_seq);
-            (state, shutdown)
+            let control = apply_write_command(cmd, &mut state, &next_seq);
+            (state, control)
         });
         match operation.await {
-            Ok((next_state, shutdown)) => {
+            Ok((next_state, control)) => {
                 state = next_state;
-                if shutdown {
+                if let LoopControl::Shutdown(done) = control {
+                    shutdown_ack = done;
                     break;
                 }
             },
@@ -822,6 +835,9 @@ async fn write_loop(
                 "event log shutdown task failed"
             );
         },
+    }
+    if let Some(done) = shutdown_ack {
+        let _ = done.send(());
     }
 }
 
@@ -1027,7 +1043,7 @@ pub(crate) struct EventLog {
 
 impl Drop for EventLog {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(WriteCommand::Shutdown);
+        let _ = self.tx.try_send(WriteCommand::Shutdown { done: None });
     }
 }
 
@@ -1226,6 +1242,19 @@ impl EventLog {
             .map_err(|_| StorageError::Io(std::io::Error::other("event log writer closed")))?;
         rx.await
             .map_err(|_| StorageError::Io(std::io::Error::other("event log writer dropped")))?
+    }
+
+    /// Shut down the writer loop, flushing pending writes and closing the file handle.
+    pub(crate) async fn close(&self) {
+        let (done, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WriteCommand::Shutdown { done: Some(done) })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
     }
 
     #[cfg(any(test, feature = "testing"))]

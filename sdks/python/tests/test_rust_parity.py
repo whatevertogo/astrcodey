@@ -7,10 +7,12 @@ tables. Any manual-mirror drift on either side fails this test.
 
 from __future__ import annotations
 
+import inspect
 import re
 import unittest
 from pathlib import Path
 
+import s5r
 from s5r.errors import WireErrorCode
 from s5r.host import HostOperation
 from s5r.manifest import _BLOCKING_ALLOWED, ALL_CAPABILITIES, FIXED_HOOK_MODES
@@ -99,6 +101,15 @@ class RustParityTest(unittest.TestCase):
         )
         self.assertEqual(FIXED_HOOK_MODES, _rust_fixed_hook_modes(text))
         self.assertEqual(set(_BLOCKING_ALLOWED), _rust_blocking_allowed(text))
+
+    def test_package_all_matches_reexports(self) -> None:
+        public_names = {
+            name
+            for name, value in vars(s5r).items()
+            if not name.startswith("_") and not inspect.ismodule(value)
+        }
+        self.assertEqual(len(s5r.__all__), len(set(s5r.__all__)))
+        self.assertEqual(set(s5r.__all__), public_names)
 
 
 if __name__ == "__main__":

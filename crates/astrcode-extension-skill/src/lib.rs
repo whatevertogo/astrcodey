@@ -565,7 +565,7 @@ fn format_skills_for_model(skills: &[SkillDefinition]) -> String {
             .unwrap_or_default();
         let description = truncate_for_index(&skill.index_description(), MAX_DESCRIPTION_CHARS);
         let line = format!("- {}{}: {}\n", skill.id, display, description);
-        if output.len() + line.len() > MAX_INDEX_CHARS {
+        if output.chars().count() + line.chars().count() > MAX_INDEX_CHARS {
             output.push_str("- ... additional skills omitted from the index\n");
             break;
         }

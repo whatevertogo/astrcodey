@@ -153,7 +153,7 @@ impl StdioClientTransport {
                 if line.is_empty() {
                     continue;
                 }
-                let Ok(message) = from_jsonl_line::<JsonRpcMessage>(&line) else {
+                let Ok(mut message) = from_jsonl_line::<JsonRpcMessage>(&line) else {
                     tracing::warn!(
                         line_bytes = line.len(),
                         "failed to parse server stdout line, skipping"
@@ -167,11 +167,12 @@ impl StdioClientTransport {
                     );
                     continue;
                 }
-                if let Ok(event) = notification_from_jsonrpc_message(&message) {
+                let result = message.result.take();
+                if let Ok(event) = notification_from_jsonrpc_message(message) {
                     let _ = tx.send(event);
                     continue;
                 }
-                if let Some(result) = message.result
+                if let Some(result) = result
                     && let Ok(event) = serde_json::from_value::<ClientNotification>(result)
                 {
                     let _ = tx.send(event);

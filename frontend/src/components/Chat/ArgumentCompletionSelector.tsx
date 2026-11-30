@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCompletionListNavigation } from '../../hooks/useCompletionListNavigation'
 import type { CommandCompletionItem } from '../../services/types'
 import { cn } from '../../lib/utils'
 
@@ -26,65 +26,13 @@ export default function ArgumentCompletionSelector({
   onSelect,
   onClose,
 }: ArgumentCompletionSelectorProps) {
-  const [selectedIndex, setSelectedIndex] = useState(0)
-  const panelRef = useRef<HTMLDivElement>(null)
-
-  // 候选列表变化时重置选中项（adjusting-state-during-render 模式，
-  // 避免在 effect 里同步 setState）。
-  const [prevItems, setPrevItems] = useState(items)
-  if (prevItems !== items) {
-    setPrevItems(items)
-    setSelectedIndex(0)
-  }
-
-  useEffect(() => {
-    if (!visible) return
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      switch (e.key) {
-        case 'ArrowDown':
-          if (items.length === 0) return
-          e.preventDefault()
-          e.stopPropagation()
-          setSelectedIndex((prev) => (prev + 1) % items.length)
-          break
-        case 'ArrowUp':
-          if (items.length === 0) return
-          e.preventDefault()
-          e.stopPropagation()
-          setSelectedIndex((prev) => (prev - 1 + items.length) % items.length)
-          break
-        case 'Tab':
-        case 'Enter':
-          if (items.length === 0) return
-          if (!e.shiftKey && !e.isComposing) {
-            e.preventDefault()
-            e.stopPropagation()
-            if (items[selectedIndex]) {
-              onSelect(items[selectedIndex])
-            }
-          }
-          break
-        case 'Escape':
-          e.preventDefault()
-          e.stopPropagation()
-          onClose()
-          break
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown, { capture: true })
-    return () =>
-      window.removeEventListener('keydown', handleKeyDown, { capture: true })
-  }, [visible, items, selectedIndex, onSelect, onClose])
-
-  useEffect(() => {
-    if (!visible || !items[selectedIndex]) return
-    const target = panelRef.current?.querySelector(
-      `[data-index="${selectedIndex}"]`
-    )
-    target?.scrollIntoView({ block: 'nearest' })
-  }, [selectedIndex, visible, items])
+  const { panelRef, selectedIndex, setSelectedIndex } =
+    useCompletionListNavigation({
+      visible,
+      items,
+      onSelect,
+      onClose,
+    })
 
   if (!visible) return null
 

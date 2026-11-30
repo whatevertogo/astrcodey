@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  deriveModelThinkingForm,
   deriveThinkingFormValue,
   thinkingFormToRequest,
   effortOptions,
@@ -432,6 +433,36 @@ import {
       }),
     /正整数/
   )
+}
+
+{
+  const profiles = [
+    {
+      name: 'openai',
+      models: [
+        {
+          id: 'o3',
+          thinkingCapability: {
+            allowedEffort: ['low', 'high'],
+            budgetMin: null,
+            budgetMax: null,
+            canDisable: false,
+          },
+          thinking: { enabled: true, effort: 'high' },
+        },
+      ],
+    },
+  ]
+  assert.deepEqual(deriveModelThinkingForm(profiles, 'openai', 'o3'), {
+    mode: 'enabled',
+    effort: 'high',
+    budgetTokens: '',
+  })
+  assert.deepEqual(deriveModelThinkingForm(profiles, 'openai', 'missing'), {
+    mode: 'default',
+    effort: '',
+    budgetTokens: '',
+  })
 }
 
 console.log('settings model options thinking tests passed')

@@ -153,24 +153,33 @@ impl ServerEventBus {
         match notification {
             ClientNotification::Event(event) => self.publish_event(Arc::new(event)),
             notification => {
-                let _ = self.global_notifications.send(notification.clone());
-                let _ = self.all_notifications.send(notification);
+                let send_global = self.global_notifications.receiver_count() > 0;
+                let send_all = self.all_notifications.receiver_count() > 0;
+                if send_global && send_all {
+                    let _ = self.global_notifications.send(notification.clone());
+                    let _ = self.all_notifications.send(notification);
+                } else if send_global {
+                    let _ = self.global_notifications.send(notification);
+                } else if send_all {
+                    let _ = self.all_notifications.send(notification);
+                }
             },
         }
     }
 
     pub fn publish_event(&self, event: Arc<Event>) {
-        let route = self.route_for_event(&event);
-        self.remember_event_route(&event, &route);
+        let route = self.resolve_and_remember_event_route(&event);
         self.update_streaming_snapshot(&event);
         self.send_to_existing_conversation_fanout(&event.session_id, Arc::clone(&event));
         if route.root_session_id() != &event.session_id && route.forwards_to_root(&event.payload) {
             self.send_to_existing_conversation_fanout(route.root_session_id(), Arc::clone(&event));
         }
         self.broadcast_global_custom_event(&event);
-        let _ = self
-            .all_notifications
-            .send(ClientNotification::Event((*event).clone()));
+        if self.all_notifications.receiver_count() > 0 {
+            let _ = self
+                .all_notifications
+                .send(ClientNotification::Event((*event).clone()));
+        }
         let observers = self.downstream_observers.lock().clone();
         for observer in observers {
             observer.publish(Arc::clone(&event));
@@ -178,6 +187,9 @@ impl ServerEventBus {
     }
 
     fn broadcast_global_custom_event(&self, event: &Event) {
+        if self.global_notifications.receiver_count() == 0 {
+            return;
+        }
         let Some(LiveEventPayload::CustomEvent(custom_event)) = event.payload.as_live() else {
             return;
         };
@@ -238,59 +250,48 @@ impl ServerEventBus {
         }
     }
 
-    fn route_for_event(&self, event: &Event) -> SessionRoute {
+    fn resolve_and_remember_event_route(&self, event: &Event) -> SessionRoute {
+        let mut routes = self.session_routes.lock();
         match &event.payload {
             EventPayload::Durable(DurableEventPayload::SessionStarted(started)) => {
-                let Some(parent) = &started.parent else {
-                    return self.route_for_session(&event.session_id);
+                let route = match &started.parent {
+                    None => SessionRoute::Conversation(event.session_id.clone()),
+                    Some(parent) => {
+                        let root_id = match routes.get(&parent.session_id) {
+                            Some(parent_route) => parent_route.root_session_id().clone(),
+                            None => parent.session_id.clone(),
+                        };
+                        SessionRoute::AgentChild(root_id)
+                    },
                 };
-                SessionRoute::AgentChild(
-                    self.route_for_session(&parent.session_id)
-                        .root_session_id()
-                        .clone(),
-                )
-            },
-            _ => self.route_for_session(&event.session_id),
-        }
-    }
-
-    fn route_for_session(&self, session_id: &SessionId) -> SessionRoute {
-        self.session_routes
-            .lock()
-            .get(session_id)
-            .cloned()
-            .unwrap_or_else(|| SessionRoute::Conversation(session_id.clone()))
-    }
-
-    fn remember_event_route(&self, event: &Event, route: &SessionRoute) {
-        let mut routes = self.session_routes.lock();
-        routes
-            .entry(event.session_id.clone())
-            .or_insert_with(|| route.clone());
-        match &event.payload {
-            EventPayload::Durable(DurableEventPayload::SessionStarted(started))
-                if started.parent.is_none() =>
-            {
-                routes.insert(
-                    event.session_id.clone(),
-                    SessionRoute::Conversation(event.session_id.clone()),
-                );
-            },
-            EventPayload::Durable(DurableEventPayload::SessionStarted(started))
-                if started.parent.is_some() =>
-            {
                 routes.insert(event.session_id.clone(), route.clone());
+                route
             },
             EventPayload::Durable(DurableEventPayload::AgentSessionSpawned {
                 child_session_id,
                 ..
             }) => {
+                let route = if let Some(existing) = routes.get(&event.session_id) {
+                    existing.clone()
+                } else {
+                    let route = SessionRoute::Conversation(event.session_id.clone());
+                    routes.insert(event.session_id.clone(), route.clone());
+                    route
+                };
                 routes.insert(
                     child_session_id.clone(),
                     SessionRoute::AgentChild(route.root_session_id().clone()),
                 );
+                route
             },
-            _ => {},
+            _ => {
+                if let Some(existing) = routes.get(&event.session_id) {
+                    return existing.clone();
+                }
+                let route = SessionRoute::Conversation(event.session_id.clone());
+                routes.insert(event.session_id.clone(), route.clone());
+                route
+            },
         }
     }
 

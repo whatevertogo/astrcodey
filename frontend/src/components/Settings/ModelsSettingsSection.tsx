@@ -7,6 +7,7 @@ import { Button } from '../ui'
 import {
   compactPillClass,
   effortOptions,
+  isToggleOnlyThinking,
   type ModelSelection,
   type PendingOperation,
   pickModel,
@@ -114,7 +115,7 @@ function ThinkingSettingsSection({
   const hasEffort =
     acceptsCustomEffort || (capability.allowedEffort?.length ?? 0) > 0
   const hasBudget = capability.budgetMin != null || capability.budgetMax != null
-  const toggleOnly = !hasEffort && !hasBudget
+  const toggleOnly = isToggleOnlyThinking(capability)
   const options =
     capability.allowedEffort != null
       ? effortOptions(capability.allowedEffort)

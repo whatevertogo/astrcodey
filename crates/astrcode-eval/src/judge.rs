@@ -1,6 +1,10 @@
 //! Judge 判定系统 — trait 定义与内置 judges。
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use astrcode_core::event::Event;
 
@@ -66,12 +70,30 @@ async fn evaluate_single(config: &JudgeConfig, ctx: &JudgeContext<'_>) -> Verdic
 
 // ─── CommandJudge ────────────────────────────────────────────────────────
 
+const COMMAND_JUDGE_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn evaluate_command(command: &str, expect_exit_code: i32, work_dir: &Path) -> Verdict {
-    let result = tokio::process::Command::new("sh")
-        .args(["-c", command])
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut cmd = tokio::process::Command::new(shell);
+    cmd.args([flag, command])
         .current_dir(work_dir)
-        .output()
-        .await;
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let result = match tokio::time::timeout(COMMAND_JUDGE_TIMEOUT, cmd.output()).await {
+        Ok(result) => result,
+        Err(_) => {
+            return Verdict::Fail {
+                reason: format!(
+                    "command timed out after {}s",
+                    COMMAND_JUDGE_TIMEOUT.as_secs()
+                ),
+            };
+        },
+    };
     match result {
         Ok(output) => {
             let code = output.status.code().unwrap_or(-1);
@@ -425,6 +447,19 @@ mod tests {
             output.status.success(),
             "git failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn command_judge_runs_cross_platform_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let verdict = evaluate_command("echo ok", 0, dir.path()).await;
+        assert!(verdict.is_pass(), "{verdict:?}");
+
+        let failed = evaluate_command("exit 7", 0, dir.path()).await;
+        assert!(
+            matches!(&failed, Verdict::Fail { reason } if reason.contains("exited with 7")),
+            "{failed:?}"
         );
     }
 }

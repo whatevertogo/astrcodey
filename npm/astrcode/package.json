@@ -13,7 +13,8 @@
   "files": [
     "bin/",
     "install.js",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "postinstall": "node install.js"

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use astrcode_extension_sdk::time::format_rfc3339;
+use astrcode_extension_sdk::{hostpaths, time::format_rfc3339};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -160,13 +160,7 @@ impl MemoryIndex {
     }
 
     fn save_index(&self, index: &MemoryIndexFile) -> std::io::Result<()> {
-        let path = self.index_path();
-        let tmp = path.with_extension("tmp");
-        let json = serde_json::to_string_pretty(index)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        hostpaths::write_json_state(&self.index_path(), index)
     }
 
     fn load_entities(&self) -> std::io::Result<EntitiesIndexFile> {
@@ -180,13 +174,7 @@ impl MemoryIndex {
     }
 
     fn save_entities(&self, entities: &EntitiesIndexFile) -> std::io::Result<()> {
-        let path = self.entities_path();
-        let tmp = path.with_extension("tmp");
-        let json = serde_json::to_string_pretty(entities)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        hostpaths::write_json_state(&self.entities_path(), entities)
     }
 
     fn link_entities(&self, record_id: &str, entities: &[String]) -> std::io::Result<()> {

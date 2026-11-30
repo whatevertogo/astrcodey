@@ -1,4 +1,70 @@
-#!/bin/sh
-# Placeholder — replaced by install.js with the actual binary.
-echo "astrcode binary not installed. Run: npm rebuild astrcode"
-exit 1
+#!/usr/bin/env node
+// Cross-platform CLI launcher for @whatevertogo/astrcode.
+
+const { existsSync, chmodSync } = require('fs');
+const { join } = require('path');
+const { spawnSync } = require('child_process');
+
+const PLATFORM_MAP = {
+  'linux-x64': '@whatevertogo/astrcode-linux-x64',
+  'linux-arm64': '@whatevertogo/astrcode-linux-arm64',
+  'darwin-x64': '@whatevertogo/astrcode-darwin-x64',
+  'darwin-arm64': '@whatevertogo/astrcode-darwin-arm64',
+  'win32-x64': '@whatevertogo/astrcode-win32-x64',
+  'win32-arm64': '@whatevertogo/astrcode-win32-arm64',
+};
+
+function resolveBinaryPath() {
+  const isWindows = process.platform === 'win32';
+  const stagedName = isWindows ? 'astrcode.exe' : 'astrcode-bin';
+  const stagedPath = join(__dirname, stagedName);
+  if (existsSync(stagedPath)) {
+    return stagedPath;
+  }
+
+  const key = `${process.platform}-${process.arch}`;
+  const pkg = PLATFORM_MAP[key];
+  if (!pkg) {
+    console.error(`Unsupported platform: ${key}`);
+    process.exit(1);
+  }
+
+  try {
+    const pkgJsonPath = require.resolve(`${pkg}/package.json`);
+    const binaryName = isWindows ? 'astrcode.exe' : 'astrcode';
+    const fallbackPath = join(pkgJsonPath, '..', binaryName);
+    if (existsSync(fallbackPath)) {
+      if (!isWindows) {
+        try {
+          chmodSync(fallbackPath, 0o755);
+        } catch {
+          // Read-only filesystems (e.g. Nix store) already preserve permissions.
+        }
+      }
+      return fallbackPath;
+    }
+  } catch {
+    // Fall through to unified error message below.
+  }
+
+  console.error(
+    `astrcode binary not found for ${key} (${pkg}). Try reinstalling @whatevertogo/astrcode.`
+  );
+  process.exit(1);
+}
+
+const binaryPath = resolveBinaryPath();
+const result = spawnSync(binaryPath, process.argv.slice(2), {
+  stdio: 'inherit',
+});
+
+if (result.error) {
+  console.error(`Failed to launch astrcode: ${result.error.message}`);
+  process.exit(1);
+}
+
+if (result.signal) {
+  process.kill(process.pid, result.signal);
+}
+
+process.exit(result.status ?? 1);

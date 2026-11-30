@@ -3,7 +3,7 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use astrcode_core::{
     event::{DurableEvent, DurableEventPayload, StoredEvent},
     tool::ToolResultArtifactSlice,
-    types::{Cursor, SessionId, ToolCallId},
+    types::{Cursor, SessionId, ToolCallId, utf8_prefix},
 };
 use astrcode_session_projection::{AgentSessionLinkView, SessionReadModel, SessionSummary};
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,111 @@ pub enum EventConsumerFailureOutcome {
     StaleRevision,
 }
 
+/// consumer 状态编辑的结果：`Changed` 需要把变更后的状态持久化，`Unchanged` 无需落盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsumerStateEdit<T> {
+    Changed(T),
+    Unchanged(T),
+}
+
+impl<T> ConsumerStateEdit<T> {
+    pub(crate) fn into_value(self) -> T {
+        match self {
+            Self::Changed(value) | Self::Unchanged(value) => value,
+        }
+    }
+}
+
 impl EventConsumerState {
+    pub(crate) fn checkpoint(
+        &mut self,
+        expected_revision: u64,
+        seq: u64,
+    ) -> Result<ConsumerStateEdit<EventConsumerCheckpointOutcome>, StorageError> {
+        if self.revision != expected_revision {
+            return Ok(ConsumerStateEdit::Unchanged(
+                EventConsumerCheckpointOutcome::StaleRevision,
+            ));
+        }
+        if self.checkpoint.is_some_and(|checkpoint| checkpoint >= seq) {
+            return Ok(ConsumerStateEdit::Unchanged(
+                EventConsumerCheckpointOutcome::Accepted,
+            ));
+        }
+        self.checkpoint = Some(seq);
+        self.consecutive_failures = 0;
+        Ok(ConsumerStateEdit::Changed(
+            EventConsumerCheckpointOutcome::Accepted,
+        ))
+    }
+
+    pub(crate) fn record_failure(
+        &mut self,
+        expected_revision: u64,
+        seq: u64,
+        error: &str,
+        quarantine_after: u32,
+    ) -> Result<ConsumerStateEdit<EventConsumerFailureOutcome>, StorageError> {
+        if self.revision != expected_revision {
+            return Ok(ConsumerStateEdit::Unchanged(
+                EventConsumerFailureOutcome::StaleRevision,
+            ));
+        }
+        if self.checkpoint.is_some_and(|checkpoint| checkpoint >= seq) {
+            return Ok(ConsumerStateEdit::Unchanged(
+                EventConsumerFailureOutcome::AlreadyConsumed,
+            ));
+        }
+        self.consecutive_failures = self
+            .consecutive_failures
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptLog("consumer failure count overflow".into()))?;
+        let attempts = self.consecutive_failures;
+        if attempts >= quarantine_after {
+            self.record_quarantine(seq, attempts, error)?;
+            self.checkpoint = Some(seq);
+            self.consecutive_failures = 0;
+            Ok(ConsumerStateEdit::Changed(
+                EventConsumerFailureOutcome::Quarantined { attempts },
+            ))
+        } else {
+            Ok(ConsumerStateEdit::Changed(
+                EventConsumerFailureOutcome::Recorded { attempts },
+            ))
+        }
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) -> ConsumerStateEdit<Self> {
+        if self.paused == paused {
+            return ConsumerStateEdit::Unchanged(self.clone());
+        }
+        self.paused = paused;
+        ConsumerStateEdit::Changed(self.clone())
+    }
+
+    pub(crate) fn reset_checkpoint(
+        &mut self,
+        reset: EventConsumerCheckpointReset,
+        event_count: u64,
+    ) -> Result<ConsumerStateEdit<Self>, StorageError> {
+        let previous_checkpoint = self.checkpoint;
+        self.checkpoint = match reset {
+            EventConsumerCheckpointReset::Beginning => None,
+            EventConsumerCheckpointReset::StreamHead => event_count.checked_sub(1),
+        };
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptLog("event consumer revision overflow".into()))?;
+        self.consecutive_failures = 0;
+        if reset == EventConsumerCheckpointReset::StreamHead
+            && self.checkpoint != previous_checkpoint
+        {
+            self.record_skip(previous_checkpoint, self.checkpoint)?;
+        }
+        Ok(ConsumerStateEdit::Changed(self.clone()))
+    }
+
     pub(crate) fn record_quarantine(
         &mut self,
         seq: u64,
@@ -169,18 +273,40 @@ pub(crate) fn validate_event_consumer_id(consumer_id: &str) -> Result<(), Storag
     Ok(())
 }
 
+pub(crate) fn validate_consumer_seq_bound(
+    noun: &'static str,
+    seq: u64,
+    event_count: u64,
+) -> Result<(), StorageError> {
+    if seq >= event_count {
+        return Err(StorageError::InvalidId(format!(
+            "event consumer {noun} {seq} is beyond the session event log"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_quarantine_after(quarantine_after: u32) -> Result<(), StorageError> {
+    if quarantine_after == 0 {
+        return Err(StorageError::InvalidId(
+            "event consumer quarantine limit must be greater than zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 解析十进制事件序号游标；磁盘与内存存储实现共用。
+pub(crate) fn parse_cursor(cursor: &Cursor) -> Result<u64, StorageError> {
+    cursor
+        .parse()
+        .map_err(|_| StorageError::InvalidId(format!("Invalid cursor: {cursor}")))
+}
+
 /// 按字节上限截断字符串，回退到最后一个 UTF-8 字符边界。
 ///
 /// 供消费方审计记录与 event log 解析预览共用。
 pub(crate) fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_owned();
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
+    utf8_prefix(value, max_bytes).to_owned()
 }
 
 #[async_trait::async_trait]
@@ -228,13 +354,7 @@ pub trait EventReader: Send + Sync {
         before: Option<&Cursor>,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let before_seq = before
-            .map(|cursor| {
-                cursor
-                    .parse::<u64>()
-                    .map_err(|_| StorageError::InvalidId(format!("Invalid cursor: {cursor}")))
-            })
-            .transpose()?;
+        let before_seq = before.map(parse_cursor).transpose()?;
         let mut events = self.replay_events(session_id).await?;
         if let Some(before_seq) = before_seq {
             events.retain(|event| event.seq < before_seq);

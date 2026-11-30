@@ -208,6 +208,18 @@ fn is_project_key_safe(ch: char) -> bool {
         )
 }
 
+/// 按字节上限截取最长合法 UTF-8 前缀（不拷贝字符串）。
+pub fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 fn push_percent_encoded(output: &mut String, ch: char) {
     let mut buffer = [0_u8; 4];
     for byte in ch.encode_utf8(&mut buffer).as_bytes() {
@@ -218,6 +230,14 @@ fn push_percent_encoded(output: &mut String, ch: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_prefix_truncates_at_char_boundary() {
+        assert_eq!(utf8_prefix("hello", 10), "hello");
+        assert_eq!(utf8_prefix("a界bc", 0), "");
+        assert_eq!(utf8_prefix("a界bc", 2), "a");
+        assert_eq!(utf8_prefix("a界bc", 4), "a界");
+    }
 
     #[test]
     fn typed_id_serializes_as_plain_string() {

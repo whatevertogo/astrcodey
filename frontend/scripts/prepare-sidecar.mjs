@@ -1,4 +1,10 @@
-import { copyFileSync, mkdirSync, statSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -11,6 +17,7 @@ const SIDECAR_BIN = 'astrcode-http-server'
 function parseArgs(argv) {
   return {
     release: argv.includes('--release'),
+    stub: argv.includes('--stub'),
   }
 }
 
@@ -80,16 +87,33 @@ function runCargoBuild({ release, targetTriple }) {
   }
 }
 
-function copySidecar({ targetTriple, profile }) {
-  const exe = executableName(SIDECAR_BIN)
-  const source = path.join(cargoTargetDir(targetTriple, profile), exe)
-  statSync(source)
-
+function sidecarDestination(targetTriple) {
   const destinationDir = path.join(REPO_ROOT, 'src-tauri', 'binaries')
   const destination = path.join(
     destinationDir,
     executableName(`${SIDECAR_BIN}-${targetTriple}`)
   )
+  return { destinationDir, destination }
+}
+
+function writeStubSidecar({ targetTriple }) {
+  const { destinationDir, destination } = sidecarDestination(targetTriple)
+  mkdirSync(destinationDir, { recursive: true })
+  writeFileSync(destination, '')
+  if (process.platform !== 'win32') {
+    chmodSync(destination, 0o755)
+  }
+  console.log(
+    `[sidecar] wrote compile-time stub -> ${path.relative(REPO_ROOT, destination)}`
+  )
+}
+
+function copySidecar({ targetTriple, profile }) {
+  const exe = executableName(SIDECAR_BIN)
+  const source = path.join(cargoTargetDir(targetTriple, profile), exe)
+  statSync(source)
+
+  const { destinationDir, destination } = sidecarDestination(targetTriple)
 
   mkdirSync(destinationDir, { recursive: true })
   copyFileSync(source, destination)
@@ -100,10 +124,13 @@ function copySidecar({ targetTriple, profile }) {
 
 const options = parseArgs(process.argv.slice(2))
 const targetTriple = cargoTargetTriple()
-const profile = cargoProfile(options.release)
 
-// Kill any running sidecar before building to avoid locked exe on Windows
-killRunningSidecar()
-
-runCargoBuild({ release: options.release, targetTriple })
-copySidecar({ targetTriple, profile })
+if (options.stub) {
+  writeStubSidecar({ targetTriple })
+} else {
+  const profile = cargoProfile(options.release)
+  // Kill any running sidecar before building to avoid locked exe on Windows
+  killRunningSidecar()
+  runCargoBuild({ release: options.release, targetTriple })
+  copySidecar({ targetTriple, profile })
+}

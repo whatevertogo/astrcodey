@@ -3,6 +3,8 @@
 //! Provider-facing image result helpers shared by extension-authored tools.
 //! 消费方：`astrcode_ai::tool_result_wire` 在送模边界解析为 provider 图片块。
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// read 工具内联载荷；当前仅 [`Self::Image`]，扩展新 variant 会强制更新消费方 match。
@@ -33,13 +35,39 @@ impl ReadToolInlinePayload {
 
     /// 从 tool result content 解析内联图片；非图片或字段无效时返回 `None`。
     pub fn parse_image(content: &str) -> Option<(String, String)> {
-        match serde_json::from_str(content).ok()? {
+        let trimmed = content.trim_start();
+        if !trimmed.starts_with('{') || !trimmed.contains("\"image\"") {
+            return None;
+        }
+        match serde_json::from_str(trimmed).ok()? {
             Self::Image { media_type, data } if !media_type.is_empty() && !data.is_empty() => {
                 Some((data, media_type))
             },
             _ => None,
         }
     }
+
+    /// 轻量判定 content 是否为合法的内联图片 JSON，避免普通大文本或大图的无谓拷贝。
+    pub fn is_inline_image_json(content: &str) -> bool {
+        let trimmed = content.trim_start();
+        if !trimmed.starts_with('{') || !trimmed.contains("\"image\"") {
+            return false;
+        }
+        let Ok(probe) = serde_json::from_str::<InlineImageProbe<'_>>(trimmed) else {
+            return false;
+        };
+        probe.kind == "image" && !probe.media_type.is_empty() && !probe.data.is_empty()
+    }
+}
+
+#[derive(Deserialize)]
+struct InlineImageProbe<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(rename = "mediaType", borrow)]
+    media_type: Cow<'a, str>,
+    #[serde(borrow)]
+    data: Cow<'a, str>,
 }
 
 #[cfg(test)]
@@ -69,5 +97,20 @@ mod tests {
     #[test]
     fn parse_image_rejects_plain_text() {
         assert!(ReadToolInlinePayload::parse_image("line 1\nline 2").is_none());
+    }
+
+    #[test]
+    fn is_inline_image_json_detects_valid_payload_only() {
+        let json = ReadToolInlinePayload::image("image/png", "aGVsbG8=")
+            .to_content_string()
+            .expect("serialize");
+        let padded = format!("  \n{json}");
+        let empty_data = r#"{"type":"image","mediaType":"image/png","data":""}"#;
+        let wrong_shape = r#"{"kind":"image","note":"not an inline image"}"#;
+        assert!(ReadToolInlinePayload::is_inline_image_json(&json));
+        assert!(ReadToolInlinePayload::is_inline_image_json(&padded));
+        assert!(!ReadToolInlinePayload::is_inline_image_json("plain text"));
+        assert!(!ReadToolInlinePayload::is_inline_image_json(empty_data));
+        assert!(!ReadToolInlinePayload::is_inline_image_json(wrong_shape));
     }
 }

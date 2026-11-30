@@ -1,6 +1,6 @@
 # AstrCode 架构设计
 
-Rust 实现的 AI coding agent，由 `crates/` 下 28 个 crate 与 Tauri 桌面壳组成（共 29 个 workspace 成员），支持 TUI、Web 前端、Desktop GUI 和 ACP 四种前端。
+Rust 实现的 AI coding agent，由 `crates/` 下 30 个 crate 与 Tauri 桌面壳组成（共 31 个 workspace 成员），支持 TUI、Web 前端、Desktop GUI 和 ACP 四种前端。
 
 核心判断：**EventLog 是事实，SessionReadModel 是投影，Agent 是无状态运行时。**
 
@@ -288,7 +288,7 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 
 ### 当前状态
 
-内部插件实现（MCP client / Skill / Agent-Tool / Todo / Mode / Goal / Memory / Channels / Web Tools）统一依赖扩展 SDK；外置扩展通过 s5r 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
+内部插件实现（Coding / MCP client / Skill / Session Commands / Agent-Tool / Todo / Mode / Ask User / Goal / Memory / Channels / Web Tools）统一依赖扩展 SDK；外置扩展通过 s5r 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
 
 ---
 
@@ -331,7 +331,7 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 ### Plan 模式
 
 - 专用 Plan 管理工具
-- 计划持久化到 `<session>/plan/plan.md`
+- 计划持久化到 `<session>/extension_data/astrcode-mode/plan/plan.md`
 - 适合复杂任务的前期规划
 
 两种模式均通过 Mode 扩展插件实现

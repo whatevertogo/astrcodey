@@ -11,11 +11,12 @@ import {
   attachmentToWire,
   revokeAttachmentPreviews,
 } from '../lib/composerAttachments'
+import { isCompactCommand, withTimeout } from './delta/blockHelpers'
 import {
-  commandNoteBlock,
-  isCompactCommand,
-  withTimeout,
-} from './delta/blockHelpers'
+  applyPromptSubmitResponse,
+  PendingQueueFlusher,
+  type PromptSubmitFollowUp,
+} from './pendingQueue'
 import { startSessionStream } from './stream'
 import {
   PendingAskUserPoller,
@@ -39,8 +40,18 @@ import {
 let commandRefreshGeneration = 0
 let sessionSwitchGeneration = 0
 let conversationRefreshGeneration = 0
+let conversationRehydrateGeneration = 0
 let pendingAskRefreshGeneration = 0
 let pendingAskUserPoller: PendingAskUserPoller | null = null
+let pendingQueueFlusher: PendingQueueFlusher | null = null
+
+function createPromptSubmitFollowUp(get: () => AppState): PromptSubmitFollowUp {
+  return {
+    refreshSessions: () => get().refreshSessions(),
+    rehydrateSameSession: () => get().returnToLatestConversation(),
+    switchSession: (sessionId) => get().switchSession(sessionId),
+  }
+}
 
 const PENDING_ASK_USER_REFRESH_TIMEOUT_MS = 10_000
 
@@ -179,6 +190,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const state = get()
     if (state.activeSessionId === sessionId) {
+      sessionSwitchGeneration += 1
+      conversationRehydrateGeneration += 1
+      commandRefreshGeneration += 1
       state.sessionStream?.stop()
       set(resetSessionView(state.pendingMessages))
     }
@@ -213,6 +227,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       (s) => s.sessionId === state.activeSessionId
     )
     if (activeSession && activeSession.workingDir === workingDir) {
+      sessionSwitchGeneration += 1
+      conversationRehydrateGeneration += 1
+      commandRefreshGeneration += 1
       state.sessionStream?.stop()
       set(resetSessionView(state.pendingMessages))
     }
@@ -228,6 +245,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   switchSession: async (sessionId: string) => {
     const switchGeneration = ++sessionSwitchGeneration
+    conversationRehydrateGeneration += 1
     commandRefreshGeneration += 1
     const state = get()
     state.sessionStream?.stop()
@@ -265,6 +283,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       ) {
         sessionStream.stop()
         return
+      }
+      const previousStream = get().sessionStream
+      if (previousStream && previousStream !== sessionStream) {
+        previousStream.stop()
       }
       set({ sessionStream })
       void get().refreshCommands()
@@ -387,12 +409,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     const sessionId = current.activeSessionId
     if (!sessionId) return
 
+    const switchGeneration = sessionSwitchGeneration
+    const rehydrateGeneration = ++conversationRehydrateGeneration
     const fallbackCursor = current.cursor
     current.sessionStream?.stop()
     set({ sessionStream: null, sessionStreamStatus: 'connecting' })
 
     const snapshotCursor = await get().refreshConversationSnapshot()
-    if (get().activeSessionId !== sessionId) return
+    if (
+      get().activeSessionId !== sessionId ||
+      switchGeneration !== sessionSwitchGeneration ||
+      rehydrateGeneration !== conversationRehydrateGeneration
+    ) {
+      return
+    }
     const resumeCursor = snapshotCursor ?? fallbackCursor
     if (resumeCursor == null) {
       set({ sessionStreamStatus: 'degraded' })
@@ -400,9 +430,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const sessionStream = startSessionStream(sessionId, resumeCursor, get, set)
-    if (get().activeSessionId !== sessionId) {
+    if (
+      get().activeSessionId !== sessionId ||
+      switchGeneration !== sessionSwitchGeneration ||
+      rehydrateGeneration !== conversationRehydrateGeneration
+    ) {
       sessionStream.stop()
       return
+    }
+    const previousStream = get().sessionStream
+    if (previousStream && previousStream !== sessionStream) {
+      previousStream.stop()
     }
     set({ sessionStream })
   },
@@ -619,34 +657,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       const wire = await Promise.all(attachments.map(attachmentToWire))
       const response = await api.submitPrompt(activeSessionId, text, wire)
-      if (response.kind === 'accepted') {
-        set((current) => ({
-          control: {
-            phase: 'thinking',
-            canSubmitPrompt: false,
-            canRequestCompact: current.control?.canRequestCompact ?? false,
-            activeTurnId: response.turnId,
-          },
-        }))
-      } else if (response.kind === 'handled') {
-        if (get().activeSessionId !== response.sessionId) {
-          return 'handled'
-        }
-        if (compactCommand) {
-          await get().refreshSessions()
-          await get().switchSession(response.sessionId)
-        } else if (
-          !slashCommand &&
-          response.message.trim() &&
-          response.message !== 'command handled'
-        ) {
-          set((current) => ({
-            blocks: [...current.blocks, commandNoteBlock(response.message)],
-          }))
-        }
-        return 'handled'
-      }
-      return 'sent'
+      return await applyPromptSubmitResponse(
+        response,
+        {
+          submittedSessionId: activeSessionId,
+          compactCommand,
+          slashCommand,
+        },
+        get,
+        set,
+        createPromptSubmitFollowUp(get)
+      )
     } catch (err) {
       console.error('submitPrompt failed:', err)
       set({
@@ -712,20 +733,47 @@ export const useAppStore = create<AppState>((set, get) => ({
   resendPendingMessage: async (id: string) => {
     const state = get()
     const message = state.pendingMessages.find((item) => item.id === id)
-    if (!message || !state.activeSessionId) return
+    const sessionId = state.activeSessionId
+    if (!message || !sessionId) return
+    const compactCommand = isCompactCommand(message.text, state.slashCommands)
+    const slashCommand = isRegisteredSlashCommand(
+      message.text,
+      state.slashCommands
+    )
     set((current) => ({
       pendingMessages: current.pendingMessages.filter((item) => item.id !== id),
+      ...(compactCommand ? { compactSubmitting: true } : {}),
     }))
     try {
       const wire = await Promise.all(message.attachments.map(attachmentToWire))
-      await api.submitPrompt(state.activeSessionId, message.text, wire)
+      const response = await api.submitPrompt(sessionId, message.text, wire)
       revokeAttachmentPreviews(message.attachments)
+      await applyPromptSubmitResponse(
+        response,
+        {
+          submittedSessionId: sessionId,
+          compactCommand,
+          slashCommand,
+        },
+        get,
+        set,
+        createPromptSubmitFollowUp(get)
+      )
     } catch (err) {
       console.error('resendPendingMessage failed:', err)
-      set((current) => ({
-        pendingMessages: [...current.pendingMessages, message],
-        transientHint: err instanceof Error ? err.message : '重发失败，请重试',
-      }))
+      if (get().activeSessionId === sessionId) {
+        set((current) => ({
+          pendingMessages: [...current.pendingMessages, message],
+          transientHint:
+            err instanceof Error ? err.message : '重发失败，请重试',
+        }))
+      } else {
+        revokeAttachmentPreviews(message.attachments)
+      }
+    } finally {
+      if (compactCommand) {
+        set({ compactSubmitting: false })
+      }
     }
   },
 
@@ -741,44 +789,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   flushPendingQueued: async () => {
-    const state = get()
-    const { activeSessionId, compactSubmitting } = state
-    if (!activeSessionId) return
-    if (
-      isExecutionPhase(
-        effectiveConversationPhase(state.control, compactSubmitting)
-      )
-    ) {
-      return
+    if (!pendingQueueFlusher) {
+      pendingQueueFlusher = new PendingQueueFlusher({
+        get,
+        set,
+        attachmentToWire,
+        submitPrompt: api.submitPrompt,
+        revokeAttachmentPreviews,
+        followUp: createPromptSubmitFollowUp(get),
+      })
     }
-
-    const normalized = state.pendingMessages.map((item) =>
-      item.delivery === 'inject'
-        ? { ...item, delivery: 'queued' as const }
-        : item
-    )
-    const toFlush = normalized.filter((item) => item.delivery === 'queued')
-    if (toFlush.length === 0) return
-
-    set({ pendingMessages: [] })
-
-    for (const message of toFlush) {
-      try {
-        const wire = await Promise.all(
-          message.attachments.map(attachmentToWire)
-        )
-        await api.submitPrompt(activeSessionId, message.text, wire)
-        revokeAttachmentPreviews(message.attachments)
-      } catch (err) {
-        console.error('flushPendingQueued failed:', err)
-        set((current) => ({
-          pendingMessages: [...current.pendingMessages, message],
-          transientHint:
-            err instanceof Error ? err.message : '排队消息发送失败',
-        }))
-        // 单条失败不阻塞整批：其余消息继续提交，失败的消息保留在 pending 面板供重试
-      }
-    }
+    await pendingQueueFlusher.flush()
   },
 
   abortCurrentTurn: async () => {

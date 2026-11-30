@@ -44,6 +44,7 @@ for package_spec in "${PACKAGES[@]}"; do
   fi
 
   # Write package.json
+  cp LICENSE "$pkg_dir/"
   cat > "$pkg_dir/package.json" <<EOF
 {
   "name": "@whatevertogo/${pkg_name}",
@@ -52,7 +53,7 @@ for package_spec in "${PACKAGES[@]}"; do
   "license": "AGPL-3.0-only",
   "os": ["${os}"],
   "cpu": ["${cpu}"],
-  "files": ["${binary}"]
+  "files": ["${binary}", "LICENSE"]
 }
 EOF
   echo "Prepared @whatevertogo/${pkg_name} (${archive})"
@@ -64,7 +65,10 @@ jq --arg v "$VERSION" '.version = $v | .optionalDependencies |= with_entries(.va
   npm/astrcode/package.json > "${OUTPUT_DIR}/@whatevertogo/astrcode/package.json.tmp"
 mv "${OUTPUT_DIR}/@whatevertogo/astrcode/package.json.tmp" "${OUTPUT_DIR}/@whatevertogo/astrcode/package.json"
 cp npm/astrcode/install.js "${OUTPUT_DIR}/@whatevertogo/astrcode/"
+cp npm/astrcode/README.md "${OUTPUT_DIR}/@whatevertogo/astrcode/"
+cp LICENSE "${OUTPUT_DIR}/@whatevertogo/astrcode/"
 mkdir -p "${OUTPUT_DIR}/@whatevertogo/astrcode/bin"
 cp npm/astrcode/bin/astrcode "${OUTPUT_DIR}/@whatevertogo/astrcode/bin/"
+chmod +x "${OUTPUT_DIR}/@whatevertogo/astrcode/bin/astrcode"
 
 echo "All npm packages prepared in ${OUTPUT_DIR}"

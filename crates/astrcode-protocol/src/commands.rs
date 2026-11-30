@@ -10,11 +10,10 @@
 //!
 //! - **会话管理**：`CreateSession`、`ResumeSession`、`ForkSession`、
 //!   `DeleteSession`、`ListSessions`、`SwitchSession`
-//! - **提示与交互**：`SubmitPrompt`、`Abort`
-//! - **配置变更**：`SetModel`、`Compact`
+//! - **提示与交互**：`SubmitPrompt`、`InjectMessage`、`Recap`、`Abort`
 //! - **状态查询**：`GetState`
 //! - **扩展命令**：`ListExtensionCommands`、`ExecuteExtensionCommand`
-//! - **UI 响应**：`UiResponse`
+//! - **UI 与审批响应**：`UiResponse`、`ResolveToolApproval`
 
 use astrcode_core::message_attachment::MessageAttachment;
 use serde::{Deserialize, Serialize};

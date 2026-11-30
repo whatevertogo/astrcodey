@@ -186,24 +186,13 @@ pub(crate) fn chat_message_to_json(message: &LlmMessage) -> serde_json::Value {
             set_reasoning_content(&mut obj, &message.reasoning_content);
             obj
         },
-        _ => {
-            let role = match message.role {
-                LlmRole::System => "system",
-                LlmRole::User => "user",
-                LlmRole::Assistant => "assistant",
-                LlmRole::Tool => "tool",
-            };
+        role @ (LlmRole::System | LlmRole::User | LlmRole::Assistant) => {
             let mut obj = serde_json::json!({
-                "role": role,
+                "role": role.as_str(),
                 "content": chat_content_to_json(&message.content),
             });
-            if matches!(message.role, LlmRole::Assistant) {
+            if matches!(role, LlmRole::Assistant) {
                 set_reasoning_content(&mut obj, &message.reasoning_content);
-            }
-            if matches!(message.role, LlmRole::Tool)
-                && let Some(ref name) = message.name
-            {
-                obj["name"] = serde_json::json!(name);
             }
             obj
         },

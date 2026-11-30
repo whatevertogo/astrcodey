@@ -34,7 +34,7 @@
 | `astrcode-extensions::extension_manifest` / `s5r_handler` | typed S5R manifest 规范化与 handler 返回值解析 |
 | `astrcode-extension-sdk::s5r` | wire 协议类型的作者向 re-export 和 `HandlerResult` 领域转换 |
 | `astrcode-extension-sdk::wire` | S5R wire DTO、稳定错误码（`WireErrorCode`）、宿主操作 catalog |
-| `astrcode-extension-sdk::wire::{peer, peer_runtime, frame}` | `Peer` 握手状态机、帧传输、取消、流式 |
+| `astrcode-s5r-runtime` | `Peer` 握手状态机、帧传输、取消、流式与 `s5r-conformance` |
 | `astrcode-extension-worker` | Worker 入口、`HandlerRegistry`、远程 `HostClient` |
 
 参考实现：`crates/astrcode-extensions/tests/s5r-guest/`  
@@ -46,7 +46,7 @@ Hook 语义矩阵见 [extension-hook-matrix.md](extension-hook-matrix.md)。
 
 ## 3. 内置扩展（进程内）
 
-bundled 扩展依赖 `astrcode-extension-sdk`，从 `astrcode_extension_sdk::prelude` 导入进程内作者
+bundled 扩展依赖 `astrcode-extension-sdk`，按职责从 `builder`、`extension`、`host`、`tool` 等模块导入进程内作者
 接口。身份与 capability 放在 `manifest()`；定义与 handler 在 `register()` 中成对注册；I/O、配置
 读取和后台任务从 `start()` 或 handler 发起。生产 context 均由宿主构造，作者只通过 accessor 读取。
 
@@ -55,7 +55,13 @@ bundled 扩展依赖 `astrcode-extension-sdk`，从 `astrcode_extension_sdk::pre
 ```rust
 use std::sync::Arc;
 
-use astrcode_extension_sdk::prelude::*;
+use astrcode_extension_sdk::{
+    builder::{manifest, tool, tool_handler},
+    extension::{
+        Extension, ExtensionError, ExtensionManifest, ExtensionStartContext, Registrar,
+    },
+    tool::{ToolPlan, ToolResult},
+};
 
 struct PingExtension;
 
@@ -90,7 +96,7 @@ pub fn extension() -> Arc<dyn Extension> {
 
 `Registrar::finish(manifest)` 在宿主安装边界校验局部声明，并返回
 `(ExtensionManifest, ExtensionRegistrations)`。runner 再做全局冲突检查并发布不可变 generation；
-作者不直接调用 `finish()`，测试使用 `RegistrationHarness` 走同一路径。
+扩展测试也可直接构造 `Registrar::new()` 调用 `register` 与 `finish` 走同一校验路径。
 
 ### 3.2 `ToolContext`
 
@@ -98,7 +104,10 @@ pub fn extension() -> Arc<dyn Extension> {
 工具名与 serde path。
 
 ```rust
-use astrcode_extension_sdk::prelude::*;
+use astrcode_extension_sdk::{
+    extension::{ExtensionCall, ExtensionError},
+    tool::{ToolContext, ToolExecutionResult, ToolHandler, ToolPlan, ToolPlanContext, ToolResult},
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -194,22 +203,30 @@ capability。s5r worker 侧的对等入口是 `WorkerInvocationContext::defer_co
 
 ```rust
 use astrcode_extension_sdk::{
-    extension::ExtensionCapability,
-    host::{HostOperation, HostWorkspaceReadOutput, HostWorkspaceReadRequest},
-    testing::{MockExtensionHost, RegistrationHarness, ToolContextBuilder},
+    extension::{Extension, ExtensionCall, ExtensionCapability, Registrar},
+    host::HostOperation,
+    llm::LlmMessage,
+    testing::{MockExtensionHost, ToolContextBuilder},
 };
 
 #[tokio::test]
 async fn bundled_extension_uses_the_real_authoring_boundaries() {
-    let registered = RegistrationHarness::register(&PingExtension).unwrap();
-    assert_eq!(registered.manifest().id(), "example-ping");
+    let mut registrar = Registrar::new();
+    PingExtension.register(&mut registrar);
+    let (manifest, _registrations) = registrar
+        .finish(PingExtension.manifest())
+        .unwrap();
+    assert_eq!(manifest.id(), "example-ping");
 
     let mock = MockExtensionHost::new()
-        .grant(ExtensionCapability::WorkspaceRead)
+        .grant(ExtensionCapability::MainModel)
         .workspace_context(true)
         .respond(
-            HostOperation::WorkspaceRead,
-            serde_json::json!(HostWorkspaceReadOutput { content: "hello".into() }),
+            HostOperation::LlmMainChat,
+            serde_json::json!({
+                "content": "hello",
+                "model": "test-main",
+            }),
         );
     let ctx = ToolContextBuilder::new("example-ping", "ping")
         .workspace("/workspace")
@@ -217,12 +234,9 @@ async fn bundled_extension_uses_the_real_authoring_boundaries() {
         .build();
     let output = ctx
         .host()
-        .workspace()
+        .models()
         .unwrap()
-        .read(HostWorkspaceReadRequest {
-            path: "README.md".into(),
-            max_bytes: None,
-        })
+        .main_chat(vec![LlmMessage::user("ping")])
         .await
         .unwrap();
 
@@ -232,8 +246,7 @@ async fn bundled_extension_uses_the_real_authoring_boundaries() {
 ```
 
 `CommandContextBuilder`、`HttpContextBuilder` 和 `HookContextBuilder` 构造其它私有 context；
-`ExtensionLifecycleHarness` 验证 suspended task、start/config/cancel/drain/stop 与 startup rollback
-顺序。builder 的默认值没有 session、workspace、capability 或可用 backend，测试必须显式 grant 与
+builder 的默认值没有 session、workspace、capability 或可用 backend，测试必须显式 grant 与
 配置响应。
 
 ### 3.6 当前 bundled 扩展
@@ -247,12 +260,13 @@ async fn bundled_extension_uses_the_real_authoring_boundaries() {
 | `astrcode-session-commands` | `astrcode-extension-session-commands` | 启用 | 声明 `/compact`、`/model` 和类型化 Host command intent |
 | `astrcode-todo-tool` | `astrcode-extension-todo-tool` | 启用 | Todo 进度追踪工具 |
 | `astrcode-mode` | `astrcode-extension-mode` | 启用 | Code / Plan 模式切换 |
+| `astrcode-ask-user` | `astrcode-extension-ask-user` | 启用 | `askUser` 结构化用户提问与挂起交互恢复 |
 | `astrcode-goal` | `astrcode-extension-goal` | 启用 | Codex-style session goal 与自动续跑 |
 | `astrcode.memory` | `astrcode-extension-memory` | **关闭** | 项目级 Markdown 记忆 |
 | `astrcode-channels` | `astrcode-extension-channels` | **关闭** | Telegram 通道桥接 |
 | `astrcode-web-tools` | `astrcode-extension-web-tools` | 启用 | `web-search` / `fetch-url` 内置 Web 工具 |
 
-通过 `config.toml` 的 `runtime.extensionStates` 覆盖默认开关。配置示例见 [configuration.md](configuration.md#web-tools-extension)。
+通过 `config.toml` 的 `runtime.extensionStates` 覆盖默认开关。配置示例见 [configuration.md](configuration.md#83-astrcode-web-tools)。
 
 ## 4. 磁盘 s5r 扩展
 
@@ -420,8 +434,8 @@ fingerprint 以及无需启动进程即可读取的权威 extension ID；reconci
 ## 6. 磁盘扩展编写入口
 
 磁盘扩展从 `astrcode_extension_worker::worker_prelude` 导入 `Worker`、handler adapter 与
-`HostClient`，参考 `tests/s5r-guest/src/main.rs` 与 `s5r_e2e_test.rs`。不要混入 bundled
-`prelude` 的 `Extension`、`Registrar` 或生产 context。
+`HostClient`，参考 `tests/s5r-guest/src/main.rs` 与 `s5r_e2e_test.rs`。不要混入进程内 SDK 的
+`Extension`、`Registrar` 或生产 context。
 
 **agent-tool 类外置插件**（子 Agent 委派）：见 [extension-author-guide.md — 外置 agent-tool](extension-author-guide.md#外置-agent-tool-类插件)。
 

@@ -48,7 +48,7 @@ pub(crate) struct ToolBatch {
 /// 工具定义、turn 状态与事件发布器，生命周期仅限单次 `execute_and_commit` 调用。
 pub(crate) struct ExecuteToolBatch<'a> {
     pub(crate) batch: ToolBatch,
-    pub(crate) tools: &'a [ToolDefinition],
+    pub(crate) tools: std::sync::Arc<[ToolDefinition]>,
     pub(crate) state: &'a mut TurnState,
     pub(crate) publisher: std::sync::Arc<TurnEvents>,
 }
@@ -99,9 +99,9 @@ pub(crate) enum ToolResultArtifactState {
 /// Session-private commit state kept outside the wire-facing [`ToolResult`].
 #[derive(Clone, Debug)]
 pub(crate) struct ToolResultCommit {
-    pub(crate) result: ToolResult,
+    result: ToolResult,
     pub(crate) discovered_tool_names: Vec<String>,
-    pub(crate) artifact_state: ToolResultArtifactState,
+    artifact_state: ToolResultArtifactState,
 }
 
 impl ToolResultCommit {
@@ -122,6 +122,65 @@ impl ToolResultCommit {
             artifact_state: ToolResultArtifactState::Inline,
         }
     }
+
+    pub(crate) fn result(&self) -> &ToolResult {
+        &self.result
+    }
+
+    pub(crate) fn artifact_state(&self) -> ToolResultArtifactState {
+        self.artifact_state
+    }
+
+    pub(crate) fn normalize_missing_error_text(&mut self) {
+        if self.result.is_error && self.result.error.is_none() {
+            self.result.error = Some(self.result.content.clone());
+        }
+    }
+
+    pub(crate) fn replace_content(&mut self, content: String) {
+        if self.artifact_state == ToolResultArtifactState::Persisted {
+            self.result.metadata.remove("artifactBytes");
+            self.result.metadata.remove("artifactId");
+        }
+        let error = self.result.is_error.then(|| content.clone());
+        self.result.content = content;
+        self.result.error = error;
+        self.artifact_state = ToolResultArtifactState::Inline;
+    }
+
+    pub(crate) fn block_by_hook(&mut self, reason: String) {
+        if self.artifact_state == ToolResultArtifactState::Persisted {
+            self.result.metadata.remove("artifactBytes");
+            self.result.metadata.remove("artifactId");
+        }
+        self.result.content = format!("Tool result blocked by hook: {reason}");
+        self.result.is_error = true;
+        self.result.error = Some(reason);
+        self.discovered_tool_names.clear();
+        self.artifact_state = ToolResultArtifactState::Inline;
+    }
+
+    pub(crate) fn take_content_for_persistence(&mut self) -> String {
+        std::mem::take(&mut self.result.content)
+    }
+
+    pub(crate) fn mark_persisted(
+        &mut self,
+        reference: &astrcode_storage::ToolResultArtifactRef,
+        summary: String,
+    ) {
+        let metadata = &mut self.result.metadata;
+        metadata.insert("artifactBytes".into(), serde_json::json!(reference.bytes));
+        metadata.insert(
+            "artifactId".into(),
+            serde_json::json!(&reference.artifact_id),
+        );
+        if self.result.is_error {
+            self.result.error = Some(summary.clone());
+        }
+        self.result.content = summary;
+        self.artifact_state = ToolResultArtifactState::Persisted;
+    }
 }
 
 impl std::ops::Deref for ToolResultCommit {
@@ -129,15 +188,6 @@ impl std::ops::Deref for ToolResultCommit {
 
     fn deref(&self) -> &Self::Target {
         &self.result
-    }
-}
-
-impl std::ops::DerefMut for ToolResultCommit {
-    /// 通过 DerefMut 修改 `result` 会绕过 `artifact_state` 的同步：调用方修改内容后
-    /// 必须自行判断 `artifact_state` 是否仍然成立（例如把已 Persisted 的结果改小
-    /// 仍安全；把 Inline 结果改大到超限则不会自动触发持久化）。
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.result
     }
 }
 
@@ -176,5 +226,36 @@ impl PreparedToolInvocation {
             tool_input: self.tool_input.clone(),
             plan: self.plan.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_storage::ToolResultArtifactRef;
+
+    use super::*;
+    use crate::tool_results::{TOOL_RESULT_INLINE_LIMIT_BYTES, should_auto_persist_tool_result};
+
+    #[test]
+    fn replace_content_resets_persisted_artifact_state_to_inline() {
+        let mut commit = ToolResultCommit::completed(ToolResult::success("initial"));
+        commit.mark_persisted(
+            &ToolResultArtifactRef {
+                artifact_id: "artifact-1".into(),
+                bytes: 128 * 1024,
+            },
+            "persisted summary".into(),
+        );
+        assert_eq!(commit.artifact_state(), ToolResultArtifactState::Persisted);
+        assert!(commit.metadata.contains_key("artifactId"));
+
+        let rewritten = "x".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES + 64);
+        commit.replace_content(rewritten.clone());
+
+        assert_eq!(commit.artifact_state(), ToolResultArtifactState::Inline);
+        assert_eq!(commit.content, rewritten);
+        assert!(!commit.metadata.contains_key("artifactId"));
+        assert!(!commit.metadata.contains_key("artifactBytes"));
+        assert!(should_auto_persist_tool_result(commit.result()));
     }
 }

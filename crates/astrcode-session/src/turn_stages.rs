@@ -128,8 +128,8 @@ pub(crate) struct TurnState {
     same_input_tokens_streak: u32,
     active_deferred_tools: HashSet<String>,
     all_tools: Vec<ToolSnapshot>,
-    visible_tools: Vec<ToolSnapshot>,
-    /// `visible_tools` 定义序列化估算;可见集变更时重算。
+    visible_tool_defs: Arc<[ToolDefinition]>,
+    /// `visible_tool_defs` 定义序列化估算;可见集变更时重算。
     tools_token_estimate: usize,
     tool_deduplicator: ToolCallDeduplicator,
     next_step_index: u32,
@@ -149,11 +149,8 @@ impl TurnState {
             })
             .collect::<Vec<_>>();
         let active_deferred_tools = HashSet::new();
-        let visible_tools = provider_visible_tools(&all_tools, &active_deferred_tools);
-        let tools_token_estimate =
-            astrcode_context::token_estimate::estimate_tool_definition_tokens(
-                &ToolSnapshot::definitions(&visible_tools),
-            );
+        let (visible_tool_defs, tools_token_estimate) =
+            build_visible_tool_defs(&all_tools, &active_deferred_tools);
 
         Self {
             transcript: TurnTranscript::default(),
@@ -163,7 +160,7 @@ impl TurnState {
             same_input_tokens_streak: 0,
             active_deferred_tools,
             all_tools,
-            visible_tools,
+            visible_tool_defs,
             tools_token_estimate,
             tool_deduplicator: ToolCallDeduplicator::new(),
             next_step_index: active_step.map_or(0, |step| {
@@ -266,8 +263,12 @@ impl TurnState {
         &self.all_tools
     }
 
-    pub(crate) fn visible_tools(&self) -> Vec<ToolDefinition> {
-        ToolSnapshot::definitions(&self.visible_tools)
+    pub(crate) fn visible_tools(&self) -> &[ToolDefinition] {
+        &self.visible_tool_defs
+    }
+
+    pub(crate) fn visible_tools_shared(&self) -> Arc<[ToolDefinition]> {
+        Arc::clone(&self.visible_tool_defs)
     }
 
     /// 当前可见工具集的定义 token 估算,随可见集变更重算。
@@ -288,14 +289,24 @@ impl TurnState {
             discovered_tools,
         );
         if changed {
-            self.visible_tools =
-                provider_visible_tools(&self.all_tools, &self.active_deferred_tools);
-            self.tools_token_estimate =
-                astrcode_context::token_estimate::estimate_tool_definition_tokens(
-                    &ToolSnapshot::definitions(&self.visible_tools),
-                );
+            let (visible_tool_defs, tools_token_estimate) =
+                build_visible_tool_defs(&self.all_tools, &self.active_deferred_tools);
+            self.visible_tool_defs = visible_tool_defs;
+            self.tools_token_estimate = tools_token_estimate;
         }
     }
+}
+
+fn build_visible_tool_defs(
+    all_tools: &[ToolSnapshot],
+    active_deferred_tools: &HashSet<String>,
+) -> (Arc<[ToolDefinition]>, usize) {
+    let visible_snapshots = provider_visible_tools(all_tools, active_deferred_tools);
+    let definitions: Arc<[ToolDefinition]> =
+        Arc::from(ToolSnapshot::definitions(&visible_snapshots));
+    let token_estimate =
+        astrcode_context::token_estimate::estimate_tool_definition_tokens(&definitions);
+    (definitions, token_estimate)
 }
 
 pub(crate) struct PreparedProviderRequest {

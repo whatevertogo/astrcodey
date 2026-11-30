@@ -117,8 +117,8 @@ pub fn init_with(opts: LogOptions) -> tracing_appender::non_blocking::WorkerGuar
 
     if opts.file_enabled {
         if let Err(e) = fs::create_dir_all(&opts.log_dir) {
-            tracing::error!("failed to create log directory: {e}");
             subscriber.init();
+            tracing::error!("failed to create log directory: {e}");
             return tracing_appender::non_blocking(std::io::sink()).1;
         }
 
@@ -128,8 +128,8 @@ pub fn init_with(opts: LogOptions) -> tracing_appender::non_blocking::WorkerGuar
         let log_file = match open_log_file(&log_path) {
             Ok(f) => f,
             Err(e) => {
-                tracing::error!("failed to create log file: {e}");
                 subscriber.init();
+                tracing::error!("failed to create log file: {e}");
                 return tracing_appender::non_blocking(std::io::sink()).1;
             },
         };

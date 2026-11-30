@@ -31,7 +31,7 @@ export function PermissionsSettingsSection({
   onChange,
   onSave,
 }: PermissionsSettingsSectionProps) {
-  const saving = operation?.kind === 'save'
+  const saving = operation?.kind === 'save-permissions'
 
   return (
     <div className="space-y-4">
@@ -183,6 +183,62 @@ interface WebSearchSettingsSectionProps {
   onSave: () => void
 }
 
+type ApiKeyWebSearchProvider = Exclude<
+  WebSearchFormValue['provider'],
+  'duckduckgo'
+>
+
+interface WebSearchApiKeyProviderMeta {
+  providerLabel: string
+  defaultEnvPlaceholder: string
+  hasKeyField: keyof Pick<
+    WebSearchConfigView,
+    'hasDeepseekApiKey' | 'hasBraveApiKey' | 'hasSerperApiKey'
+  >
+  apiKeyField: keyof Pick<
+    WebSearchFormValue,
+    'deepseekApiKey' | 'braveApiKey' | 'serperApiKey'
+  >
+  clearField: keyof Pick<
+    WebSearchFormValue,
+    'clearDeepseekApiKey' | 'clearBraveApiKey' | 'clearSerperApiKey'
+  >
+  envField: keyof Pick<
+    WebSearchFormValue,
+    'deepseekApiKeyEnv' | 'braveApiKeyEnv' | 'serperApiKeyEnv'
+  >
+}
+
+const WEB_SEARCH_API_KEY_META: Record<
+  ApiKeyWebSearchProvider,
+  WebSearchApiKeyProviderMeta
+> = {
+  deepseek: {
+    providerLabel: 'DeepSeek',
+    defaultEnvPlaceholder: 'DEEPSEEK_API_KEY（默认）',
+    hasKeyField: 'hasDeepseekApiKey',
+    apiKeyField: 'deepseekApiKey',
+    clearField: 'clearDeepseekApiKey',
+    envField: 'deepseekApiKeyEnv',
+  },
+  brave: {
+    providerLabel: 'Brave Search',
+    defaultEnvPlaceholder: '可选，例如 BRAVE_API_KEY',
+    hasKeyField: 'hasBraveApiKey',
+    apiKeyField: 'braveApiKey',
+    clearField: 'clearBraveApiKey',
+    envField: 'braveApiKeyEnv',
+  },
+  serper: {
+    providerLabel: 'Serper',
+    defaultEnvPlaceholder: '可选，例如 SERPER_API_KEY',
+    hasKeyField: 'hasSerperApiKey',
+    apiKeyField: 'serperApiKey',
+    clearField: 'clearSerperApiKey',
+    envField: 'serperApiKeyEnv',
+  },
+}
+
 export function WebSearchSettingsSection({
   webSearchView,
   form,
@@ -195,12 +251,13 @@ export function WebSearchSettingsSection({
   const saving = operation?.kind === 'save-web-search'
   const reloading = operation?.kind === 'reload'
 
-  const hasDeepseekKey =
-    Boolean(webSearchView?.hasDeepseekApiKey) && !form.clearDeepseekApiKey
-  const hasBraveKey =
-    Boolean(webSearchView?.hasBraveApiKey) && !form.clearBraveApiKey
-  const hasSerperKey =
-    Boolean(webSearchView?.hasSerperApiKey) && !form.clearSerperApiKey
+  const keyMeta =
+    form.provider === 'duckduckgo'
+      ? null
+      : WEB_SEARCH_API_KEY_META[form.provider]
+  const hasSavedKey = keyMeta
+    ? Boolean(webSearchView?.[keyMeta.hasKeyField]) && !form[keyMeta.clearField]
+    : false
 
   return (
     <div className="space-y-4">
@@ -241,86 +298,30 @@ export function WebSearchSettingsSection({
         })}
       </div>
 
-      {form.provider === 'deepseek' && (
+      {keyMeta && (
         <div className={cn(settingsPanelClass, settingsDividerClass)}>
           <WebSearchApiKeyRows
-            providerLabel="DeepSeek"
-            hasSavedKey={hasDeepseekKey}
-            cleared={form.clearDeepseekApiKey}
-            apiKey={form.deepseekApiKey}
-            apiKeyEnv={form.deepseekApiKeyEnv}
-            defaultEnvPlaceholder="DEEPSEEK_API_KEY（默认）"
+            providerLabel={keyMeta.providerLabel}
+            hasSavedKey={hasSavedKey}
+            cleared={form[keyMeta.clearField]}
+            apiKey={form[keyMeta.apiKeyField]}
+            apiKeyEnv={form[keyMeta.envField]}
+            defaultEnvPlaceholder={keyMeta.defaultEnvPlaceholder}
             disabled={busy}
-            onApiKeyChange={(deepseekApiKey) =>
+            onApiKeyChange={(apiKey) =>
               onChange({
-                deepseekApiKey,
-                clearDeepseekApiKey: false,
+                [keyMeta.apiKeyField]: apiKey,
+                [keyMeta.clearField]: false,
               })
             }
             onClearSavedKey={() =>
               onChange({
-                deepseekApiKey: '',
-                clearDeepseekApiKey: true,
+                [keyMeta.apiKeyField]: '',
+                [keyMeta.clearField]: true,
               })
             }
-            onApiKeyEnvChange={(deepseekApiKeyEnv) =>
-              onChange({ deepseekApiKeyEnv })
-            }
-          />
-        </div>
-      )}
-
-      {form.provider === 'brave' && (
-        <div className={cn(settingsPanelClass, settingsDividerClass)}>
-          <WebSearchApiKeyRows
-            providerLabel="Brave Search"
-            hasSavedKey={hasBraveKey}
-            cleared={form.clearBraveApiKey}
-            apiKey={form.braveApiKey}
-            apiKeyEnv={form.braveApiKeyEnv}
-            defaultEnvPlaceholder="可选，例如 BRAVE_API_KEY"
-            disabled={busy}
-            onApiKeyChange={(braveApiKey) =>
-              onChange({
-                braveApiKey,
-                clearBraveApiKey: false,
-              })
-            }
-            onClearSavedKey={() =>
-              onChange({
-                braveApiKey: '',
-                clearBraveApiKey: true,
-              })
-            }
-            onApiKeyEnvChange={(braveApiKeyEnv) => onChange({ braveApiKeyEnv })}
-          />
-        </div>
-      )}
-
-      {form.provider === 'serper' && (
-        <div className={cn(settingsPanelClass, settingsDividerClass)}>
-          <WebSearchApiKeyRows
-            providerLabel="Serper"
-            hasSavedKey={hasSerperKey}
-            cleared={form.clearSerperApiKey}
-            apiKey={form.serperApiKey}
-            apiKeyEnv={form.serperApiKeyEnv}
-            defaultEnvPlaceholder="可选，例如 SERPER_API_KEY"
-            disabled={busy}
-            onApiKeyChange={(serperApiKey) =>
-              onChange({
-                serperApiKey,
-                clearSerperApiKey: false,
-              })
-            }
-            onClearSavedKey={() =>
-              onChange({
-                serperApiKey: '',
-                clearSerperApiKey: true,
-              })
-            }
-            onApiKeyEnvChange={(serperApiKeyEnv) =>
-              onChange({ serperApiKeyEnv })
+            onApiKeyEnvChange={(apiKeyEnv) =>
+              onChange({ [keyMeta.envField]: apiKeyEnv })
             }
           />
         </div>

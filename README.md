@@ -55,7 +55,7 @@ AstrCode requires LLM provider and API key configuration to function properly. I
 | Main config | `~/.astrcode/config.toml` | LLM providers, models, runtime parameters |
 | Project config | `<workspace>/.astrcode/config.toml` | Project-level overrides (optional) |
 | Global MCP | `~/.astrcode/mcp.json` | MCP server configuration |
-| Project MCP | `<workspace>/.astrcode/mcp.json` | Project-level MCP configuration (optional) |
+| Project MCP | `<workspace>/.astrcode/mcp.json` | Project-level MCP configuration (disabled by default; enable with `ASTRCODE_ENABLE_PROJECT_MCP=1`) |
 
 ### LLM Provider Configuration
 
@@ -163,7 +163,7 @@ Field descriptions:
 | `url` | Yes (http) | MCP server HTTP endpoint |
 | `headers` | No | Custom HTTP headers for the MCP endpoint |
 
-MCP servers start at extension initialization and persist across turns via a long-lived process pool. Global servers (`~/.astrcode/mcp.json`) are pre-warmed at startup; project-level servers (`<workspace>/.astrcode/mcp.json`) are pre-warmed in the background when a session is created or resumed. The first turn only blocks if the background pre-warm has not yet completed.
+MCP servers start at extension initialization and persist across turns via a long-lived process pool. Global servers (`~/.astrcode/mcp.json`) are pre-warmed at startup; project-level servers (`<workspace>/.astrcode/mcp.json`, disabled by default unless `ASTRCODE_ENABLE_PROJECT_MCP=1` is set) are pre-warmed in the background when a session is created or resumed. The first turn only blocks if the background pre-warm has not yet completed.
 
 ### Extension Configuration
 
@@ -177,8 +177,8 @@ version = "1"
 "astrcode-channels" = true
 ```
 
-To enable the memory extension, set `"astrcode.memory": true` under `runtime.extensionStates`.
-To enable the channels extension, set `"astrcode-channels": true` there and configure Telegram under `extensions`. See the [Configuration Guide](docs/configuration.md).
+To enable the memory extension, set `"astrcode.memory" = true` under `runtime.extensionStates`.
+To enable the channels extension, set `"astrcode-channels" = true` there and configure Telegram under `extensions`. See the [Configuration Guide](docs/configuration.md).
 Telegram channels are configured under `extensions.astrcode-channels.telegram`; keep
 `allowedChatIds` populated unless you explicitly set `allowAllChats` to `true`.
 
@@ -195,11 +195,14 @@ First-party extensions are wired through [`astrcode-bundled-extensions`](crates/
 
 | Extension | Crate | Description |
 |---|---|---|
+| **Coding** | `astrcode-extension-coding` | Nine first-party workspace and supervised shell tools (`read`, `read_tool_result`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `shell_poll`) |
 | **Agent Tools** | `astrcode-extension-agent-tools` | Sub-agent delegation, agent discovery |
 | **MCP** | `astrcode-extension-mcp` | MCP protocol client with persistent process pool, background pre-warm, inflight merge |
 | **Skill** | `astrcode-extension-skill` | Slash-command skill discovery and dispatch |
+| **Session Commands** | `astrcode-extension-session-commands` | Declarative `/compact` and `/model` host session commands |
 | **Todo Tool** | `astrcode-extension-todo-tool` | Progress tracking todo list tool |
 | **Mode** | `astrcode-extension-mode` | Agent running mode switching (Code / Plan), with Exit Gate, plan artifact persistence, keybinding & status item registration |
+| **Ask User** | `astrcode-extension-ask-user` | Structured interactive user prompts (`askUser`) with pending state recovery |
 | **Goal** | `astrcode-extension-goal` | Codex-style session goal tracking, token budgets, and automatic continuation |
 | **Memory** | `astrcode-extension-memory` | Project-scoped markdown memory storage (disabled by default) |
 | **Channels** | `astrcode-extension-channels` | Telegram channel bridge for using AstrCode from an external chat (disabled by default) |
@@ -213,7 +216,7 @@ provider = "deepseek"
 deepseekApiKeyEnv = "DEEPSEEK_API_KEY"
 ```
 
-See [Configuration Guide](docs/configuration.md#web-tools-extension) for full options.
+See [Configuration Guide](docs/configuration.md#83-astrcode-web-tools) for full options.
 
 ## Quick Start
 
@@ -336,12 +339,13 @@ For detailed configuration documentation, see [Configuration Guide](docs/configu
 
 ## Crates
 
-The Cargo workspace under [`crates/`](crates/) contains **28 crates**, plus [`src-tauri/`](src-tauri/) as the desktop shell (**29 workspace members** total). Crates are grouped by architectural layer (details in [Architecture](docs/architecture.md)).
+The Cargo workspace under [`crates/`](crates/) contains **30 crates**, plus [`src-tauri/`](src-tauri/) as the desktop shell (**31 workspace members** total). Crates are grouped by architectural layer (details in [Architecture](docs/architecture.md)).
 
 ### Layer 0: Foundation Contracts
 
 | Crate | Description |
 |---|---|
+| [`astrcode-paths`](crates/astrcode-paths) | Leaf process-level path primitives for product user and data directories |
 | [`astrcode-core`](crates/astrcode-core) | Shared domain types, traits, config system, and prompt composition |
 | [`astrcode-session-projection`](crates/astrcode-session-projection) | Pure durable-event reducer and session read model |
 | [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 wire types, commands, events, and HTTP/UI DTOs |
@@ -365,14 +369,16 @@ The Cargo workspace under [`crates/`](crates/) contains **28 crates**, plus [`sr
 
 | Crate | Description |
 |---|---|
-| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | Extension authoring API plus the shared S5R wire, framing, peer, and host-operation contract |
+| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | Extension authoring API plus the shared S5R wire DTO and host-operation contract |
+| [`astrcode-s5r-runtime`](crates/astrcode-s5r-runtime) | Shared S5R subprocess peer state machine, frame transport, I/O driver, and conformance runner |
 | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime, handler dispatch, and remote typed `HostClient` |
 | [`astrcode-extensions`](crates/astrcode-extensions) | Host-side extension lifecycle, hook dispatch, capability gating, and disk IPC loader |
 | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | Composition root that registers all first-party extension crates |
 | [`astrcode-extension-agent-tools`](crates/astrcode-extension-agent-tools) | Sub-agent delegation and agent discovery (Claude Code compatible) |
-| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Eight first-party tools—read, read_tool_result, write, edit, patch, glob, grep, and shell—using only SDK host capabilities |
+| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Nine first-party tools—read, read_tool_result, write, edit, patch, glob, grep, shell, and shell_poll—using only SDK host capabilities |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP client: stdio/HTTP transports, persistent process pool, pre-warm, and health checks |
 | [`astrcode-extension-skill`](crates/astrcode-extension-skill) | Slash-command skill discovery and Skill tool dispatch |
+| [`astrcode-extension-session-commands`](crates/astrcode-extension-session-commands) | Declarative `/compact` and `/model` host session commands |
 | [`astrcode-extension-todo-tool`](crates/astrcode-extension-todo-tool) | Progress-tracking todo list tool |
 | [`astrcode-extension-mode`](crates/astrcode-extension-mode) | Code / Plan mode switching, exit gate, plan artifact, keybindings, and status bar |
 | [`astrcode-extension-ask-user`](crates/astrcode-extension-ask-user) | Structured user questions, pending interaction state, and protected replies |
@@ -413,7 +419,7 @@ The agent loop (`astrcode-session`) follows a phased pipeline pattern:
 4. **Execute tools** — parallel batch execution with pre/post hooks, result persistence
 5. **Loop or return** — tool calls loop back; text-only responses terminate
 
-The agent supports running mode switching (Code / Plan). Plan mode restricts tools to read-only and plan management, enforces an exit gate (self-review checklist + required heading validation), and persists the plan artifact to `<session>/plan/plan.md`. Mode instructions are injected via `BeforeProviderRequest`, preserving the system prompt KV cache.
+The agent supports running mode switching (Code / Plan). Plan mode restricts tools to read-only and plan management, enforces an exit gate (self-review checklist + required heading validation), and persists the plan artifact to `<session>/extension_data/astrcode-mode/plan/plan.md`. Mode instructions are injected via `BeforeProviderRequest`, preserving the system prompt KV cache.
 
 The `ToolPipeline` struct owns tool preprocessing, parallel scheduling, and result persistence. The `SharedTurnContext` struct carries session-level identifiers. `consume_llm_stream` returns a `StreamOutcome` enum (`Complete` | `ToolCalls`) that makes the loop body read as a linear sequence of named phases.
 
@@ -528,11 +534,14 @@ Stable sections (Identity, System, Task Guidelines) come first to leverage promp
 | Command | Description |
 |---|---|
 | `/new` | Create a fresh session |
-| `/resume <id>` or `/r <id>` | Resume a previous session |
-| `/sessions` or `/ls` | Open session picker |
-| `/compact` | Compact the current session context |
-| `/help` or `/?` | Show command help |
-| `/quit` or `/q` | Exit astrcode |
+| `/resume [id]` | Open session picker or resume a previous session |
+| `/model [model]` | Open model selector or switch active model |
+| `/compact [turns]` | Compact the current session context |
+| `/mode [code\|plan]` | Toggle or switch agent running mode |
+| `/goal ...` | Manage session goal and token budget |
+| `/recap` | Generate a concise recap of the current session |
+| `/help` | Show command help |
+| `/quit` | Exit astrcode |
 
 Extensions can register additional slash commands and keybindings at runtime.
 

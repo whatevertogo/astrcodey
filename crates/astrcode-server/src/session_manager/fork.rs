@@ -5,6 +5,7 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use astrcode_core::{
     event::{ContextTokenAnchor, DurableEventPayload, PersistedSystemPrompt, SystemPromptSource},
     llm::TranscriptMessage,
+    tool::SessionToolSelection,
     types::{Cursor, SessionId},
 };
 use astrcode_extension_sdk::extension::LifecycleEvent;
@@ -18,6 +19,7 @@ struct ForkCreationInput {
     session_id: SessionId,
     working_dir: String,
     model_id: String,
+    tool_selection: SessionToolSelection,
     initial_system_prompt: PersistedSystemPrompt,
     source_cursor: Cursor,
     first_user_message: Option<String>,
@@ -90,6 +92,7 @@ impl SessionManager {
             session_id: astrcode_core::types::new_session_id(),
             working_dir: source_model.identity.working_dir.clone(),
             model_id: source_model.identity.model_id.clone(),
+            tool_selection: source_model.identity.tool_selection.clone(),
             initial_system_prompt: PersistedSystemPrompt {
                 text: source_model.system_prompt.text.clone(),
                 fingerprint: source_model.system_prompt.fingerprint.clone(),
@@ -146,6 +149,7 @@ impl SessionManager {
             session_id: new_sid,
             working_dir,
             model_id,
+            tool_selection,
             initial_system_prompt,
             source_cursor,
             first_user_message,
@@ -163,7 +167,7 @@ impl SessionManager {
             working_dir,
             model_id,
             parent_session_id: None,
-            tool_selection: None,
+            tool_selection: Some(tool_selection),
             source_extension,
             extra_system_prompt: None,
             initial_system_prompt: Some(initial_system_prompt),

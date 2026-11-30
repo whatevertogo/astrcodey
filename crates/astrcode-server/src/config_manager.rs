@@ -392,6 +392,24 @@ impl ConfigManager {
         Self::await_publication(publication).await
     }
 
+    pub(crate) async fn initialize_extensions_from_effective(
+        &self,
+    ) -> Result<(), PreparedConfigError> {
+        let update = Arc::clone(&self.update_lock).lock_owned().await;
+        let prepared = PreparedConfig {
+            raw: self.raw_config_snapshot(),
+            effective: (*self.read_effective()).clone(),
+            llm: self.read_llm_provider(),
+            small_llm: self.read_small_llm_provider(),
+        };
+        let publication = self.start_publication_transaction(
+            update,
+            prepared,
+            ConfigPersistence::AlreadyPersisted,
+        );
+        Self::await_publication(publication).await
+    }
+
     pub(crate) async fn initialize_extensions(&self) -> Result<(), PreparedConfigError> {
         let update = Arc::clone(&self.update_lock).lock_owned().await;
         let prepared = Self::prepare(self.raw_config_snapshot())?;

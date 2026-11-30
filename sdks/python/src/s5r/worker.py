@@ -30,6 +30,7 @@ from .frames import FrameTransport, StdioTransport
 from .host import BackgroundHost, _HostBinding, _current_binding
 from .manifest import (
     ALL_CAPABILITIES,
+    ALL_COMMAND_AVAILABILITIES,
     ALL_CUSTOM_EVENT_DELIVERIES,
     ALL_EXTENSION_HTTP_METHODS,
     ALL_HOOK_MODES,
@@ -379,7 +380,28 @@ class Worker:
     ) -> CommandHandlerFn | Callable[[CommandHandlerFn], CommandHandlerFn]:
         if handler is None:
             return lambda fn: self.command(command, fn)  # type: ignore[return-value]
-        name = command.name.strip()
+        name = _canonicalize_command_name(command.name)
+        if command.availability not in ALL_COMMAND_AVAILABILITIES:
+            raise S5rError.of(
+                WireErrorCode.INVALID_HOOK_REGISTRATION,
+                f"unknown command availability {command.availability!r}",
+            )
+        if (
+            isinstance(command.execution, Mapping)
+            and command.execution.get("kind") == "host"
+        ):
+            raise S5rError.of(
+                WireErrorCode.INVALID_HOOK_REGISTRATION,
+                f"command `{name}` is host-executed and cannot be declared by a disk extension",
+            )
+        if (
+            not isinstance(command.execution, Mapping)
+            or dict(command.execution) != {"kind": "extension"}
+        ):
+            raise S5rError.of(
+                WireErrorCode.INVALID_HOOK_REGISTRATION,
+                f"invalid command execution {command.execution!r}",
+            )
         if name in self._commands:
             raise S5rError.of(
                 WireErrorCode.DUPLICATE_REGISTRATION,
@@ -1244,13 +1266,97 @@ def _as_event_iterator(payload: Any) -> AsyncIterator[dict[str, Any]]:
     return _list_event_iterator(payload)
 
 
+def _canonicalize_command_name(raw: str) -> str:
+    name = raw.strip().lstrip("/").lower()
+    if not name:
+        raise S5rError.of(
+            WireErrorCode.INVALID_HOOK_REGISTRATION, "command name must not be empty"
+        )
+    first = name[0]
+    if not ("a" <= first <= "z") or not all(
+        ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in ("-", "_") for ch in name[1:]
+    ):
+        raise S5rError.of(
+            WireErrorCode.INVALID_HOOK_REGISTRATION,
+            f"command name `{name}` must match [a-z][a-z0-9_-]*",
+        )
+    return name
+
+
+class _OutboundPermits:
+    def __init__(self, capacity: int) -> None:
+        self._available = capacity
+        self._closed = False
+        self._waiters: OrderedDict[asyncio.Future[None], None] = OrderedDict()
+
+    def try_acquire(self) -> Callable[[], None]:
+        if self._closed:
+            raise S5rError.of(WireErrorCode.PEER_CLOSED, "peer driver is closed")
+        if self._available <= 0:
+            raise S5rError(
+                ErrorPayload(
+                    WireErrorCode.PEER_OVERLOADED,
+                    "peer has reached its in-flight request limit",
+                )
+            )
+        self._available -= 1
+        return self._make_releaser()
+
+    async def acquire(self) -> Callable[[], None]:
+        while self._available <= 0:
+            if self._closed:
+                raise S5rError.of(WireErrorCode.PEER_CLOSED, "peer driver is closed")
+            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters[waiter] = None
+            try:
+                await waiter
+            finally:
+                self._waiters.pop(waiter, None)
+        if self._closed:
+            raise S5rError.of(WireErrorCode.PEER_CLOSED, "peer driver is closed")
+        self._available -= 1
+        return self._make_releaser()
+
+    def close(self) -> None:
+        self._closed = True
+        for waiter in list(self._waiters):
+            if not waiter.done():
+                waiter.set_exception(
+                    S5rError.of(
+                        WireErrorCode.PEER_CLOSED,
+                        "peer closed before the invoke completed",
+                    )
+                )
+        self._waiters.clear()
+
+    def _make_releaser(self) -> Callable[[], None]:
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._available += 1
+            for waiter in list(self._waiters):
+                if not waiter.done():
+                    waiter.set_result(None)
+                    break
+
+        return release
+
+
 class _UnaryPending:
-    def __init__(self) -> None:
+    def __init__(self, release_permit: Callable[[], None] = lambda: None) -> None:
         self.future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._release_permit = release_permit
+
+    def release_permit(self) -> None:
+        self._release_permit()
 
 
 class _StreamPending:
-    def __init__(self) -> None:
+    def __init__(self, release_permit: Callable[[], None] = lambda: None) -> None:
         # Mirrors Rust's two-hop forwarding: routed events land in the forward
         # buffer; a per-stream task forwards them into the consumer buffer
         # bounded by the backpressure deadline.
@@ -1260,7 +1366,12 @@ class _StreamPending:
         self.queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=_STREAM_BUFFER_CAPACITY)
         self.started = False
         self.terminal = False
+        self.stopped = False
         self.forward_task: asyncio.Task[None] | None = None
+        self._release_permit = release_permit
+
+    def release_permit(self) -> None:
+        self._release_permit()
 
 
 class _Driver:
@@ -1280,6 +1391,7 @@ class _Driver:
         self._write_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
             maxsize=_WRITE_QUEUE_CAPACITY
         )
+        self._outbound_permits = _OutboundPermits(_MAX_IN_FLIGHT_REQUESTS)
         self._pending: dict[str, _UnaryPending | _StreamPending] = {}
         self._tombstones: OrderedDict[str, None] = OrderedDict()
         self._inbound: dict[str, tuple[asyncio.Task[None], CancelToken]] = {}
@@ -1312,11 +1424,20 @@ class _Driver:
         self, operation: str, input: Any, *, parent_invoke_id: str | None = None
     ) -> Any:
         self._validate_outbound(operation, parent_invoke_id, stream=False)
+        if parent_invoke_id is not None:
+            release_permit = self._outbound_permits.try_acquire()
+        else:
+            release_permit = await self._outbound_permits.acquire()
+            try:
+                self._validate_outbound(operation, parent_invoke_id, stream=False)
+            except BaseException:
+                release_permit()
+                raise
         request_id = self._allocate_request_id()
-        pending = _UnaryPending()
+        pending = _UnaryPending(release_permit)
         self._pending[request_id] = pending
         try:
-            await self._write(
+            self._enqueue(
                 invoke_message(
                     request_id, operation, input, parent_invoke_id=parent_invoke_id
                 )
@@ -1324,12 +1445,12 @@ class _Driver:
         except BaseException:
             # Mirrors Rust `start_invoke_write`: a rejected write drops the
             # pending entry instead of leaking it.
-            self._pending.pop(request_id, None)
+            self._pop_pending(request_id)
             raise
         try:
             return await pending.future
         except asyncio.CancelledError:
-            if self._pending.pop(request_id, None) is not None:
+            if self._pop_pending(request_id) is not None:
                 self._tombstone(request_id)
                 self._enqueue_best_effort(cancel_message(request_id, "caller_dropped"))
             raise
@@ -1338,8 +1459,9 @@ class _Driver:
         self, operation: str, input: Any, *, parent_invoke_id: str | None = None
     ) -> AsyncIterator[dict[str, Any]]:
         self._validate_outbound(operation, parent_invoke_id, stream=True)
+        release_permit = self._outbound_permits.try_acquire()
         request_id = self._allocate_request_id()
-        pending = _StreamPending()
+        pending = _StreamPending(release_permit)
         self._pending[request_id] = pending
         try:
             self._enqueue(
@@ -1352,7 +1474,7 @@ class _Driver:
                 )
             )
         except BaseException:
-            self._pending.pop(request_id, None)
+            self._pop_pending(request_id)
             raise
         pending.forward_task = asyncio.create_task(
             self._forward_stream(request_id, pending)
@@ -1371,10 +1493,16 @@ class _Driver:
                 if item["type"] in TERMINAL_STREAM_EVENTS:
                     return
         finally:
-            if self._pending.pop(request_id, None) is not None:
+            if self._pop_pending(request_id) is not None:
                 self._stop_forward(pending)
                 self._tombstone(request_id)
                 self._enqueue_best_effort(cancel_message(request_id, "stream_dropped"))
+
+    def _pop_pending(self, request_id: str) -> _UnaryPending | _StreamPending | None:
+        pending = self._pending.pop(request_id, None)
+        if pending is not None:
+            pending.release_permit()
+        return pending
 
     # ── message routing ─────────────────────────────────────────────────────
 
@@ -1396,7 +1524,7 @@ class _Driver:
         if message.id in self._tombstones:
             del self._tombstones[message.id]
             return
-        pending = self._pending.pop(message.id, None)
+        pending = self._pop_pending(message.id)
         if pending is None:
             raise ProtocolError(f"result references unknown request {message.id}")
         if isinstance(pending, _StreamPending):
@@ -1419,6 +1547,8 @@ class _Driver:
         pending = self._pending.get(message.id)
         if pending is None:
             if message.id in self._tombstones:
+                if message.event["type"] in TERMINAL_STREAM_EVENTS:
+                    del self._tombstones[message.id]
                 return
             raise ProtocolError(f"stream event references unknown request {message.id}")
         if not isinstance(pending, _StreamPending):
@@ -1458,13 +1588,15 @@ class _Driver:
             return
         if event_type in TERMINAL_STREAM_EVENTS:
             pending.terminal = True
-            self._pending.pop(message.id, None)
+            self._pop_pending(message.id)
 
     async def _forward_stream(
         self, request_id: str, pending: _StreamPending
     ) -> None:
-        while True:
+        while not pending.stopped:
             event = await pending.forward.get()
+            if pending.stopped:
+                return
             try:
                 await asyncio.wait_for(
                     pending.queue.put(event), _STREAM_BACKPRESSURE_TIMEOUT
@@ -1481,7 +1613,7 @@ class _Driver:
                     cancel_reason="backpressure_timeout",
                 )
                 return
-            if event["type"] in TERMINAL_STREAM_EVENTS:
+            if pending.stopped or event["type"] in TERMINAL_STREAM_EVENTS:
                 return
 
     def _fail_stream(
@@ -1492,7 +1624,8 @@ class _Driver:
         cancel_reason: str | None,
     ) -> None:
         pending.terminal = True
-        self._pending.pop(request_id, None)
+        self._pop_pending(request_id)
+        pending.release_permit()
         self._stop_forward(pending)
         self._enqueue_stream_terminal(pending, error)
         if cancel_reason is not None:
@@ -1501,6 +1634,7 @@ class _Driver:
 
     @staticmethod
     def _stop_forward(pending: _StreamPending) -> None:
+        pending.stopped = True
         task = pending.forward_task
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -1521,7 +1655,7 @@ class _Driver:
 
     def _start_inbound(self, message: InvokeMsg) -> None:
         if message.id in self._inbound:
-            self._enqueue(
+            self._enqueue_protocol(
                 result_failure(
                     message.id,
                     "invoke",
@@ -1533,10 +1667,10 @@ class _Driver:
             return
         error = self._validate_inbound(message)
         if error is not None:
-            self._enqueue(result_failure(message.id, "invoke", error))
+            self._enqueue_protocol(result_failure(message.id, "invoke", error))
             return
         if self._inbound_in_flight >= _MAX_IN_FLIGHT_REQUESTS:
-            self._enqueue(
+            self._enqueue_protocol(
                 result_failure(
                     message.id,
                     "invoke",
@@ -1704,11 +1838,19 @@ class _Driver:
             self._tombstones.popitem(last=False)
 
     async def _write(self, message: dict[str, Any]) -> None:
-        # The write pump is uniformly fail-fast (Rust `WritePump::try_write`):
-        # a full queue rejects instead of parking the caller.
-        self._enqueue(message)
+        # Inbound replies/streams mirror Rust `WritePump::try_write`:
+        # dropping an inbound reply is a fatal local protocol violation.
+        self._enqueue_protocol(message)
 
     def _enqueue(self, message: dict[str, Any]) -> None:
+        try:
+            self._write_queue.put_nowait(message)
+        except asyncio.QueueFull as error:
+            raise S5rError(
+                ErrorPayload(WireErrorCode.PEER_OVERLOADED, "peer write queue is full")
+            ) from error
+
+    def _enqueue_protocol(self, message: dict[str, Any]) -> None:
         try:
             self._write_queue.put_nowait(message)
         except asyncio.QueueFull as error:
@@ -1736,6 +1878,7 @@ class _Driver:
         # Reject new outbound calls first: once the driver stops, a queued
         # invoke would never be answered (Rust's PeerHandle fails closed).
         self._closed = True
+        self._outbound_permits.close()
         for task, token in self._inbound.values():
             token.cancel("peer_driver_stopped")
             task.cancel()
@@ -1746,6 +1889,7 @@ class _Driver:
         self._inbound.clear()
         forward_tasks = []
         for pending in self._pending.values():
+            pending.release_permit()
             if isinstance(pending, _UnaryPending):
                 if not pending.future.done():
                     pending.future.set_exception(

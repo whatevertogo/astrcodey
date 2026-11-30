@@ -70,6 +70,7 @@ struct LiveStreamState {
 enum LiveInput {
     Event(Arc<Event>),
     Notification(Box<ClientNotification>),
+    Lagged,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,12 +192,11 @@ pub(in crate::http) async fn session_stream(
                 state.drained = true;
                 drain_stale_live_events(&mut state);
             }
-            if state.closing {
-                return None;
-            }
-
             if let Some(item) = state.pending.pop_front() {
                 return Some((item, state));
+            }
+            if state.closing {
+                return None;
             }
 
             loop {
@@ -238,9 +238,31 @@ async fn recv_live_input(state: &mut LiveStreamState) -> Option<LiveInput> {
     // channels. We preserve ordering inside each channel, but do not promise a
     // total order across them.
     tokio::select! {
-        event = state.event_rx.recv() => event.ok().map(LiveInput::Event),
-        notification = state.notification_rx.recv() => {
-            notification.ok().map(|notification| LiveInput::Notification(Box::new(notification)))
+        event = state.event_rx.recv() => match event {
+            Ok(event) => Some(LiveInput::Event(event)),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    skipped,
+                    channel = "conversation_events",
+                    "SSE live stream lagged; requiring client rehydrate"
+                );
+                Some(LiveInput::Lagged)
+            },
+            Err(broadcast::error::RecvError::Closed) => None,
+        },
+        notification = state.notification_rx.recv() => match notification {
+            Ok(notification) => Some(LiveInput::Notification(Box::new(notification))),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    skipped,
+                    channel = "global_notifications",
+                    "SSE live stream lagged; requiring client rehydrate"
+                );
+                Some(LiveInput::Lagged)
+            },
+            Err(broadcast::error::RecvError::Closed) => None,
         },
     }
 }
@@ -271,10 +293,18 @@ fn drain_stale_live_events(state: &mut LiveStreamState) {
                 }
             },
             Err(broadcast::error::TryRecvError::Empty) => break,
-            Err(
-                broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Lagged(_),
-            ) => {
+            Err(broadcast::error::TryRecvError::Closed) => {
                 state.closing = true;
+                return;
+            },
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    skipped,
+                    channel = "conversation_events",
+                    "SSE stale event drain lagged; requiring client rehydrate"
+                );
+                queue_lagged_rehydrate_and_close(state);
                 return;
             },
         }
@@ -291,10 +321,18 @@ fn drain_stale_live_events(state: &mut LiveStreamState) {
                 _ => {},
             },
             Err(broadcast::error::TryRecvError::Empty) => break,
-            Err(
-                broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Lagged(_),
-            ) => {
+            Err(broadcast::error::TryRecvError::Closed) => {
                 state.closing = true;
+                return;
+            },
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    skipped,
+                    channel = "global_notifications",
+                    "SSE stale notification drain lagged; requiring client rehydrate"
+                );
+                queue_lagged_rehydrate_and_close(state);
                 return;
             },
         }
@@ -305,10 +343,28 @@ fn drain_stale_live_events(state: &mut LiveStreamState) {
     }
 }
 
+fn queue_lagged_rehydrate_and_close(state: &mut LiveStreamState) {
+    state.pending.clear();
+    state.pending.push_back(conversation_sse_item(
+        &state.session_id,
+        state.cursor,
+        ConversationDeltaDto::RehydrateRequired,
+    ));
+    state.closing = true;
+}
+
 fn live_input_to_sse_items(state: &mut LiveStreamState, input: LiveInput) -> Vec<SseItem> {
     match input {
         LiveInput::Event(event) => event_to_sse_items(state, event),
         LiveInput::Notification(notification) => notification_to_sse_items(state, *notification),
+        LiveInput::Lagged => {
+            state.closing = true;
+            vec![conversation_sse_item(
+                &state.session_id,
+                state.cursor,
+                ConversationDeltaDto::RehydrateRequired,
+            )]
+        },
     }
 }
 
@@ -473,4 +529,83 @@ fn sse_event<T: serde::Serialize>(value: &T) -> SseEvent {
         },
     };
     SseEvent::default().event("conversation").data(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+
+    use astrcode_core::event::{LiveEvent, LiveEventPayload};
+    use axum::body::to_bytes;
+
+    use super::*;
+
+    fn test_live_state(
+        session_id: SessionId,
+        event_rx: broadcast::Receiver<Arc<Event>>,
+        notification_rx: broadcast::Receiver<ClientNotification>,
+        replay_max_seq: Option<u64>,
+    ) -> LiveStreamState {
+        LiveStreamState {
+            event_rx,
+            notification_rx,
+            session_id,
+            replay_max_seq,
+            replayed_settlements: ReplayedSettlements::new(&[]),
+            closing: false,
+            pending: VecDeque::new(),
+            has_messages: false,
+            drained: replay_max_seq.is_none(),
+            child_sessions: ChildSessionTracker::new(HashMap::new(), HashMap::new()),
+            cursor: replay_max_seq.unwrap_or(0),
+        }
+    }
+
+    async fn render_sse_items(items: impl IntoIterator<Item = SseItem>) -> String {
+        let items: Vec<SseItem> = items.into_iter().collect();
+        let response = Sse::new(stream::iter(items)).into_response();
+        let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recv_live_input_lagged_emits_rehydrate_required_and_closes() {
+        let session_id = SessionId::new("session-lagged-live");
+        let (event_tx, event_rx) = broadcast::channel(2);
+        let (_notif_tx, notification_rx) = broadcast::channel(2);
+        for _ in 0..3 {
+            let _ = event_tx.send(Arc::new(
+                LiveEvent::session(session_id.clone(), LiveEventPayload::AgentRunStarted).into(),
+            ));
+        }
+
+        let mut state = test_live_state(session_id, event_rx, notification_rx, None);
+        let input = recv_live_input(&mut state).await.expect("lagged signal");
+        let items = live_input_to_sse_items(&mut state, input);
+
+        assert!(state.closing);
+        assert_eq!(items.len(), 1);
+        let rendered = render_sse_items(items).await;
+        assert!(rendered.contains("rehydrateRequired"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn drain_stale_live_events_lagged_queues_rehydrate_required_and_closes() {
+        let session_id = SessionId::new("session-lagged-drain");
+        let (event_tx, event_rx) = broadcast::channel(2);
+        let (_notif_tx, notification_rx) = broadcast::channel(2);
+        for _ in 0..3 {
+            let _ = event_tx.send(Arc::new(
+                LiveEvent::session(session_id.clone(), LiveEventPayload::AgentRunStarted).into(),
+            ));
+        }
+
+        let mut state = test_live_state(session_id, event_rx, notification_rx, Some(5));
+        drain_stale_live_events(&mut state);
+
+        assert!(state.closing);
+        assert_eq!(state.pending.len(), 1);
+        let rendered = render_sse_items(std::mem::take(&mut state.pending)).await;
+        assert!(rendered.contains("rehydrateRequired"), "{rendered}");
+    }
 }

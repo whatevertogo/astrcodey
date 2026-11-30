@@ -102,9 +102,7 @@ impl ToolCalls {
         let ToolExecutionOutcome::Completed(result) = outcome else {
             return Ok(());
         };
-        if result.is_error && result.error.is_none() {
-            result.error = Some(result.content.clone());
-        }
+        result.normalize_missing_error_text();
 
         let hook_call = self.turn.shared.hook_call_context();
         let post_ctx = runtime_post_tool_use_context(
@@ -112,20 +110,15 @@ impl ToolCalls {
             call.call_id.clone().into(),
             call.name.clone(),
             call.tool_input.clone(),
-            result.result.clone(),
+            result.result().clone(),
         );
 
         match self.extension_runner.emit_post_tool_use(post_ctx).await? {
             PostToolUseResult::ModifyResult { content } => {
-                let error = result.is_error.then(|| content.clone());
-                result.content = content;
-                result.error = error;
+                result.replace_content(content);
             },
             PostToolUseResult::Block { reason } => {
-                result.content = format!("Tool result blocked by hook: {reason}");
-                result.is_error = true;
-                result.error = Some(reason);
-                result.discovered_tool_names.clear();
+                result.block_by_hook(reason);
             },
             PostToolUseResult::Allow => {},
         }
@@ -159,8 +152,8 @@ impl ToolCalls {
         call_id: &str,
         result: &mut ToolResultCommit,
     ) -> Result<(), TurnError> {
-        if result.artifact_state == ToolResultArtifactState::Persisted
-            || !should_auto_persist_tool_result(&result.result)
+        if result.artifact_state() == ToolResultArtifactState::Persisted
+            || !should_auto_persist_tool_result(result.result())
         {
             return Ok(());
         }
@@ -174,7 +167,7 @@ impl ToolCalls {
         call_id: &str,
         result: &mut ToolResultCommit,
     ) -> Result<(), TurnError> {
-        let original_content = result.content.clone();
+        let original_content = result.take_content_for_persistence();
         let preview = tool_result_preview(&original_content, TOOL_RESULT_PREVIEW_CHARS);
         let reference = self
             .session
@@ -184,18 +177,10 @@ impl ToolCalls {
                 content: original_content,
             })
             .await?;
-        result
-            .metadata
-            .insert("artifactBytes".into(), serde_json::json!(reference.bytes));
-        result.metadata.insert(
-            "artifactId".into(),
-            serde_json::json!(&reference.artifact_id),
+        result.mark_persisted(
+            &reference,
+            persisted_tool_result_summary(&reference, &preview),
         );
-        result.content = persisted_tool_result_summary(&reference, &preview);
-        result.artifact_state = ToolResultArtifactState::Persisted;
-        if result.is_error {
-            result.error = Some(result.content.clone());
-        }
         Ok(())
     }
 }

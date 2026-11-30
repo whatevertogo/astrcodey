@@ -414,6 +414,7 @@ async fn run_pipeline_worker(
             session_inspect.clone(),
             &models,
             &request.session_id,
+            &request.working_dir,
             &current_config,
         );
         tokio::select! {

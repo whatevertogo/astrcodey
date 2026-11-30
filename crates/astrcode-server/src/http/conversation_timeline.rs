@@ -138,12 +138,12 @@ impl ConversationTimelineReader for EventLogConversationTimeline {
             }
             let first_seq = events.first().map(|event| event.seq);
             earliest_scanned_seq = first_seq;
-            prepend_entries(&mut entries, project_events(events, &mut settlements));
+            prepend_entries(&mut entries, project_events(events, &mut settlements)?);
 
             let has_unscanned_events = chunk_has_older || first_seq.is_some_and(|seq| seq > 0);
             if !has_unscanned_events
                 || (settlements.is_empty()
-                    && (page_budget_reached(&entries, budget)?
+                    && (page_budget_reached(&entries, budget)
                         || (scanned_chunks >= EVENT_CHUNK_SCAN_TARGET && !entries.is_empty())))
             {
                 break has_unscanned_events;
@@ -162,7 +162,7 @@ impl ConversationTimelineReader for EventLogConversationTimeline {
             self.join_tool_settlements_after(session_id, after_seq, &mut entries, budget.max_items)
                 .await?;
         }
-        let (mut items, first_retained_position, dropped_items) = bounded_suffix(entries, budget)?;
+        let (mut items, first_retained_position, dropped_items) = bounded_suffix(entries, budget);
         let turn_start = items
             .iter()
             .position(|entry| matches!(entry.block, ConversationBlockDto::User { .. }))
@@ -222,17 +222,19 @@ impl EventLogConversationTimeline {
             .into_iter()
             .take(item_index)
             .enumerate()
-            .map(|(item_index, block)| TimelineEntry {
-                position: TimelinePosition::ForkItem {
-                    event_seq,
-                    item_index,
-                },
-                block,
+            .map(|(item_index, block)| {
+                TimelineEntry::new(
+                    TimelinePosition::ForkItem {
+                        event_seq,
+                        item_index,
+                    },
+                    block,
+                )
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         self.join_tool_settlements_after(session_id, event_seq, &mut entries, budget.max_items)
             .await?;
-        let (items, first_position, dropped_items) = bounded_suffix(entries, budget)?;
+        let (items, first_position, dropped_items) = bounded_suffix(entries, budget);
         Ok(ConversationTimelinePage {
             items: items.into_iter().map(|entry| entry.block).collect(),
             older_cursor: dropped_items
@@ -282,7 +284,7 @@ impl EventLogConversationTimeline {
             })
             .collect();
         for entry in entries {
-            apply_tool_settlement(&mut entry.block, &mut settlements);
+            entry.apply_tool_settlement(&mut settlements)?;
         }
         Ok(())
     }
@@ -291,6 +293,50 @@ impl EventLogConversationTimeline {
 struct TimelineEntry {
     position: TimelinePosition,
     block: ConversationBlockDto,
+    encoded_bytes: usize,
+}
+
+impl TimelineEntry {
+    fn new(
+        position: TimelinePosition,
+        block: ConversationBlockDto,
+    ) -> Result<Self, serde_json::Error> {
+        let encoded_bytes = encoded_block_bytes(&block)?;
+        Ok(Self {
+            position,
+            block,
+            encoded_bytes,
+        })
+    }
+
+    fn apply_tool_settlement(
+        &mut self,
+        settlements: &mut HashMap<ToolCallId, (ToolCallOutcome, ToolResult)>,
+    ) -> Result<(), serde_json::Error> {
+        if apply_tool_settlement(&mut self.block, settlements) {
+            self.encoded_bytes = encoded_block_bytes(&self.block)?;
+        }
+        Ok(())
+    }
+}
+
+struct ByteCountWriter(usize);
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_block_bytes(block: &ConversationBlockDto) -> Result<usize, serde_json::Error> {
+    let mut counter = ByteCountWriter(0);
+    serde_json::to_writer(&mut counter, block)?;
+    Ok(counter.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,8 +356,9 @@ impl TimelinePosition {
 fn project_events(
     events: Vec<StoredEvent>,
     settlements: &mut HashMap<ToolCallId, (ToolCallOutcome, ToolResult)>,
-) -> Vec<TimelineEntry> {
+) -> Result<Vec<TimelineEntry>, serde_json::Error> {
     let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
     for stored in events.into_iter().rev() {
         let seq = stored.seq;
         let mut block = match stored.event.payload {
@@ -324,22 +371,24 @@ fn project_events(
                 continue;
             },
             DurableEventPayload::SessionForked { messages, .. } => {
-                entries.extend(
-                    persisted_transcript_blocks(&messages, seq)
-                        .into_iter()
-                        .enumerate()
-                        .rev()
-                        .map(|(item_index, mut block)| {
-                            apply_tool_settlement(&mut block, settlements);
-                            TimelineEntry {
-                                position: TimelinePosition::ForkItem {
-                                    event_seq: seq,
-                                    item_index,
-                                },
-                                block,
-                            }
-                        }),
-                );
+                for (item_index, mut block) in persisted_transcript_blocks(&messages, seq)
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                {
+                    apply_tool_settlement(&mut block, settlements);
+                    let id = block_id(&block);
+                    if !seen_ids.contains(id) {
+                        seen_ids.insert(id.to_owned());
+                        entries.push(TimelineEntry::new(
+                            TimelinePosition::ForkItem {
+                                event_seq: seq,
+                                item_index,
+                            },
+                            block,
+                        )?);
+                    }
+                }
                 continue;
             },
             payload => {
@@ -352,21 +401,19 @@ fn project_events(
         };
         apply_tool_settlement(&mut block, settlements);
         let id = block_id(&block);
-        if !entries.iter().any(|entry| block_id(&entry.block) == id) {
-            entries.push(TimelineEntry {
-                position: TimelinePosition::Event(seq),
-                block,
-            });
+        if !seen_ids.contains(id) {
+            seen_ids.insert(id.to_owned());
+            entries.push(TimelineEntry::new(TimelinePosition::Event(seq), block)?);
         }
     }
     entries.reverse();
-    entries
+    Ok(entries)
 }
 
 fn apply_tool_settlement(
     block: &mut ConversationBlockDto,
     settlements: &mut HashMap<ToolCallId, (ToolCallOutcome, ToolResult)>,
-) {
+) -> bool {
     let ConversationBlockDto::ToolCall {
         id,
         status,
@@ -375,13 +422,15 @@ fn apply_tool_settlement(
         ..
     } = block
     else {
-        return;
+        return false;
     };
-    if let Some((outcome, result)) = settlements.remove(id.as_str()) {
-        *status = tool_call_status(outcome);
-        *text = result.content;
-        *metadata = tool_terminal_metadata(&result.metadata, result.duration_ms);
-    }
+    let Some((outcome, result)) = settlements.remove(id.as_str()) else {
+        return false;
+    };
+    *status = tool_call_status(outcome);
+    *text = result.content;
+    *metadata = tool_terminal_metadata(&result.metadata, result.duration_ms);
+    true
 }
 
 fn prepend_entries(current: &mut Vec<TimelineEntry>, older: Vec<TimelineEntry>) {
@@ -397,37 +446,28 @@ fn prepend_entries(current: &mut Vec<TimelineEntry>, older: Vec<TimelineEntry>) 
     *current = merged;
 }
 
-fn page_budget_reached(
-    entries: &[TimelineEntry],
-    budget: PageBudget,
-) -> Result<bool, serde_json::Error> {
+fn page_budget_reached(entries: &[TimelineEntry], budget: PageBudget) -> bool {
     if entries.len() >= budget.max_items {
-        return Ok(true);
+        return true;
     }
     let mut bytes = 0usize;
-    let mut encoded = Vec::new();
     for entry in entries.iter().rev() {
-        encoded.clear();
-        serde_json::to_writer(&mut encoded, &entry.block)?;
-        bytes = bytes.saturating_add(encoded.len());
+        bytes = bytes.saturating_add(entry.encoded_bytes);
         if bytes >= budget.max_bytes {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 fn bounded_suffix(
     entries: Vec<TimelineEntry>,
     budget: PageBudget,
-) -> Result<(Vec<TimelineEntry>, Option<TimelinePosition>, bool), serde_json::Error> {
+) -> (Vec<TimelineEntry>, Option<TimelinePosition>, bool) {
     let mut bytes = 0usize;
     let mut kept = 0usize;
-    let mut encoded = Vec::new();
     for entry in entries.iter().rev().take(budget.max_items.max(1)) {
-        encoded.clear();
-        serde_json::to_writer(&mut encoded, &entry.block)?;
-        bytes = bytes.saturating_add(encoded.len());
+        bytes = bytes.saturating_add(entry.encoded_bytes);
         if kept > 0 && bytes > budget.max_bytes {
             break;
         }
@@ -438,7 +478,7 @@ fn bounded_suffix(
     let mut entries = entries;
     let retained = entries.split_off(start);
     let first_position = retained.first().map(|entry| entry.position);
-    Ok((retained, first_position, dropped))
+    (retained, first_position, dropped)
 }
 
 fn block_id(block: &ConversationBlockDto) -> &str {
@@ -499,15 +539,18 @@ mod tests {
     #[test]
     fn page_budget_is_a_hard_boundary_and_cursor_positions_round_trip() {
         let entries = (1..=3)
-            .map(|seq| TimelineEntry {
-                position: TimelinePosition::Event(seq),
-                block: ConversationBlockDto::Assistant {
-                    id: format!("assistant-{seq}"),
-                    text: "x".repeat(600 * 1024),
-                    reasoning_content: None,
-                    storage_seq: Some(seq),
-                    status: ConversationBlockStatusDto::Complete,
-                },
+            .map(|seq| {
+                TimelineEntry::new(
+                    TimelinePosition::Event(seq),
+                    ConversationBlockDto::Assistant {
+                        id: format!("assistant-{seq}"),
+                        text: "x".repeat(600 * 1024),
+                        reasoning_content: None,
+                        storage_seq: Some(seq),
+                        status: ConversationBlockStatusDto::Complete,
+                    },
+                )
+                .unwrap()
             })
             .collect();
         let (page, first_position, dropped) = bounded_suffix(
@@ -516,8 +559,7 @@ mod tests {
                 max_items: 50,
                 max_bytes: 1024 * 1024,
             },
-        )
-        .unwrap();
+        );
 
         assert_eq!(page.len(), 1);
         assert_eq!(first_position, Some(TimelinePosition::Event(3)));
@@ -754,12 +796,14 @@ mod tests {
         let entries = project_events(
             vec![compaction(1, "older"), compaction(2, "newest")],
             &mut HashMap::new(),
-        );
+        )
+        .unwrap();
         assert!(matches!(
             entries.as_slice(),
             [TimelineEntry {
                 position: TimelinePosition::Event(2),
                 block: ConversationBlockDto::CompactSummary { summary, .. },
+                ..
             }] if summary == "newest"
         ));
     }

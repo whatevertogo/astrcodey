@@ -332,7 +332,7 @@ impl TurnLoop {
             .emit_lifecycle(LifecycleEvent::StepStart, step_ctx)
             .await?;
 
-        let visible_tools = state.visible_tools();
+        let visible_tools = state.visible_tools_shared();
         let prepared = match timed_stage(
             "prepare",
             self.prepare_stage(extension_runner, state, &visible_tools, publisher),
@@ -794,7 +794,7 @@ impl TurnLoop {
         )
         .await?;
 
-        let visible_tools = state.visible_tools();
+        let visible_tools = state.visible_tools_shared();
 
         let plan = self
             .tools
@@ -815,7 +815,7 @@ impl TurnLoop {
             .tools
             .execute_and_commit(ExecuteToolBatch {
                 batch: plan,
-                tools: &visible_tools,
+                tools: visible_tools,
                 state,
                 publisher: Arc::clone(hooks.publisher),
             })

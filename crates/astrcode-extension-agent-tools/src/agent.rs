@@ -54,20 +54,30 @@ pub(crate) fn builtin_agents() -> Vec<AgentConfig> {
 /// 2. 用户级: `~/.claude/agents/` + `~/.astrcode/agents/`
 /// 3. 项目级: `.claude/agents/` + `.astrcode/agents/`
 pub(crate) fn discover_agents(working_dir: Option<&str>) -> Vec<AgentConfig> {
+    let home = hostpaths::user_home_dir();
+    discover_agents_with_home(working_dir, Some(&home))
+}
+
+fn discover_agents_with_home(
+    working_dir: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> Vec<AgentConfig> {
     let mut agents = builtin_agents();
 
-    // 扫描用户主目录下的 Agent
-    {
-        let home = hostpaths::user_home_dir();
-        for d in &[
-            home.join(".claude").join("agents"),
-            home.join(".astrcode").join("agents"),
-        ] {
-            merge_dir(&mut agents, d, false);
-        }
+    // 扫描用户主目录下的 Agent（允许覆盖同名内置 Agent）
+    let user_dirs = home
+        .map(|home| {
+            vec![
+                home.join(".claude").join("agents"),
+                home.join(".astrcode").join("agents"),
+            ]
+        })
+        .unwrap_or_default();
+    for d in &user_dirs {
+        merge_dir(&mut agents, d, true);
     }
 
-    // 扫描项目目录及其所有祖先目录下的 Agent（项目级可覆盖用户级）
+    // 扫描项目目录及其所有祖先目录下的 Agent（项目级可覆盖用户级，跳过已扫描主目录）
     if let Some(wd) = working_dir {
         let wd = PathBuf::from(wd);
         // 收集从根到当前目录的所有祖先路径
@@ -84,6 +94,9 @@ pub(crate) fn discover_agents(working_dir: Option<&str>) -> Vec<AgentConfig> {
                 a.join(".claude").join("agents"),
                 a.join(".astrcode").join("agents"),
             ] {
+                if user_dirs.iter().any(|user_dir| user_dir == d) {
+                    continue;
+                }
                 merge_dir(&mut agents, d, true);
             }
         }
@@ -105,7 +118,9 @@ fn merge_dir(agents: &mut Vec<AgentConfig>, dir: &std::path::Path, override_exis
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let path = entry.path();
         if !is_agent_file(&path) {
             continue;
@@ -407,5 +422,85 @@ Review the workspace."#;
         )
         .unwrap_err();
         assert!(error.contains("tools must contain non-empty tool names"));
+    }
+
+    fn write_agent(dir: &std::path::Path, file_name: &str, name: &str, description: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(file_name),
+            format!("---\nname: {name}\ndescription: {description}\n---\nPrompt for {name}."),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn user_agents_override_builtins_and_sort_deterministically() {
+        let root = std::env::temp_dir()
+            .join("astrcode-agent-tools-tests")
+            .join("discover-priority-and-order");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let outer = root.join("outer");
+        let home = outer.join("home");
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Outer ancestor defines `shared`; if `$HOME` were rescanned during ancestor walk,
+        // `home/.astrcode/agents` would keep overriding `outer` instead of only running in the
+        // user layer. Here we verify user overrides builtin, outer ancestor overrides user, and
+        // project overrides all, with deterministic filename ordering.
+        write_agent(
+            &home.join(".claude").join("agents"),
+            "explore.md",
+            "explore",
+            "user claude explore",
+        );
+        write_agent(
+            &home.join(".astrcode").join("agents"),
+            "explore.md",
+            "explore",
+            "user astrcode explore",
+        );
+        write_agent(
+            &home.join(".astrcode").join("agents"),
+            "shared.md",
+            "shared",
+            "from user home",
+        );
+        write_agent(
+            &outer.join(".astrcode").join("agents"),
+            "shared.md",
+            "shared",
+            "from outer ancestor",
+        );
+        write_agent(
+            &workspace.join(".astrcode").join("agents"),
+            "z-last.md",
+            "zeta",
+            "zeta agent",
+        );
+        write_agent(
+            &workspace.join(".astrcode").join("agents"),
+            "a-first.md",
+            "alpha",
+            "alpha agent",
+        );
+
+        let agents = discover_agents_with_home(Some(&workspace.to_string_lossy()), Some(&home));
+
+        let explore = agents.iter().find(|a| a.id == "explore").unwrap();
+        assert_eq!(explore.description, "user astrcode explore");
+
+        let shared = agents.iter().find(|a| a.id == "shared").unwrap();
+        assert_eq!(shared.description, "from outer ancestor");
+
+        let custom_ids: Vec<&str> = agents
+            .iter()
+            .filter(|a| matches!(a.id.as_str(), "alpha" | "zeta"))
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(custom_ids, vec!["alpha", "zeta"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

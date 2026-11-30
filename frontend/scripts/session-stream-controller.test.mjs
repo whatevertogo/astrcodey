@@ -4,6 +4,7 @@ import {
   SessionStreamProtocolError,
 } from '../../target/frontend-session-stream/sessionStreamController.js'
 import { PendingAskUserPoller } from '../../target/frontend-session-stream/pendingAskUserPoller.js'
+import { PendingQueueFlusher } from '../../target/frontend-session-stream/pendingQueue.js'
 
 function deferred() {
   let resolve
@@ -222,6 +223,121 @@ async function flushMicrotasks() {
 
   controller.stop()
   assert.equal(calls[1].signal.aborted, true)
+}
+
+{
+  let state = {
+    activeSessionId: 'session-1',
+    blocks: [],
+    compactSubmitting: false,
+    control: {
+      phase: 'idle',
+      canSubmitPrompt: true,
+      canRequestCompact: true,
+    },
+    pendingMessages: [
+      { id: 'm1', text: '/note', delivery: 'queued', attachments: [] },
+      {
+        id: 'm2',
+        text: 'first turn',
+        delivery: 'queued',
+        attachments: [{ id: 'a2', previewUrl: 'blob:2' }],
+      },
+      {
+        id: 'm3',
+        text: 'second turn',
+        delivery: 'queued',
+        attachments: [{ id: 'a3', previewUrl: 'blob:3' }],
+      },
+    ],
+    slashCommands: [],
+    transientHint: null,
+  }
+  const submitted = []
+  const revoked = []
+  const firstSubmitGate = deferred()
+  const flusher = new PendingQueueFlusher({
+    get: () => state,
+    set: (patch) => {
+      const next = typeof patch === 'function' ? patch(state) : patch
+      state = { ...state, ...next }
+    },
+    attachmentToWire: async (att) => ({
+      filename: att.id,
+      content: 'data',
+      mediaType: 'image/png',
+    }),
+    submitPrompt: async (sessionId, text) => {
+      submitted.push({ sessionId, text })
+      if (text === '/note') {
+        await firstSubmitGate.promise
+        return { kind: 'handled', sessionId, message: 'applied note' }
+      }
+      return { kind: 'accepted', sessionId, turnId: 'turn-10' }
+    },
+    revokeAttachmentPreviews: (atts) => {
+      revoked.push(...atts.map((a) => a.previewUrl))
+    },
+    followUp: {
+      refreshSessions: async () => undefined,
+      rehydrateSameSession: async () => undefined,
+      switchSession: async () => undefined,
+    },
+  })
+
+  const firstFlush = flusher.flush()
+  const duplicateFlush = flusher.flush()
+  firstSubmitGate.resolve()
+  await Promise.all([firstFlush, duplicateFlush])
+
+  assert.deepEqual(submitted, [
+    { sessionId: 'session-1', text: '/note' },
+    { sessionId: 'session-1', text: 'first turn' },
+  ])
+  assert.equal(state.blocks.length, 1)
+  assert.equal(state.control?.phase, 'thinking')
+  assert.equal(state.control?.activeTurnId, 'turn-10')
+  assert.deepEqual(
+    state.pendingMessages.map((m) => m.id),
+    ['m3'],
+    'once a queued message starts a turn, remaining queued messages must stay queued'
+  )
+  assert.deepEqual(revoked, ['blob:2'])
+
+  state = {
+    ...state,
+    control: { phase: 'idle', canSubmitPrompt: true, canRequestCompact: true },
+  }
+  const failingFlusher = new PendingQueueFlusher({
+    get: () => state,
+    set: (patch) => {
+      const next = typeof patch === 'function' ? patch(state) : patch
+      state = { ...state, ...next }
+    },
+    attachmentToWire: async () => ({
+      filename: 'f',
+      content: 'd',
+      mediaType: 'image/png',
+    }),
+    submitPrompt: async () => {
+      throw new Error('network down')
+    },
+    revokeAttachmentPreviews: (atts) => {
+      revoked.push(...atts.map((a) => a.previewUrl))
+    },
+    followUp: {
+      refreshSessions: async () => undefined,
+      rehydrateSameSession: async () => undefined,
+      switchSession: async () => undefined,
+    },
+  })
+  await failingFlusher.flush()
+  assert.deepEqual(
+    state.pendingMessages.map((m) => m.id),
+    ['m3']
+  )
+  assert.equal(state.transientHint, 'network down')
+  assert.deepEqual(revoked, ['blob:2'])
 }
 
 console.log('session stream controller contract tests passed')

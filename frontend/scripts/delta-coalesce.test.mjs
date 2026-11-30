@@ -10,6 +10,7 @@ import {
   mergePendingAskUserSnapshot,
   reduceConversationDeltas,
 } from '../../target/frontend-delta/applyDelta.js'
+import { applyConversationDeltaEffects } from '../../target/frontend-delta/effects.js'
 import { ConversationDeltaFrameBuffer } from '../../target/frontend-delta/frameBuffer.js'
 
 const ordered = coalesceDeltas([
@@ -729,3 +730,41 @@ applyLifecycle([
 ])
 assert.equal(lifecycle.blocks.length, 2)
 assert.deepEqual(lifecycle.blocks[0], priorTool)
+
+{
+  const effectCalls = []
+  applyConversationDeltaEffects(
+    [
+      {
+        kind: 'appendBlock',
+        block: { kind: 'user', id: 'u-1', text: 'hi', attachments: [] },
+      },
+      { kind: 'extensionRegistryChanged' },
+      { kind: 'rehydrateRequired' },
+    ],
+    () => ({
+      activeSessionId: 'session-1',
+      refreshSessions: async () => {
+        effectCalls.push('refreshSessions')
+      },
+      refreshExtensionData: async () => {
+        effectCalls.push('refreshExtensionData')
+      },
+      refreshCommands: async () => {
+        effectCalls.push('refreshCommands')
+      },
+      returnToLatestConversation: async () => {
+        effectCalls.push('returnToLatestConversation')
+      },
+      switchSession: async () => {
+        effectCalls.push('switchSession')
+      },
+    })
+  )
+  assert.deepEqual(effectCalls, [
+    'refreshSessions',
+    'refreshExtensionData',
+    'refreshCommands',
+    'returnToLatestConversation',
+  ])
+}

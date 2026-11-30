@@ -47,8 +47,10 @@ function cloneThinkingState(
 }
 
 function shiftFirstChar(text: string): [string, string] {
-  const first = Array.from(text)[0] ?? ''
-  return [first, text.slice(first.length)]
+  const codePoint = text.codePointAt(0)
+  if (codePoint === undefined) return ['', '']
+  const width = codePoint > 0xffff ? 2 : 1
+  return [text.slice(0, width), text.slice(width)]
 }
 
 function flushVisibleHoldback(state: ThinkingExtractionState): void {
@@ -112,7 +114,26 @@ function appendThinkingText(
   state: ThinkingExtractionState,
   text: string
 ): ThinkingExtractionState {
-  for (const char of text) {
+  if (!text) return state
+
+  let remainder = text
+  if (state.mode === 'visible' && !state.pendingVisible.includes('<')) {
+    const ltIndex = text.indexOf('<')
+    if (ltIndex === -1) {
+      state.visibleRaw += state.pendingVisible + text
+      state.pendingVisible = ''
+      state.sourceText += text
+      state.visibleText = currentVisibleText(state)
+      return state
+    }
+    if (ltIndex > 0) {
+      state.visibleRaw += state.pendingVisible + text.slice(0, ltIndex)
+      state.pendingVisible = ''
+      remainder = text.slice(ltIndex)
+    }
+  }
+
+  for (const char of remainder) {
     if (state.mode === 'visible') {
       appendVisibleChar(state, char)
     } else {

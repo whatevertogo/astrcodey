@@ -75,9 +75,25 @@ pub(crate) fn load_mode_state(root: &Path) -> Result<ModeState, String> {
         .unwrap_or_else(ModeState::initial))
 }
 
+#[cfg(test)]
 pub(crate) fn save_mode_state(root: &Path, state: &ModeState) -> Result<(), String> {
     hostpaths::write_json_state(&root.join(MODE_STATE_FILE), state)
         .map_err(|e| format!("save mode state: {e}"))
+}
+
+pub(crate) fn update_mode_state<R>(
+    root: &Path,
+    update: impl FnOnce(&mut ModeState) -> Result<(bool, R), String>,
+) -> Result<R, String> {
+    hostpaths::update_json_state(&root.join(MODE_STATE_FILE), |state: Option<ModeState>| {
+        let mut state = state.unwrap_or_else(ModeState::initial);
+        match update(&mut state) {
+            Ok((true, output)) => Ok((Some(state), Ok(output))),
+            Ok((false, output)) => Ok((None, Ok(output))),
+            Err(error) => Ok((None, Err(error))),
+        }
+    })
+    .map_err(|error| format!("update mode state: {error}"))?
 }
 
 pub(crate) fn acknowledge_mode_transition(

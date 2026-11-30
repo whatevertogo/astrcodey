@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use astrcode_protocol::{
     http::{
-        ConversationSnapshotResponseDto, CreateSessionRequest, CreateSessionResponseDto,
+        ConversationStateResponseDto, CreateSessionRequest, CreateSessionResponseDto,
         PromptRequest, PromptSubmitResponse,
     },
     wire::PhaseDto,
@@ -140,7 +140,7 @@ impl EvalClient {
         let response = self
             .http
             .get(format!(
-                "{}/api/sessions/{}/conversation",
+                "{}/api/sessions/{}/conversation/state",
                 self.base_url, session_id
             ))
             .send()
@@ -148,7 +148,7 @@ impl EvalClient {
             .map_err(|error| {
                 EvalError::Client(format!("get conversation phase request: {error}"))
             })?;
-        let body: ConversationSnapshotResponseDto =
+        let body: ConversationStateResponseDto =
             decode_json_response(response, "get conversation phase").await?;
         Ok(body.control.phase)
     }
@@ -233,6 +233,52 @@ mod tests {
         assert!(error.contains("abort session"));
         assert!(error.contains("409 Conflict"));
         assert!(error.contains("no active turn"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_phase_queries_lightweight_conversation_state_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let size = stream.read(&mut request).unwrap();
+            let request = std::str::from_utf8(&request[..size]).unwrap();
+            assert!(
+                request.starts_with("GET /api/sessions/session-1/conversation/state HTTP/1.1"),
+                "{request}"
+            );
+
+            let body = serde_json::json!({
+                "sessionId": "session-1",
+                "sessionTitle": "eval",
+                "cursor": { "value": "1" },
+                "control": {
+                    "phase": "idle",
+                    "canSubmitPrompt": true,
+                    "canRequestCompact": false,
+                    "activeTurnId": null,
+                    "retryStatus": null
+                },
+                "transientBlocks": [],
+                "agentSessions": []
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                 {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let client = EvalClient::new(&format!("http://{address}")).unwrap();
+        let phase = client.get_phase("session-1").await.unwrap();
+
+        assert_eq!(phase, PhaseDto::Idle);
         server.join().unwrap();
     }
 }

@@ -14,6 +14,8 @@ const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STARTUP_ATTEMPTS: usize = 200;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(700);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// sidecar 进程的运行时状态：port 和 child 绑定在同一个锁内，
 /// 避免单独操作 port / child 时出现竞态。
@@ -125,34 +127,35 @@ pub async fn start_server(
             port: existing_port,
         });
     }
-    let (port, expected_pid, mut rx) = {
+    let (stale_child, stale_pid) = {
         let mut inner = lock_inner(&state);
-        if let Some(child) = inner.child.take() {
-            let _ = child.kill();
-        }
         inner.port = 0;
-
-        let port =
-            portpicker::pick_unused_port().ok_or_else(|| "No available port found".to_string())?;
-
-        let addr = format!("127.0.0.1:{port}");
-
-        let sidecar_command = app
-            .shell()
-            .sidecar(SIDECAR_NAME)
-            .map_err(|e| format!("Failed to resolve sidecar `{SIDECAR_NAME}`: {e}"))?
-            .env(SIDECAR_ADDR_ENV, &addr);
-
-        let (rx, child) = sidecar_command
-            .spawn()
-            .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
-
-        inner.port = port as i32;
-        inner.pid = Some(child.pid());
-        inner.child = Some(child);
-        // Release the inner lock before the health check loop.
-        (port, inner.pid.unwrap_or_default(), rx)
+        (inner.child.take(), inner.pid.take())
     };
+    if let Some(child) = stale_child {
+        let _ = child.kill();
+    }
+    kill_process_tree(stale_pid);
+
+    let Some(port) = portpicker::pick_unused_port() else {
+        return Err("No available port found".to_string());
+    };
+    let addr = format!("127.0.0.1:{port}");
+    let sidecar_command = app
+        .shell()
+        .sidecar(SIDECAR_NAME)
+        .map_err(|e| format!("Failed to resolve sidecar `{SIDECAR_NAME}`: {e}"))?
+        .env(SIDECAR_ADDR_ENV, &addr);
+    let (mut rx, child) = sidecar_command
+        .spawn()
+        .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
+    let expected_pid = child.pid();
+    {
+        let mut inner = lock_inner(&state);
+        inner.port = port as i32;
+        inner.pid = Some(expected_pid);
+        inner.child = Some(child);
+    }
 
     let sidecar_state = Arc::clone(&state);
     tauri::async_runtime::spawn(async move {
@@ -169,6 +172,7 @@ pub async fn start_server(
                     tracing::warn!("[sidecar] exited with status: {status:?}");
                     let mut inner = lock_inner(&sidecar_state);
                     if inner.pid == Some(expected_pid) {
+                        inner.port = 0;
                         inner.pid = None;
                         inner.child.take();
                     }
@@ -178,6 +182,7 @@ pub async fn start_server(
                     tracing::error!("[sidecar error] {err}");
                     let mut inner = lock_inner(&sidecar_state);
                     if inner.pid == Some(expected_pid) {
+                        inner.port = 0;
                         inner.pid = None;
                         inner.child.take();
                     }
@@ -223,31 +228,46 @@ pub async fn start_server(
 
 #[tauri::command]
 pub async fn stop_server(state: State<'_, Arc<SidecarState>>) -> Result<(), String> {
-    let port = {
+    let (port, target_pid) = {
         let inner = lock_inner(&state);
-        inner.port
+        (inner.port, inner.pid)
     };
     // Try graceful shutdown via HTTP first
     if port > 0 {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(STOP_WAIT_TIMEOUT)
             .build()
             .map_err(|e| e.to_string())?;
         let _ = client
             .post(format!("http://127.0.0.1:{port}/api/shutdown"))
             .send()
             .await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if let Some(expected_pid) = target_pid {
+            let deadline = tokio::time::Instant::now() + STOP_WAIT_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                if lock_inner(&state).pid != Some(expected_pid) {
+                    break;
+                }
+                tokio::time::sleep(STOP_POLL_INTERVAL).await;
+            }
+        }
     }
 
-    // Force kill if still running
-    let mut inner = lock_inner(&state);
-    if let Some(child) = inner.child.take() {
+    // Force kill if the targeted instance is still running
+    let (child, pid) = {
+        let mut inner = lock_inner(&state);
+        if inner.pid == target_pid {
+            let child = inner.child.take();
+            let pid = inner.pid.take();
+            inner.port = 0;
+            (child, pid)
+        } else {
+            (None, None)
+        }
+    };
+    if let Some(child) = child {
         let _ = child.kill();
     }
-    let pid = inner.pid.take();
-    inner.port = 0;
-    drop(inner);
     kill_process_tree(pid);
     Ok(())
 }

@@ -1,7 +1,6 @@
 # S5R 3.0 扩展线缆协议
 
-> 可执行契约位于 `astrcode-extension-sdk::wire`。SDK 同时拥有作者 API 与 wire，但二者保持
-> 单向逻辑边界；worker 侧组装位于 `astrcode-extension-worker`，宿主不依赖 worker runtime。
+> 可执行线缆契约位于 `astrcode-extension-sdk::wire`，子进程帧传输与 Peer 状态机位于 `astrcode-s5r-runtime`；worker 侧组装位于 `astrcode-extension-worker`，宿主不依赖 worker runtime。
 
 S5R 3.0 不兼容 1.0/2.0 worker，也不提供双协议运行。旧 manifest 与 wire 数据在边界拒绝，
 但宿主不会主动删除它们。
@@ -141,7 +140,7 @@ snake_case，废弃后不得复用；未知错误码必须在 `ErrorPayload.code
 任意语言 worker 都可以运行同一套线缆验收：
 
 ```bash
-cargo run -p astrcode-extension-sdk --features conformance --bin s5r-conformance -- \
+cargo run -p astrcode-s5r-runtime --features conformance --bin s5r-conformance -- \
   --extension-id <worker-extension-id> -- <worker-command> [args...]
 ```
 

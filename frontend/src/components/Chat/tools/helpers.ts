@@ -103,7 +103,7 @@ export function truncateMiddle(text: string, max = 96): string {
   return `${text.slice(0, head)}…${text.slice(text.length - tail)}`
 }
 
-export interface TextPreview {
+interface TextPreview {
   content: string
   truncated: boolean
   omittedCharacters: number
@@ -188,21 +188,4 @@ export function pathScopeLabel(args: JsonRecord, meta: JsonRecord): string {
   return (
     stringValue(meta, 'path', 'root') || stringValue(args, 'path', 'root') || ''
   )
-}
-
-export function stringField(
-  obj: Record<string, unknown>,
-  camel: string,
-  snake?: string
-): string {
-  const v = obj[camel] ?? (snake ? obj[snake] : undefined)
-  return typeof v === 'string' ? v : ''
-}
-
-export function boolField(
-  obj: Record<string, unknown>,
-  camel: string
-): boolean | undefined {
-  const v = obj[camel]
-  return typeof v === 'boolean' ? v : undefined
 }

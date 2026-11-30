@@ -29,7 +29,6 @@ ratatui = { workspace = true }
 ratatui-crossterm = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
-tokio-stream = { workspace = true }
 futures-util = { workspace = true }
 jiff = { workspace = true }
 tracing = { workspace = true }

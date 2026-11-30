@@ -77,13 +77,11 @@ pub(super) fn extract_summary_for_context(content: &str) -> String {
     if let Ok(Some(summary)) = extract_xml_block(&normalized, "summary") {
         return summary;
     }
-    parse_compact_output(content)
-        .map(|parsed| parsed.summary)
-        .unwrap_or_else(|_| {
-            let without_analysis =
-                strip_xml_block(&normalized, "analysis").unwrap_or_else(|_| normalized.clone());
-            clean_compact_fallback_text(&without_analysis)
-        })
+    let without_analysis = match strip_xml_block(&normalized, "analysis") {
+        Ok(stripped) => stripped,
+        Err(_) => normalized,
+    };
+    clean_compact_fallback_text(&without_analysis)
 }
 
 /// 提取指定 XML-ish 标签内容。
@@ -185,11 +183,7 @@ fn strip_outer_markdown_code_fence(content: &str) -> String {
 
 /// fallback 清理：保留文本主体，去掉常见“Here is the summary”式前缀。
 fn clean_compact_fallback_text(content: &str) -> String {
-    let without_code_fence = strip_outer_markdown_code_fence(content);
-    let lines = without_code_fence
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>();
+    let lines = content.lines().map(str::trim_end).collect::<Vec<_>>();
     let first_meaningful = lines
         .iter()
         .position(|line| !line.trim().is_empty())

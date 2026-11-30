@@ -27,16 +27,16 @@ use astrcode_extension_sdk::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use globset::{Glob, GlobMatcher};
-use ignore::{DirEntry as IgnoreDirEntry, WalkBuilder};
+use ignore::{DirEntry, WalkBuilder};
 use regex::{Regex, RegexBuilder};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
-use walkdir::{DirEntry, WalkDir};
 
 use super::{
-    InvokeContext, backend_unavailable, invalid_group_operation, io_error, parse_wire_request,
+    InvokeContext, ParsedInvokeInput, backend_unavailable, invalid_group_operation, io_error,
+    parse_owned_wire_request,
     path::{
         canonicalize_host_path, canonicalize_workspace_path, validate_absolute_path_components,
         validate_relative_path_components,
@@ -72,7 +72,7 @@ impl WorkspaceGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: Value,
+        input: ParsedInvokeInput,
         context: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
         let root = self.root(context.working_dir.as_deref())?.to_owned();
@@ -84,12 +84,24 @@ impl WorkspaceGroup {
                 .contains(&ExtensionCapability::WorkspaceSensitivePaths);
         match operation {
             HostOperation::WorkspaceApplyPatch => {
+                let request = match input {
+                    ParsedInvokeInput::WorkspaceApplyPatch(request) => request,
+                    ParsedInvokeInput::Raw(raw) => {
+                        parse_owned_wire_request(raw, operation.wire_name())?
+                    },
+                    _ => {
+                        return Err(invalid_group_operation(
+                            operation,
+                            HostOperationGroup::Workspace,
+                        ));
+                    },
+                };
                 let observations = context.file_observation_store.clone();
-                run_persistent_workspace_io(
+                run_persistent_workspace_request(
                     context.tasks.as_ref(),
                     "workspace-apply-patch",
                     operation,
-                    input,
+                    request,
                     root,
                     move |root, request, name| {
                         super::workspace_patch::apply_patch_with_access(
@@ -104,8 +116,9 @@ impl WorkspaceGroup {
                 .await
             },
             HostOperation::WorkspaceRead => {
+                let raw = input.into_raw()?;
                 let observations = context.file_observation_store.clone();
-                run_workspace_io(operation, input, root, move |root, request, name| {
+                run_workspace_io(operation, raw, root, move |root, request, name| {
                     read_with_access(
                         root,
                         request,
@@ -117,30 +130,45 @@ impl WorkspaceGroup {
                 .await
             },
             HostOperation::WorkspaceList => {
-                run_workspace_io(operation, input, root, move |root, request, name| {
+                let raw = input.into_raw()?;
+                run_workspace_io(operation, raw, root, move |root, request, name| {
                     list_with_access(root, request, name, allow_sensitive_paths)
                 })
                 .await
             },
             HostOperation::WorkspaceGrep => {
-                run_workspace_io(operation, input, root, move |root, request, name| {
+                let raw = input.into_raw()?;
+                run_workspace_io(operation, raw, root, move |root, request, name| {
                     grep_with_access(root, request, name, allow_sensitive_paths)
                 })
                 .await
             },
             HostOperation::WorkspaceGlob => {
-                run_workspace_io(operation, input, root, move |root, request, name| {
+                let raw = input.into_raw()?;
+                run_workspace_io(operation, raw, root, move |root, request, name| {
                     glob_with_access(root, request, name, allow_sensitive_paths)
                 })
                 .await
             },
             HostOperation::WorkspaceWrite => {
+                let request = match input {
+                    ParsedInvokeInput::WorkspaceWrite(request) => request,
+                    ParsedInvokeInput::Raw(raw) => {
+                        parse_owned_wire_request(raw, operation.wire_name())?
+                    },
+                    _ => {
+                        return Err(invalid_group_operation(
+                            operation,
+                            HostOperationGroup::Workspace,
+                        ));
+                    },
+                };
                 let observations = context.file_observation_store.clone();
-                run_persistent_workspace_io(
+                run_persistent_workspace_request(
                     context.tasks.as_ref(),
                     "workspace-write",
                     operation,
-                    input,
+                    request,
                     root,
                     move |root, request, name| {
                         write_with_access(
@@ -155,12 +183,24 @@ impl WorkspaceGroup {
                 .await
             },
             HostOperation::WorkspaceEdit => {
+                let request = match input {
+                    ParsedInvokeInput::WorkspaceEdit(request) => request,
+                    ParsedInvokeInput::Raw(raw) => {
+                        parse_owned_wire_request(raw, operation.wire_name())?
+                    },
+                    _ => {
+                        return Err(invalid_group_operation(
+                            operation,
+                            HostOperationGroup::Workspace,
+                        ));
+                    },
+                };
                 let observations = context.file_observation_store.clone();
-                run_persistent_workspace_io(
+                run_persistent_workspace_request(
                     context.tasks.as_ref(),
                     "workspace-edit",
                     operation,
-                    input,
+                    request,
                     root,
                     move |root, request, name| {
                         edit_with_access(
@@ -203,25 +243,25 @@ where
     Output: Serialize + Send + 'static,
 {
     let name = operation.wire_name();
-    let request = parse_wire_request(&input, name)?;
+    let request = parse_owned_wire_request(input, name)?;
     let output = run_blocking_io(move || handler(&root, request, name)).await?;
     serialize_wire_response(output, name)
 }
 
-async fn run_persistent_workspace_io<Request, Output>(
+async fn run_persistent_workspace_request<Request, Output, F>(
     tasks: Option<&ExtensionTasks>,
     name: &'static str,
     operation: HostOperation,
-    input: Value,
+    request: Request,
     root: String,
-    handler: impl FnOnce(&str, Request, &'static str) -> Result<Output, ErrorPayload> + Send + 'static,
+    handler: F,
 ) -> Result<Value, ErrorPayload>
 where
-    Request: DeserializeOwned + Send + 'static,
+    Request: Send + 'static,
     Output: Serialize + Send + 'static,
+    F: FnOnce(&str, Request, &'static str) -> Result<Output, ErrorPayload> + Send + 'static,
 {
     let wire_name = operation.wire_name();
-    let request = parse_wire_request(&input, wire_name)?;
     let output =
         run_blocking_io_to_completion(tasks, name, move || handler(&root, request, wire_name))
             .await?;
@@ -595,36 +635,46 @@ fn list_with_access(
     let depth = request.depth;
     let limit = request.limit.unwrap_or(HOST_WORKSPACE_LIST_DEFAULT_LIMIT);
     let canonical_root = canonical_root(root)?;
+    let filter_root = canonical_root.clone();
     let mut entries = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
-    for entry in WalkDir::new(&path)
-        .min_depth(1)
-        .max_depth(depth)
+    let mut walker = WalkBuilder::new(&path);
+    walker
+        .hidden(false)
+        .git_ignore(false)
+        .git_exclude(false)
+        .git_global(false)
+        .ignore(false)
+        .parents(false)
+        .require_git(false)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            traversable_entry(&canonical_root, entry, false, true, allow_sensitive_paths)
-        })
-    {
+        .max_depth(Some(depth))
+        .filter_entry(move |entry| {
+            traversable_entry(&filter_root, entry, false, true, allow_sensitive_paths)
+        });
+    for entry in walker.build() {
         let entry = entry.map_err(io_error)?;
+        if entry.depth() == 0 {
+            continue;
+        }
         scanned += 1;
         if scanned > MAX_WALK_ENTRIES || entries.len() >= limit {
             truncated = true;
             break;
         }
         let file_type = entry.file_type();
-        let kind = if file_type.is_dir() {
+        let kind = if file_type.is_some_and(|kind| kind.is_dir()) {
             "directory"
-        } else if file_type.is_file() {
+        } else if file_type.is_some_and(|kind| kind.is_file()) {
             "file"
-        } else if file_type.is_symlink() {
+        } else if file_type.is_some_and(|kind| kind.is_symlink()) {
             "symlink"
         } else {
             "other"
         };
         let bytes = file_type
-            .is_file()
+            .is_some_and(|kind| kind.is_file())
             .then(|| entry.metadata().ok().map(|metadata| metadata.len()))
             .flatten();
         entries.push(HostWorkspaceListEntry {
@@ -1051,7 +1101,7 @@ fn workspace_search_walker(
 
 fn workspace_search_entry_allowed(
     workspace_root: &Path,
-    entry: &IgnoreDirEntry,
+    entry: &DirEntry,
     skip_build_directories: bool,
     allow_sensitive_paths: bool,
 ) -> bool {

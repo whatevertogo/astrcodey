@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useAppStore } from '../../store/conversation'
-import { cn } from '../../lib/utils'
+import { cn, projectNameFromDir } from '../../lib/utils'
 import { getHostBridge } from '../../lib/hostBridge'
 import NewProjectModal from './NewProjectModal'
 import { Icon } from '../ui'
-import { groupSessionsByWorkingDir } from './projectFolderOrder'
+import {
+  compareSessionsByLastUsed,
+  groupSessionsByWorkingDir,
+} from './projectFolderOrder'
 import type { MainView } from '../../App'
 import type { IconName } from '../ui/Icon'
-import type { SessionListItem } from '../../services/types'
 import { effectiveConversationPhase } from '../../store/phaseHelpers'
 
 const NAV_ITEMS: Array<{
@@ -31,18 +33,6 @@ type SidebarContextMenu =
       x: number
       y: number
     }
-
-function projectNameFromDir(workingDir: string): string {
-  return workingDir.split(/[\\/]/).filter(Boolean).pop() ?? workingDir
-}
-
-function sortByUpdatedDesc(sessions: SessionListItem[]): SessionListItem[] {
-  return [...sessions].sort((left, right) => {
-    const leftTime = new Date(left.updatedAt).getTime()
-    const rightTime = new Date(right.updatedAt).getTime()
-    return rightTime - leftTime
-  })
-}
 
 function readCollapsedProjectDirs(): Set<string> {
   try {
@@ -214,7 +204,12 @@ export default function Sidebar({
   )
 
   const handleCreateConversation = useCallback(() => {
-    const recentSession = sortByUpdatedDesc(sessions)[0]
+    const recentSession =
+      sessions.length > 0
+        ? sessions.reduce((latest, session) =>
+            compareSessionsByLastUsed(session, latest) < 0 ? session : latest
+          )
+        : undefined
     const currentWorkingDir =
       activeWorkingDir ?? recentSession?.workingDir ?? null
     if (currentWorkingDir) {
@@ -303,10 +298,7 @@ export default function Sidebar({
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-5 pt-3">
         <div className="space-y-1">
           {orderedWorkingDirs.map((dir) => {
-            const groupSessions = projectGroups.get(dir)
-            const orderedSessions = groupSessions
-              ? sortByUpdatedDesc(groupSessions)
-              : []
+            const orderedSessions = projectGroups.get(dir) ?? []
             const latestSession = orderedSessions[0]
             const isActive = dir === activeWorkingDir
             const isCollapsed = visibleCollapsedProjectDirs.has(dir)

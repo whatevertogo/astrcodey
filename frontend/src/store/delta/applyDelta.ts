@@ -409,7 +409,6 @@ export function reduceConversationDeltas(
         break
 
       case 'rehydrateRequired':
-      case 'sessionContinued':
         break
 
       case 'patchBlock':

@@ -11,7 +11,6 @@ use std::{
 use crossterm::event::{Event, EventStream as CrosstermEventStream, KeyEvent, KeyEventKind};
 use futures_util::Stream;
 use parking_lot::Mutex;
-use tokio_stream::wrappers::WatchStream;
 
 // ─── EventBroker ─────────────────────────────────────────────────────────────
 
@@ -20,18 +19,15 @@ enum BrokerState {
     Running(CrosstermEventStream),
 }
 
-/// Shared crossterm EventStream with pause/resume support.
+/// Shared crossterm EventStream wrapper.
 pub struct EventBroker {
     state: Mutex<BrokerState>,
-    resume_tx: tokio::sync::watch::Sender<()>,
 }
 
 impl EventBroker {
     pub fn new() -> Self {
-        let (resume_tx, _) = tokio::sync::watch::channel(());
         Self {
             state: Mutex::new(BrokerState::Start),
-            resume_tx,
         }
     }
 
@@ -50,10 +46,6 @@ impl EventBroker {
             .poll_next(cx)
             .map(|r| r.map(|r| r.map_err(io::Error::other)))
     }
-
-    pub(crate) fn resume_rx(&self) -> tokio::sync::watch::Receiver<()> {
-        self.resume_tx.subscribe()
-    }
 }
 
 // ─── TuiEvent ─────────────────────────────────────────────────────────────────
@@ -69,7 +61,6 @@ pub enum TuiEvent {
 
 pub struct EventStream {
     broker: Option<EventBroker>,
-    resume_stream: WatchStream<()>,
     _pin: std::marker::PhantomPinned,
 }
 
@@ -77,10 +68,8 @@ impl Unpin for EventStream {}
 
 impl EventStream {
     pub fn new(broker: EventBroker) -> Self {
-        let resume_stream = WatchStream::from_changes(broker.resume_rx());
         Self {
             broker: Some(broker),
-            resume_stream,
             _pin: std::marker::PhantomPinned,
         }
     }
@@ -107,14 +96,6 @@ impl EventStream {
         }
     }
 
-    fn poll_resume_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<TuiEvent>> {
-        match Pin::new(&mut self.resume_stream).poll_next(cx) {
-            Poll::Ready(Some(_)) => Poll::Ready(Some(TuiEvent::Draw)),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
     fn map_crossterm_event(&mut self, event: Event) -> Option<TuiEvent> {
         match event {
             Event::Key(key_event) => {
@@ -136,9 +117,6 @@ impl Stream for EventStream {
     type Item = TuiEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(ev) = self.as_mut().poll_resume_event(cx) {
-            return Poll::Ready(ev);
-        }
         self.as_mut().poll_crossterm_event(cx)
     }
 }

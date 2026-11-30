@@ -1111,16 +1111,187 @@ class OutboundWriteFailureTest(unittest.IsolatedAsyncioTestCase):
     async def test_invoke_write_failure_releases_the_pending_entry(self) -> None:
         driver = make_driver()
         self.fill_write_queue(driver)
-        with self.assertRaises(ProtocolError):
+        with self.assertRaises(S5rError) as raised:
             await driver.invoke("astrcode.session.state.read", {})
+        self.assertEqual(raised.exception.code, WireErrorCode.PEER_OVERLOADED)
+        self.assertEqual(raised.exception.payload.message, "peer write queue is full")
         self.assertEqual(driver._pending, {})
+        self.assertEqual(driver._outbound_permits._available, _MAX_IN_FLIGHT_REQUESTS)
 
     async def test_invoke_stream_write_failure_releases_the_pending_entry(self) -> None:
         driver = make_driver(features={FEATURE_MODEL_STREAM_V1})
         self.fill_write_queue(driver)
-        with self.assertRaises(ProtocolError):
+        with self.assertRaises(S5rError) as raised:
             driver.invoke_stream("astrcode.llm.main_chat", {})
+        self.assertEqual(raised.exception.code, WireErrorCode.PEER_OVERLOADED)
+        self.assertEqual(raised.exception.payload.message, "peer write queue is full")
         self.assertEqual(driver._pending, {})
+        self.assertEqual(driver._outbound_permits._available, _MAX_IN_FLIGHT_REQUESTS)
+
+
+class OutboundAdmissionAndTombstoneTest(unittest.IsolatedAsyncioTestCase):
+    async def test_nested_outbound_requests_enforce_max_in_flight(self) -> None:
+        from s5r.protocol import FEATURE_NESTED_INVOKE_V1, ResultMsg
+
+        driver = make_driver(features={FEATURE_NESTED_INVOKE_V1, FEATURE_MODEL_STREAM_V1})
+        driver._inbound["parent-1"] = (asyncio.create_task(asyncio.sleep(10)), CancelToken())
+        tasks = [
+            asyncio.create_task(
+                driver.invoke("astrcode.session.state.read", {}, parent_invoke_id="parent-1")
+            )
+            for _ in range(_MAX_IN_FLIGHT_REQUESTS)
+        ]
+        await asyncio.sleep(0)
+
+        with self.assertRaises(S5rError) as raised:
+            await driver.invoke("astrcode.session.state.read", {}, parent_invoke_id="parent-1")
+        self.assertEqual(raised.exception.code, WireErrorCode.PEER_OVERLOADED)
+        self.assertEqual(
+            raised.exception.payload.message,
+            "peer has reached its in-flight request limit",
+        )
+
+        # Completing one pending request (and draining its outbound frame) frees its permit.
+        driver._write_queue.get_nowait()
+        first_id = next(iter(driver._pending))
+        driver._route_result(ResultMsg(id=first_id, kind="invoke", output={"ok": True}))
+        self.assertEqual(await tasks[0], {"ok": True})
+
+        replacement = asyncio.create_task(
+            driver.invoke("astrcode.session.state.read", {}, parent_invoke_id="parent-1")
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(len(driver._pending), _MAX_IN_FLIGHT_REQUESTS)
+
+        for task in [*tasks[1:], replacement]:
+            task.cancel()
+        driver._inbound["parent-1"][0].cancel()
+        await asyncio.gather(
+            *tasks[1:],
+            replacement,
+            driver._inbound["parent-1"][0],
+            return_exceptions=True,
+        )
+
+    async def test_cancelled_stream_terminal_event_evicts_tombstone(self) -> None:
+        driver = make_driver(features={FEATURE_MODEL_STREAM_V1})
+        stream = driver.invoke_stream("astrcode.llm.main_chat", {})
+        request_id = next(iter(driver._pending))
+        pending = driver._pending[request_id]
+        driver._route_stream(StreamMsg(id=request_id, event={"type": "started"}))
+        self.assertEqual(await anext(stream), {"type": "started"})
+        await stream.aclose()
+        if isinstance(pending, _StreamPending) and pending.forward_task is not None:
+            await asyncio.gather(pending.forward_task, return_exceptions=True)
+        self.assertIn(request_id, driver._tombstones)
+
+        driver._route_stream(
+            StreamMsg(id=request_id, event={"type": "content_delta", "content": "late"})
+        )
+        self.assertIn(request_id, driver._tombstones)
+
+        driver._route_stream(
+            StreamMsg(id=request_id, event={"type": "completed", "output": {}})
+        )
+        self.assertNotIn(request_id, driver._tombstones)
+
+
+class CommandRegistrationAndAckClientsTest(unittest.IsolatedAsyncioTestCase):
+    def test_command_registration_normalizes_and_validates(self) -> None:
+        worker = Worker(EXT_ID, "0.1.0")
+
+        async def handler(ctx):
+            return HandlerResult.ok()
+
+        worker.command(SlashCommand(name=" /My_Cmd-1 ", description="Test"), handler)
+        self.assertIn("my_cmd-1", worker._commands)
+        self.assertEqual(worker._command_manifest[0]["name"], "my_cmd-1")
+
+        with self.assertRaises(S5rError) as dup:
+            worker.command(SlashCommand(name="my_cmd-1", description="Dup"), handler)
+        self.assertEqual(dup.exception.code, WireErrorCode.DUPLICATE_REGISTRATION)
+
+        for bad_cmd in (
+            SlashCommand(name="", description="empty"),
+            SlashCommand(name=" / ", description="slash only"),
+            SlashCommand(name="1start", description="digit start"),
+            SlashCommand(name="bad space", description="space"),
+            SlashCommand(name="valid", description="bad avail", availability="bogus"),
+            SlashCommand(
+                name="compact",
+                description="host owned",
+                execution={"kind": "host", "command": "compact_session"},
+            ),
+        ):
+            with self.subTest(command=bad_cmd):
+                with self.assertRaises(S5rError) as raised:
+                    worker.command(bad_cmd, handler)
+                self.assertEqual(
+                    raised.exception.code, WireErrorCode.INVALID_HOOK_REGISTRATION
+                )
+
+    async def test_ack_host_clients_validate_ok_true(self) -> None:
+        cases = (
+            (
+                HostOperation.SESSION_CONTROL_DISPOSE,
+                lambda: HostClient.session_control().recycle({"target_session_id": "s1"}),
+            ),
+            (
+                HostOperation.SESSION_STATE_WRITE,
+                lambda: HostClient.session_state().write({"key": "k", "content": "v"}),
+            ),
+            (
+                HostOperation.PROCESS_INPUT,
+                lambda: HostClient.process().write("p1", "input\n"),
+            ),
+            (
+                HostOperation.PROCESS_INPUT,
+                lambda: HostClient.process().close_stdin("p1"),
+            ),
+            (
+                HostOperation.PROCESS_PROMOTE,
+                lambda: HostClient.process().promote({"id": "p1"}),
+            ),
+            (
+                HostOperation.PROCESS_KILL,
+                lambda: HostClient.process().kill({"id": "p1"}),
+            ),
+        )
+        for operation, call in cases:
+            for output, ok in (({"ok": True}, True), ({"ok": False}, False), ({}, False)):
+                with self.subTest(operation=operation, output=output):
+                    worker = Worker(EXT_ID, "0.1.0")
+
+                    @worker.tool(
+                        ToolDefinition(name="probe", description="", parameters={})
+                    )
+                    async def probe(arguments, ctx, call=call):
+                        await call()
+                        return tool_text("done")
+
+                    host = FakeHost(worker, host_operations=[operation])
+                    await host.handshake()
+                    await host.invoke_handler(
+                        "r-1", f"{EXT_ID}:tool:probe", tool_event({})
+                    )
+                    nested = await host.recv()
+                    self.assertEqual(nested.operation, operation)
+                    await host.send(
+                        {
+                            "type": "result",
+                            "status": "success",
+                            "id": nested.id,
+                            "kind": "invoke",
+                            "output": output,
+                        }
+                    )
+                    result = await host.recv()
+                    self.assertEqual(result.is_success, ok)
+                    if not ok:
+                        self.assertEqual(
+                            result.error.code, WireErrorCode.INVALID_RESPONSE
+                        )
+                    await host.shutdown()
 
 
 class InboundAdmissionTest(unittest.IsolatedAsyncioTestCase):

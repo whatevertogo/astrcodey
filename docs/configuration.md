@@ -173,7 +173,7 @@ Bundled → Extension 的顺序尽可能保留 strict，并在必要时把部分
 为 nullable union；仍无法容纳的工具仅在该次 Anthropic 请求中降级为非 strict，并输出包含工具
 名的 warning。Bundled composition catalog 把 Coding Extension 放在其他第一方工具之前，因而
 `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll` 优先保留 strict。
-八个 Coding Schema 按稳定顺序参与 Anthropic strict-tool 预算；若与其他 bundled Extension 的
+九个 Coding Schema 按稳定顺序参与 Anthropic strict-tool 预算；若与其他 bundled Extension 的
 schema 合计超过 provider 容量，wire compiler 只对本次请求中靠后的超限项做确定性降级，注册表中的
 原始 strict 定义不会被修改。不要通过提高本地上限或把可选字段强制改成非 nullable required 来
 伪装全部工具均可 strict：前者会被 provider 拒绝，后者会改变模型可见的工具语义。
@@ -253,8 +253,10 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 | `astrcode-agent-tools` | 启用 | 子 Agent 工具 |
 | `astrcode-mcp` | 启用 | MCP 客户端 |
 | `astrcode-skill` | 启用 | Skill 斜杠命令 |
+| `astrcode-session-commands` | 启用 | `/compact`、`/model` 会话斜杠命令 |
 | `astrcode-todo-tool` | 启用 | Todo 工具 |
 | `astrcode-mode` | 启用 | Code / Plan 模式 |
+| `astrcode-ask-user` | 启用 | `askUser` 结构化提问交互 |
 | `astrcode-goal` | 启用 | session goal 与自动续跑 |
 | `astrcode-web-tools` | 启用 | `web-search` / `fetch-url` |
 | `astrcode.memory` | **关闭** | 项目记忆 |
@@ -361,11 +363,11 @@ pollTimeoutSecs = 25
 maxReplyChars = 3500
 ```
 
-未设置 `allowAllChats: true` 时应配置 `allowedChatIds` 白名单。`botToken` 可直接写 token，更推荐 `botTokenEnv`。Telegram 创建的顶层 session 绑定扩展启动时的宿主 workspace，通道配置不能覆盖该路径。
+未设置 `allowAllChats = true` 时应配置 `allowedChatIds` 白名单。`botToken` 可直接写 token，更推荐 `botTokenEnv`。Telegram 创建的顶层 session 绑定扩展启动时的宿主 workspace，通道配置不能覆盖该路径。
 
 ### 8.5 MCP（**不在** `extensions` 内）
 
-MCP 服务器仅通过 `mcp.json` 配置，由 `astrcode-mcp` 扩展加载。
+MCP 服务器仅通过 `mcp.json` 配置，由 `astrcode-mcp` 扩展加载。全局配置 `~/.astrcode/mcp.json` 默认启用；项目级配置 `<workspace>/.astrcode/mcp.json` 默认关闭，需显式设置环境变量 `ASTRCODE_ENABLE_PROJECT_MCP=1` 后才会加载。
 
 **Stdio：**
 
@@ -435,7 +437,7 @@ braveApiKeyEnv = "BRAVE_API_KEY"
 - 配置文件含未知字段 → **加载失败**（不自动覆盖你的文件）；修正字段名或删除废弃键后重试。成功加载时可能回写 `config.toml` 以补齐新版本字段（不删除已有自定义段）。
 - 解析失败时服务尝试 `.last-known-good.toml`；仍失败则使用 dummy LLM（HTTP 仍可用，但无法对话直至修复配置）。
 
-实现入口：[`resolve.rs`](../crates/astrcode-core/src/config/resolve.rs)、启动 [`bootstrap/mod.rs`](../crates/astrcode-server/src/bootstrap/mod.rs)。
+实现入口：[`effective.rs`](../crates/astrcode-core/src/config/effective.rs)、启动 [`bootstrap/mod.rs`](../crates/astrcode-server/src/bootstrap/mod.rs)。
 
 ---
 

@@ -57,6 +57,11 @@ pub fn resolve_shell() -> ShellInfo {
                 name: "cmd".into(),
                 path: "cmd.exe".into(),
             },
+            "wsl" | "wsl.exe" => ShellInfo {
+                family: ShellFamily::Wsl,
+                name: "wsl".into(),
+                path: "wsl.exe".into(),
+            },
             _ => ShellInfo {
                 family: ShellFamily::Posix,
                 name: override_shell.clone(),
@@ -205,6 +210,22 @@ mod tests {
         let shell = resolve_shell();
         assert_eq!(shell.family, ShellFamily::Posix);
         assert_eq!(shell.name, "bash");
+        // SAFETY: every test in this process that reads or writes this variable holds `env_lock`.
+        unsafe { env::remove_var("ASTRCODE_SHELL") };
+    }
+
+    #[test]
+    fn test_resolve_shell_wsl_override() {
+        let _guard = env_lock().lock().unwrap();
+        for value in ["wsl", "WSL.EXE"] {
+            // SAFETY: every test in this process that reads or writes this variable holds
+            // `env_lock`.
+            unsafe { env::set_var("ASTRCODE_SHELL", value) };
+            let shell = resolve_shell();
+            assert_eq!(shell.family, ShellFamily::Wsl);
+            assert_eq!(shell.name, "wsl");
+            assert_eq!(shell.path, "wsl.exe");
+        }
         // SAFETY: every test in this process that reads or writes this variable holds `env_lock`.
         unsafe { env::remove_var("ASTRCODE_SHELL") };
     }

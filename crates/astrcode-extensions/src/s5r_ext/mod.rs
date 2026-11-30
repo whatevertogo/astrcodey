@@ -28,8 +28,9 @@ use astrcode_extension_sdk::{
         PreCompactResult, PreToolUseContext, PreToolUseHandler, PreToolUseResult,
         PreparedProviderContribution, PromptBuildContext, PromptBuildHandler, PromptContributions,
         ProviderContext, ProviderContributionHandler, ProviderHandler, ProviderResult,
-        ProviderSettlementContext, Registrar, ToolContext, ToolHandler, ToolInputTransformHandler,
-        ToolInputTransformResult, ToolPlanContext, internal::extension_config_value,
+        ProviderSettlementContext, Registrar, SlashCommand, ToolContext, ToolHandler,
+        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        internal::extension_config_value,
     },
     s5r::{
         ToolInvocationPhase, ToolInvocationRequest, ToolInvocationScope, ToolPlanDto,
@@ -188,6 +189,7 @@ impl Extension for S5rExtension {
                 Arc::new(S5rCommandHandler {
                     session: Arc::clone(&self.session),
                     extension_id: registration.extension_id.clone(),
+                    command: cmd.clone(),
                 }),
             );
         }
@@ -537,6 +539,7 @@ impl ToolHandler for S5rToolHandler {
 struct S5rCommandHandler {
     session: Arc<S5rSession>,
     extension_id: String,
+    command: SlashCommand,
 }
 
 #[async_trait::async_trait]
@@ -600,7 +603,7 @@ impl CommandHandler for S5rCommandHandler {
     }
 
     fn supports_argument_completions(&self) -> bool {
-        true
+        self.command.argument_completions
     }
 }
 

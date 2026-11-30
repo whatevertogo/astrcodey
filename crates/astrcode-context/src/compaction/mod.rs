@@ -418,7 +418,7 @@ fn finish_compact_summary(
         render_options,
     ))];
     let post_tokens = crate::token_budget::estimate_request_tokens_with_prompt(
-        &[summary_messages.clone(), retained_messages.clone()].concat(),
+        summary_messages.iter().chain(&retained_messages),
         system_prompt,
     );
 
@@ -583,6 +583,24 @@ scratchpad that should not survive
         assert!(message.contains("read the full transcript at C:\\Users\\18794"));
         assert_eq!(
             assemble::parse_compact_summary_message(&message)
+                .unwrap()
+                .summary,
+            "1. Primary Request and Intent:\n   keep user intent"
+        );
+
+        let with_instructions = assemble::compact_summary_message_text(
+            "1. Primary Request and Intent:\n   keep user intent",
+            &CompactSummaryRenderOptions {
+                transcript_path: Some("C:\\Users\\18794\\.astrcode\\compact.jsonl".into()),
+                custom_instructions: vec![
+                    "keep plan checklist".into(),
+                    "keep active agent handles".into(),
+                ],
+            },
+        );
+        assert!(with_instructions.contains("Extension instructions to preserve:"));
+        assert_eq!(
+            assemble::parse_compact_summary_message(&with_instructions)
                 .unwrap()
                 .summary,
             "1. Primary Request and Intent:\n   keep user intent"

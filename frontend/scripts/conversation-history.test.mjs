@@ -54,6 +54,7 @@ for (const status of ['complete', 'error', 'cancelled']) {
         phase: 'streaming',
         canSubmitPrompt: false,
         canRequestCompact: true,
+        activeTurnId: 'turn-active',
       },
       transientBlocks: [staleAssistant, activeAssistant],
       agentSessions: [],
@@ -66,11 +67,37 @@ for (const status of ['complete', 'error', 'cancelled']) {
     }
   )
   assert.deepEqual(view.blocks, [settledAssistant, activeAssistant])
+  assert.deepEqual(
+    view.transientBlockOwners,
+    { 'message-2': 'turn-active' },
+    'snapshot transient blocks not yet durable must be owned by activeTurnId'
+  )
   assert.equal(view.cursor, '17')
   assert.deepEqual(view.timelinePageBlockIds, [['message-1']])
   assert.equal(view.timelineOlderCursor, 'before-17')
   assert.equal(view.timelineHasOlder, true)
 }
+
+const idleHydration = buildConversationView(
+  {
+    sessionId: 'session-1',
+    sessionTitle: 'Conversation',
+    cursor: { value: '18' },
+    control: {
+      phase: 'idle',
+      canSubmitPrompt: true,
+      canRequestCompact: true,
+    },
+    transientBlocks: [activeAssistant],
+    agentSessions: [],
+  },
+  {
+    items: [],
+    hasOlder: false,
+    snapshotCursor: { value: '18' },
+  }
+)
+assert.deepEqual(idleHydration.transientBlockOwners, {})
 
 window = prependTimelinePage(window, [block('older'), block('durable')])
 assert.deepEqual(

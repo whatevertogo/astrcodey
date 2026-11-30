@@ -409,65 +409,12 @@ impl SessionManager {
     ) -> Result<(), SessionManagerError> {
         let closing = self.begin_session_transition(session_id).await;
         self.emit_session_shutdown(session_id).await?;
-        let event_store = Arc::clone(&self.event_store);
-        let event_bus = Arc::clone(&self.event_bus);
-        let event_sink = Arc::clone(&self.event_sink);
-        let resource_cleanups = self.resource_cleanups.clone();
-        let custom_event_runner = self.custom_event_runner.read().upgrade();
-        let custom_event_session = custom_event_runner
-            .as_ref()
-            .map(|_| self.custom_event_session(session_id));
-        let session_resources = self.runtime_services.session_resources().clone();
+        let manager = self.clone();
         let session_id = session_id.clone();
 
         tokio::spawn(async move {
             let _closing = closing;
-            let mut event_lane_released = false;
-            let mut custom_events_quiesced = false;
-            let result = async {
-                event_sink
-                    .release(event_store.as_ref(), &session_id)
-                    .await
-                    .map_err(SessionError::from)?;
-                event_lane_released = true;
-                if let Some(runner) = &custom_event_runner {
-                    runner.quiesce_custom_event_session(&session_id).await;
-                    custom_events_quiesced = true;
-                }
-                match action {
-                    CloseSessionAction::Delete => event_store.delete_session(&session_id).await?,
-                    CloseSessionAction::Recycle => event_store.recycle_session(&session_id).await?,
-                }
-                if let Some(runner) = &custom_event_runner {
-                    runner.forget_custom_event_session(&session_id);
-                }
-                event_bus.detach(&session_id);
-                session_resources.cleanup(&session_id);
-                for cleanup in resource_cleanups {
-                    cleanup.cleanup(&session_id);
-                }
-                Ok::<_, SessionManagerError>(())
-            }
-            .await;
-            if result.is_err() && event_lane_released {
-                match event_sink.activate(&session_id) {
-                    Ok(()) => {
-                        if custom_events_quiesced
-                            && let (Some(runner), Some(session)) =
-                                (&custom_event_runner, custom_event_session)
-                        {
-                            runner.resume_custom_event_session(&session_id, session);
-                        }
-                    },
-                    Err(error) => {
-                        tracing::error!(
-                            %session_id,
-                            %error,
-                            "failed to reactivate event lane after session close failure"
-                        );
-                    },
-                }
-            }
+            let result = manager.teardown_session(&session_id, action).await;
             if let Err(error) = &result {
                 tracing::error!(%session_id, %error, "session close task failed");
             }
@@ -566,10 +513,29 @@ impl SessionManager {
 
     async fn discard_failed_creation(&self, session_id: &SessionId) -> Result<(), String> {
         let closing = self.begin_session_transition(session_id).await;
+        let result = self
+            .teardown_session(session_id, CloseSessionAction::Delete)
+            .await
+            .map_err(|error| match error {
+                SessionManagerError::Session(error) => format!("release event lane: {error}"),
+                SessionManagerError::Storage(error) => {
+                    format!("delete persisted session: {error}")
+                },
+                other => other.to_string(),
+            });
+        closing.complete();
+        result
+    }
+
+    async fn teardown_session(
+        &self,
+        session_id: &SessionId,
+        action: CloseSessionAction,
+    ) -> Result<(), SessionManagerError> {
         self.event_sink
             .release(self.event_store.as_ref(), session_id)
             .await
-            .map_err(|error| format!("release event lane: {error}"))?;
+            .map_err(SessionError::from)?;
         let custom_event_runner = self.custom_event_runner.read().upgrade();
         let custom_event_session = custom_event_runner
             .as_ref()
@@ -577,7 +543,11 @@ impl SessionManager {
         if let Some(runner) = &custom_event_runner {
             runner.quiesce_custom_event_session(session_id).await;
         }
-        if let Err(error) = self.event_store.delete_session(session_id).await {
+        let storage_result = match action {
+            CloseSessionAction::Delete => self.event_store.delete_session(session_id).await,
+            CloseSessionAction::Recycle => self.event_store.recycle_session(session_id).await,
+        };
+        if let Err(error) = storage_result {
             match self.event_sink.activate(session_id) {
                 Ok(()) => {
                     if let (Some(runner), Some(session)) =
@@ -590,11 +560,11 @@ impl SessionManager {
                     tracing::error!(
                         %session_id,
                         %activate_error,
-                        "failed to reactivate event lane after creation compensation failed"
+                        "failed to reactivate event lane after session close failure"
                     );
                 },
             }
-            return Err(format!("delete persisted session: {error}"));
+            return Err(error.into());
         }
         if let Some(runner) = custom_event_runner {
             runner.forget_custom_event_session(session_id);
@@ -606,7 +576,6 @@ impl SessionManager {
         for cleanup in &self.resource_cleanups {
             cleanup.cleanup(session_id);
         }
-        closing.complete();
         Ok(())
     }
 }
@@ -2268,5 +2237,24 @@ mod tests {
         );
         assert!(!child_hooks.observed(LifecycleEvent::SessionResume, &child_id));
         assert!(parent.read_model().await.unwrap().agent_sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fork_preserves_source_session_tool_selection() {
+        let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+        let services = test_runtime_services();
+        let manager = Arc::new(SessionManager::new(store, services, vec![]));
+        let expected_selection = SessionToolSelection::Only {
+            names: vec!["read".into(), "write".into()],
+        };
+
+        let source = manager
+            .create_with_tool_selection(".", Some(&expected_selection))
+            .await
+            .unwrap();
+        let forked = manager.fork(source.id(), None, None).await.unwrap();
+        let forked_model = manager.read_model(forked.id()).await.unwrap();
+
+        assert_eq!(forked_model.identity.tool_selection, expected_selection);
     }
 }

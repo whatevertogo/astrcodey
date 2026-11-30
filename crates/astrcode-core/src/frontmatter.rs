@@ -2,10 +2,11 @@
 
 /// Normalize line endings (CRLF/CR → LF) and strip the BOM, for use before frontmatter splitting.
 pub fn normalize_markdown(content: &str) -> String {
-    content
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
+    let trimmed = content.trim_start_matches('\u{feff}');
+    if !trimmed.contains('\r') {
+        return trimmed.to_owned();
+    }
+    trimmed.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Splits Markdown that starts with YAML frontmatter into its YAML and body.
@@ -29,7 +30,14 @@ pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_frontmatter;
+    use super::{normalize_markdown, split_frontmatter};
+
+    #[test]
+    fn normalizes_bom_and_line_endings() {
+        assert_eq!(normalize_markdown("hello\nworld"), "hello\nworld");
+        assert_eq!(normalize_markdown("\u{feff}hello\nworld"), "hello\nworld");
+        assert_eq!(normalize_markdown("\u{feff}a\r\nb\rc\n"), "a\nb\nc\n");
+    }
 
     #[test]
     fn splits_only_well_formed_frontmatter() {

@@ -34,7 +34,7 @@ use astrcode_protocol::{
     wire::ApprovalDecisionDto,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
-use tokio_stream::StreamExt;
+use futures_util::StreamExt;
 
 use self::{
     app::App,
@@ -53,9 +53,38 @@ pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -
     let client = Arc::new(AstrcodeClient::new(InProcessTransport::start_with(
         bootstrap_opts,
     )));
-    let mut server_stream = client.subscribe_events().await.map_err(io_error)?;
+    let server_stream = match client.subscribe_events().await {
+        Ok(stream) => stream,
+        Err(error) => {
+            client.transport().shutdown().await;
+            return Err(io_error(error));
+        },
+    };
+    let mut terminal = match TerminalSession::enter() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            client.transport().shutdown().await;
+            return Err(error);
+        },
+    };
 
-    let mut terminal = TerminalSession::enter()?;
+    let result = run_tui_loop(&client, server_stream, &mut terminal).await;
+
+    drop(terminal);
+    client.transport().shutdown().await;
+
+    if let Some(reason) = result? {
+        eprintln!("[TUI] exited abnormally: {reason}");
+    }
+
+    Ok(())
+}
+
+async fn run_tui_loop(
+    client: &Arc<Client>,
+    mut server_stream: astrcode_client::stream::ConversationStream,
+    terminal: &mut TerminalSession,
+) -> io::Result<Option<String>> {
     let theme = Theme::detect();
     let mut app = App::new();
 
@@ -90,7 +119,7 @@ pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -
                 };
                 match event {
                     TuiEvent::Key(key) => {
-                        handle_key(key, &mut app, &client, &mut terminal).await?;
+                        handle_key(key, &mut app, client, terminal).await?;
                     },
                     TuiEvent::Paste(text) => {
                         if let Some(attachment) = clipboard_image::read_image_attachment() {
@@ -162,13 +191,7 @@ pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -
         }
     }
 
-    drop(terminal);
-
-    if let Some(reason) = exit_reason {
-        eprintln!("[TUI] exited abnormally: {reason}");
-    }
-
-    Ok(())
+    Ok(exit_reason)
 }
 
 // ─── Key handling ─────────────────────────────────────────────────────────────

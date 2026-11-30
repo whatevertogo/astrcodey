@@ -421,41 +421,34 @@ fn channel_command_reply(text: &str) -> Option<&'static str> {
 }
 
 fn resolve_bot_token(cfg: &TelegramChannelConfig) -> Result<String, ExtensionError> {
-    if let Some(raw) = cfg
-        .bot_token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
-    {
-        return resolve_secret_ref(raw);
+    if let Some(token) = astrcode_extension_sdk::config::resolve_secret_value(
+        cfg.bot_token.as_deref(),
+        cfg.bot_token_env.as_deref(),
+    ) {
+        return Ok(token);
     }
-    if let Some(env_name) = cfg
-        .bot_token_env
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-    {
-        return resolve_env_token(env_name);
+    if let Some(env_name) = configured_bot_token_env(cfg) {
+        return Err(ExtensionError::Internal(format!(
+            "missing telegram token environment variable: {env_name}"
+        )));
     }
     Ok(String::new())
 }
 
-fn resolve_secret_ref(raw: &str) -> Result<String, ExtensionError> {
-    let trimmed = raw.trim();
-    if let Some(var_name) = trimmed.strip_prefix("env:") {
-        return resolve_env_token(var_name);
-    }
-    Ok(trimmed.to_string())
-}
-
-fn resolve_env_token(raw_env_name: &str) -> Result<String, ExtensionError> {
-    let env_name = raw_env_name
-        .trim()
-        .strip_prefix("env:")
-        .unwrap_or(raw_env_name.trim());
-    std::env::var(env_name).map_err(|_| {
-        ExtensionError::Internal(format!(
-            "missing telegram token environment variable: {env_name}"
-        ))
-    })
+fn configured_bot_token_env(cfg: &TelegramChannelConfig) -> Option<&str> {
+    cfg.bot_token
+        .as_deref()
+        .map(str::trim)
+        .and_then(|value| value.strip_prefix("env:"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            cfg.bot_token_env
+                .as_deref()
+                .map(str::trim)
+                .map(|name| name.strip_prefix("env:").map(str::trim).unwrap_or(name))
+                .filter(|name| !name.is_empty())
+        })
 }
 
 #[cfg(test)]
@@ -802,6 +795,16 @@ mod tests {
         );
         // SAFETY: tests accessing this variable serialize through `telegram_env_lock`.
         unsafe { std::env::remove_var("ASTRCODE_TEST_TELEGRAM_TOKEN") };
+        let missing = resolve_bot_token(&TelegramChannelConfig {
+            bot_token: Some("env:ASTRCODE_TEST_TELEGRAM_TOKEN".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            missing.to_string().contains(
+                "missing telegram token environment variable: ASTRCODE_TEST_TELEGRAM_TOKEN"
+            )
+        );
     }
 
     fn telegram_env_lock() -> &'static std::sync::Mutex<()> {

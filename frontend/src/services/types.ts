@@ -13,70 +13,51 @@ import type {
   CommandCompletionItemDto,
   CommandCompletionResponse as CommandCompletionResponseDto,
   CommandInvokeResponse,
-  CompactSessionResponse as CompactSessionResponseDto,
   ConfigViewResponseDto,
   ConversationBlockStatusDto,
   ConversationCursorDto,
   ConversationTimelineCursorDto,
-  CreateSessionRequest,
   CreateSessionResponseDto,
   CurrentModelResponseDto,
-  ExtensionDeclarationDto,
-  ExtensionDiagnosticsDto,
-  ExtensionHttpRouteDto,
-  ExtensionStageDiagnosticsDto,
   ExtensionStateDto,
   KeybindingDto,
   LlmRetryStatusDto,
-  ModelDto,
   ModelTestResponseDto,
   PhaseDto,
   ProfileDto,
   PromptAttachmentDto,
-  PromptRequest,
   PromptSubmitResponse as PromptSubmitResponseDto,
   ProviderAuthSchemeDto,
   ProviderCatalogResponseDto,
-  ProviderEndpointPresetDto,
-  ProviderSpecCapabilitiesDto,
   ProviderSpecDto,
   ProviderWireFormatDto,
-  RemoveProviderPresetRequest,
   RemoveProviderPresetResponseDto,
   SessionListItemDto,
   SessionListResponseDto,
-  ShadowedSlashCommandDto,
   SlashCommandInfoDto,
   SlashCommandListResponseDto,
-  StatusItemDto,
   ToolCallStatusDto,
   ToolApprovalDto,
   ToolOutputStreamDto,
   UpdateWebSearchConfigRequest,
-  UpdateWebSearchConfigResponseDto,
   WebSearchConfigViewDto,
-  WebSearchProviderDto,
 } from './generated'
 
 export {
   AGENT_SESSION_STATUSES,
   APPROVAL_DECISIONS,
-  APPROVAL_MODES,
   BLOCK_STATUSES,
   PHASES,
-  PROVIDER_AUTH_SCHEMES,
-  PROVIDER_WIRE_FORMATS,
   TOOL_CALL_STATUSES,
   TOOL_OUTPUT_STREAMS,
-  WEB_SEARCH_PROVIDERS,
 } from './generated'
 
 export type Phase = PhaseDto
 export type ToolOutputStream = ToolOutputStreamDto
-export type BlockStatus = ConversationBlockStatusDto
+type BlockStatus = ConversationBlockStatusDto
 export type ToolCallStatus = ToolCallStatusDto
 export type ApprovalMode = ApprovalModeDto
-export type ApprovalDecision = ApprovalDecisionDto
+type ApprovalDecision = ApprovalDecisionDto
 export type ToolApproval = ToolApprovalDto
 
 export function toolCallHasError(status: ToolCallStatus): boolean {
@@ -95,9 +76,6 @@ export function toolCallIsTerminal(status: ToolCallStatus): boolean {
 export type {
   ApplyProviderPresetRequest,
   CommandInvokeResponse,
-  CreateSessionRequest,
-  PromptRequest,
-  RemoveProviderPresetRequest,
   UpdateWebSearchConfigRequest,
 }
 
@@ -117,8 +95,6 @@ export interface PromptAttachment {
 
 export type PromptSubmitResponse = PromptSubmitResponseDto
 
-export type CompactSessionResponse = CompactSessionResponseDto
-
 export type SlashCommandInfo = SlashCommandInfoDto
 
 export type CommandCompletionItem = CommandCompletionItemDto
@@ -127,11 +103,7 @@ export type CommandCompletionResponse = CommandCompletionResponseDto
 
 export type KeybindingInfo = KeybindingDto
 
-export type StatusItemInfo = StatusItemDto
-
 export type SlashCommandListResponse = SlashCommandListResponseDto
-
-export type ShadowedSlashCommandInfo = ShadowedSlashCommandDto
 
 // ── Session List ──
 
@@ -283,12 +255,6 @@ export type ConversationDelta =
   | { kind: 'updateControlState'; control: ConversationControlState }
   | { kind: 'rehydrateRequired' }
   | {
-      kind: 'sessionContinued'
-      parentSessionId: string
-      newSessionId: string
-      parentCursor: ConversationCursor
-    }
-  | {
       kind: 'toolOutput'
       callId: string
       stream: ToolOutputStream
@@ -322,13 +288,6 @@ export type ConversationDelta =
       decision: ApprovalDecision
     }
 
-// ── App State ──
-
-export interface ConnectionState {
-  status: 'disconnected' | 'connecting' | 'connected' | 'error'
-  error?: string
-}
-
 // ── Config / Models ──
 
 export type ProfileView = ProfileDto
@@ -336,35 +295,19 @@ export type ProfileView = ProfileDto
 export type ProviderWireFormat = ProviderWireFormatDto
 export type ProviderAuthScheme = ProviderAuthSchemeDto
 
-export type ModelView = ModelDto
-
 export type ConfigView = ConfigViewResponseDto
 
-export type WebSearchProvider = WebSearchProviderDto
 export type WebSearchConfigView = WebSearchConfigViewDto
-export type UpdateWebSearchConfigResponse = UpdateWebSearchConfigResponseDto
 
 export type ProviderCatalogView = ProviderCatalogResponseDto
 
 export type ProviderSpecView = ProviderSpecDto
-
-export type ProviderEndpointPresetView = ProviderEndpointPresetDto
-
-export type ProviderSpecCapabilitiesView = ProviderSpecCapabilitiesDto
 
 export type ApplyProviderPresetResponse = ApplyProviderPresetResponseDto
 
 export type RemoveProviderPresetResponse = RemoveProviderPresetResponseDto
 
 export type ExtensionStateView = ExtensionStateDto
-
-export type ExtensionDeclarationView = ExtensionDeclarationDto
-
-export type ExtensionHttpRouteView = ExtensionHttpRouteDto
-
-export type ExtensionDiagnosticsView = ExtensionDiagnosticsDto
-
-export type ExtensionStageDiagnosticsView = ExtensionStageDiagnosticsDto
 
 export type CurrentModelInfo = CurrentModelResponseDto
 export type AvailableModel = AvailableModelDto

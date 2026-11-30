@@ -121,8 +121,10 @@ const fn default_summarizer_max_output_tokens() -> usize {
     4_096
 }
 
+pub(crate) const DEFAULT_USER_AGENT: &str = "AstrCode/1.0 (+https://github.com/astrcode/astrcode)";
+
 fn default_user_agent() -> String {
-    "AstrCode/1.0 (+https://github.com/astrcode/astrcode)".into()
+    DEFAULT_USER_AGENT.into()
 }
 
 const fn default_cache_ttl_secs() -> u64 {
@@ -166,21 +168,19 @@ fn invalid_fetch_config(message: impl Into<String>) -> ExtensionError {
 }
 
 pub(crate) fn resolve_api_key(inline: Option<&str>, env_name: Option<&str>) -> Option<String> {
-    inline
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            env_name.and_then(|name| {
-                std::env::var(name)
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            })
-        })
+    astrcode_extension_sdk::config::resolve_secret_value(inline, env_name)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, OnceLock};
+
     use super::*;
+
+    fn api_key_env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     #[test]
     fn resolve_api_key_prefers_inline_value() {
@@ -188,6 +188,26 @@ mod tests {
             resolve_api_key(Some("inline-key"), Some("MISSING_ENV")),
             Some("inline-key".into())
         );
+    }
+
+    #[test]
+    fn resolve_api_key_supports_env_prefix_in_inline_and_env_name() {
+        let _guard = api_key_env_lock().lock().unwrap();
+        let env_var = "ASTRCODE_WEB_TOOLS_TEST_API_KEY";
+        // SAFETY: tests touching this unique env var serialize on `api_key_env_lock`.
+        unsafe { std::env::set_var(env_var, "env-secret-key") };
+
+        assert_eq!(
+            resolve_api_key(Some(&format!("env:{env_var}")), None),
+            Some("env-secret-key".into())
+        );
+        assert_eq!(
+            resolve_api_key(None, Some(&format!("env:{env_var}"))),
+            Some("env-secret-key".into())
+        );
+
+        // SAFETY: tests touching this unique env var serialize on `api_key_env_lock`.
+        unsafe { std::env::remove_var(env_var) };
     }
 
     #[test]

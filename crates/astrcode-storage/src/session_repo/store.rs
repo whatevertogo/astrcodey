@@ -1,6 +1,6 @@
 //! Repository 门面实现:[`SessionStore`](consumer 状态、checkpoint、生命周期、compact 快照)。
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use astrcode_core::{time::format_rfc3339, types::SessionId};
 use jiff::Timestamp;
@@ -8,22 +8,35 @@ use uuid::Uuid;
 
 use super::{
     FileSystemSessionRepository,
-    consumer_state::{ConsumerStateEdit, event_consumer_state_path, read_event_consumer_state},
+    consumer_state::{event_consumer_state_path, read_event_consumer_state},
     validate_storage_session_id,
 };
 use crate::{
     CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
     EventConsumerFailureOutcome, EventConsumerState, SessionEventJournal, SessionStore,
-    StorageError,
+    StorageError, traits::validate_quarantine_after,
 };
 
 impl FileSystemSessionRepository {
-    /// 从内存缓存摘除位于 `dir` 子树下的所有会话元数据(含子 agent 会话)。
+    /// 从内存缓存摘除位于 `dir` 子树下的所有会话元数据(含子 agent 会话),
+    /// 并在锁外关闭其事件日志句柄。
     async fn evict_cached_sessions_under(&self, dir: &Path) {
-        self.sessions
-            .write()
-            .await
-            .retain(|_, meta| !meta.dir.starts_with(dir));
+        let evicted = {
+            let mut sessions = self.sessions.write().await;
+            let mut evicted = Vec::new();
+            sessions.retain(|_, meta| {
+                if meta.dir.starts_with(dir) {
+                    evicted.push(Arc::clone(meta));
+                    false
+                } else {
+                    true
+                }
+            });
+            evicted
+        };
+        for meta in evicted {
+            meta.log.close().await;
+        }
     }
 }
 
@@ -51,23 +64,7 @@ impl SessionStore for FileSystemSessionRepository {
             session_id,
             consumer_id,
             Some(("checkpoint", seq)),
-            |state, _| {
-                if state.revision != expected_revision {
-                    return Ok(ConsumerStateEdit::Unchanged(
-                        EventConsumerCheckpointOutcome::StaleRevision,
-                    ));
-                }
-                if state.checkpoint.is_some_and(|checkpoint| checkpoint >= seq) {
-                    return Ok(ConsumerStateEdit::Unchanged(
-                        EventConsumerCheckpointOutcome::Accepted,
-                    ));
-                }
-                state.checkpoint = Some(seq);
-                state.consecutive_failures = 0;
-                Ok(ConsumerStateEdit::Changed(
-                    EventConsumerCheckpointOutcome::Accepted,
-                ))
-            },
+            |state, _| state.checkpoint(expected_revision, seq),
         )
         .await
     }
@@ -81,45 +78,13 @@ impl SessionStore for FileSystemSessionRepository {
         error: &str,
         quarantine_after: u32,
     ) -> Result<EventConsumerFailureOutcome, StorageError> {
-        if quarantine_after == 0 {
-            return Err(StorageError::InvalidId(
-                "event consumer quarantine limit must be greater than zero".into(),
-            ));
-        }
+        validate_quarantine_after(quarantine_after)?;
         let meta = self.get_or_open_meta(session_id).await?;
         meta.edit_consumer_state(
             session_id,
             consumer_id,
             Some(("failure seq", seq)),
-            |state, _| {
-                if state.revision != expected_revision {
-                    return Ok(ConsumerStateEdit::Unchanged(
-                        EventConsumerFailureOutcome::StaleRevision,
-                    ));
-                }
-                if state.checkpoint.is_some_and(|checkpoint| checkpoint >= seq) {
-                    return Ok(ConsumerStateEdit::Unchanged(
-                        EventConsumerFailureOutcome::AlreadyConsumed,
-                    ));
-                }
-                state.consecutive_failures =
-                    state.consecutive_failures.checked_add(1).ok_or_else(|| {
-                        StorageError::CorruptLog("consumer failure count overflow".into())
-                    })?;
-                let attempts = state.consecutive_failures;
-                if attempts >= quarantine_after {
-                    state.record_quarantine(seq, attempts, error)?;
-                    state.checkpoint = Some(seq);
-                    state.consecutive_failures = 0;
-                    Ok(ConsumerStateEdit::Changed(
-                        EventConsumerFailureOutcome::Quarantined { attempts },
-                    ))
-                } else {
-                    Ok(ConsumerStateEdit::Changed(
-                        EventConsumerFailureOutcome::Recorded { attempts },
-                    ))
-                }
-            },
+            |state, _| state.record_failure(expected_revision, seq, error, quarantine_after),
         )
         .await
     }
@@ -132,11 +97,7 @@ impl SessionStore for FileSystemSessionRepository {
     ) -> Result<EventConsumerState, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
         meta.edit_consumer_state(session_id, consumer_id, None, |state, _| {
-            if state.paused == paused {
-                return Ok(ConsumerStateEdit::Unchanged(state.clone()));
-            }
-            state.paused = paused;
-            Ok(ConsumerStateEdit::Changed(state.clone()))
+            Ok(state.set_paused(paused))
         })
         .await
     }
@@ -149,21 +110,7 @@ impl SessionStore for FileSystemSessionRepository {
     ) -> Result<EventConsumerState, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
         meta.edit_consumer_state(session_id, consumer_id, None, |state, event_count| {
-            let previous_checkpoint = state.checkpoint;
-            state.checkpoint = match reset {
-                EventConsumerCheckpointReset::Beginning => None,
-                EventConsumerCheckpointReset::StreamHead => event_count.checked_sub(1),
-            };
-            state.revision = state.revision.checked_add(1).ok_or_else(|| {
-                StorageError::CorruptLog("event consumer revision overflow".into())
-            })?;
-            state.consecutive_failures = 0;
-            if reset == EventConsumerCheckpointReset::StreamHead
-                && state.checkpoint != previous_checkpoint
-            {
-                state.record_skip(previous_checkpoint, state.checkpoint)?;
-            }
-            Ok(ConsumerStateEdit::Changed(state.clone()))
+            state.reset_checkpoint(reset, event_count)
         })
         .await
     }
@@ -179,7 +126,10 @@ impl SessionStore for FileSystemSessionRepository {
             self.evict_cached_sessions_under(&dir).await;
             tokio::fs::remove_dir_all(&dir).await?;
         } else {
-            self.sessions.write().await.remove(session_id);
+            let removed = self.sessions.write().await.remove(session_id);
+            if let Some(meta) = removed {
+                meta.log.close().await;
+            }
         }
         Ok(())
     }

@@ -1,3 +1,4 @@
+import { decodeAskUserOption } from '../../../services/protocol'
 import { toolCallIsTerminal } from '../../../services/types'
 import type {
   AskUserOption,
@@ -5,6 +6,13 @@ import type {
   ConversationBlock,
   PendingAskUserQuestion,
 } from '../../../services/types'
+import {
+  arrayValue,
+  asRecord,
+  boolValue,
+  stringValue,
+  type JsonRecord,
+} from './helpers'
 
 export type { AskUserOption, AskUserQuestion } from '../../../services/types'
 
@@ -33,36 +41,15 @@ export function remainingAutoSelectSeconds(
   )
 }
 
-type JsonRecord = Record<string, unknown>
-
-function asRecord(value: unknown): JsonRecord {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as JsonRecord)
-    : {}
-}
-
-function arrayValue(source: JsonRecord, ...keys: string[]): unknown[] {
-  for (const key of keys) {
-    const value = source[key]
-    if (Array.isArray(value)) return value
-  }
-  return []
-}
-
 function parseOption(raw: unknown): AskUserOption | null {
-  const obj = asRecord(raw)
-  if (typeof obj.label !== 'string' || typeof obj.description !== 'string') {
+  try {
+    const option = decodeAskUserOption(raw)
+    return {
+      ...option,
+      recommended: option.recommended === true,
+    }
+  } catch {
     return null
-  }
-  const preview =
-    typeof obj.preview === 'string' && obj.preview.trim()
-      ? obj.preview
-      : undefined
-  return {
-    label: obj.label,
-    description: obj.description,
-    preview,
-    recommended: obj.recommended === true,
   }
 }
 
@@ -79,7 +66,7 @@ function parseQuestion(raw: unknown): AskUserQuestion | null {
     question: obj.question,
     header: obj.header,
     options,
-    multiSelect: obj.multiSelect === true,
+    multiSelect: boolValue(obj, 'multiSelect') === true,
   }
 }
 
@@ -92,7 +79,7 @@ export function parseAskUserInput(
     .filter((q): q is AskUserQuestion => q != null)
   if (questions.length === 0) return null
   const meta = asRecord(args.metadata)
-  const source = typeof meta.source === 'string' ? meta.source : undefined
+  const source = stringValue(meta, 'source') || undefined
   return {
     questions,
     metadata: source ? { source } : undefined,
@@ -116,7 +103,7 @@ export function parseAskUserOutput(text: string): AskUserOutput | null {
     return {
       questions,
       answers: Object.fromEntries(answerEntries),
-      autoSelected: obj.autoSelected === true,
+      autoSelected: boolValue(obj, 'autoSelected') === true,
     }
   } catch {
     return null

@@ -2,7 +2,7 @@
 """Check workspace crate dependency direction rules.
 
 Layer hierarchy:
-  L1 Foundation:   astrcode-core, astrcode-desktop, astrcode-paths
+  L1 Foundation:   astrcode-core, astrcode-paths
   L2 Primitives:   astrcode-session-projection
   L3 Services:     astrcode-extension-sdk, astrcode-ai, astrcode-context,
                    astrcode-log, astrcode-storage, astrcode-s5r-runtime
@@ -11,10 +11,11 @@ Layer hierarchy:
   L5 Runtime:      astrcode-session, astrcode-client, astrcode-bundled-extensions,
                    astrcode-eval
   L6 Server:       astrcode-server
-  L7 CLI:          astrcode-cli
+  L7 Entrypoints:  astrcode-cli, astrcode-desktop
 
 Rule: a crate may only depend on crates at a strictly lower layer.
-Concrete first-party extensions may have production dependents only at the
+Concrete first-party extensions may only depend on astrcode-extension-sdk inside
+the workspace, and may have production dependents only at the
 astrcode-bundled-extensions composition root.
 """
 
@@ -30,7 +31,6 @@ from pathlib import Path
 LAYERS: dict[str, int] = {
     # L1 – Foundation
     "astrcode-core": 1,
-    "astrcode-desktop": 1,
     "astrcode-paths": 1,
     # L2 – Primitive contracts
     "astrcode-session-projection": 2,
@@ -65,8 +65,9 @@ LAYERS: dict[str, int] = {
     "astrcode-session": 5,
     # L6 – Server
     "astrcode-server": 6,
-    # L7 – CLI
+    # L7 – Entrypoints (CLI and Desktop shell)
     "astrcode-cli": 7,
+    "astrcode-desktop": 7,
 }
 
 LAYER_NAMES: dict[int, str] = {
@@ -76,15 +77,14 @@ LAYER_NAMES: dict[int, str] = {
     4: "Integration",
     5: "Runtime",
     6: "Server",
-    7: "CLI",
+    7: "Entrypoints",
 }
 
 # Same-layer exceptions: (dependent, dependency). Each entry states the
 # invariant that the strict layer numbering cannot express.
 ALLOWED_SAME_LAYER: set[tuple[str, str]] = {
-    # astrcode-paths is a leaf path primitive shared by core and desktop startup.
+    # astrcode-paths is a leaf path primitive re-exported by astrcode-core.
     ("astrcode-core", "astrcode-paths"),
-    ("astrcode-desktop", "astrcode-paths"),
     # astrcode-s5r-runtime is the s5r subprocess runtime shared by host and
     # worker; it sits beside the SDK layer it is written against.
     ("astrcode-s5r-runtime", "astrcode-extension-sdk"),
@@ -120,6 +120,18 @@ EXTENSION_INFRASTRUCTURE_CRATES: frozenset[str] = frozenset(
     {"astrcode-extension-sdk", "astrcode-extension-worker"}
 )
 EXTENSION_COMPOSITION_ROOT = "astrcode-bundled-extensions"
+ALLOWED_CONCRETE_EXTENSION_DEPS: frozenset[str] = frozenset(
+    {"astrcode-extension-sdk"}
+)
+S5R_RUNTIME_CRATE = "astrcode-s5r-runtime"
+ALLOWED_S5R_RUNTIME_DEPENDENTS: frozenset[str] = frozenset(
+    {"astrcode-extensions", "astrcode-extension-worker"}
+)
+ALL_DEP_SECTIONS: tuple[str, ...] = (
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+)
 
 
 # ── Workspace discovery ────────────────────────────────────────────
@@ -158,16 +170,12 @@ def discover_members(root: Path) -> dict[str, Path]:
 
 # ── Dependency extraction ──────────────────────────────────────────
 
-def extract_deps(manifest: Path, all_names: set[str]) -> set[str]:
-    """Extract workspace-internal production dependencies."""
-    with open(manifest, "rb") as f:
-        data = tomllib.load(f)
-
-    deps: set[str] = set()
-    for dep_name, spec in data.get("dependencies", {}).items():
-        if dep_name in all_names:
-            deps.add(dep_name)
-    return deps
+def _resolve_dep_name(dep_name: str, spec: object) -> str:
+    if isinstance(spec, dict):
+        package_name = spec.get("package")
+        if isinstance(package_name, str):
+            return package_name
+    return dep_name
 
 
 def extract_deps_from_sections(
@@ -175,16 +183,29 @@ def extract_deps_from_sections(
     all_names: set[str],
     sections: tuple[str, ...],
 ) -> set[str]:
-    """Extract workspace-internal dependencies from selected manifest sections."""
+    """Extract workspace-internal dependencies from selected manifest sections, including target.*."""
     with open(manifest, "rb") as f:
         data = tomllib.load(f)
 
     deps: set[str] = set()
-    for section in sections:
-        for dep_name in data.get(section, {}):
-            if dep_name in all_names:
-                deps.add(dep_name)
+    tables = [data, *data.get("target", {}).values()]
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        for section in sections:
+            section_deps = table.get(section, {})
+            if not isinstance(section_deps, dict):
+                continue
+            for dep_name, spec in section_deps.items():
+                resolved = _resolve_dep_name(dep_name, spec)
+                if resolved in all_names:
+                    deps.add(resolved)
     return deps
+
+
+def extract_deps(manifest: Path, all_names: set[str]) -> set[str]:
+    """Extract workspace-internal production dependencies, including target.*.dependencies."""
+    return extract_deps_from_sections(manifest, all_names, ("dependencies",))
 
 
 # ── Cycle detection ────────────────────────────────────────────────
@@ -233,10 +254,14 @@ def main() -> None:
             print(f"ERROR: crate '{name}' not defined in LAYERS")
         sys.exit(1)
 
-    # Build dependency graph (production deps only)
+    # Build dependency graph (production deps only) and full-section graph
     graph: dict[str, set[str]] = {}
+    all_sections_graph: dict[str, set[str]] = {}
     for name, manifest in members.items():
         graph[name] = extract_deps(manifest, all_names)
+        all_sections_graph[name] = extract_deps_from_sections(
+            manifest, all_names, ALL_DEP_SECTIONS
+        )
 
     violations: list[str] = []
 
@@ -258,6 +283,27 @@ def main() -> None:
         violations.append(
             f"  CONCRETE_EXTENSION_CRATES contains missing workspace crate {crate}"
         )
+
+    # Built-in extensions may only depend on astrcode-extension-sdk inside the
+    # workspace across all dependency sections (AGENTS.md invariant).
+    for crate in sorted(CONCRETE_EXTENSION_CRATES & all_names):
+        disallowed = all_sections_graph[crate] - ALLOWED_CONCRETE_EXTENSION_DEPS
+        for dep in sorted(disallowed):
+            violations.append(
+                f"  concrete extension {crate} may only depend on "
+                f"astrcode-extension-sdk inside the workspace, found {dep}"
+            )
+
+    # astrcode-s5r-runtime is shared strictly between host (astrcode-extensions)
+    # and worker (astrcode-extension-worker); no other crate may depend on it.
+    for crate, deps in sorted(all_sections_graph.items()):
+        if crate == S5R_RUNTIME_CRATE or crate in ALLOWED_S5R_RUNTIME_DEPENDENTS:
+            continue
+        if S5R_RUNTIME_CRATE in deps:
+            violations.append(
+                f"  {crate} must not depend on {S5R_RUNTIME_CRATE}; only "
+                f"{', '.join(sorted(ALLOWED_S5R_RUNTIME_DEPENDENTS))} may depend on it"
+            )
 
     # The production graph has one owner for concrete first-party extension
     # selection. Test-only dependencies remain available for focused fixtures.
@@ -286,16 +332,11 @@ def main() -> None:
     # Check explicit crate boundary rules. These include test-only dependencies
     # when the boundary is part of the embeddable public shape.
     for crate, forbidden in sorted(FORBIDDEN_DEPS.items()):
-        manifest = members.get(crate)
-        if manifest is None:
-            continue
-        deps = extract_deps_from_sections(
-            manifest,
-            all_names,
-            ("dependencies", "dev-dependencies", "build-dependencies"),
-        )
+        deps = all_sections_graph.get(crate, set())
         for dep in sorted(deps & forbidden):
-            violations.append(f"  {crate} must not depend on first-party default crate {dep}")
+            violations.append(
+                f"  {crate} must not depend on first-party default crate {dep}"
+            )
 
     # Check cycles
     cycles = detect_cycles(graph)

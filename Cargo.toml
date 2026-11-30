@@ -64,12 +64,10 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 noyalib = { version = "0.0.53", features = ["compat-serde-yaml"] }
 tempfile = "3.27.0"
 tokio-util = "0.7.18"
-tokio-stream = { version = "0.1.18", features = ["sync"] }
 regex = "1.12.3"
 walkdir = "2.5.0"
 toml = "1.1.4"
 criterion = "0.8"
-glob = "0.3.3"
 globset = "0.4.18"
 ignore = "0.4.25"
 similar = "3.1.0"
@@ -90,7 +88,6 @@ ratatui-crossterm = { version = "0.1.0", features = ["scrolling-regions"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 unicode-width = "0.2.2"
 anyhow = "1.0.104"
-rand = "0.10.2"
 portpicker = "0.1.1"
 tauri = { version = "2.11.2", features = [] }
 tauri-build = { version = "2.6.2", features = [] }
@@ -99,7 +96,7 @@ tauri-plugin-dialog = "2.7.1"
 tauri-plugin-http = "2.5.9"
 scraper = "0.27.0"
 html2text = "0.17.1"
-url = "2.5.8"
+url = "2.5.9"
 ts-rs = { version = "12.0.1", features = ["no-serde-warnings", "serde-json-impl"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 

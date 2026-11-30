@@ -11,7 +11,7 @@ pub use crate::token_estimate::{
 };
 use crate::{
     prompt_engine::system_messages_from_prompt,
-    token_estimate::{estimate_char_budget, estimate_provider_message_tokens},
+    token_estimate::{apply_request_padding, estimate_char_budget, estimate_raw_message_tokens},
 };
 
 /// 一次 provider 请求的 token 快照。
@@ -36,7 +36,8 @@ pub fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
     limits: ModelLimits,
     threshold_percent: f32,
 ) -> PromptTokenSnapshot {
-    let context_tokens = estimate_request_tokens_with_prompt(messages, system_prompt);
+    let context_tokens =
+        estimate_request_tokens_with_prompt(messages.iter().map(Borrow::borrow), system_prompt);
     PromptTokenSnapshot {
         context_tokens,
         threshold_tokens: compact_threshold_tokens(limits.max_input_tokens, threshold_percent),
@@ -45,18 +46,16 @@ pub fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
     }
 }
 
-pub(crate) fn estimate_request_tokens_with_prompt<M: Borrow<LlmMessage>>(
-    messages: &[M],
+pub(crate) fn estimate_request_tokens_with_prompt<'a>(
+    messages: impl IntoIterator<Item = &'a LlmMessage>,
     system_prompt: Option<&str>,
 ) -> usize {
     let system_messages = system_prompt
         .map(system_messages_from_prompt)
         .unwrap_or_default();
-    estimate_provider_message_tokens(
-        system_messages
-            .iter()
-            .chain(messages.iter().map(|message| message.borrow())),
-    )
+    let raw_total = estimate_raw_message_tokens(&system_messages)
+        .saturating_add(estimate_raw_message_tokens(messages));
+    apply_request_padding(raw_total)
 }
 
 /// 根据模型输入窗口和百分比阈值计算 compact 触发 token。

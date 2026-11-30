@@ -24,13 +24,13 @@ use axum::{
 
 use super::{
     super::{HttpState, bad_request_response, internal_error_response},
-    ConfigRequestError, update_config,
+    ConfigRequestError, prepared_config_error_response, update_config,
 };
 use crate::{
     bootstrap::{self, BootstrapOptions},
     config_manager::{
-        ConfigResolve, ConfigUpdateError, PreparedConfigError, ProviderSpec,
-        builtin_provider_catalog, profile_has_resolvable_api_key, resolve_thinking_capability,
+        ConfigResolve, ProviderSpec, builtin_provider_catalog, profile_has_resolvable_api_key,
+        resolve_thinking_capability,
     },
 };
 
@@ -274,32 +274,14 @@ pub(in crate::http) async fn reload_config(State(state): State<HttpState>) -> Re
     let active_small_profile = config.active_small_profile.clone();
     let active_small_model = config.active_small_model.clone();
 
-    let apply_result: Result<(), PreparedConfigError> = state
+    if let Err(error) = state
         .app
         .runtime()
         .config_manager()
         .apply_loaded_config(config)
-        .await;
-    if let Err(error) = apply_result {
-        return match error {
-            // 本路径无 mutation 闭包，`Mutation` 不可构造；`Infallible` 穷尽兜底。
-            ConfigUpdateError::Mutation(infallible) => match infallible {},
-            ConfigUpdateError::Resolve(error) => bad_request_response(
-                "invalid_config",
-                format!("Reloaded config is invalid: {error}"),
-            ),
-            ConfigUpdateError::Provider(error) => bad_request_response("invalid_provider", error),
-            ConfigUpdateError::ExtensionValidation(error) => {
-                bad_request_response("invalid_extension_config", error)
-            },
-            ConfigUpdateError::ExtensionCandidate(error) => {
-                internal_error_response("extension_candidate_failed", error)
-            },
-            ConfigUpdateError::Store(error) => internal_error_response("reload_failed", error),
-            ConfigUpdateError::Transaction(error) => {
-                internal_error_response("config_publication_failed", error)
-            },
-        };
+        .await
+    {
+        return prepared_config_error_response(error, "reload_failed");
     }
     Json(ConfigReloadResponseDto {
         active_profile,
@@ -326,10 +308,6 @@ pub(in crate::http) async fn update_active_selection(
             candidate.active_small_model = Some(model);
         }
         candidate.runtime.approval_mode = Some(approval_mode.as_str().into());
-        candidate
-            .clone()
-            .into_effective()
-            .map_err(|error| ConfigRequestError::new("invalid_selection", error))?;
         Ok(())
     })
     .await;
@@ -711,57 +689,57 @@ fn apply_web_search_config_update(
     let extensions = candidate.extensions.get_or_insert_with(Default::default);
     let web_tools = extensions
         .entry(WEB_TOOLS_EXTENSION_ID.to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !web_tools.is_object() {
-        *web_tools = serde_json::json!({});
-    }
-    let web_tools_obj = web_tools
-        .as_object_mut()
-        .expect("web_tools was normalized to an object");
-    let search_entry = web_tools_obj
-        .entry("search".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !search_entry.is_object() {
-        *search_entry = serde_json::json!({});
-    }
-    let search = search_entry
-        .as_object_mut()
-        .expect("search_entry was normalized to an object");
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let mut web_tools_obj = match std::mem::take(web_tools) {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut search = match web_tools_obj.remove("search") {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
 
-    let provider_value = serde_json::to_value(request.provider)
-        .expect("WebSearchProviderDto serializes to a JSON string");
-    search.insert("provider".to_string(), provider_value);
+    let provider_name = match request.provider {
+        WebSearchProviderDto::DuckDuckGo => "duckduckgo",
+        WebSearchProviderDto::DeepSeek => "deepseek",
+        WebSearchProviderDto::Brave => "brave",
+        WebSearchProviderDto::Serper => "serper",
+    };
+    search.insert(
+        "provider".to_string(),
+        serde_json::Value::String(provider_name.to_string()),
+    );
 
     update_optional_secret(
-        search,
+        &mut search,
         "deepseekApiKey",
         request.deepseek_api_key.as_deref(),
         request.clear_deepseek_api_key,
     );
     update_optional_string(
-        search,
+        &mut search,
         "deepseekApiKeyEnv",
         request.deepseek_api_key_env.as_deref(),
     );
     update_optional_secret(
-        search,
+        &mut search,
         "braveApiKey",
         request.brave_api_key.as_deref(),
         request.clear_brave_api_key,
     );
     update_optional_string(
-        search,
+        &mut search,
         "braveApiKeyEnv",
         request.brave_api_key_env.as_deref(),
     );
     update_optional_secret(
-        search,
+        &mut search,
         "serperApiKey",
         request.serper_api_key.as_deref(),
         request.clear_serper_api_key,
     );
     update_optional_string(
-        search,
+        &mut search,
         "serperApiKeyEnv",
         request.serper_api_key_env.as_deref(),
     );
@@ -778,6 +756,9 @@ fn apply_web_search_config_update(
             serde_json::json!(timeout_secs),
         );
     }
+
+    web_tools_obj.insert("search".to_string(), serde_json::Value::Object(search));
+    *web_tools = serde_json::Value::Object(web_tools_obj);
 
     Ok(())
 }

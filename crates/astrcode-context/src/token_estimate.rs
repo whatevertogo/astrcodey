@@ -5,12 +5,13 @@
 
 use astrcode_core::{
     llm::{LlmContent, LlmMessage},
-    tool::ToolDefinition,
+    tool::{ToolDefinition, read_image::ReadToolInlinePayload},
 };
 
 const MESSAGE_BASE_TOKENS: usize = 6;
 const TOOL_CALL_BASE_TOKENS: usize = 12;
 const CHARS_PER_TOKEN: usize = 4;
+const MAX_IMAGE_ESTIMATED_TOKENS: usize = 2048;
 const REQUEST_PADDING_NUMERATOR: usize = 4;
 const REQUEST_PADDING_DENOMINATOR: usize = 3;
 
@@ -28,11 +29,17 @@ pub fn estimate_request_tokens<M: std::borrow::Borrow<LlmMessage>>(
     apply_request_padding(raw_total)
 }
 
+pub(crate) fn estimate_raw_message_tokens<'a>(
+    messages: impl IntoIterator<Item = &'a LlmMessage>,
+) -> usize {
+    messages.into_iter().map(estimate_message_tokens).sum()
+}
+
 /// 估算一组已经按 provider 线缆形状构造好的消息。
 pub fn estimate_provider_message_tokens<'a>(
     messages: impl IntoIterator<Item = &'a LlmMessage>,
 ) -> usize {
-    apply_request_padding(messages.into_iter().map(estimate_message_tokens).sum())
+    apply_request_padding(estimate_raw_message_tokens(messages))
 }
 
 /// 估算 provider 请求中的工具定义 token。
@@ -58,7 +65,7 @@ pub fn estimate_provider_request_tokens(
         .saturating_add(estimate_tool_definition_tokens(tools))
 }
 
-fn apply_request_padding(raw_total: usize) -> usize {
+pub(crate) fn apply_request_padding(raw_total: usize) -> usize {
     raw_total
         .saturating_mul(REQUEST_PADDING_NUMERATOR)
         .div_ceil(REQUEST_PADDING_DENOMINATOR)
@@ -93,8 +100,8 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
     match content {
         LlmContent::Text { text } => estimate_text_tokens(text),
         LlmContent::Image { base64, .. } => {
-            // Base64 是 ASCII，字节长度等于字符数，无需扫描整段图片数据。
-            estimate_char_tokens(base64.len()).max(1)
+            // Base64 是 ASCII，字节长度等于字符数；视觉块 token 按上限封顶避免数 MB 图虚高。
+            estimate_char_tokens(base64.len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
         },
         LlmContent::ToolCall {
             call_id,
@@ -115,7 +122,14 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
             tool_call_id,
             content,
             ..
-        } => estimate_text_tokens(tool_call_id) + estimate_text_tokens(content),
+        } => {
+            let content_tokens = if ReadToolInlinePayload::is_inline_image_json(content) {
+                estimate_char_tokens(content.len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
+            } else {
+                estimate_text_tokens(content)
+            };
+            estimate_text_tokens(tool_call_id) + content_tokens
+        },
     }
 }
 
@@ -167,5 +181,29 @@ mod tests {
         }];
         assert!(estimate_tool_definition_tokens(&tools) > 0);
         assert!(estimate_provider_request_tokens(std::slice::from_ref(&message), &tools) > 26);
+    }
+
+    #[test]
+    fn large_images_and_inline_image_tool_results_are_capped() {
+        let large_base64 = "A".repeat(400_000);
+        let mut user_img = LlmMessage::user("");
+        user_img.content = vec![LlmContent::Image {
+            base64: large_base64.clone(),
+            media_type: "image/png".into(),
+            filename: None,
+        }];
+        assert_eq!(
+            estimate_message_tokens(&user_img),
+            MESSAGE_BASE_TOKENS + MAX_IMAGE_ESTIMATED_TOKENS
+        );
+
+        let inline_json = ReadToolInlinePayload::image("image/png", large_base64)
+            .to_content_string()
+            .expect("serialize inline image");
+        let tool_img = LlmMessage::tool("read", "call-1", inline_json, false);
+        assert_eq!(
+            estimate_message_tokens(&tool_img),
+            MESSAGE_BASE_TOKENS + estimate_text_tokens("call-1") + MAX_IMAGE_ESTIMATED_TOKENS
+        );
     }
 }

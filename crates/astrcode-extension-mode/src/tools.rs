@@ -96,6 +96,18 @@ pub(crate) struct UpsertPlanArgs {
     content: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModeTransitionSource {
+    SlashCommand,
+    ToolCall { require_approval: bool },
+}
+
+enum SwitchModeStep {
+    AlreadyInMode { current_mode: String },
+    GateBlocked { mode_name: String },
+    Switched { from: ModeId, to: ModeId },
+}
+
 /// Transition context messages for mode entry/exit.
 fn transition_context(from: &ModeId, to: &ModeId, user_initiated: bool) -> Option<String> {
     match (from.as_str(), to.as_str()) {
@@ -112,6 +124,37 @@ fn transition_context(from: &ModeId, to: &ModeId, user_initiated: bool) -> Optio
     }
 }
 
+pub(crate) fn apply_mode_transition(
+    state: &mut store::ModeState,
+    catalog: &ModeCatalog,
+    target_id: &ModeId,
+    source: ModeTransitionSource,
+) -> Result<bool, String> {
+    let current_id = ModeId::from_raw(&state.current_mode);
+    if current_id == *target_id {
+        return Ok(false);
+    }
+
+    validate_transition(catalog, &current_id, target_id)?;
+
+    let exit_requires_approval = match source {
+        ModeTransitionSource::SlashCommand => false,
+        ModeTransitionSource::ToolCall { .. } => state.user_initiated,
+    };
+    state.previous_mode = Some(state.current_mode.clone());
+    state.current_mode = target_id.as_str().to_string();
+    state.user_initiated = match source {
+        ModeTransitionSource::SlashCommand => target_id.as_str() == "plan",
+        ModeTransitionSource::ToolCall { require_approval } => {
+            target_id.as_str() == "plan" && require_approval
+        },
+    };
+
+    let context = transition_context(&current_id, target_id, exit_requires_approval);
+    state.replace_pending_transition(context);
+    Ok(true)
+}
+
 pub(crate) fn handle_switch_mode(
     args: SwitchModeArgs,
     mode_root: &Path,
@@ -119,87 +162,102 @@ pub(crate) fn handle_switch_mode(
     catalog: &ModeCatalog,
 ) -> Result<ToolResult, String> {
     let target_id = ModeId::from_raw(&args.mode);
-    let mut state = store::load_mode_state(mode_root)?;
-    let current_id = ModeId::from_raw(&state.current_mode);
-
-    if current_id == target_id {
-        let spec = catalog.get(&target_id);
-        let mode_name = spec.map(|s| s.name.as_str()).unwrap_or(&args.mode);
-        return Ok(ToolResult::text(
-            format!("Already in {mode_name} mode."),
-            false,
-            tool_metadata([
-                ("currentMode", json!(state.current_mode)),
-                ("targetMode", json!(args.mode)),
-            ]),
-        ));
-    }
-
-    validate_transition(catalog, &current_id, &target_id)?;
-
-    let current_spec = catalog
-        .get(&current_id)
-        .ok_or_else(|| format!("unknown current mode '{}'", current_id))?;
-
-    // Require plan artifact before leaving plan mode.
-    if current_spec.requires_plan_artifact {
-        match store::load_plan(plan_dir)? {
-            None => {
-                return Ok(ToolResult::text(
-                    format!(
-                        "Cannot exit {} mode: no plan artifact found. Create one with \
-                         {UPSERT_PLAN_TOOL_NAME} first.",
-                        current_spec.name
-                    ),
-                    true,
-                    tool_metadata([("gateBlocked", json!("no_plan_artifact"))]),
-                ));
-            },
-            Some(_content) => {},
+    let step = store::update_mode_state(mode_root, |state| {
+        let current_id = ModeId::from_raw(&state.current_mode);
+        if current_id == target_id {
+            return Ok((
+                false,
+                SwitchModeStep::AlreadyInMode {
+                    current_mode: state.current_mode.clone(),
+                },
+            ));
         }
-    }
 
-    let target_spec = catalog
-        .get(&target_id)
-        .ok_or_else(|| format!("unknown target mode '{}'", args.mode))?;
+        validate_transition(catalog, &current_id, &target_id)?;
 
-    state.previous_mode = Some(state.current_mode.clone());
-    state.current_mode = target_id.as_str().to_string();
+        let current_spec = catalog
+            .get(&current_id)
+            .ok_or_else(|| format!("unknown current mode '{current_id}'"))?;
 
-    if target_id.as_str() == "plan" {
-        state.user_initiated = args.require_approval;
-    }
+        // Require plan artifact before leaving plan mode.
+        if current_spec.requires_plan_artifact && store::load_plan(plan_dir)?.is_none() {
+            return Ok((
+                false,
+                SwitchModeStep::GateBlocked {
+                    mode_name: current_spec.name.clone(),
+                },
+            ));
+        }
 
-    let context = transition_context(&current_id, &target_id, state.user_initiated);
+        apply_mode_transition(
+            state,
+            catalog,
+            &target_id,
+            ModeTransitionSource::ToolCall {
+                require_approval: args.require_approval,
+            },
+        )?;
+        Ok((
+            true,
+            SwitchModeStep::Switched {
+                from: current_id,
+                to: target_id.clone(),
+            },
+        ))
+    })?;
 
-    state.replace_pending_transition(context);
-    store::save_mode_state(mode_root, &state)?;
-
-    Ok(ToolResult::text(
-        format!(
-            "Switched from {} to {} mode.{}",
-            current_id,
-            target_spec.name,
-            if target_spec.restricted_tools.is_empty() {
-                String::new()
-            } else {
+    match step {
+        SwitchModeStep::AlreadyInMode { current_mode } => {
+            let spec = catalog.get(&target_id);
+            let mode_name = spec.map(|s| s.name.as_str()).unwrap_or(&args.mode);
+            Ok(ToolResult::text(
+                format!("Already in {mode_name} mode."),
+                false,
+                tool_metadata([
+                    ("currentMode", json!(current_mode)),
+                    ("targetMode", json!(args.mode)),
+                ]),
+            ))
+        },
+        SwitchModeStep::GateBlocked { mode_name } => Ok(ToolResult::text(
+            format!(
+                "Cannot exit {mode_name} mode: no plan artifact found. Create one with \
+                 {UPSERT_PLAN_TOOL_NAME} first."
+            ),
+            true,
+            tool_metadata([("gateBlocked", json!("no_plan_artifact"))]),
+        )),
+        SwitchModeStep::Switched { from, to } => {
+            let target_spec = catalog
+                .get(&to)
+                .ok_or_else(|| format!("unknown target mode '{}'", args.mode))?;
+            Ok(ToolResult::text(
                 format!(
-                    " Restricted tools: {}.",
-                    target_spec
-                        .restricted_tools
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-        ),
-        false,
-        tool_metadata([
-            ("fromMode", json!(current_id.to_string())),
-            ("toMode", json!(target_id.to_string())),
-        ]),
-    ))
+                    "Switched from {} to {} mode.{}",
+                    from,
+                    target_spec.name,
+                    if target_spec.restricted_tools.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " Restricted tools: {}.",
+                            target_spec
+                                .restricted_tools
+                                .iter()
+                                .map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                ),
+                false,
+                tool_metadata([
+                    ("fromMode", json!(from.to_string())),
+                    ("toMode", json!(to.to_string())),
+                ]),
+            ))
+        },
+    }
 }
 
 pub(crate) fn handle_upsert_plan(

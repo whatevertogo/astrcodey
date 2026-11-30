@@ -5,8 +5,8 @@ use astrcode_core::llm::{LlmMessage, ModelLimits, provider_visible_shared_messag
 use crate::{
     ContextSettings,
     token_budget::{
-        PromptTokenSnapshot, build_prompt_snapshot, estimate_turn_growth, should_compact,
-        should_compact_predictive,
+        PromptTokenSnapshot, build_prompt_snapshot, compact_threshold_tokens, estimate_turn_growth,
+        should_compact, should_compact_predictive,
     },
 };
 
@@ -62,16 +62,23 @@ impl LlmContextAssembler {
         model_limits: ModelLimits,
         provider_input_tokens: Option<usize>,
     ) -> PromptTokenSnapshot {
-        let mut snapshot = build_prompt_snapshot(
+        if let Some(context_tokens) = provider_input_tokens {
+            return PromptTokenSnapshot {
+                context_tokens,
+                threshold_tokens: compact_threshold_tokens(
+                    model_limits.max_input_tokens,
+                    self.settings.compact_threshold_percent,
+                ),
+                max_input_tokens: model_limits.max_input_tokens,
+                max_output_tokens: model_limits.max_output_tokens,
+            };
+        }
+        build_prompt_snapshot(
             messages,
             system_prompt,
             model_limits,
             self.settings.compact_threshold_percent,
-        );
-        if let Some(context_tokens) = provider_input_tokens {
-            snapshot.context_tokens = context_tokens;
-        }
-        snapshot
+        )
     }
 }
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Post-install script: resolve the correct platform-specific binary package.
+// Post-install script: stage the platform-specific binary alongside bin/astrcode
+// without overwriting the Node launcher itself.
 
 const {
   existsSync,
@@ -30,13 +31,13 @@ if (!pkg) {
   process.exit(1);
 }
 
+const isWindows = platform === 'win32';
 let binaryPath;
 try {
-  const pkgDir = require.resolve(`${pkg}/package.json`);
-  const pkgRoot = join(pkgDir, '..');
-  const ext = platform === 'win32' ? '.exe' : '';
-  binaryPath = join(pkgRoot, `astrcode${ext}`);
-} catch (e) {
+  const pkgJsonPath = require.resolve(`${pkg}/package.json`);
+  const pkgRoot = join(pkgJsonPath, '..');
+  binaryPath = join(pkgRoot, isWindows ? 'astrcode.exe' : 'astrcode');
+} catch {
   console.error(`Failed to find platform package ${pkg}. Try reinstalling.`);
   process.exit(1);
 }
@@ -51,16 +52,15 @@ if (!existsSync(binDir)) {
   mkdirSync(binDir, { recursive: true });
 }
 
-const ext = platform === 'win32' ? '.exe' : '';
-const dest = join(binDir, `astrcode${ext}`);
+const dest = join(binDir, isWindows ? 'astrcode.exe' : 'astrcode-bin');
 try {
   if (existsSync(dest)) {
     unlinkSync(dest);
   }
   linkSync(binaryPath, dest);
-} catch (e) {
+} catch {
   copyFileSync(binaryPath, dest);
 }
-if (platform !== 'win32') {
+if (!isWindows) {
   chmodSync(dest, 0o755);
 }

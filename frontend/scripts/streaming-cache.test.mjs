@@ -8,6 +8,7 @@ import {
   updateStreamingMarkdownSplit,
 } from '../../target/frontend-streaming/markdownStreaming.js'
 import {
+  cachedThinkingExtraction,
   extractThinkingBlocks,
   updateThinkingExtractionState,
 } from '../../target/frontend-streaming/thinkingExtraction.js'
@@ -83,8 +84,10 @@ assert.equal(
 
 const thinkingCases = [
   'plain answer',
-  'emoji🙂 before <think-block> hidden </think-block> after',
+  'plain emoji 🚀🎉 without angle brackets across chunks',
+  'emoji🙂 before <think-block> hidden 🚀 </think-block> after',
   'before <think-block> hidden </think-block> after',
+  'math x < y before <think-block> inner </think-block> done',
   '<think-block> first </think-block>\nvisible\n<think-block> first </think-block>',
   'start <think-block> still open',
   'a <THINK-BLOCK> caps </THINK-BLOCK> z',
@@ -100,6 +103,11 @@ for (const text of thinkingCases) {
         visibleText: state.visibleText,
         thinkingBlocks: state.thinkingBlocks,
       },
+      legacyThinkingExtraction(prefix),
+      prefix
+    )
+    assert.deepEqual(
+      cachedThinkingExtraction('stream-block', prefix),
       legacyThinkingExtraction(prefix),
       prefix
     )

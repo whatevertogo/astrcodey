@@ -4,7 +4,10 @@
 //! 是否存在上一轮 compact summary。真正的“保留哪些尾部消息”在
 //! `compaction` 主流程中完成。
 
-use astrcode_core::llm::{LlmContent, LlmMessage, LlmRole};
+use astrcode_core::{
+    llm::{LlmContent, LlmMessage, LlmRole},
+    tool::read_image::ReadToolInlinePayload,
+};
 
 use super::{
     assemble::{
@@ -58,7 +61,13 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
             LlmContent::ToolCall {
                 name, arguments, ..
             } => format!("requested tool {name} with {arguments}"),
-            LlmContent::ToolResult { content, .. } => content.clone(),
+            LlmContent::ToolResult { content, .. } => {
+                if ReadToolInlinePayload::is_inline_image_json(content) {
+                    "[image]".to_string()
+                } else {
+                    content.clone()
+                }
+            },
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -128,4 +137,25 @@ fn first_tool_is_error(message: &LlmMessage) -> bool {
         .content
         .iter()
         .any(|content| matches!(content, LlmContent::ToolResult { is_error: true, .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_message_text_replaces_inline_image_tool_result_with_placeholder() {
+        let payload = ReadToolInlinePayload::image("image/png", "aGVsbG8=".repeat(128))
+            .to_content_string()
+            .expect("serialize inline image");
+        let tool_msg = LlmMessage::tool("read", "call-img", payload, false);
+        assert_eq!(visible_message_text(&tool_msg), "[image]");
+
+        let prepared = prepare_compact_input(&[tool_msg]);
+        assert_eq!(prepared.messages.len(), 1);
+        assert_eq!(
+            visible_message_text(&prepared.messages[0]),
+            "tool read result (call-img):\n[image]"
+        );
+    }
 }

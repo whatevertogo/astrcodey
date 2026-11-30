@@ -1,3 +1,4 @@
+import type { ConversationBlockDto, ConversationDeltaDto } from './generated'
 import {
   AGENT_SESSION_STATUSES,
   APPROVAL_DECISIONS,
@@ -9,6 +10,8 @@ import {
 import type {
   AgentSessionLink,
   AgentSessionUpdate,
+  AskUserOption,
+  AskUserQuestion,
   ConversationBlock,
   ConversationControlState,
   ConversationCursor,
@@ -22,6 +25,23 @@ import type {
   PromptAttachmentWire,
   ToolApproval,
 } from './types'
+
+type AssertNever<T extends never> = T
+
+export interface ConversationKindSyncCheck {
+  extraBlock: AssertNever<
+    Exclude<ConversationBlock['kind'], ConversationBlockDto['kind']>
+  >
+  missingBlock: AssertNever<
+    Exclude<ConversationBlockDto['kind'], ConversationBlock['kind']>
+  >
+  extraDelta: AssertNever<
+    Exclude<ConversationDelta['kind'], ConversationDeltaDto['kind']>
+  >
+  missingDelta: AssertNever<
+    Exclude<ConversationDeltaDto['kind'], ConversationDelta['kind']>
+  >
+}
 
 type JsonObject = Record<string, unknown>
 
@@ -60,6 +80,18 @@ function optionalString(source: JsonObject, name: string): string | undefined {
 
 function requiredBoolean(source: JsonObject, name: string): boolean {
   const value = source[name]
+  if (typeof value !== 'boolean') {
+    throw new ProtocolDecodeError(`expected boolean ${name}`)
+  }
+  return value
+}
+
+function optionalBoolean(
+  source: JsonObject,
+  name: string
+): boolean | undefined {
+  const value = source[name]
+  if (value == null) return undefined
   if (typeof value !== 'boolean') {
     throw new ProtocolDecodeError(`expected boolean ${name}`)
   }
@@ -276,13 +308,6 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
       return { kind, control: decodeConversationControlState(object.control) }
     case 'rehydrateRequired':
       return { kind }
-    case 'sessionContinued':
-      return {
-        kind,
-        parentSessionId: requiredString(object, 'parentSessionId'),
-        newSessionId: requiredString(object, 'newSessionId'),
-        parentCursor: decodeConversationCursor(object.parentCursor),
-      }
     case 'toolArgumentsDelta':
       return {
         kind,
@@ -367,29 +392,24 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
   }
 }
 
-function decodeAskUserOption(value: unknown) {
+export function decodeAskUserOption(value: unknown): AskUserOption {
   const object = decodeObject(value, 'ask-user option')
+  const preview = optionalString(object, 'preview')
   return {
     label: requiredString(object, 'label'),
     description: requiredString(object, 'description'),
-    preview: optionalString(object, 'preview'),
-    recommended:
-      object.recommended === undefined
-        ? undefined
-        : requiredBoolean(object, 'recommended'),
+    preview: preview?.trim() ? preview : undefined,
+    recommended: optionalBoolean(object, 'recommended'),
   }
 }
 
-function decodeAskUserQuestion(value: unknown) {
+export function decodeAskUserQuestion(value: unknown): AskUserQuestion {
   const object = decodeObject(value, 'ask-user question')
   return {
     question: requiredString(object, 'question'),
     header: requiredString(object, 'header'),
     options: arrayField(object, 'options').map(decodeAskUserOption),
-    multiSelect:
-      object.multiSelect === undefined
-        ? undefined
-        : requiredBoolean(object, 'multiSelect'),
+    multiSelect: optionalBoolean(object, 'multiSelect'),
   }
 }
 

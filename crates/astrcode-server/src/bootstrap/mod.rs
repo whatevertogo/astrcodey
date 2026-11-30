@@ -245,7 +245,7 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
         &cwd,
     );
     config_manager
-        .initialize_extensions()
+        .initialize_extensions_from_effective()
         .await
         .map_err(|error| BootstrapError::Extension(error.to_string()))?;
     if let Err(error) = session_manager
@@ -419,6 +419,54 @@ id = "overlay-model"
         assert_eq!(config.active_model, "overlay-model");
         assert_eq!(config.profiles[0].name, "overlay");
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn bootstrap_with_falls_back_when_raw_config_is_unresolvable() {
+        let root = isolated_test_dir("bad-config-fallback");
+        let workspace = root.join("workspace");
+        let config_path = root.join("config.toml");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &config_path,
+            r#"version = "1"
+activeProfile = "missing-profile"
+activeModel = "missing-model"
+"#,
+        )
+        .unwrap();
+
+        let runtime = bootstrap_with(BootstrapOptions {
+            config_path: Some(config_path),
+            working_dir: Some(workspace),
+            ..BootstrapOptions::default()
+        })
+        .await
+        .expect("bootstrap should succeed using fallback effective config");
+
+        assert_eq!(
+            runtime
+                .config_manager()
+                .raw_config_snapshot()
+                .active_profile,
+            "missing-profile"
+        );
+        assert_eq!(
+            runtime.config_manager().read_effective().llm.provider_kind,
+            astrcode_core::config::LlmSettings::unconfigured().provider_kind
+        );
+        assert!(
+            !runtime
+                .extension_runner()
+                .registry_snapshot()
+                .await
+                .extensions
+                .is_empty()
+        );
+
+        runtime.shutdown_extensions().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 }

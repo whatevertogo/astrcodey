@@ -34,12 +34,7 @@ impl CommandHandler {
             self.send_error(40400, "No active session");
             return;
         };
-        match self
-            .runtime
-            .event_store()
-            .session_read_model(session_id)
-            .await
-        {
+        match self.runtime.session_manager().read_model(session_id).await {
             Ok(state) => self.event_bus.send_session_resumed(&state),
             Err(e) => self.send_error(40401, &format!("Session not found: {e}")),
         }
