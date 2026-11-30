@@ -52,20 +52,10 @@ pub(crate) fn build_request_body(
     tools: &[ToolDefinition],
     stream: bool,
 ) -> Result<serde_json::Value, astrcode_core::llm::LlmError> {
-    let (system, api_messages) = convert_messages(messages);
-    let mut request_body = serde_json::json!({
-        "model": config.model_id,
-        "messages": api_messages,
-        "max_tokens": config.max_output_tokens,
-    });
+    let mut request_body = build_request_without_thinking(config, messages, tools);
+    request_body["max_tokens"] = serde_json::json!(config.max_output_tokens);
     if stream {
         request_body["stream"] = serde_json::json!(true);
-    }
-    if let Some(sys) = system {
-        request_body["system"] = sys;
-    }
-    if !tools.is_empty() {
-        request_body["tools"] = convert_tools(tools, config.supports_strict_tool_use);
     }
     apply_anthropic_thinking(config, &mut request_body)?;
     Ok(request_body)
@@ -294,7 +284,7 @@ impl AnthropicMapper {
         serde_json::json!({
             "type": "tool_result",
             "tool_use_id": id,
-            "content": content,
+            "content": anthropic_tool_result_content(content),
             "is_error": is_error,
         })
     }
@@ -312,15 +302,10 @@ fn convert_tool_result_block(msg: &LlmMessage) -> serde_json::Value {
             is_error,
         } = content
         {
-            return serde_json::json!({
-                "type": "tool_result",
-                "tool_use_id": tool_call_id,
-                "content": anthropic_tool_result_content(content),
-                "is_error": is_error,
-            });
+            return AnthropicMapper::tool_result(tool_call_id, content, *is_error);
         }
     }
-    serde_json::json!({"type": "tool_result", "tool_use_id": "", "content": "", "is_error": false})
+    AnthropicMapper::tool_result("", "", false)
 }
 
 fn has_only_tool_results(msg: &serde_json::Value) -> bool {
@@ -379,7 +364,9 @@ fn mark_history_cache_breakpoint(api_messages: &mut [serde_json::Value]) {
 mod tests {
     use astrcode_core::{
         llm::{LlmContent, LlmMessage, LlmRole, thinking::ThinkingConfig},
-        tool::{ToolDefinition, ToolOrigin, parse_tool_arguments},
+        tool::{
+            ToolDefinition, ToolOrigin, parse_tool_arguments, read_image::ReadToolInlinePayload,
+        },
     };
 
     use super::*;
@@ -391,6 +378,22 @@ mod tests {
         assert_eq!(json["role"], "user");
         assert_eq!(json["content"][0]["type"], "text");
         assert_eq!(json["content"][0]["text"], "hello");
+
+        let inline_image = ReadToolInlinePayload::image("image/png", "aGVsbG8=")
+            .to_content_string()
+            .unwrap();
+        let user_tool_result = LlmMessage {
+            role: LlmRole::User,
+            content: vec![LlmContent::ToolResult {
+                tool_call_id: "call_img".into(),
+                content: inline_image,
+                is_error: false,
+            }],
+            name: None,
+            reasoning_content: None,
+        };
+        let mapped = AnthropicMapper::map_user(&user_tool_result);
+        assert_eq!(mapped["content"][0]["content"][0]["type"], "image");
     }
 
     #[test]

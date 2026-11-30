@@ -351,3 +351,37 @@ async fn disabled_bundled_extension_configs_validate_before_commit() {
 
     assert!(runner.shutdown().await.is_empty());
 }
+
+#[tokio::test]
+async fn initialize_extensions_from_effective_succeeds_when_raw_config_is_invalid() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.toml");
+    let config_store: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(config_path));
+    let invalid_raw = Config {
+        active_profile: "missing".into(),
+        active_model: "missing-model".into(),
+        ..Config::default()
+    };
+    let mut fallback_source = test_config();
+    enable_only_coding(&mut fallback_source);
+    let fallback_effective = fallback_source.into_effective().unwrap();
+    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
+    let (manager, _) = ConfigManager::from_loaded_config(
+        config_store,
+        invalid_raw,
+        fallback_effective,
+        Arc::clone(&runner),
+        temp_dir.path().to_path_buf(),
+        Default::default(),
+    )
+    .unwrap();
+
+    manager
+        .initialize_extensions_from_effective()
+        .await
+        .expect("startup extension initialization must use effective fallback config");
+    assert_eq!(manager.raw_config_snapshot().active_profile, "missing");
+    assert_eq!(shell_timeout_secs(&runner, temp_dir.path()).await, None);
+
+    assert!(runner.shutdown().await.is_empty());
+}

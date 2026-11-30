@@ -599,6 +599,10 @@ async fn settled_history_skips_startup_replay_until_its_cache_or_log_changes() {
     drop(repo);
 
     let reopened = new_repo();
+    assert_eq!(
+        reopened.sessions_to_inspect_on_startup().await.unwrap(),
+        vec![unfinished.clone()]
+    );
     let both = vec![settled.clone(), unfinished.clone()];
     for id in &both {
         reopened.session_read_model(id).await.unwrap();
@@ -763,5 +767,37 @@ async fn session_listing_skips_unreadable_event_logs() {
     assert!(matches!(
         reopened.session_read_model(&corrupt_id).await,
         Err(StorageError::CorruptLog(_))
+    ));
+}
+
+#[tokio::test]
+async fn delete_session_closes_open_writer_before_removing_tree() {
+    let dir = tempdir().unwrap();
+    let parent_id = SessionId::new("delete-parent");
+    let child_id = SessionId::new("delete-child");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+
+    repo.create_session(started_event(&parent_id))
+        .await
+        .unwrap();
+    let mut child_started = started_event(&child_id);
+    let DurableEventPayload::SessionStarted(started) = &mut child_started.payload else {
+        unreachable!("fixture must contain SessionStarted");
+    };
+    started.parent = Some(ParentSessionRef {
+        session_id: parent_id.clone(),
+    });
+    started.source_extension = Some("test".into());
+    repo.create_session(child_started).await.unwrap();
+    repo.append_event(user_event(&child_id, "dirty write"))
+        .await
+        .unwrap();
+
+    let parent_dir = repo.find_session_dir(&parent_id).await.unwrap();
+    repo.delete_session(&parent_id).await.unwrap();
+    assert!(!parent_dir.exists());
+    assert!(matches!(
+        repo.session_read_model(&child_id).await,
+        Err(StorageError::NotFound(_))
     ));
 }

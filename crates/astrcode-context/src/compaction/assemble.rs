@@ -17,6 +17,8 @@ const COMPACT_CONTINUATION_INSTRUCTIONS: &str =
 const COMPACT_TRANSCRIPT_HINT_PREFIX: &str = "If you need specific details from before compaction \
                                               (like exact code snippets, error messages, or \
                                               content you generated), read the full transcript at ";
+const COMPACT_EXTENSION_INSTRUCTIONS_HEADER: &str = "Extension instructions to preserve:";
+const COMPACT_EXTENSION_INSTRUCTIONS_MARKER: &str = "\n\nExtension instructions to preserve:\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompactSummaryEnvelope {
@@ -64,7 +66,7 @@ pub(super) fn compact_summary_message_text(
 
     if !options.custom_instructions.is_empty() {
         body.push(String::new());
-        body.push("Extension instructions to preserve:".to_string());
+        body.push(COMPACT_EXTENSION_INSTRUCTIONS_HEADER.to_string());
         for instruction in &options.custom_instructions {
             body.push(format!("- {instruction}"));
         }
@@ -85,6 +87,7 @@ pub(super) fn parse_compact_summary_message(content: &str) -> Option<CompactSumm
         .map(str::trim)
         .unwrap_or(trimmed);
     let body = strip_compact_preamble(body);
+    let body = strip_compact_extension_instructions(body);
     let body = strip_compact_transcript_hint(body);
     let summary = body
         .trim_start()
@@ -106,6 +109,18 @@ fn strip_compact_preamble(body: &str) -> &str {
         .strip_prefix(COMPACT_CONTINUATION_INSTRUCTIONS)
         .map(str::trim)
         .unwrap_or(stripped)
+}
+
+fn strip_compact_extension_instructions(body: &str) -> &str {
+    let trimmed = body.trim_end();
+    let Some((prefix, suffix)) = trimmed.rsplit_once(COMPACT_EXTENSION_INSTRUCTIONS_MARKER) else {
+        return trimmed;
+    };
+    if suffix.trim_start().starts_with('-') {
+        prefix.trim_end()
+    } else {
+        trimmed
+    }
 }
 
 fn strip_compact_transcript_hint(body: &str) -> &str {

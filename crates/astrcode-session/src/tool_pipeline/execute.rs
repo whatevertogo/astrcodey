@@ -55,7 +55,7 @@ impl ToolCalls {
         uncommitted_calls: &mut HashSet<String>,
     ) -> Result<Vec<String>, TurnError> {
         let mut discovered_tools = Vec::new();
-        let tools = Arc::from(input.tools);
+        let tools = Arc::clone(&input.tools);
         let mut parallel_batch = Vec::new();
         let mut parallel_batch_start = None;
 

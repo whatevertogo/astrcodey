@@ -1,14 +1,10 @@
 // Shared style constants
-export const pillBase =
+const pillBase =
   'inline-flex min-h-[20px] shrink-0 items-center rounded px-1.5 text-[11px] font-medium tracking-normal'
 export const pillNeutral = `${pillBase} text-text-muted`
-export const pillSuccess = `${pillBase} text-success`
-export const pillDanger = `${pillBase} text-danger`
 
 export const ghostIconButton =
   'inline-flex items-center justify-center rounded-lg text-text-muted transition-colors duration-150 hover:bg-surface-muted hover:text-text-primary'
-export const chevronIcon =
-  'inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-text-muted transition-transform duration-150 ease-out group-open:rotate-90'
 
 export const composerShell =
   'rounded-[20px] border border-border bg-surface shadow-[0_8px_28px_rgba(0,0,0,0.06)] transition-[border-color,box-shadow] duration-150 focus-within:border-border-strong focus-within:shadow-[0_10px_32px_rgba(0,0,0,0.09)]'
@@ -27,12 +23,7 @@ export const codeBlockContent =
 export const errorSurface =
   'self-stretch rounded-lg border border-danger/15 bg-danger-soft/50 px-4 py-3 text-danger'
 export const emptyStateSurface = 'px-6 py-8 text-center text-sm text-text-muted'
-export const assistantAvatar =
-  'inline-flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-transparent text-accent'
-export const expandableBody = 'mb-3 ml-2 mt-2 border-l-2 border-border pl-4'
 
-/** ToolCallBlock 内容区内边距（与 toolCodePreviewBleed 配套）。 */
-export const toolPanelPaddingX = 'px-4'
 /** 代码预览向卡片内缘延伸，抵消外层 padding，左侧略紧以贴近行号。 */
 export const toolCodePreviewBleed = '-mx-4 pl-3 pr-4'
 export const toolPanelScrollViewport =
@@ -51,7 +42,6 @@ export const btnSecondary =
   'rounded-lg border border-border bg-surface px-4 py-2 text-[13px] font-medium text-text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-text-primary'
 export const btnPrimary =
   'rounded-lg border-none bg-btn-primary-bg px-4 py-2 text-[13px] font-medium text-btn-primary-fg transition-opacity duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40'
-export const overlayBackdrop = 'var(--overlay-backdrop)'
 
 export const PHASE_BG_CLASS: Record<string, string> = {
   idle: 'bg-phase-idle',

@@ -3,7 +3,11 @@ import {
   toolCallIsTerminal,
   type ConversationBlock,
 } from '../../services/types'
-import { extractThinkingBlocks } from './thinkingExtraction'
+import {
+  cachedThinkingExtraction,
+  extractThinkingBlocks,
+  type ThinkingExtraction,
+} from './thinkingExtraction'
 import {
   boolValue,
   compactPreviewLine,
@@ -210,15 +214,28 @@ export function streamingMessageListItemId(
   return null
 }
 
+function assistantExtractionFor(block: AssistantBlock): ThinkingExtraction {
+  if (block.reasoningContent) {
+    return {
+      visibleText: block.text,
+      thinkingBlocks: [block.reasoningContent],
+    }
+  }
+  if (block.status === 'streaming') {
+    return {
+      visibleText: cachedThinkingExtraction(block.id, block.text).visibleText,
+      thinkingBlocks: [],
+    }
+  }
+  return extractThinkingBlocks(block.text)
+}
+
 export function assistantThinkingBlocks(block: AssistantBlock): string[] {
-  if (block.reasoningContent) return [block.reasoningContent]
-  if (block.status === 'streaming') return []
-  return extractThinkingBlocks(block.text).thinkingBlocks
+  return assistantExtractionFor(block).thinkingBlocks
 }
 
 export function assistantVisibleText(block: AssistantBlock): string {
-  if (block.reasoningContent) return block.text
-  return extractThinkingBlocks(block.text).visibleText
+  return assistantExtractionFor(block).visibleText
 }
 
 export function assistantRunCopyText(blocks: AssistantLikeBlock[]): string {
@@ -390,8 +407,15 @@ function toolHasAttention(block: ToolBlock): boolean {
 export function buildAssistantRunModel(
   blocks: AssistantLikeBlock[]
 ): AssistantRunModel {
-  const finalReplyBlock = finalReplyBlockFor(blocks)
   const segments = buildRunSegments(blocks)
+  let finalReplyBlock: AssistantBlock | null = null
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const segment = segments[index]
+    if (segment.type === 'content') {
+      finalReplyBlock = segment.block
+      break
+    }
+  }
   const processEntries = segments.flatMap((segment) =>
     segment.type === 'process' ? segment.entries : []
   )
@@ -485,15 +509,25 @@ function buildRunSegments(blocks: AssistantLikeBlock[]): AssistantRunSegment[] {
       continue
     }
 
+    const extracted = assistantExtractionFor(block)
+    const streaming = block.status === 'streaming'
     pendingProcessEntries.push(
-      ...thinkingEntriesFor(block).map((entry) => ({
-        type: 'thinking' as const,
-        id: entry.key,
-        entry,
-      }))
+      ...extracted.thinkingBlocks.map((text, index) => {
+        const key = `${block.id}:thinking:${index}`
+        return {
+          type: 'thinking' as const,
+          id: key,
+          entry: {
+            key,
+            blockId: block.id,
+            text,
+            streaming,
+          },
+        }
+      })
     )
 
-    if (!assistantVisibleText(block).trim()) continue
+    if (!extracted.visibleText.trim()) continue
     flushProcess()
     segments.push({
       type: 'content',

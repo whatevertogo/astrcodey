@@ -264,6 +264,7 @@ export function deriveModelThinkingForm(
 
 export type PendingOperation =
   | { kind: 'save' }
+  | { kind: 'save-permissions' }
   | { kind: 'save-web-search' }
   | { kind: 'reload' }
   | { kind: 'test' }

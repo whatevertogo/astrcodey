@@ -9,9 +9,7 @@ use astrcode_core::{llm::*, tool::ToolDefinition};
 use tokio::sync::mpsc;
 
 use crate::{
-    common::{
-        ConnectionSnapshot, HttpPostRequest, build_client, ensure_header, report_stream_error,
-    },
+    common::{ConnectionSnapshot, HttpPostRequest, build_client, spawn_stream_task},
     strict_tools::{StrictToolProvider, prepare_strict_tools},
     wire::anthropic as anthropic_wire,
 };
@@ -91,7 +89,7 @@ impl AnthropicProvider {
     /// count_tokens（JSON）路径用的连接快照：基础头 + 重试策略，附 Anthropic 版本头。
     fn count_snapshot(&self) -> ConnectionSnapshot {
         let mut snapshot = ConnectionSnapshot::from_config(&self.config);
-        ensure_header(
+        crate::common::ensure_header(
             &mut snapshot.headers,
             "anthropic-version",
             anthropic_wire::body::ANTHROPIC_API_VERSION,
@@ -122,17 +120,17 @@ impl LlmProvider for AnthropicProvider {
         let client = self.client.clone();
         let snapshot = ConnectionSnapshot::from_config(&self.config);
 
-        tokio::spawn(async move {
-            let result = anthropic_wire::transport::stream_request(
+        let tx_stream = tx.clone();
+        spawn_stream_task(
+            tx,
+            anthropic_wire::transport::stream_request(
                 client,
                 endpoint,
                 snapshot,
                 request_body,
-                tx.clone(),
-            )
-            .await;
-            report_stream_error(result, &tx);
-        });
+                tx_stream,
+            ),
+        );
 
         Ok(rx)
     }
@@ -175,8 +173,7 @@ impl LlmProvider for AnthropicProvider {
         let uses_budget_thinking = self.config.thinking.enabled
             && self
                 .config
-                .thinking_capability
-                .as_ref()
+                .effective_thinking_capability()
                 .is_some_and(|capability| {
                     capability.wire_mapping == ThinkingWireMapping::AnthropicBudget
                 });
@@ -282,5 +279,40 @@ mod tests {
 
         assert!(matches!(result, Err(LlmError::StreamParse { .. })));
         server.assert_consumed();
+    }
+
+    #[test]
+    fn minimum_output_tokens_respects_effective_thinking_capability() {
+        use astrcode_core::llm::thinking::{
+            ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
+        };
+
+        let make_provider = |thinking_configured: bool| {
+            AnthropicProvider::new(
+                LlmClientConfig {
+                    thinking: ThinkingConfig {
+                        enabled: true,
+                        effort: None,
+                        budget_tokens: Some(4096),
+                    },
+                    thinking_capability: Some(ThinkingCapability {
+                        wire_mapping: ThinkingWireMapping::AnthropicBudget,
+                        allowed_effort: None,
+                        budget_min: Some(1024),
+                        budget_max: Some(64000),
+                        can_disable: true,
+                    }),
+                    thinking_configured,
+                    ..LlmClientConfig::default()
+                },
+                "claude-test".into(),
+                8192,
+                200_000,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(make_provider(false).minimum_output_tokens(), 1);
+        assert_eq!(make_provider(true).minimum_output_tokens(), 4097);
     }
 }

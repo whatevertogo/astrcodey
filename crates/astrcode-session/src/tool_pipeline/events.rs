@@ -39,7 +39,7 @@ pub(super) async fn finish_tool_call(
 ) -> Result<(), TurnError> {
     let (outcome, result) = match outcome {
         ToolExecutionOutcome::Completed(result) => {
-            (ToolCallOutcome::Completed, result.result.clone())
+            (ToolCallOutcome::Completed, result.result().clone())
         },
         ToolExecutionOutcome::Failed {
             error,

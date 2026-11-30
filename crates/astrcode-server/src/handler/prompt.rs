@@ -5,7 +5,10 @@ use astrcode_core::{
 };
 
 use super::{CommandHandler, HandlerError, PromptSubmission, slash};
-use crate::session_command_contract::{ParsedSlashCommand, parse_slash_command};
+use crate::{
+    session_command_contract::{ParsedSlashCommand, parse_slash_command},
+    turn_scheduler::InputDelivery,
+};
 
 impl CommandHandler {
     /// 发送错误通知并原样返回错误，供 handler 的 `send_error + return Err` 两步合并。
@@ -33,10 +36,11 @@ impl CommandHandler {
                 },
             }
         }
-        if self.scheduler.registry().has_active(&sid) {
-            return self.inject_input_for_session(sid, input).await.map(|_| ());
-        }
-        match self.session_commands.submit_input(sid, input).await {
+        match self
+            .session_commands
+            .deliver_plain_input(sid, input, InputDelivery::InjectIfRunningElseStart)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(error) => Err(self.report_error(slash::command_error_code(&error), error)),
         }

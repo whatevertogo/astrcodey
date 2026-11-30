@@ -102,14 +102,14 @@ pub fn command_to_jsonrpc_request(
 
 /// 从 JSON-RPC request 解出客户端命令。
 pub fn command_from_jsonrpc_request(
-    message: &JsonRpcMessage,
+    message: JsonRpcMessage,
 ) -> Result<ClientCommand, serde_json::Error> {
     let mut object = Map::new();
-    if let Some(method) = &message.method {
-        object.insert("method".into(), Value::String(method.clone()));
+    if let Some(method) = message.method {
+        object.insert("method".into(), Value::String(method));
     }
-    if let Some(params) = &message.params {
-        object.insert("params".into(), params.clone());
+    if let Some(params) = message.params {
+        object.insert("params".into(), params);
     }
     serde_json::from_value(Value::Object(object))
 }
@@ -136,14 +136,14 @@ pub fn notification_to_jsonrpc_message(
 
 /// 从 JSON-RPC notification 解出服务端通知。
 pub fn notification_from_jsonrpc_message(
-    message: &JsonRpcMessage,
+    message: JsonRpcMessage,
 ) -> Result<ClientNotification, serde_json::Error> {
     let mut object = Map::new();
-    if let Some(method) = &message.method {
-        object.insert("event".into(), Value::String(method.clone()));
+    if let Some(method) = message.method {
+        object.insert("event".into(), Value::String(method));
     }
-    if let Some(params) = &message.params {
-        object.insert("data".into(), params.clone());
+    if let Some(params) = message.params {
+        object.insert("data".into(), params);
     }
     serde_json::from_value(Value::Object(object))
 }

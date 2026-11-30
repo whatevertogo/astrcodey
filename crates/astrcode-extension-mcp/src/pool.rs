@@ -141,7 +141,7 @@ enum PooledClient {
 struct StdioPooledClient {
     /// Child process handle. Wrapped in Option so shutdown can take it.
     child: std::sync::Mutex<Option<Child>>,
-    stdin: AsyncMutex<tokio::process::ChildStdin>,
+    stdin: AsyncMutex<Option<tokio::process::ChildStdin>>,
     responses: AsyncMutex<mpsc::UnboundedReceiver<Result<JsonRpcResponse, McpPoolError>>>,
     request_lock: AsyncMutex<()>,
     next_id: AtomicU64,
@@ -427,6 +427,7 @@ fn error_invalidates_client(error: &McpPoolError) -> bool {
 // ─── Stdio helpers ─────────────────────────────────────────────────────
 
 async fn shutdown_stdio(client: &StdioPooledClient) {
+    drop(client.stdin.lock().await.take());
     let child_opt = {
         let mut guard = client
             .child
@@ -538,7 +539,7 @@ async fn spawn_stdio(
 
     let client = StdioPooledClient {
         child: std::sync::Mutex::new(Some(child)),
-        stdin: AsyncMutex::new(stdin),
+        stdin: AsyncMutex::new(Some(stdin)),
         responses: AsyncMutex::new(responses),
         request_lock: AsyncMutex::new(()),
         next_id: AtomicU64::new(2),
@@ -578,7 +579,13 @@ async fn request_result_stdio(
 }
 
 async fn send_stdio(client: &StdioPooledClient, message: Value) -> Result<(), McpPoolError> {
-    let mut stdin = client.stdin.lock().await;
+    let mut guard = client.stdin.lock().await;
+    let stdin = guard.as_mut().ok_or_else(|| {
+        McpPoolError::Write(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "MCP stdio stdin is closed",
+        ))
+    })?;
     stdin
         .write_all(protocol::serialize_line(&message).as_bytes())
         .await

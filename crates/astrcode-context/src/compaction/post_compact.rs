@@ -6,6 +6,7 @@ use super::assemble::collapse_compaction_whitespace;
 use crate::{
     CompactResult, CompactRetainedContext, ContextSettings, POST_COMPACT_CONTEXT_MARKER,
     token_budget::{estimate_text_tokens, truncate_text_to_tokens},
+    token_estimate::estimate_provider_message_tokens,
 };
 
 const POST_COMPACT_CONTEXT_END: &str = "</post_compact_context>";
@@ -25,9 +26,11 @@ pub fn append_compact_retained_context(
     if contributions.is_empty() {
         return;
     }
-    compaction
-        .summary_messages
-        .push(LlmMessage::user(render_retained_context(&contributions)));
+    let message = LlmMessage::user(render_retained_context(&contributions));
+    compaction.post_tokens = compaction
+        .post_tokens
+        .saturating_add(estimate_provider_message_tokens(std::iter::once(&message)));
+    compaction.summary_messages.push(message);
 }
 
 fn budget_contributions(
@@ -193,6 +196,9 @@ mod tests {
             transcript_path: None,
         };
         append_compact_retained_context(&mut compaction, budgeted, &settings);
+        let retained_tokens =
+            estimate_provider_message_tokens(std::iter::once(&compaction.summary_messages[1]));
+        assert_eq!(compaction.post_tokens, 10 + retained_tokens);
         let rendered = compaction.summary_messages[1].joined_display_text("\n");
         let plan = rendered.find("Session Plan").expect("plan contribution");
         let file = rendered.find("src/lib.rs").expect("file contribution");
@@ -207,5 +213,6 @@ mod tests {
             &settings,
         );
         assert_eq!(compaction.summary_messages.len(), 2);
+        assert_eq!(compaction.post_tokens, 10 + retained_tokens);
     }
 }

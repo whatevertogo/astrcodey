@@ -12,7 +12,7 @@ import {
   composerInterruptButton,
   ghostIconButton,
 } from '../../lib/styles'
-import { cn } from '../../lib/utils'
+import { cn, projectNameFromDir } from '../../lib/utils'
 import ModelSelector from './ModelSelector'
 import CommandSelector from './CommandSelector'
 import ArgumentCompletionSelector from './ArgumentCompletionSelector'
@@ -41,10 +41,6 @@ interface InputBarProps {
   presentation?: 'docked' | 'hero'
 }
 
-function projectNameFromDir(workingDir: string): string {
-  return workingDir.split(/[\\/]/).filter(Boolean).pop() ?? workingDir
-}
-
 export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const submitPrompt = useAppStore((s) => s.submitPrompt)
   const abortCurrentTurn = useAppStore((s) => s.abortCurrentTurn)
@@ -60,7 +56,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const statusItems = useAppStore((s) => s.statusItems)
   const slashCommands = useAppStore((s) => s.slashCommands)
   const refreshCommands = useAppStore((s) => s.refreshCommands)
-  const pendingMessages = useAppStore((s) => s.pendingMessages)
   const restorePendingMessage = useAppStore((s) => s.restorePendingMessage)
   const composerDeliveryMode = useAppStore((s) => s.composerDeliveryMode)
   const toggleComposerDeliveryMode = useAppStore(
@@ -74,9 +69,13 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const [configView, setConfigView] = useState<ConfigView | null>(null)
   const [approvalSaving, setApprovalSaving] = useState(false)
   const attachmentsRef = useRef(attachments)
-  useEffect(() => {
-    attachmentsRef.current = attachments
-  }, [attachments])
+  const sessionAttachmentsRef = useRef<{
+    sessionId: string | null
+    attachments: PromptAttachment[]
+  }>({
+    sessionId: activeSessionId,
+    attachments: [],
+  })
   const [isComposing, setIsComposing] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -113,8 +112,51 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const [argLoading, setArgLoading] = useState(false)
   const argSeqRef = useRef(0)
 
+  const [prevSessionId, setPrevSessionId] = useState(activeSessionId)
+  if (prevSessionId !== activeSessionId) {
+    setPrevSessionId(activeSessionId)
+    setValue('')
+    setAttachments([])
+    setAttachmentNotice(null)
+    setSlashTriggerVisible(false)
+    setSlashQuery('')
+    setSlashLoading(false)
+    setArgTrigger(null)
+    setArgItems([])
+    setArgTruncated(false)
+    setArgLoading(false)
+  }
+
   useEffect(() => {
-    return () => revokeAttachmentPreviews(attachmentsRef.current)
+    const previous = sessionAttachmentsRef.current
+    if (
+      previous.sessionId !== activeSessionId &&
+      previous.attachments.length > 0
+    ) {
+      revokeAttachmentPreviews(previous.attachments)
+    }
+    sessionAttachmentsRef.current = {
+      sessionId: activeSessionId,
+      attachments,
+    }
+    attachmentsRef.current = attachments
+  }, [activeSessionId, attachments])
+
+  useEffect(() => {
+    argSeqRef.current += 1
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto'
+    }
+  }, [activeSessionId])
+
+  useEffect(() => {
+    return () => {
+      revokeAttachmentPreviews(attachmentsRef.current)
+      if (abortDebounceRef.current !== null) {
+        clearTimeout(abortDebounceRef.current)
+        abortDebounceRef.current = null
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -543,7 +585,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   useEffect(() => {
     if (isBusy) return
     void flushPendingQueued()
-  }, [isBusy, flushPendingQueued, pendingMessages.length])
+  }, [isBusy, flushPendingQueued])
 
   const projectName = workingDir ? projectNameFromDir(workingDir) : null
   const approvalMode = configView?.approvalMode ?? null
@@ -565,7 +607,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       className={cn(
         'shrink-0',
         isHero
-          ? 'w-full'
+          ? 'w-full px-[var(--layout-page-padding-x)] pb-5'
           : 'bg-gradient-to-t from-panel-bg via-panel-bg to-panel-bg/0 px-[var(--layout-page-padding-x)] pb-4 pt-3'
       )}
     >
@@ -813,7 +855,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
           </div>
           {activeSessionId && slashTriggerVisible && (
             <CommandSelector
-              key={`${activeSessionId}:${slashQuery}`}
+              key={activeSessionId}
               visible={slashTriggerVisible}
               options={slashCommands}
               loading={slashLoading}

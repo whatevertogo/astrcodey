@@ -61,6 +61,16 @@ impl RetryPolicy {
         let offset = random_jitter(span);
         Duration::from_millis(base.saturating_sub(jitter) + offset)
     }
+
+    /// 计算 HTTP 重试退避：尊重 `Retry-After`（受 `max_delay_ms` 封顶），并与指数退避取较大值。
+    pub(crate) fn http_delay(&self, attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+        let backoff = self.delay(attempt);
+        let Some(retry_after_ms) = retry_after_ms else {
+            return backoff;
+        };
+        let capped_retry_after = Duration::from_millis(retry_after_ms.min(self.max_delay_ms));
+        backoff.max(capped_retry_after)
+    }
 }
 
 fn random_jitter(span: u64) -> u64 {

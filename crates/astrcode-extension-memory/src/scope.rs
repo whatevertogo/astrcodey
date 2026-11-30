@@ -62,40 +62,34 @@ impl ScopedMemoryStores {
     }
 
     pub(crate) fn list_entries(&self, limit: usize) -> std::io::Result<Vec<String>> {
-        let half = limit.div_ceil(2);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
-        for line in self.user.list_entries(half)? {
+        for line in self.user.list_entries(limit)? {
             out.push(format!("[user] {line}"));
-            if out.len() >= limit {
-                return Ok(out);
-            }
         }
-        for line in self.project.list_entries(half)? {
+        for line in self.project.list_entries(limit)? {
             out.push(format!("[project] {line}"));
-            if out.len() >= limit {
-                break;
-            }
         }
+        out.truncate(limit);
         Ok(out)
     }
 
     pub(crate) fn search(&self, query: &str, limit: usize) -> std::io::Result<Vec<String>> {
-        let half = limit.div_ceil(2);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
 
-        for line in self.user.search(query, half)? {
+        for line in self.user.search(query, limit)? {
             push_unique_labeled(&mut seen, &mut out, "user", line);
-            if out.len() >= limit {
-                return Ok(out);
-            }
         }
-        for line in self.project.search(query, half)? {
+        for line in self.project.search(query, limit)? {
             push_unique_labeled(&mut seen, &mut out, "project", line);
-            if out.len() >= limit {
-                break;
-            }
         }
+        out.truncate(limit);
         Ok(out)
     }
 
@@ -126,5 +120,40 @@ impl ScopedMemoryStores {
                 .ingest_extracted_entries(&project_entries, source, session_id)?;
         }
         Ok(added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use crate::store::MemoryStorePool;
+
+    #[test]
+    fn list_and_search_fill_limit_when_one_scope_is_empty() {
+        let temp = TempDir::new().unwrap();
+        let pool = MemoryStorePool::new();
+        pool.set_root(temp.path().join("memory")).unwrap();
+        let scoped = pool.get_scoped("/project-alpha").unwrap();
+
+        for item in [
+            "Alpha routing table",
+            "Beta storage engine",
+            "Gamma worker pool",
+            "Delta retry policy",
+        ] {
+            scoped
+                .project
+                .append("decision", &format!("{item} uses shared telemetry"))
+                .unwrap();
+        }
+
+        let listed = scoped.list_entries(4).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().all(|entry| entry.starts_with("[project]")));
+
+        let searched = scoped.search("telemetry", 4).unwrap();
+        assert_eq!(searched.len(), 4);
+        assert!(searched.iter().all(|entry| entry.starts_with("[project]")));
     }
 }

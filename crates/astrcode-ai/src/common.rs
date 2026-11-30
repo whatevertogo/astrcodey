@@ -36,11 +36,7 @@ pub(crate) fn token_usage_has_value(usage: &LlmTokenUsage) -> bool {
 }
 
 pub(crate) fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
-    let mut end = value.len().min(max_bytes);
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    astrcode_core::types::utf8_prefix(value, max_bytes)
 }
 
 /// 根据 `LlmClientConfig` 构建 reqwest client。
@@ -201,10 +197,7 @@ pub(crate) fn send_event(tx: &mpsc::UnboundedSender<LlmEvent>, event: LlmEvent) 
 }
 
 /// 流式请求失败时向通道发送 `Error` 事件。
-pub(crate) fn report_stream_error(
-    result: Result<(), LlmError>,
-    tx: &mpsc::UnboundedSender<LlmEvent>,
-) {
+fn report_stream_error(result: Result<(), LlmError>, tx: &mpsc::UnboundedSender<LlmEvent>) {
     if let Err(error) = result {
         send_event(
             tx,
@@ -213,6 +206,24 @@ pub(crate) fn report_stream_error(
             },
         );
     }
+}
+
+/// 启动后台流式请求任务；当接收端被丢弃时立即取消挂起的请求或重试睡眠。
+pub(crate) fn spawn_stream_task<Fut>(tx: mpsc::UnboundedSender<LlmEvent>, fut: Fut)
+where
+    Fut: std::future::Future<Output = Result<(), LlmError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = tx.closed() => {
+                tracing::debug!("LLM stream receiver dropped; cancelling request");
+            },
+            result = fut => {
+                report_stream_error(result, &tx);
+            },
+        }
+    });
 }
 
 /// 从 `LlmClientConfig` 的公共字段构建重试策略。
@@ -414,11 +425,12 @@ impl HttpPostRequest {
                 }
             }
 
+            let retry_after_ms = parse_retry_after_ms(response.headers());
             http_retry_attempt += 1;
             if http_retry_attempt <= self.retry.max_retries
                 && retry_classification(status.as_u16()).is_retryable()
             {
-                let delay = self.retry.delay(http_retry_attempt);
+                let delay = self.retry.http_delay(http_retry_attempt, retry_after_ms);
                 if let Some(events) = events {
                     send_retrying_event(
                         events,
@@ -439,7 +451,6 @@ impl HttpPostRequest {
                 continue;
             }
 
-            let retry_after_ms = parse_retry_after_ms(response.headers());
             let text = read_http_error_body(response, &self.endpoint).await;
             return Err(classify_error(status.as_u16(), retry_after_ms, &text));
         }
@@ -1226,5 +1237,65 @@ mod tests {
         assert!(matches!(result, Err(LlmError::Transport { .. })));
         // 默认 max_transport_retries = 2：尝试 1、2 重试，第 3 次失败后返回。
         assert_eq!(requests.load(Ordering::SeqCst), 3, "未消费任何行时应重试");
+    }
+
+    #[tokio::test]
+    async fn http_retry_honors_retry_after_header_within_cap_and_cancels_when_receiver_drops() {
+        let (addr, requests) = spawn_test_server(|request| {
+            if request == 1 {
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n"
+                    .to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+        let stream_started = AtomicBool::new(false);
+        let stream_replay_safe = AtomicBool::new(true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut req = test_request(addr);
+        req.retry.max_delay_ms = 25;
+
+        let result = req
+            .run(
+                &stream_started,
+                &stream_replay_safe,
+                &tx,
+                |_response| async { Ok(()) },
+            )
+            .await;
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(result.is_ok());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::Retrying {
+                    status: Some(429),
+                    delay_ms: 25,
+                    ..
+                },
+                LlmEvent::RetryRecovered
+            ]
+        ));
+
+        let (tx_cancel, rx_cancel) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        struct DropGuard(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        spawn_stream_task(tx_cancel, async move {
+            let _guard = DropGuard(Some(done_tx));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(())
+        });
+        drop(rx_cancel);
+        let finished = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
+        assert!(finished.is_ok());
     }
 }

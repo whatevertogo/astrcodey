@@ -60,6 +60,8 @@ jobs:
           cargo run -p astrcode-s5r-runtime --features conformance --bin s5r-conformance --
           --extension-id s5r-guest-demo --
           crates/astrcode-extensions/tests/s5r-guest/target/release/s5r_guest_demo
+      - name: Check TypeScript protocol bindings
+        run: cargo run -p astrcode-protocol --example generate-typescript --features typescript -- --check
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -251,6 +253,22 @@ jobs:
       - run: npm audit --audit-level=high
         working-directory: frontend
       - run: npm run test:contract
+        working-directory: frontend
+      - run: npm run test:dev-server
+        working-directory: frontend
+      - run: npm run test:assistant-run
+        working-directory: frontend
+      - run: npm run test:conversation-history
+        working-directory: frontend
+      - run: npm run test:streaming-cache
+        working-directory: frontend
+      - run: npm run test:tool-renderers
+        working-directory: frontend
+      - run: npm run test:delta
+        working-directory: frontend
+      - run: npm run test:session-stream
+        working-directory: frontend
+      - run: npm run test:settings-model-options
         working-directory: frontend
       - run: npm run build
         working-directory: frontend

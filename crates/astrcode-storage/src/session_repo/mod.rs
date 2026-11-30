@@ -31,11 +31,7 @@ use std::{
     sync::Arc,
 };
 
-use astrcode_core::{
-    config::defaults::astrcode_dir,
-    event::DurableEvent,
-    types::{Cursor, SessionId},
-};
+use astrcode_core::{config::defaults::astrcode_dir, event::DurableEvent, types::SessionId};
 use astrcode_session_projection::{ProjectionError, SessionReadModel, replay};
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, Semaphore};
@@ -56,12 +52,6 @@ fn invalid_event(error: ProjectionError) -> StorageError {
 
 fn corrupt_projection(error: ProjectionError) -> StorageError {
     StorageError::CorruptLog(error.to_string())
-}
-
-fn parse_cursor(cursor: &Cursor) -> Result<u64, StorageError> {
-    cursor
-        .parse()
-        .map_err(|_| StorageError::InvalidId(format!("Invalid cursor: {cursor}")))
 }
 
 fn append_session_id(events: &[DurableEvent]) -> Result<SessionId, StorageError> {
@@ -160,6 +150,19 @@ impl SessionMeta {
             Some(uncertain) => Err(uncertain.error(session_id)),
             None => Ok(()),
         }
+    }
+
+    pub(super) async fn record_settled_if_clean(&self) {
+        let projection = self.projection.snapshot().await;
+        if projection.needs_startup_repair() {
+            return;
+        }
+        if projection.stats.last_seq.checked_add(1) != Some(self.log.count()) {
+            return;
+        }
+        let log_path =
+            FileSystemSessionRepository::event_log_path(&self.dir, &projection.identity.session_id);
+        settled_session::record_current(&self.dir, log_path, projection.to_summary()).await;
     }
 }
 

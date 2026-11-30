@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct MemoryConfig {
     /// Maximum index records to retain per scope (user + project each trimmed separately).
     pub max_contexts: usize,
@@ -52,5 +52,19 @@ impl MemoryConfig {
         config: &astrcode_extension_sdk::extension::ExtensionConfig,
     ) -> Result<Self, astrcode_extension_sdk::extension::ExtensionConfigError> {
         config.deserialize_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_extension_sdk::extension::internal::extension_config;
+    use serde_json::json;
+
+    use super::MemoryConfig;
+
+    #[test]
+    fn memory_config_rejects_unknown_fields() {
+        let config = extension_config("astrcode.memory", json!({ "unknownOption": true }));
+        assert!(MemoryConfig::from_extension_config(&config).is_err());
     }
 }

@@ -226,35 +226,44 @@ enum PromptSectionOrder {
 }
 
 impl PromptSectionOrder {
-    /// 渲染标题与稳定/动态分组的唯一事实来源。
-    const ALL: &'static [(Self, &'static str)] = &[
-        (Self::Identity, "Identity"),
-        (Self::System, "System"),
-        (Self::TaskGuidelines, "Task Guidelines"),
-        (Self::Communication, "Communication"),
-        (Self::Environment, "Environment"),
-        (Self::UserRules, "User Rules"),
-        (Self::ProjectRules, "Project Rules"),
-        (Self::ToolSummary, "Tool Summary"),
-        (Self::SystemPromptInstruction, "SystemPromptInstruction"),
-        (Self::Skills, "Skills"),
-        (Self::Agents, "Agents"),
-        (Self::AdditionalInstructions, "Additional Instructions"),
+    const ALL: &'static [Self] = &[
+        Self::Identity,
+        Self::System,
+        Self::TaskGuidelines,
+        Self::Communication,
+        Self::Environment,
+        Self::UserRules,
+        Self::ProjectRules,
+        Self::ToolSummary,
+        Self::SystemPromptInstruction,
+        Self::Skills,
+        Self::Agents,
+        Self::AdditionalInstructions,
     ];
 
-    fn title(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(order, _)| *order == self)
-            .map(|(_, title)| *title)
-            .expect("every PromptSectionOrder variant has a title")
+    /// 渲染标题的唯一事实来源。
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Identity => "Identity",
+            Self::System => "System",
+            Self::TaskGuidelines => "Task Guidelines",
+            Self::Communication => "Communication",
+            Self::Environment => "Environment",
+            Self::UserRules => "User Rules",
+            Self::ProjectRules => "Project Rules",
+            Self::ToolSummary => "Tool Summary",
+            Self::SystemPromptInstruction => "SystemPromptInstruction",
+            Self::Skills => "Skills",
+            Self::Agents => "Agents",
+            Self::AdditionalInstructions => "Additional Instructions",
+        }
     }
 
     fn from_title(title: &str) -> Option<Self> {
         Self::ALL
             .iter()
-            .find(|(_, candidate)| *candidate == title)
-            .map(|(order, _)| *order)
+            .copied()
+            .find(|order| order.title() == title)
     }
 
     /// 静态 section 组成稳定前缀；动态 section 变化时 KV cache 只需失效后半部分。

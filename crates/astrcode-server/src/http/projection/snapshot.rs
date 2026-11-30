@@ -13,7 +13,7 @@ use super::{
     blocks::{
         compact_summary_block, latest_compaction, streaming_assistant_block, transcript_blocks,
     },
-    live::control_from_phase,
+    live::control_from_state,
     session_title_from_working_dir,
 };
 use crate::{protocol_mapping::agent_session_link_to_dto, server_event_bus::StreamingSnapshot};
@@ -62,9 +62,14 @@ pub(in crate::http) fn conversation_to_dto(
         cursor: ConversationCursorDto {
             value: session.cursor(),
         },
-        control: control_from_phase(
+        control: control_from_state(
             session.execution.phase,
             !session.model_context.messages.is_empty(),
+            session
+                .execution
+                .unsettled_turn_id
+                .as_ref()
+                .map(ToString::to_string),
         ),
         blocks,
         agent_sessions: session
@@ -102,9 +107,14 @@ pub(in crate::http) fn conversation_state_to_dto(
         cursor: ConversationCursorDto {
             value: session.cursor(),
         },
-        control: control_from_phase(
+        control: control_from_state(
             session.execution.phase,
             !session.model_context.messages.is_empty(),
+            session
+                .execution
+                .unsettled_turn_id
+                .as_ref()
+                .map(ToString::to_string),
         ),
         transient_blocks,
         agent_sessions: session
@@ -506,5 +516,31 @@ mod tests {
                 && source == live_source
                 && message == "A later display artifact"
         ));
+    }
+
+    #[test]
+    fn conversation_snapshot_and_state_expose_active_turn_id_while_running() {
+        let mut session = session_read_model("session-running");
+        session.execution.phase = astrcode_core::event::Phase::Thinking;
+        session.execution.unsettled_turn_id = Some("turn-running".into());
+
+        let snapshot = conversation_to_dto(&session, None);
+        let state = conversation_state_to_dto(&session, None);
+
+        assert_eq!(
+            snapshot.control.active_turn_id.as_deref(),
+            Some("turn-running")
+        );
+        assert_eq!(
+            state.control.active_turn_id.as_deref(),
+            Some("turn-running")
+        );
+
+        session.execution.phase = astrcode_core::event::Phase::Idle;
+        session.execution.unsettled_turn_id = None;
+        let idle_snapshot = conversation_to_dto(&session, None);
+        let idle_state = conversation_state_to_dto(&session, None);
+        assert!(idle_snapshot.control.active_turn_id.is_none());
+        assert!(idle_state.control.active_turn_id.is_none());
     }
 }

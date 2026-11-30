@@ -248,6 +248,24 @@ assert.equal(
   'visible'
 )
 
+const streamingChunks = [
+  '<think-block>plan',
+  '<think-block>plan</think-block>hello',
+  '<think-block>plan</think-block>hello world',
+]
+for (const chunk of streamingChunks) {
+  const streamingBlock = assistant('a-stream', chunk, 'streaming')
+  const model = buildAssistantRunModel([streamingBlock])
+  assert.equal(model.status, 'streaming')
+  assert.equal(model.finalReplyBlock?.id, 'a-stream')
+}
+assert.equal(
+  assistantVisibleText(
+    assistant('a-stream', streamingChunks[2], 'streaming')
+  ),
+  'hello world'
+)
+
 assert.equal(
   assistantRunCopyText([
     assistant('a-copy-1', '<think-block>hidden</think-block>\nprogress'),

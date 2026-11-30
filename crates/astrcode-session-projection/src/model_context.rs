@@ -11,7 +11,7 @@ use astrcode_core::{
     },
     llm::{
         LlmContent, LlmMessage, LlmRole, TranscriptMessage, TranscriptMessageOrigin,
-        provider_transcript, turn_aborted_context_message,
+        provider_transcript_shared, turn_aborted_context_message,
     },
     types::ToolCallId,
 };
@@ -123,11 +123,11 @@ fn validate_rewrite_fingerprint_against(
     else {
         return Ok(());
     };
-    let prefix = provider_transcript(
+    let prefix = provider_transcript_shared(
         messages
             .iter()
             .filter(|message| message.updated_seq <= *source_seq)
-            .map(|message| (*message.message).clone())
+            .map(|message| Arc::clone(&message.message))
             .collect(),
     );
     let actual = transcript_prefix_fingerprint(system_prompt, &prefix)

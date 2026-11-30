@@ -158,28 +158,50 @@ pub(super) async fn record(
         if LogStamp::read(&log_path).as_ref() != Some(&before_replay) {
             return Ok(());
         }
-        let path = dir.join(FILE_NAME);
-        if load(&path, &summary.session_id).is_some_and(|entry| entry.log == before_replay) {
-            return Ok(());
-        }
-        let session = SettledSession {
-            version: VERSION,
-            event_format_version: EVENT_FORMAT_VERSION,
-            log: before_replay,
-            summary,
-        };
-        let entry = CacheRecord {
-            checksum: session.checksum()?,
-            session,
-        };
-        // This cache is rebuildable; the log was already synced before replay.
-        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-        temporary.write_all(&serde_json::to_vec(&entry)?)?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        write_settled_session(&dir, before_replay, summary)
     })
     .await;
     if let Err(error) = result {
         tracing::warn!(%error, "could not record settled session");
     }
+}
+
+pub(super) async fn record_current(dir: &Path, log_path: PathBuf, summary: SessionSummary) {
+    let dir = dir.to_path_buf();
+    let result = spawn_blocking_storage("settled session write", move || {
+        let Some(stamp) = LogStamp::read(&log_path) else {
+            return Ok(());
+        };
+        write_settled_session(&dir, stamp, summary)
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not record settled session");
+    }
+}
+
+fn write_settled_session(
+    dir: &Path,
+    log: LogStamp,
+    summary: SessionSummary,
+) -> Result<(), crate::StorageError> {
+    let path = dir.join(FILE_NAME);
+    if load(&path, &summary.session_id).is_some_and(|entry| entry.log == log) {
+        return Ok(());
+    }
+    let session = SettledSession {
+        version: VERSION,
+        event_format_version: EVENT_FORMAT_VERSION,
+        log,
+        summary,
+    };
+    let entry = CacheRecord {
+        checksum: session.checksum()?,
+        session,
+    };
+    // This cache is rebuildable; the log was already synced before recording.
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(&serde_json::to_vec(&entry)?)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }

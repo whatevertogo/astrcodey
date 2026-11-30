@@ -23,11 +23,15 @@ use astrcode_session_projection::{
 use tokio::sync::Mutex;
 
 use crate::{
-    CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
-    EventConsumerFailureOutcome, EventConsumerState, EventReader, SessionEventJournal,
-    SessionPathResolver, SessionReader, SessionStore, StorageError, ToolResultArtifactInput,
-    ToolResultArtifactRef, ToolResultArtifactStore,
+    EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventConsumerFailureOutcome,
+    EventConsumerState, EventReader, SessionEventJournal, SessionPathResolver, SessionReader,
+    SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
+    ToolResultArtifactStore,
     tool_artifacts::{slice_tool_result_content, tool_result_artifact_id},
+    traits::{
+        ConsumerStateEdit, parse_cursor, validate_consumer_seq_bound, validate_event_consumer_id,
+        validate_quarantine_after,
+    },
 };
 
 /// 纯内存 session persistence 实现。
@@ -48,10 +52,6 @@ struct InMemorySession {
     event_consumers: HashMap<String, EventConsumerState>,
 }
 
-fn validate_event_consumer_id(consumer_id: &str) -> Result<(), StorageError> {
-    crate::traits::validate_event_consumer_id(consumer_id)
-}
-
 impl InMemoryEventStore {
     /// 创建新的空内存存储。
     pub fn new() -> Self {
@@ -64,6 +64,34 @@ impl InMemoryEventStore {
 
     pub fn sync_count(&self) -> usize {
         self.sync_count.load(Ordering::Acquire)
+    }
+
+    async fn edit_consumer_state<T, F>(
+        &self,
+        session_id: &SessionId,
+        consumer_id: &str,
+        seq_bound: Option<(&'static str, u64)>,
+        edit: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnOnce(&mut EventConsumerState, u64) -> Result<ConsumerStateEdit<T>, StorageError>,
+    {
+        validate_event_consumer_id(consumer_id)?;
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
+        let event_count = u64::try_from(session.events.len()).map_err(|_| {
+            StorageError::CorruptLog("session event count exceeds consumer checkpoint range".into())
+        })?;
+        if let Some((noun, seq)) = seq_bound {
+            validate_consumer_seq_bound(noun, seq, event_count)?;
+        }
+        let state = session
+            .event_consumers
+            .entry(consumer_id.to_owned())
+            .or_default();
+        Ok(edit(state, event_count)?.into_value())
     }
 }
 
@@ -92,9 +120,7 @@ impl EventReader for InMemoryEventStore {
         cursor: &Cursor,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let events = self.replay_events(session_id).await?;
-        let Ok(seq) = cursor.parse::<u64>() else {
-            return Err(StorageError::InvalidId(format!("Invalid cursor: {cursor}")));
-        };
+        let seq = parse_cursor(cursor)?;
         Ok(events.into_iter().filter(|event| event.seq > seq).collect())
     }
 
@@ -104,13 +130,7 @@ impl EventReader for InMemoryEventStore {
         before: Option<&Cursor>,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let before_seq = before
-            .map(|cursor| {
-                cursor
-                    .parse::<u64>()
-                    .map_err(|_| StorageError::InvalidId(format!("Invalid cursor: {cursor}")))
-            })
-            .transpose()?;
+        let before_seq = before.map(parse_cursor).transpose()?;
         let map = self.sessions.lock().await;
         let events = &map
             .get(session_id)
@@ -344,32 +364,13 @@ impl SessionStore for InMemoryEventStore {
         expected_revision: u64,
         seq: u64,
     ) -> Result<EventConsumerCheckpointOutcome, StorageError> {
-        validate_event_consumer_id(consumer_id)?;
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let event_count = u64::try_from(session.events.len()).map_err(|_| {
-            StorageError::CorruptLog("session event count exceeds consumer checkpoint range".into())
-        })?;
-        if seq >= event_count {
-            return Err(StorageError::InvalidId(format!(
-                "event consumer checkpoint {seq} is beyond the session event log"
-            )));
-        }
-        let state = session
-            .event_consumers
-            .entry(consumer_id.to_owned())
-            .or_default();
-        if state.revision != expected_revision {
-            return Ok(EventConsumerCheckpointOutcome::StaleRevision);
-        }
-        if state.checkpoint.is_some_and(|checkpoint| checkpoint >= seq) {
-            return Ok(EventConsumerCheckpointOutcome::Accepted);
-        }
-        state.checkpoint = Some(seq);
-        state.consecutive_failures = 0;
-        Ok(EventConsumerCheckpointOutcome::Accepted)
+        self.edit_consumer_state(
+            session_id,
+            consumer_id,
+            Some(("checkpoint", seq)),
+            |state, _| state.checkpoint(expected_revision, seq),
+        )
+        .await
     }
 
     async fn record_event_consumer_failure(
@@ -382,43 +383,14 @@ impl SessionStore for InMemoryEventStore {
         quarantine_after: u32,
     ) -> Result<EventConsumerFailureOutcome, StorageError> {
         validate_event_consumer_id(consumer_id)?;
-        if quarantine_after == 0 {
-            return Err(StorageError::InvalidId(
-                "event consumer quarantine limit must be greater than zero".into(),
-            ));
-        }
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        if seq >= session.events.len() as u64 {
-            return Err(StorageError::InvalidId(format!(
-                "event consumer failure seq {seq} is beyond the session event log"
-            )));
-        }
-        let state = session
-            .event_consumers
-            .entry(consumer_id.to_owned())
-            .or_default();
-        if state.revision != expected_revision {
-            return Ok(EventConsumerFailureOutcome::StaleRevision);
-        }
-        if state.checkpoint.is_some_and(|checkpoint| checkpoint >= seq) {
-            return Ok(EventConsumerFailureOutcome::AlreadyConsumed);
-        }
-        state.consecutive_failures = state
-            .consecutive_failures
-            .checked_add(1)
-            .ok_or_else(|| StorageError::CorruptLog("consumer failure count overflow".into()))?;
-        let attempts = state.consecutive_failures;
-        if attempts >= quarantine_after {
-            state.record_quarantine(seq, attempts, error)?;
-            state.checkpoint = Some(seq);
-            state.consecutive_failures = 0;
-            Ok(EventConsumerFailureOutcome::Quarantined { attempts })
-        } else {
-            Ok(EventConsumerFailureOutcome::Recorded { attempts })
-        }
+        validate_quarantine_after(quarantine_after)?;
+        self.edit_consumer_state(
+            session_id,
+            consumer_id,
+            Some(("failure seq", seq)),
+            |state, _| state.record_failure(expected_revision, seq, error, quarantine_after),
+        )
+        .await
     }
 
     async fn set_event_consumer_paused(
@@ -427,17 +399,10 @@ impl SessionStore for InMemoryEventStore {
         consumer_id: &str,
         paused: bool,
     ) -> Result<EventConsumerState, StorageError> {
-        validate_event_consumer_id(consumer_id)?;
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let state = session
-            .event_consumers
-            .entry(consumer_id.to_owned())
-            .or_default();
-        state.paused = paused;
-        Ok(state.clone())
+        self.edit_consumer_state(session_id, consumer_id, None, |state, _| {
+            Ok(state.set_paused(paused))
+        })
+        .await
     }
 
     async fn reset_event_consumer_checkpoint(
@@ -446,48 +411,17 @@ impl SessionStore for InMemoryEventStore {
         consumer_id: &str,
         reset: EventConsumerCheckpointReset,
     ) -> Result<EventConsumerState, StorageError> {
-        validate_event_consumer_id(consumer_id)?;
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let latest = session.events.last().map(|event| event.seq);
-        let state = session
-            .event_consumers
-            .entry(consumer_id.to_owned())
-            .or_default();
-        let previous_checkpoint = state.checkpoint;
-        state.checkpoint = match reset {
-            EventConsumerCheckpointReset::Beginning => None,
-            EventConsumerCheckpointReset::StreamHead => latest,
-        };
-        state.revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| StorageError::CorruptLog("event consumer revision overflow".into()))?;
-        state.consecutive_failures = 0;
-        if reset == EventConsumerCheckpointReset::StreamHead
-            && state.checkpoint != previous_checkpoint
-        {
-            state.record_skip(previous_checkpoint, state.checkpoint)?;
-        }
-        Ok(state.clone())
+        self.edit_consumer_state(session_id, consumer_id, None, |state, event_count| {
+            state.reset_checkpoint(reset, event_count)
+        })
+        .await
     }
 
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         self.sessions.lock().await.remove(session_id);
         Ok(())
     }
-
-    async fn write_compact_snapshot(
-        &self,
-        _session_id: &SessionId,
-        _snapshot: CompactSnapshotInput,
-    ) -> Result<Option<String>, StorageError> {
-        Ok(None)
-    }
 }
-
 
 #[cfg(test)]
 mod tests;

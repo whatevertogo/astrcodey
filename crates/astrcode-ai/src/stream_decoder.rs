@@ -52,10 +52,15 @@ impl SseLineReader {
         }
         self.buffer.push_str(text);
         let mut lines = Vec::new();
-        while let Some(pos) = self.buffer.find('\n') {
-            let line = self.buffer[..pos].trim_end_matches('\r').to_string();
-            self.buffer.drain(..=pos);
-            lines.push(line);
+        let mut consumed = 0;
+        while let Some(rel_pos) = self.buffer[consumed..].find('\n') {
+            let end = consumed + rel_pos;
+            let raw = &self.buffer[consumed..end];
+            lines.push(raw.trim_end_matches('\r').to_string());
+            consumed = end + 1;
+        }
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
         }
         Ok(lines)
     }

@@ -50,9 +50,19 @@ export function buildConversationView(
   page: ConversationItemsPage
 ): ConversationViewHydration {
   const timeline = latestTimelineWindow(page.items, state.transientBlocks)
+  const transientBlockOwners: Record<string, string> = {}
+  const activeTurnId = state.control.activeTurnId
+  if (activeTurnId && state.transientBlocks.length > 0) {
+    const durableIds = new Set(page.items.map((block) => block.id))
+    for (const block of state.transientBlocks) {
+      if (!durableIds.has(block.id)) {
+        transientBlockOwners[block.id] = activeTurnId
+      }
+    }
+  }
   return {
     blocks: timeline.blocks,
-    transientBlockOwners: {},
+    transientBlockOwners,
     control: state.control,
     cursor: earliestConversationCursor(
       state.cursor.value,

@@ -99,13 +99,12 @@ export default function ModelSelector({
     return Array.from(groups.entries())
   }, [options, searchQuery])
 
-  const handleSelect = async (profileName: string, modelId: string) => {
+  const handleSelect = async (option: AvailableModel) => {
     setOpen(false)
     setSearchQuery('')
     try {
-      await setModel(profileName, modelId)
-      const refreshed = await getCurrentModel()
-      setCurrentModel(refreshed)
+      await setModel(option.profileName, option.modelId)
+      setCurrentModel(option)
     } catch {
       /* error silently */
     }
@@ -187,9 +186,7 @@ export default function ModelSelector({
                               ? 'bg-accent-soft text-accent-strong border-l-[3px] border-l-accent-strong pl-[9px]'
                               : 'text-text-primary hover:bg-surface-muted'
                           )}
-                          onClick={() =>
-                            void handleSelect(opt.profileName, opt.modelId)
-                          }
+                          onClick={() => void handleSelect(opt)}
                         >
                           <span className="truncate">{opt.modelId}</span>
                           {isActive && (

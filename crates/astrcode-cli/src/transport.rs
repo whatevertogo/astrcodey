@@ -25,11 +25,12 @@ enum BootstrapState {
 /// 命令通过 `cmd_tx`（mpsc 通道）发送到服务器任务，
 /// 事件通过 `event_tx` 广播给所有订阅者。
 pub struct InProcessTransport {
-    /// 命令发送端，将 ClientCommand 发送到服务器处理循环
-    cmd_tx: mpsc::Sender<ClientCommand>,
+    /// 命令发送端，将 ClientCommand 发送到服务器处理循环；shutdown 时 take 以关闭通道
+    cmd_tx: parking_lot::Mutex<Option<mpsc::Sender<ClientCommand>>>,
     /// 事件广播发送端，服务器处理完命令后通过此通道广播通知
     event_tx: broadcast::Sender<ClientNotification>,
     ready_rx: watch::Receiver<BootstrapState>,
+    server_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl InProcessTransport {
@@ -41,7 +42,7 @@ impl InProcessTransport {
         let tx = event_tx.clone();
 
         // 在后台 tokio 任务中运行服务器
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             // 引导服务器运行时（加载配置、初始化组件等）
             let runtime = match bootstrap::bootstrap_with(bootstrap_opts).await {
                 Ok(rt) => Arc::new(rt),
@@ -91,9 +92,21 @@ impl InProcessTransport {
         });
 
         Self {
-            cmd_tx,
+            cmd_tx: parking_lot::Mutex::new(Some(cmd_tx)),
             event_tx,
             ready_rx,
+            server_task: tokio::sync::Mutex::new(Some(server_task)),
+        }
+    }
+
+    /// 关闭命令通道并等待后台服务器完成优雅停机（含扩展关闭与事件刷盘）。
+    pub async fn shutdown(&self) {
+        let _ = self.cmd_tx.lock().take();
+        let server_task = self.server_task.lock().await.take();
+        if let Some(server_task) = server_task
+            && let Err(error) = server_task.await
+        {
+            tracing::warn!(%error, "in-process server task panicked during shutdown");
         }
     }
 
@@ -129,7 +142,12 @@ impl ClientTransport for InProcessTransport {
     /// 通过 mpsc 通道发送命令到服务器任务。
     async fn send(&self, command: &ClientCommand) -> Result<(), TransportError> {
         self.wait_until_ready().await?;
-        self.cmd_tx
+        let cmd_tx = self
+            .cmd_tx
+            .lock()
+            .clone()
+            .ok_or_else(|| TransportError::Connection("server task closed".into()))?;
+        cmd_tx
             .send(command.clone())
             .await
             .map_err(|_| TransportError::Connection("server task ended".into()))

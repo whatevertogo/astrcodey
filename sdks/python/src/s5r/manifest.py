@@ -113,6 +113,11 @@ class CommandAvailability:
     INTERACTIVE_ONLY = "interactive_only"
 
 
+ALL_COMMAND_AVAILABILITIES = frozenset(
+    {CommandAvailability.ALL_TRANSPORTS, CommandAvailability.INTERACTIVE_ONLY}
+)
+
+
 class ExtensionHttpMethod:
     GET = "GET"
     POST = "POST"

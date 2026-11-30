@@ -2,7 +2,7 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-# Desktop (Tauri) 与主 CLI/server 构建分离；CI clippy/test 亦 exclude。
+# Desktop (Tauri) 引入系统 GUI 绑定依赖，在此单独排除许可证图检查。
 exclude = ["astrcode-desktop"]
 
 [advisories]

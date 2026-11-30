@@ -114,6 +114,20 @@ impl SessionCommandService {
             .map_err(HandlerError::from)
     }
 
+    pub(crate) async fn deliver_plain_input(
+        &self,
+        session_id: SessionId,
+        input: UserInput,
+        delivery: InputDelivery,
+    ) -> Result<PromptSubmission, HandlerError> {
+        let input = prepare_input(input).await?;
+        self.scheduler
+            .deliver_input(session_id, input, delivery)
+            .await
+            .map(delivery_to_submission)
+            .map_err(HandlerError::from)
+    }
+
     pub(crate) async fn configure_tools(
         &self,
         session_id: SessionId,

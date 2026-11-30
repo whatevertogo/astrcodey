@@ -37,6 +37,7 @@ const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const IMAGE_PULL_RETRY_DELAY: Duration = Duration::from_secs(15);
+const MAX_IMAGE_PULL_ATTEMPTS: u32 = 3;
 
 fn streaming_harness_image_cache_args() -> [&'static str; 4] {
     ["--cache_level", "instance", "--clean", "false"]
@@ -921,9 +922,8 @@ async fn pull_image(image: &str) -> Result<(), EvalError> {
         return Ok(());
     }
 
-    let mut attempt = 0_u64;
-    loop {
-        attempt += 1;
+    let mut last_error = None;
+    for attempt in 1..=MAX_IMAGE_PULL_ATTEMPTS {
         match docker_output_with_timeout(
             ["pull", "--platform", "linux/amd64", image],
             IMAGE_PULL_TIMEOUT,
@@ -933,17 +933,25 @@ async fn pull_image(image: &str) -> Result<(), EvalError> {
         {
             Ok(()) => return Ok(()),
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    %image,
-                    attempt,
-                    delay = ?IMAGE_PULL_RETRY_DELAY,
-                    "official image pull failed or stalled; retrying without failing the case"
-                );
-                tokio::time::sleep(IMAGE_PULL_RETRY_DELAY).await;
+                if attempt < MAX_IMAGE_PULL_ATTEMPTS {
+                    tracing::warn!(
+                        %error,
+                        %image,
+                        attempt,
+                        max_attempts = MAX_IMAGE_PULL_ATTEMPTS,
+                        delay = ?IMAGE_PULL_RETRY_DELAY,
+                        "official image pull failed or stalled; retrying"
+                    );
+                    tokio::time::sleep(IMAGE_PULL_RETRY_DELAY).await;
+                }
+                last_error = Some(error);
             },
         }
     }
+    Err(EvalError::Setup(format!(
+        "failed to pull official image {image} after {MAX_IMAGE_PULL_ATTEMPTS} attempts: {}",
+        last_error.map_or_else(|| "unknown error".to_string(), |error| error.to_string())
+    )))
 }
 
 async fn remove_instance_image(image: &str) {

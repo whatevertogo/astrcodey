@@ -8,7 +8,7 @@ use astrcode_core::{config::OpenAiApiMode, llm::*, tool::ToolDefinition};
 use tokio::sync::mpsc;
 
 use crate::{
-    common::{ConnectionSnapshot, HttpPostRequest, build_client, report_stream_error},
+    common::{ConnectionSnapshot, HttpPostRequest, build_client, spawn_stream_task},
     strict_tools::{StrictToolProvider, prepare_strict_tools},
     wire::openai as openai_wire,
 };
@@ -116,18 +116,18 @@ impl LlmProvider for StandardProvider {
         let api_mode = self.api_mode;
         let snapshot = ConnectionSnapshot::from_config(&self.config);
 
-        tokio::spawn(async move {
-            let result = openai_wire::transport::stream_request(
+        let tx_stream = tx.clone();
+        spawn_stream_task(
+            tx,
+            openai_wire::transport::stream_request(
                 client,
                 endpoint,
                 snapshot,
                 body,
                 api_mode,
-                tx.clone(),
-            )
-            .await;
-            report_stream_error(result, &tx);
-        });
+                tx_stream,
+            ),
+        );
 
         Ok(rx)
     }

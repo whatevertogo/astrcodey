@@ -78,6 +78,42 @@ where
     })
 }
 
+pub(super) fn parse_owned_wire_request<T>(
+    input: Value,
+    capability: &str,
+) -> Result<T, ErrorPayload>
+where
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::from_value(input).map_err(|error| {
+        ErrorPayload::new(
+            WireErrorCode::InvalidInput,
+            format!("invalid {capability} request: {error}"),
+        )
+    })
+}
+
+pub(super) enum ParsedInvokeInput {
+    Raw(Value),
+    WorkspaceWrite(astrcode_extension_sdk::host::HostWorkspaceWriteRequest),
+    WorkspaceEdit(astrcode_extension_sdk::host::HostWorkspaceEditRequest),
+    WorkspaceApplyPatch(astrcode_extension_sdk::host::HostWorkspaceApplyPatchRequest),
+}
+
+impl ParsedInvokeInput {
+    pub(super) fn into_raw(self) -> Result<Value, ErrorPayload> {
+        match self {
+            Self::Raw(input) => Ok(input),
+            Self::WorkspaceWrite(_) | Self::WorkspaceEdit(_) | Self::WorkspaceApplyPatch(_) => {
+                Err(ErrorPayload::new(
+                    WireErrorCode::InvalidCapabilityRegistry,
+                    "pre-parsed workspace request routed outside workspace operation",
+                ))
+            },
+        }
+    }
+}
+
 pub(super) fn serialize_wire_response<T>(output: T, capability: &str) -> Result<Value, ErrorPayload>
 where
     T: serde::Serialize,
@@ -378,9 +414,13 @@ impl HostRouter {
         &self,
         group: HostOperationGroup,
         operation: HostOperation,
-        input: Value,
+        input: ParsedInvokeInput,
         context: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
+        if matches!(group, HostOperationGroup::Workspace) {
+            return self.workspace.invoke(operation, input, context).await;
+        }
+        let input = input.into_raw()?;
         match group {
             HostOperationGroup::Llm => {
                 self.llm
@@ -396,7 +436,9 @@ impl HostRouter {
             HostOperationGroup::Context => {
                 context::invoke(operation, &input, context, &self.session_state_writes).await
             },
-            HostOperationGroup::Workspace => self.workspace.invoke(operation, input, context).await,
+            HostOperationGroup::Workspace => {
+                Err(invalid_group_operation(operation, HostOperationGroup::Workspace))
+            },
             HostOperationGroup::ToolResult => tool_result::invoke(operation, input, context).await,
             HostOperationGroup::Process => self.process.invoke(operation, input, context).await,
             HostOperationGroup::Network => {
@@ -426,7 +468,7 @@ impl HostRouter {
         input: Value,
         ctx: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
-        let spec = validate_invoke(cap, &input, ctx)?;
+        let (spec, input) = validate_invoke(cap, input, ctx)?;
 
         // Boxing at the group boundary keeps the public invoke future independent of the
         // combined stack size of every backend dispatcher.
@@ -463,7 +505,8 @@ impl HostRouter {
         input: Value,
         context: &InvokeContext,
     ) -> Result<astrcode_s5r_runtime::ModelEventStream, ErrorPayload> {
-        let spec = validate_invoke(capability, &input, context)?;
+        let (spec, input) = validate_invoke(capability, input, context)?;
+        let input = input.into_raw()?;
         if !spec.supports_stream {
             return Err(ErrorPayload::new(
                 WireErrorCode::StreamNotSupported,
@@ -491,16 +534,16 @@ impl HostRouter {
 
 fn validate_invoke(
     capability: &str,
-    input: &Value,
+    input: Value,
     context: &InvokeContext,
-) -> Result<&'static HostOperationSpec, ErrorPayload> {
+) -> Result<(&'static HostOperationSpec, ParsedInvokeInput), ErrorPayload> {
     ensure_invoke_active(context)?;
     ensure_not_planning(context)?;
     let spec = capability::lookup(capability)?;
     capability::authorize(spec, &context.declared_capabilities)?;
     ensure_required_context(spec.operation, context)?;
-    enforce_resource_lease(spec.operation, input, context)?;
-    Ok(spec)
+    let parsed = enforce_resource_lease(spec.operation, input, context)?;
+    Ok((spec, parsed))
 }
 
 fn ensure_not_planning(ctx: &InvokeContext) -> Result<(), ErrorPayload> {
@@ -515,15 +558,15 @@ fn ensure_not_planning(ctx: &InvokeContext) -> Result<(), ErrorPayload> {
 
 fn enforce_resource_lease(
     operation: HostOperation,
-    input: &Value,
+    input: Value,
     ctx: &InvokeContext,
-) -> Result<(), ErrorPayload> {
+) -> Result<ParsedInvokeInput, ErrorPayload> {
     let Some(lease) = &ctx.resource_lease else {
-        return Ok(());
+        return Ok(ParsedInvokeInput::Raw(input));
     };
-    let required = required_resource_accesses(operation, input, ctx)?;
+    let (required, parsed) = required_resource_accesses(operation, input, ctx)?;
     if required.iter().all(|required| lease.permits(required)) {
-        return Ok(());
+        return Ok(parsed);
     }
     Err(ErrorPayload::new(
         WireErrorCode::PermissionDenied,
@@ -536,9 +579,9 @@ fn enforce_resource_lease(
 
 fn required_resource_accesses(
     operation: HostOperation,
-    input: &Value,
+    input: Value,
     ctx: &InvokeContext,
-) -> Result<Vec<ResourceAccess>, ErrorPayload> {
+) -> Result<(Vec<ResourceAccess>, ParsedInvokeInput), ErrorPayload> {
     use astrcode_extension_sdk::host::{
         HostToolResultReadRequest, HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest,
         HostWorkspaceGlobRequest, HostWorkspaceGrepRequest, HostWorkspaceListRequest,
@@ -559,65 +602,77 @@ fn required_resource_accesses(
     match operation {
         HostOperation::WorkspaceRead => {
             let request: HostWorkspaceReadRequest =
-                parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::read_file(workspace_path(
-                &request.path,
-            )?)])
+                parse_wire_request(&input, operation.wire_name())?;
+            Ok((
+                vec![ResourceAccess::read_file(workspace_path(&request.path)?)],
+                ParsedInvokeInput::Raw(input),
+            ))
         },
         HostOperation::ToolResultRead => {
-            let _: HostToolResultReadRequest = parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::host(HostResource::ToolResultArtifact)])
+            let _: HostToolResultReadRequest = parse_wire_request(&input, operation.wire_name())?;
+            Ok((
+                vec![ResourceAccess::host(HostResource::ToolResultArtifact)],
+                ParsedInvokeInput::Raw(input),
+            ))
         },
         HostOperation::WorkspaceWrite => {
             let request: HostWorkspaceWriteRequest =
-                parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::write_file(workspace_path(
-                &request.path,
-            )?)])
+                parse_owned_wire_request(input, operation.wire_name())?;
+            let access = ResourceAccess::write_file(workspace_path(&request.path)?);
+            Ok((vec![access], ParsedInvokeInput::WorkspaceWrite(request)))
         },
         HostOperation::WorkspaceEdit => {
             let request: HostWorkspaceEditRequest =
-                parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::read_write_file(workspace_path(
-                &request.path,
-            )?)])
+                parse_owned_wire_request(input, operation.wire_name())?;
+            let access = ResourceAccess::read_write_file(workspace_path(&request.path)?);
+            Ok((vec![access], ParsedInvokeInput::WorkspaceEdit(request)))
         },
         HostOperation::WorkspaceApplyPatch => {
             let request: HostWorkspaceApplyPatchRequest =
-                parse_wire_request(input, operation.wire_name())?;
+                parse_owned_wire_request(input, operation.wire_name())?;
             let paths = analyze_unified_diff_paths(&request.patch).map_err(|error| {
                 ErrorPayload::new(WireErrorCode::InvalidInput, error.to_string())
             })?;
-            paths
+            let accesses = paths
                 .into_iter()
                 .flat_map(|paths| [paths.old_path, paths.new_path])
                 .flatten()
                 .map(|path| workspace_path(&path).map(ResourceAccess::read_write_file))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((accesses, ParsedInvokeInput::WorkspaceApplyPatch(request)))
         },
         HostOperation::WorkspaceList => {
             let request: HostWorkspaceListRequest =
-                parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::search_file(
-                workspace_path(&request.path)?,
-                true,
-            )])
+                parse_wire_request(&input, operation.wire_name())?;
+            Ok((
+                vec![ResourceAccess::search_file(
+                    workspace_path(&request.path)?,
+                    true,
+                )],
+                ParsedInvokeInput::Raw(input),
+            ))
         },
         HostOperation::WorkspaceGrep => {
             let request: HostWorkspaceGrepRequest =
-                parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::search_file(
-                workspace_path(request.path.as_deref().unwrap_or("."))?,
-                true,
-            )])
+                parse_wire_request(&input, operation.wire_name())?;
+            Ok((
+                vec![ResourceAccess::search_file(
+                    workspace_path(request.path.as_deref().unwrap_or("."))?,
+                    true,
+                )],
+                ParsedInvokeInput::Raw(input),
+            ))
         },
         HostOperation::WorkspaceGlob => {
             let request: HostWorkspaceGlobRequest =
-                parse_wire_request(input, operation.wire_name())?;
-            Ok(vec![ResourceAccess::search_file(
-                workspace_path(request.root.as_deref().unwrap_or("."))?,
-                true,
-            )])
+                parse_wire_request(&input, operation.wire_name())?;
+            Ok((
+                vec![ResourceAccess::search_file(
+                    workspace_path(request.root.as_deref().unwrap_or("."))?,
+                    true,
+                )],
+                ParsedInvokeInput::Raw(input),
+            ))
         },
         HostOperation::ProcessSpawn
         | HostOperation::ProcessStart
@@ -626,28 +681,36 @@ fn required_resource_accesses(
         | HostOperation::ProcessStatus
         | HostOperation::ProcessPromote
         | HostOperation::ProcessKill
-        | HostOperation::ProcessList => Ok(vec![ResourceAccess::host(HostResource::Process)]),
-        _ => match operation.spec().group {
-            HostOperationGroup::Service => {
-                Ok(vec![ResourceAccess::host(HostResource::ExtensionService)])
-            },
-            HostOperationGroup::Llm => Ok(vec![ResourceAccess::host(HostResource::Model)]),
-            HostOperationGroup::Session => Ok(vec![ResourceAccess::host(HostResource::Session)]),
-            HostOperationGroup::Network => Ok(vec![ResourceAccess::host(HostResource::Network)]),
-            HostOperationGroup::ToolResult => {
-                Ok(vec![ResourceAccess::host(HostResource::ToolResultArtifact)])
-            },
-            HostOperationGroup::ExtensionHttp => {
-                Ok(vec![ResourceAccess::host(HostResource::ExtensionHttp)])
-            },
-            HostOperationGroup::Context if operation == HostOperation::EventEmit => {
-                Ok(vec![ResourceAccess::host(HostResource::Event)])
-            },
-            HostOperationGroup::Context => Ok(vec![ResourceAccess::host(HostResource::Session)]),
-            HostOperationGroup::Workspace | HostOperationGroup::Process => Err(ErrorPayload::new(
-                WireErrorCode::InvalidCapabilityRegistry,
-                format!("{} has no resource mapping", operation.wire_name()),
-            )),
+        | HostOperation::ProcessList => Ok((
+            vec![ResourceAccess::host(HostResource::Process)],
+            ParsedInvokeInput::Raw(input),
+        )),
+        _ => {
+            let accesses = match operation.spec().group {
+                HostOperationGroup::Service => {
+                    vec![ResourceAccess::host(HostResource::ExtensionService)]
+                },
+                HostOperationGroup::Llm => vec![ResourceAccess::host(HostResource::Model)],
+                HostOperationGroup::Session => vec![ResourceAccess::host(HostResource::Session)],
+                HostOperationGroup::Network => vec![ResourceAccess::host(HostResource::Network)],
+                HostOperationGroup::ToolResult => {
+                    vec![ResourceAccess::host(HostResource::ToolResultArtifact)]
+                },
+                HostOperationGroup::ExtensionHttp => {
+                    vec![ResourceAccess::host(HostResource::ExtensionHttp)]
+                },
+                HostOperationGroup::Context if operation == HostOperation::EventEmit => {
+                    vec![ResourceAccess::host(HostResource::Event)]
+                },
+                HostOperationGroup::Context => vec![ResourceAccess::host(HostResource::Session)],
+                HostOperationGroup::Workspace | HostOperationGroup::Process => {
+                    return Err(ErrorPayload::new(
+                        WireErrorCode::InvalidCapabilityRegistry,
+                        format!("{} has no resource mapping", operation.wire_name()),
+                    ));
+                },
+            };
+            Ok((accesses, ParsedInvokeInput::Raw(input)))
         },
     }
 }
@@ -723,13 +786,7 @@ fn validated_custom_event_payload(
     causation: Option<(EventId, u8)>,
     payload: Value,
 ) -> Result<EventPayload, ExtensionError> {
-    validate_emit(declarations, event_type, schema_version, &payload)?;
-    let delivery = declarations
-        .get(event_type)
-        .map(|declaration| declaration.delivery)
-        .ok_or_else(|| {
-            ExtensionError::Internal(format!("undeclared custom event type: {event_type}"))
-        })?;
+    let delivery = validate_emit(declarations, event_type, schema_version, &payload)?;
     Ok(custom_event_payload(
         extension_id,
         event_type,
@@ -776,12 +833,31 @@ pub(crate) fn custom_event_payload(
     }
 }
 
+struct BoundedByteCounter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(std::io::Error::other("payload byte limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn validate_emit(
     declarations: &HashMap<String, CustomEventDeclaration>,
     event_type: &str,
     schema_version: u32,
     payload: &Value,
-) -> Result<(), ExtensionError> {
+) -> Result<CustomEventDelivery, ExtensionError> {
     let decl = declarations.get(event_type).ok_or_else(|| {
         ExtensionError::Internal(format!("undeclared custom event type: {event_type}"))
     })?;
@@ -791,15 +867,20 @@ fn validate_emit(
             decl.schema_version
         )));
     }
-    let serialized =
-        serde_json::to_string(payload).map_err(|e| ExtensionError::Internal(e.to_string()))?;
-    if serialized.len() > decl.max_payload_bytes {
-        return Err(ExtensionError::Internal(format!(
-            "payload exceeds {} bytes for {event_type}",
-            decl.max_payload_bytes
-        )));
+    let mut counter = BoundedByteCounter {
+        written: 0,
+        limit: decl.max_payload_bytes,
+    };
+    if let Err(error) = serde_json::to_writer(&mut counter, payload) {
+        if counter.written > decl.max_payload_bytes && error.is_io() {
+            return Err(ExtensionError::Internal(format!(
+                "payload exceeds {} bytes for {event_type}",
+                decl.max_payload_bytes
+            )));
+        }
+        return Err(ExtensionError::Internal(error.to_string()));
     }
-    Ok(())
+    Ok(decl.delivery)
 }
 
 pub(crate) fn decls_to_map(

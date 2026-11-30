@@ -36,7 +36,7 @@ jobs:
       - name: Check for changes since last release
         id: check
         run: |
-          LAST_TAG=$(git tag --sort=-creatordate | head -1)
+          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1 || true)
           if [ -z "$LAST_TAG" ]; then
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
             echo "No previous tag found, will create first release"
@@ -56,7 +56,7 @@ jobs:
         id: version
         run: |
           BUMP="${{ github.event.inputs.version_bump || 'patch' }}"
-          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1)
+          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1 || true)
           if [ -z "$LAST_TAG" ]; then
             NEW_VERSION="0.1.0"
           else
@@ -84,7 +84,7 @@ jobs:
         if: steps.check.outputs.has_changes == 'true'
         run: |
           TAG="${{ steps.version.outputs.tag }}"
-          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1)
+          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1 || true)
 
           {
             echo "## $TAG"
@@ -151,9 +151,9 @@ jobs:
             echo "---"
             echo ""
             echo "**Install:** \`npm install -g @whatevertogo/astrcode@${TAG#v}\`"
-          } > release-notes.md
+          } > "${RUNNER_TEMP}/release-notes.md"
 
-          cat release-notes.md
+          cat "${RUNNER_TEMP}/release-notes.md"
 
       - name: Create and push tag
         if: steps.check.outputs.has_changes == 'true'
@@ -163,7 +163,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "chore: bump version to ${TAG#v}" || echo "No changes to commit"
-          git tag -a "$TAG" -m "Release $TAG" -m "$(cat release-notes.md)"
+          git tag -a "$TAG" -m "Release $TAG" -m "$(cat "${RUNNER_TEMP}/release-notes.md")"
           git push origin HEAD:${{ github.ref_name }}
           git push origin "$TAG"
 

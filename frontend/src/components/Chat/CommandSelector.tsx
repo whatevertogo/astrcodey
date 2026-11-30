@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo } from 'react'
+import { useCompletionListNavigation } from '../../hooks/useCompletionListNavigation'
 import type { SlashCommandInfo } from '../../services/types'
 import { cn } from '../../lib/utils'
 
@@ -19,9 +20,6 @@ export default function CommandSelector({
   onClose,
   query,
 }: CommandSelectorProps) {
-  const [selectedIndex, setSelectedIndex] = useState(0)
-  const panelRef = useRef<HTMLDivElement>(null)
-
   const filteredOptions = useMemo(() => {
     if (!query) return options
     const q = query.toLowerCase()
@@ -32,57 +30,13 @@ export default function CommandSelector({
     )
   }, [options, query])
 
-  useEffect(() => {
-    if (!visible) return
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      switch (e.key) {
-        case 'ArrowDown':
-          if (filteredOptions.length === 0) return
-          e.preventDefault()
-          e.stopPropagation()
-          setSelectedIndex((prev) => (prev + 1) % filteredOptions.length)
-          break
-        case 'ArrowUp':
-          if (filteredOptions.length === 0) return
-          e.preventDefault()
-          e.stopPropagation()
-          setSelectedIndex(
-            (prev) =>
-              (prev - 1 + filteredOptions.length) % filteredOptions.length
-          )
-          break
-        case 'Tab':
-        case 'Enter':
-          if (filteredOptions.length === 0) return
-          if (!e.shiftKey && !e.isComposing) {
-            e.preventDefault()
-            e.stopPropagation()
-            if (filteredOptions[selectedIndex]) {
-              onSelect(filteredOptions[selectedIndex])
-            }
-          }
-          break
-        case 'Escape':
-          e.preventDefault()
-          e.stopPropagation()
-          onClose()
-          break
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown, { capture: true })
-    return () =>
-      window.removeEventListener('keydown', handleKeyDown, { capture: true })
-  }, [visible, filteredOptions, selectedIndex, onSelect, onClose])
-
-  useEffect(() => {
-    if (!visible || !filteredOptions[selectedIndex]) return
-    const target = panelRef.current?.querySelector(
-      `[data-index="${selectedIndex}"]`
-    )
-    target?.scrollIntoView({ block: 'nearest' })
-  }, [selectedIndex, visible, filteredOptions])
+  const { panelRef, selectedIndex, setSelectedIndex } =
+    useCompletionListNavigation({
+      visible,
+      items: filteredOptions,
+      onSelect,
+      onClose,
+    })
 
   if (!visible) return null
 

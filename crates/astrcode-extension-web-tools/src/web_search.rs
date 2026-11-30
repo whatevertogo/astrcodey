@@ -11,7 +11,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::{
-    config::{SearchConfig, SearchProvider, resolve_api_key},
+    config::{DEFAULT_USER_AGENT, SearchConfig, SearchProvider, resolve_api_key},
     host_timeout_ms,
 };
 
@@ -87,10 +87,18 @@ pub(crate) async fn run_web_search(
     };
 
     let mut hits = match effective_provider(config) {
-        SearchProvider::DeepSeek => search_deepseek(&backend, config, &query, max_results).await?,
-        SearchProvider::Brave => search_brave(&backend, config, &query, max_results).await?,
-        SearchProvider::Serper => search_serper(&backend, config, &query, max_results).await?,
-        SearchProvider::DuckDuckGo => search_duckduckgo(&backend, &query, max_results).await?,
+        EffectiveSearchProvider::DeepSeek => {
+            search_deepseek(&backend, config, &query, max_results).await?
+        },
+        EffectiveSearchProvider::Brave(api_key) => {
+            search_brave(&backend, api_key, &query, max_results).await?
+        },
+        EffectiveSearchProvider::Serper(api_key) => {
+            search_serper(&backend, api_key, &query, max_results).await?
+        },
+        EffectiveSearchProvider::DuckDuckGo => {
+            search_duckduckgo(&backend, &query, max_results).await?
+        },
     };
     apply_domain_filters(&mut hits, &args);
 
@@ -115,7 +123,9 @@ impl SearchNetworkBackend<'_> {
         body: Vec<u8>,
         redirect_policy: HostNetworkRedirectPolicy,
     ) -> Result<HostNetworkResponse, SearchError> {
-        headers.insert("user-agent".into(), HTML_SEARCH_USER_AGENT.into());
+        headers
+            .entry("user-agent".into())
+            .or_insert_with(|| DEFAULT_USER_AGENT.into());
         self.client
             .send(HostNetworkRequest {
                 url,
@@ -149,28 +159,34 @@ fn validate_search_args(args: &WebSearchArgs) -> Result<(), SearchError> {
     Ok(())
 }
 
-fn effective_provider(config: &SearchConfig) -> SearchProvider {
+#[derive(Debug, PartialEq, Eq)]
+enum EffectiveSearchProvider {
+    DuckDuckGo,
+    DeepSeek,
+    Brave(String),
+    Serper(String),
+}
+
+fn effective_provider(config: &SearchConfig) -> EffectiveSearchProvider {
     match config.provider {
-        SearchProvider::Brave
-            if resolve_api_key(
-                config.brave_api_key.as_deref(),
-                config.brave_api_key_env.as_deref(),
-            )
-            .is_some() =>
-        {
-            SearchProvider::Brave
-        },
-        SearchProvider::Serper
-            if resolve_api_key(
-                config.serper_api_key.as_deref(),
-                config.serper_api_key_env.as_deref(),
-            )
-            .is_some() =>
-        {
-            SearchProvider::Serper
-        },
-        SearchProvider::Brave | SearchProvider::Serper => SearchProvider::DuckDuckGo,
-        SearchProvider::DuckDuckGo | SearchProvider::DeepSeek => config.provider,
+        SearchProvider::Brave => resolve_api_key(
+            config.brave_api_key.as_deref(),
+            config.brave_api_key_env.as_deref(),
+        )
+        .map_or(
+            EffectiveSearchProvider::DuckDuckGo,
+            EffectiveSearchProvider::Brave,
+        ),
+        SearchProvider::Serper => resolve_api_key(
+            config.serper_api_key.as_deref(),
+            config.serper_api_key_env.as_deref(),
+        )
+        .map_or(
+            EffectiveSearchProvider::DuckDuckGo,
+            EffectiveSearchProvider::Serper,
+        ),
+        SearchProvider::DuckDuckGo => EffectiveSearchProvider::DuckDuckGo,
+        SearchProvider::DeepSeek => EffectiveSearchProvider::DeepSeek,
     }
 }
 
@@ -239,16 +255,10 @@ async fn search_deepseek(
 
 async fn search_brave(
     backend: &SearchNetworkBackend<'_>,
-    config: &SearchConfig,
+    api_key: String,
     query: &str,
     max_results: usize,
 ) -> Result<Vec<SearchHit>, SearchError> {
-    let api_key = resolve_api_key(
-        config.brave_api_key.as_deref(),
-        config.brave_api_key_env.as_deref(),
-    )
-    .ok_or(SearchError::MissingApiKey("brave"))?;
-
     let mut url =
         Url::parse(BRAVE_SEARCH_URL).map_err(|error| SearchError::Http(error.to_string()))?;
     url.query_pairs_mut()
@@ -284,16 +294,10 @@ async fn search_brave(
 
 async fn search_serper(
     backend: &SearchNetworkBackend<'_>,
-    config: &SearchConfig,
+    api_key: String,
     query: &str,
     max_results: usize,
 ) -> Result<Vec<SearchHit>, SearchError> {
-    let api_key = resolve_api_key(
-        config.serper_api_key.as_deref(),
-        config.serper_api_key_env.as_deref(),
-    )
-    .ok_or(SearchError::MissingApiKey("serper"))?;
-
     let body = serde_json::to_vec(&serde_json::json!({ "q": query, "num": max_results }))
         .map_err(|error| SearchError::Parse(error.to_string()))?;
     let response = backend
@@ -367,10 +371,13 @@ async fn search_duckduckgo(
         .send(
             "POST",
             DUCKDUCKGO_HTML_URL.into(),
-            BTreeMap::from([(
-                "content-type".into(),
-                "application/x-www-form-urlencoded".into(),
-            )]),
+            BTreeMap::from([
+                (
+                    "content-type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+                ("user-agent".into(), HTML_SEARCH_USER_AGENT.into()),
+            ]),
             format!("q={}", urlencoding(query)).into_bytes(),
             HostNetworkRedirectPolicy::Follow,
         )
@@ -521,7 +528,10 @@ mod tests {
             brave_api_key_env: None,
             ..SearchConfig::default()
         };
-        assert_eq!(effective_provider(&config), SearchProvider::DuckDuckGo);
+        assert_eq!(
+            effective_provider(&config),
+            EffectiveSearchProvider::DuckDuckGo
+        );
     }
 
     #[tokio::test]
@@ -552,6 +562,7 @@ mod tests {
                 assert_eq!(request.method, "POST");
                 assert_eq!(request.headers["authorization"], "Bearer test-only");
                 assert_eq!(request.headers["content-type"], "application/json");
+                assert_eq!(request.headers["user-agent"], DEFAULT_USER_AGENT);
                 assert_eq!(request.redirect_policy, HostNetworkRedirectPolicy::Manual);
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 assert_eq!(body, json!({"query": "深".repeat(128), "count": 2}));

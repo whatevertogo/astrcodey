@@ -274,6 +274,9 @@ fn handle_anthropic_event(
         },
         "message_stop" => emit_anthropic_token_usage(tx, state) && state.sink.emit(tx, "stop"),
         "error" => {
+            state.sink.suppress();
+            state.started_tool_call_ids.clear();
+            state.index_to_call_id.clear();
             let message = event
                 .pointer("/error/message")
                 .and_then(|v| v.as_str())
@@ -685,5 +688,42 @@ mod tests {
             rx.try_recv().is_err(),
             "已收到 stop 的工具调用不应在流结束时重复补发"
         );
+    }
+
+    #[test]
+    fn error_event_suppresses_done_and_clears_pending_tool_calls() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+
+        let start = serde_json::json!({
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "call_err", "name": "read"}
+        });
+        assert!(handle_anthropic_event(
+            "content_block_start",
+            &start,
+            &tx,
+            &mut state,
+        ));
+        let err = serde_json::json!({"error": {"message": "overloaded"}});
+        assert!(handle_anthropic_event("error", &err, &tx, &mut state));
+        assert!(state.sink.sent());
+
+        assert!(state.emit_pending_tool_completions(&tx));
+        assert!(handle_anthropic_event(
+            "message_stop",
+            &serde_json::json!({}),
+            &tx,
+            &mut state,
+        ));
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::ToolCallStart { call_id, .. },
+                LlmEvent::Error { message }
+            ] if call_id == "call_err" && message == "overloaded"
+        ));
     }
 }

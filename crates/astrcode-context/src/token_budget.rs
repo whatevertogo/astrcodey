@@ -36,7 +36,8 @@ pub fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
     limits: ModelLimits,
     threshold_percent: f32,
 ) -> PromptTokenSnapshot {
-    let context_tokens = estimate_request_tokens_with_prompt(messages, system_prompt);
+    let context_tokens =
+        estimate_request_tokens_with_prompt(messages.iter().map(Borrow::borrow), system_prompt);
     PromptTokenSnapshot {
         context_tokens,
         threshold_tokens: compact_threshold_tokens(limits.max_input_tokens, threshold_percent),
@@ -45,18 +46,14 @@ pub fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
     }
 }
 
-pub(crate) fn estimate_request_tokens_with_prompt<M: Borrow<LlmMessage>>(
-    messages: &[M],
+pub(crate) fn estimate_request_tokens_with_prompt<'a>(
+    messages: impl IntoIterator<Item = &'a LlmMessage>,
     system_prompt: Option<&str>,
 ) -> usize {
     let system_messages = system_prompt
         .map(system_messages_from_prompt)
         .unwrap_or_default();
-    estimate_provider_message_tokens(
-        system_messages
-            .iter()
-            .chain(messages.iter().map(|message| message.borrow())),
-    )
+    estimate_provider_message_tokens(system_messages.iter().chain(messages))
 }
 
 /// 根据模型输入窗口和百分比阈值计算 compact 触发 token。

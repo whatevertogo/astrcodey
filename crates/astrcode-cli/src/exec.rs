@@ -40,7 +40,17 @@ pub async fn run(
     bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions,
 ) -> Result<(), ExecError> {
     let client = AstrcodeClient::new(InProcessTransport::start_with(bootstrap_opts));
+    let result = run_prompt(&client, prompt, jsonl, timeout_secs).await;
+    client.transport().shutdown().await;
+    result
+}
 
+async fn run_prompt(
+    client: &AstrcodeClient<InProcessTransport>,
+    prompt: &str,
+    jsonl: bool,
+    timeout_secs: u64,
+) -> Result<(), ExecError> {
     let _sid = client.create_session(".").await?;
 
     let mut stream = client.subscribe_events().await?;

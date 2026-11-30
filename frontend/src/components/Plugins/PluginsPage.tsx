@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useAppStore } from '../../store/conversation'
 import { cn } from '../../lib/utils'
 import { Button, Icon, IconButton } from '../ui'
-import { PageHeader } from '../layout'
+import { PageHeader } from '../layout/PageHeader'
 import * as api from '../../services/api'
 import type { ExtensionStateView } from '../../services/types'
 

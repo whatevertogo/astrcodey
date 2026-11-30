@@ -8,6 +8,8 @@
 *.sh text eol=lf
 *.ps1 text eol=lf
 *.js text eol=lf
+*.mjs text eol=lf
+*.py text eol=lf
 *.ts text eol=lf
 *.tsx text eol=lf
 *.jsx text eol=lf
@@ -15,6 +17,7 @@
 *.html text eol=lf
 *.gitattributes text eol=lf
 *.gitignore text eol=lf
+npm/astrcode/bin/astrcode text eol=lf
 *.png binary
 *.jpg binary
 *.gif binary

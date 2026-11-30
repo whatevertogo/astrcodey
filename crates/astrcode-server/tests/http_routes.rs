@@ -2252,6 +2252,41 @@ async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
 }
 
 #[tokio::test]
+async fn stream_live_lag_requests_rehydrate_and_closes() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let session_id = create_session(app.clone()).await;
+    let sid = SessionId::from(session_id.clone());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..1_025 {
+        events.send_notification(ClientNotification::Event(
+            LiveEvent::session(sid.clone(), LiveEventPayload::AgentRunStarted).into(),
+        ));
+    }
+
+    let body = tokio::time::timeout(
+        Duration::from_secs(1),
+        to_bytes(response.into_body(), 64 * 1024),
+    )
+    .await
+    .expect("lagged live stream should close after rehydrateRequired")
+    .unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("rehydrateRequired"), "{body}");
+}
+
+#[tokio::test]
 async fn stream_ignores_events_from_other_sessions() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();

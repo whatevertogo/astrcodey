@@ -122,6 +122,11 @@ async def _call(operation: str, request: Mapping[str, Any] | None) -> Any:
     return await binding.invoke(operation, dict(request) if request is not None else {})
 
 
+async def _call_ack(operation: str, request: Mapping[str, Any] | None) -> None:
+    output = await _call(operation, request)
+    _ensure_ack(operation, output)
+
+
 def _open_stream(
     operation: str, request: Mapping[str, Any] | None
 ) -> AsyncIterator[dict[str, Any]]:
@@ -298,8 +303,8 @@ class SessionControlClient:
     async def configure_tools(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_CONTROL_CONFIGURE_TOOLS, request)
 
-    async def recycle(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.SESSION_CONTROL_DISPOSE, request)
+    async def recycle(self, request: Mapping[str, Any]) -> None:
+        await _call_ack(HostOperation.SESSION_CONTROL_DISPOSE, request)
 
 
 class SessionHistoryClient:
@@ -326,8 +331,8 @@ class SessionStateClient:
     async def read(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_STATE_READ, request)
 
-    async def write(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.SESSION_STATE_WRITE, request)
+    async def write(self, request: Mapping[str, Any]) -> None:
+        await _call_ack(HostOperation.SESSION_STATE_WRITE, request)
 
 
 class SessionInspectClient:
@@ -382,14 +387,14 @@ class ProcessClient:
     async def read(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.PROCESS_READ, request)
 
-    async def write(self, process_id: str, data: str) -> Any:
-        return await _call(
+    async def write(self, process_id: str, data: str) -> None:
+        await _call_ack(
             HostOperation.PROCESS_INPUT,
             {"id": process_id, "action": {"kind": "write", "input": data}},
         )
 
-    async def close_stdin(self, process_id: str) -> Any:
-        return await _call(
+    async def close_stdin(self, process_id: str) -> None:
+        await _call_ack(
             HostOperation.PROCESS_INPUT,
             {"id": process_id, "action": {"kind": "close"}},
         )
@@ -397,11 +402,11 @@ class ProcessClient:
     async def status(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.PROCESS_STATUS, request)
 
-    async def promote(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.PROCESS_PROMOTE, request)
+    async def promote(self, request: Mapping[str, Any]) -> None:
+        await _call_ack(HostOperation.PROCESS_PROMOTE, request)
 
-    async def kill(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.PROCESS_KILL, request)
+    async def kill(self, request: Mapping[str, Any]) -> None:
+        await _call_ack(HostOperation.PROCESS_KILL, request)
 
     async def list(self) -> Any:
         return await _call(HostOperation.PROCESS_LIST, None)

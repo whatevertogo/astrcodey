@@ -323,26 +323,26 @@ async fn update_compaction_token_counts(
         .chain(&compaction.retained_messages)
         .map(|message| Arc::new(message.clone()))
         .collect();
-    if let Some(tokens) = try_provider_input_tokens(
-        session,
-        llm,
-        snapshot.request_messages(snapshot.messages.clone()),
-        tools,
-        "compact_pre_tokens",
-    )
-    .await
-    {
+    let (pre_tokens, post_tokens) = tokio::join!(
+        try_provider_input_tokens(
+            session,
+            llm,
+            snapshot.request_messages(snapshot.messages.clone()),
+            tools,
+            "compact_pre_tokens",
+        ),
+        try_provider_input_tokens(
+            session,
+            llm,
+            snapshot.request_messages(compacted_messages),
+            tools,
+            "compact_post_tokens",
+        ),
+    );
+    if let Some(tokens) = pre_tokens {
         compaction.pre_tokens = tokens;
     }
-    if let Some(tokens) = try_provider_input_tokens(
-        session,
-        llm,
-        snapshot.request_messages(compacted_messages),
-        tools,
-        "compact_post_tokens",
-    )
-    .await
-    {
+    if let Some(tokens) = post_tokens {
         compaction.post_tokens = tokens;
     }
 }

@@ -157,7 +157,7 @@ pub(crate) async fn run_reactive_compaction(
             strategy: CompactStrategy::ReactivePromptTooLong,
             use_llm: true,
         },
-        &tools,
+        tools,
         publisher,
     )
     .await?;

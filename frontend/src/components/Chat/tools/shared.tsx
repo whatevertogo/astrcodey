@@ -1,29 +1,8 @@
 import { useState, type ReactNode } from 'react'
 import { cn } from '../../../lib/utils'
 import { toolCodePreviewBleed } from '../../../lib/styles'
-import { toolCallHasError, type ToolCallStatus } from '../../../services/types'
 import { DiffCodeLines } from '../DiffCodeLines'
 import { defaultToolResultText, previewText, type ToolCall } from './helpers'
-
-export function StatusIndicatorDot({
-  status,
-  pendingApproval,
-}: {
-  status: ToolCallStatus
-  pendingApproval?: boolean
-}) {
-  let dotColor = 'bg-accent-strong animate-pulse'
-  if (pendingApproval) {
-    dotColor = 'bg-warning animate-pulse'
-  } else if (status === 'complete') {
-    dotColor = 'bg-success'
-  } else if (status === 'cancelled') {
-    dotColor = 'bg-warning'
-  } else if (toolCallHasError(status)) {
-    dotColor = 'bg-danger'
-  }
-  return <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dotColor)} />
-}
 
 export function MetaRow({
   label,

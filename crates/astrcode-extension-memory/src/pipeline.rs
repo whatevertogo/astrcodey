@@ -1,9 +1,12 @@
 //! Memory pipeline — SessionStart / post-`memory_save` batch extraction from changed rollouts.
 
+use std::path::Path;
+
 use astrcode_extension_sdk::{
     extension::ExtensionError,
     host::{ModelClient, SessionInspectClient},
     llm::{LlmContent, LlmMessage, LlmRole},
+    types::project_key_from_path,
     wire::session_inspect::{
         SessionInspectContent, SessionInspectListItem, SessionInspectReadModel,
     },
@@ -42,9 +45,11 @@ pub async fn run(
     session_inspect: SessionInspectClient,
     small_model: &ModelClient,
     current_session_id: &str,
+    current_working_dir: &str,
     config: &MemoryConfig,
 ) -> Result<(), ExtensionError> {
     let store = scoped.project.as_ref();
+    let current_project_key = project_key_from_path(Path::new(current_working_dir));
 
     if let Ok(n) = store.cleanup_old_contexts(config.max_context_age_days)
         && n > 0
@@ -56,6 +61,7 @@ pub async fn run(
         session_inspect.clone(),
         store,
         current_session_id,
+        &current_project_key,
         config.max_changed_sessions,
     )
     .await?;
@@ -114,12 +120,12 @@ fn format_existing_memories(
     let user_md = read_memory_or_empty(user)?;
     let project_md = read_memory_or_empty(project)?;
     let combined = format!("### User memory\n{user_md}\n\n### Project memory\n{project_md}");
-    if combined.len() <= max_chars {
+    if combined.chars().count() <= max_chars {
         return Ok(combined);
     }
     Ok(format!(
         "{}…",
-        crate::store::truncate_to_char_boundary(&combined, max_chars)
+        crate::store::char_prefix(&combined, max_chars)
     ))
 }
 
@@ -127,6 +133,7 @@ async fn find_changed_candidates(
     session_inspect: SessionInspectClient,
     store: &MemoryStore,
     current_session_id: &str,
+    current_project_key: &str,
     max_candidates: usize,
 ) -> Result<Vec<Candidate>, ExtensionError> {
     let summaries = session_inspect
@@ -142,6 +149,9 @@ async fn find_changed_candidates(
         .into_iter()
         .filter_map(|s| {
             if s.session_id == current_session_id {
+                return None;
+            }
+            if project_key_from_path(Path::new(&s.working_dir)) != current_project_key {
                 return None;
             }
             if s.parent_session_id.is_some() {
@@ -405,4 +415,105 @@ fn ingest_pipeline_extractions(
             .map_err(|e| ExtensionError::Internal(e.to_string()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use astrcode_extension_sdk::{
+        extension::ExtensionCapability,
+        host::{
+            HostError, HostOperation,
+            internal::{HostInvoker, HostScope, extension_host},
+        },
+        wire::{session::SessionPhaseDto, session_inspect::SessionInspectListOutput},
+    };
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::store::MemoryStorePool;
+
+    struct InspectListHost(Vec<SessionInspectListItem>);
+
+    #[async_trait::async_trait]
+    impl HostInvoker for InspectListHost {
+        async fn invoke(
+            &self,
+            operation: HostOperation,
+            _input: Value,
+        ) -> Result<Value, HostError> {
+            assert_eq!(operation, HostOperation::SessionInspectList);
+            Ok(serde_json::to_value(SessionInspectListOutput {
+                sessions: self.0.clone(),
+            })
+            .unwrap())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn session_item(id: &str, working_dir: &str, updated_at: &str) -> SessionInspectListItem {
+        SessionInspectListItem {
+            session_id: id.into(),
+            working_dir: working_dir.into(),
+            model_id: "test-model".into(),
+            parent_session_id: None,
+            source_extension: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: updated_at.into(),
+            phase: SessionPhaseDto::Idle,
+            latest_cursor: "1".into(),
+            first_user_message: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn find_changed_candidates_isolates_sessions_by_project_key() {
+        let temp = TempDir::new().unwrap();
+        let pool = MemoryStorePool::new();
+        pool.set_root(temp.path().join("memory")).unwrap();
+        let project_a = temp.path().join("project-a");
+        let project_b = temp.path().join("project-b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        let project_a_str = project_a.to_string_lossy().into_owned();
+        let project_b_str = project_b.to_string_lossy().into_owned();
+
+        let scoped_a = pool.get_scoped(&project_a_str).unwrap();
+        let host = extension_host(
+            Arc::new(InspectListHost(vec![
+                session_item("current-a", &project_a_str, "2026-01-03T00:00:00Z"),
+                session_item("other-project-b", &project_b_str, "2026-01-04T00:00:00Z"),
+                session_item("older-a", &project_a_str, "2026-01-01T00:00:00Z"),
+                session_item("newer-a", &project_a_str, "2026-01-02T00:00:00Z"),
+            ])),
+            HostScope::new(
+                [ExtensionCapability::SessionInspect],
+                [HostOperation::SessionInspectList],
+                true,
+                true,
+            ),
+        );
+
+        let project_key = project_key_from_path(&project_a);
+        let candidates = find_changed_candidates(
+            host.session_inspect().unwrap(),
+            scoped_a.project.as_ref(),
+            "current-a",
+            &project_key,
+            10,
+        )
+        .await
+        .unwrap();
+
+        let ids: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.summary.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["newer-a", "older-a"]);
+    }
 }

@@ -2,7 +2,6 @@ import { getHostBridge } from '../lib/hostBridge'
 import { isTauriEnvironment } from '../lib/tauri'
 import {
   decodeConversationItemsPage,
-  decodeConversationSnapshot,
   decodeConversationState,
   decodePendingAskUserQuestionsResponse,
 } from './protocol'
@@ -29,7 +28,6 @@ import type {
   PromptAttachmentWire,
   PromptSubmitResponse,
   SessionListResponse,
-  ConversationSnapshot,
   ConversationItemsPage,
   ConversationState,
   ApplyProviderPresetRequest,
@@ -57,10 +55,6 @@ async function resolveFetch(): Promise<typeof window.fetch> {
 
 export function setServerPort(port: number): void {
   baseUrl = `http://127.0.0.1:${port}`
-}
-
-export function getBaseUrl(): string {
-  return baseUrl
 }
 
 export function initBaseUrl(): void {
@@ -116,7 +110,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (response.status === 204) {
     return undefined as T
   }
-  return response.json() as Promise<T>
+  const text = await response.text()
+  if (!text.trim()) {
+    return undefined as T
+  }
+  return JSON.parse(text) as T
 }
 
 export async function createSession(
@@ -130,16 +128,6 @@ export async function createSession(
 
 export async function listSessions(): Promise<SessionListResponse> {
   return request<SessionListResponse>('/api/sessions')
-}
-
-export async function getConversation(
-  sessionId: string
-): Promise<ConversationSnapshot> {
-  return decodeConversationSnapshot(
-    await request<unknown>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/conversation`
-    )
-  )
 }
 
 export async function getConversationState(
@@ -328,18 +316,6 @@ export async function deleteProject(
   )
 }
 
-export async function healthCheck(): Promise<boolean> {
-  try {
-    const fetchFn = await resolveFetch()
-    const response = await fetchFn(`${baseUrl}/api/sessions`, {
-      headers: { 'Content-Type': 'application/json' },
-    })
-    return response.ok
-  } catch {
-    return false
-  }
-}
-
 // ── Config / Models ──
 
 export async function getConfig(): Promise<ConfigView> {
@@ -458,18 +434,11 @@ export async function submitToolGateApproval(
   decision: ToolGateApprovalDecision
 ): Promise<void> {
   const body: ToolApprovalRequest = { callId, decision }
-  const response = await (
-    await resolveFetch()
-  )(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/approve`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  })
-
-  if (!response.ok) {
-    const body = await response.text()
-    throw new Error(await formatRequestError(response, body))
-  }
+  await request<void>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/approve`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  )
 }

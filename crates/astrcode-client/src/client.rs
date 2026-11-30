@@ -29,6 +29,11 @@ impl<T: ClientTransport> AstrcodeClient<T> {
         }
     }
 
+    /// 返回底层传输层的共享引用（例如用于进程内传输显式停机）。
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
     /// 发送命令并循环等待匹配的响应通知。
     ///
     /// 跳过无关的广播事件（如异步 Agent 子会话事件等），
@@ -60,6 +65,37 @@ impl<T: ClientTransport> AstrcodeClient<T> {
         }
     }
 
+    async fn wait_for_root_session_started(
+        &self,
+        cmd: &ClientCommand,
+    ) -> Result<String, ClientError> {
+        let notification = self
+            .wait_for(cmd, |n| {
+                matches!(
+                    n,
+                    ClientNotification::Event(event)
+                        if matches!(
+                            &event.payload,
+                            EventPayload::Durable(DurableEventPayload::SessionStarted(started))
+                                if started.parent.is_none()
+                        )
+                ) || matches!(n, ClientNotification::Error { .. })
+            })
+            .await?;
+        match notification {
+            ClientNotification::Event(event) => match event.payload {
+                EventPayload::Durable(DurableEventPayload::SessionStarted(started))
+                    if started.parent.is_none() =>
+                {
+                    Ok(event.session_id.into_string())
+                },
+                _ => Err(ClientError::UnexpectedResponse),
+            },
+            ClientNotification::Error { message, .. } => Err(ClientError::Server(message)),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     /// 创建新的会话。
     ///
     /// - `working_dir`: 会话的工作目录路径。
@@ -68,28 +104,7 @@ impl<T: ClientTransport> AstrcodeClient<T> {
         let cmd = ClientCommand::CreateSession {
             working_dir: working_dir.into(),
         };
-        let notification = self
-            .wait_for(&cmd, |n| {
-                matches!(
-                    n,
-                    ClientNotification::Event(event)
-                        if matches!(
-                            event.payload,
-                            EventPayload::Durable(DurableEventPayload::SessionStarted(_))
-                        )
-                ) || matches!(n, ClientNotification::Error { .. })
-            })
-            .await?;
-        match notification {
-            ClientNotification::Event(event) => match event.payload {
-                EventPayload::Durable(DurableEventPayload::SessionStarted(_)) => {
-                    Ok(event.session_id.into_string())
-                },
-                _ => Err(ClientError::UnexpectedResponse),
-            },
-            ClientNotification::Error { message, .. } => Err(ClientError::Server(message)),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
+        self.wait_for_root_session_started(&cmd).await
     }
 
     /// 向当前活跃会话提交提示词。
@@ -140,28 +155,7 @@ impl<T: ClientTransport> AstrcodeClient<T> {
             session_id: session_id.into(),
             at_cursor: at_cursor.map(String::from),
         };
-        let notification = self
-            .wait_for(&cmd, |n| {
-                matches!(
-                    n,
-                    ClientNotification::Event(event)
-                        if matches!(
-                            event.payload,
-                            EventPayload::Durable(DurableEventPayload::SessionStarted(_))
-                        )
-                ) || matches!(n, ClientNotification::Error { .. })
-            })
-            .await?;
-        match notification {
-            ClientNotification::Event(event) => match event.payload {
-                EventPayload::Durable(DurableEventPayload::SessionStarted(_)) => {
-                    Ok(event.session_id.into_string())
-                },
-                _ => Err(ClientError::UnexpectedResponse),
-            },
-            ClientNotification::Error { message, .. } => Err(ClientError::Server(message)),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
+        self.wait_for_root_session_started(&cmd).await
     }
 
     /// 订阅服务端的事件流。
@@ -324,5 +318,61 @@ mod tests {
         let sent = client.transport.sent.lock().expect("sent lock");
         assert_eq!(sent.len(), 1);
         assert!(matches!(&sent[0], ClientCommand::Abort));
+    }
+
+    #[tokio::test]
+    async fn create_and_fork_session_ignore_child_session_started_events() {
+        use astrcode_core::{
+            event::{
+                DurableEvent, DurableEventPayload, ParentSessionRef, PersistedSystemPrompt,
+                SessionStarted, StoredEvent, SystemPromptSource,
+            },
+            tool::SessionToolSelection,
+            types::SessionId,
+        };
+
+        let make_started = |id: &str, parent: Option<ParentSessionRef>| {
+            ClientNotification::Event(
+                StoredEvent::new(
+                    0,
+                    DurableEvent::session(
+                        SessionId::new(id),
+                        DurableEventPayload::SessionStarted(SessionStarted {
+                            working_dir: "/tmp".into(),
+                            model_id: "model-1".into(),
+                            parent,
+                            source_extension: None,
+                            tool_selection: SessionToolSelection::default(),
+                            initial_system_prompt: PersistedSystemPrompt {
+                                text: "system".into(),
+                                fingerprint: "fp".into(),
+                                extra_system_prompt: None,
+                                source: SystemPromptSource::Native,
+                            },
+                        }),
+                    ),
+                )
+                .into(),
+            )
+        };
+
+        let child_event = make_started(
+            "child-session",
+            Some(ParentSessionRef {
+                session_id: SessionId::new("other-root"),
+            }),
+        );
+        let root_event = make_started("root-session", None);
+
+        let create_transport = StubTransport::new(vec![child_event.clone(), root_event]);
+        let create_client = AstrcodeClient::new(create_transport);
+        let created_id = create_client.create_session("/tmp").await.unwrap();
+        assert_eq!(created_id, "root-session");
+
+        let fork_transport =
+            StubTransport::new(vec![child_event, make_started("forked-session", None)]);
+        let fork_client = AstrcodeClient::new(fork_transport);
+        let forked_id = fork_client.fork_session("root-session", None).await.unwrap();
+        assert_eq!(forked_id, "forked-session");
     }
 }

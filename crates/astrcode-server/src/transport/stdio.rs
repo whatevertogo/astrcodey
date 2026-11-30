@@ -92,10 +92,11 @@ impl StdioTransport {
                     }
                     continue;
                 }
-                if let Ok(cmd) = command_from_jsonrpc_request(&message) {
+                let message_id = message.id;
+                if let Ok(cmd) = command_from_jsonrpc_request(message) {
                     if tx
                         .blocking_send(StdioMessage::Command {
-                            id: message.id,
+                            id: message_id,
                             command: cmd,
                         })
                         .is_err()
@@ -103,7 +104,7 @@ impl StdioTransport {
                         break;
                     }
                 } else {
-                    write_error_response(message.id, -32601, "Method not found");
+                    write_error_response(message_id, -32601, "Method not found");
                 }
             }
         });

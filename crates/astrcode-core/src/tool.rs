@@ -318,7 +318,7 @@ impl ToolResult {
 
     /// 读取结果声明的呈现 intent；未声明或值无法识别时返回 `None`。
     pub fn presentation(&self) -> Option<ToolPresentation> {
-        serde_json::from_value(self.metadata.get(PRESENTATION_METADATA_KEY)?.clone()).ok()
+        ToolPresentation::deserialize(self.metadata.get(PRESENTATION_METADATA_KEY)?).ok()
     }
 }
 

@@ -245,7 +245,7 @@ fn trim_lines_to_char_budget(lines: Vec<String>, max_chars: usize) -> Vec<String
     let mut out = Vec::new();
     let mut used = 0usize;
     for line in lines {
-        let need = line.len() + if out.is_empty() { 0 } else { 1 };
+        let need = line.chars().count() + if out.is_empty() { 0 } else { 1 };
         if used + need > max_chars {
             break;
         }
@@ -288,6 +288,10 @@ mod tests {
         let lines = vec!["a".repeat(100), "b".repeat(100)];
         let out = trim_lines_to_char_budget(lines, 150);
         assert_eq!(out.len(), 1);
+
+        let cjk = vec!["你".repeat(60), "好".repeat(60)];
+        let cjk_out = trim_lines_to_char_budget(cjk, 150);
+        assert_eq!(cjk_out.len(), 2);
     }
 
     #[test]

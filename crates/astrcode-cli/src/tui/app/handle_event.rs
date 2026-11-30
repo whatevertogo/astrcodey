@@ -92,12 +92,20 @@ pub fn apply(app: &mut App, notification: &ClientNotification) {
 }
 
 fn apply_event(app: &mut App, event: &Event) {
-    // 只处理当前活跃 session 的事件；子 session 的事件通过直接路由到 child_agent tracker。
-    // SessionStarted 例外：它设置 active_session_id。
-    if !matches!(
-        &event.payload,
-        EventPayload::Durable(DurableEventPayload::SessionStarted(_))
-    ) && let Some(active) = &app.active_session_id
+    // 只处理当前活跃 session 的事件；子 session 的事件直接路由到 child_agent tracker。
+    // 仅根会话（parent.is_none()）的 SessionStarted 允许切换 active_session_id。
+    if let EventPayload::Durable(DurableEventPayload::SessionStarted(started)) = &event.payload {
+        if started.parent.is_some() {
+            if let Some(call_id) = app
+                .child_session_map
+                .get(event.session_id.as_str())
+                .cloned()
+            {
+                apply_child_session_event(app, &call_id, event);
+            }
+            return;
+        }
+    } else if let Some(active) = &app.active_session_id
         && event.session_id.as_str() != active.as_str()
     {
         // 检查是否是已跟踪的子 session 事件
@@ -449,12 +457,10 @@ fn apply_event(app: &mut App, event: &Event) {
             );
             app.status_text = "Compacting...".into();
         },
-        EventPayload::Live(LiveEventPayload::CompactionEnded {
-            outcome: CompactionOutcome::Completed { messages_removed },
-        }) => {
+        EventPayload::Live(LiveEventPayload::CompactionEnded { outcome }) => {
             app.is_compacting = false;
 
-            // 更新 streaming 消息为完成状态
+            // 移除流式压缩占位消息
             if let Some(idx) = app
                 .messages
                 .iter()
@@ -463,14 +469,43 @@ fn apply_event(app: &mut App, event: &Event) {
                 app.messages.remove(idx);
             }
 
-            app.push_message(
-                MessageRole::System,
-                "Compacted".into(),
-                format!("Compacted (removed {} messages)", messages_removed),
-                false,
-                None,
-            );
-            app.status_text = "Ready".into();
+            match outcome {
+                CompactionOutcome::Completed { messages_removed } => {
+                    app.push_message(
+                        MessageRole::System,
+                        "Compacted".into(),
+                        format!("Compacted (removed {} messages)", messages_removed),
+                        false,
+                        None,
+                    );
+                    app.status_text = if app.is_streaming {
+                        "Thinking".into()
+                    } else {
+                        "Ready".into()
+                    };
+                },
+                CompactionOutcome::Skipped { reason } => {
+                    app.status_text = if app.is_streaming {
+                        "Thinking".into()
+                    } else {
+                        format!("Compaction skipped · {}", truncate_first_line(reason, 60))
+                    };
+                },
+                CompactionOutcome::Failed { reason } => {
+                    app.push_message(
+                        MessageRole::Error,
+                        "Compaction".into(),
+                        format!("Compaction failed: {}", truncate_first_line(reason, 100)),
+                        false,
+                        None,
+                    );
+                    app.status_text = if app.is_streaming {
+                        "Thinking".into()
+                    } else {
+                        "Ready · compaction failed".into()
+                    };
+                },
+            }
         },
         EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
         | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
@@ -1075,5 +1110,118 @@ mod tests {
                 .plain_text()
                 .contains("● Task completed")
         );
+    }
+
+    #[test]
+    fn child_session_started_does_not_hijack_active_session() {
+        use astrcode_core::{
+            event::{ParentSessionRef, PersistedSystemPrompt, SessionStarted, SystemPromptSource},
+            tool::SessionToolSelection,
+        };
+
+        let session_started = |parent: Option<ParentSessionRef>, working_dir: &str| {
+            DurableEventPayload::SessionStarted(SessionStarted {
+                working_dir: working_dir.into(),
+                model_id: "model-main".into(),
+                parent,
+                tool_selection: SessionToolSelection::default(),
+                source_extension: None,
+                initial_system_prompt: PersistedSystemPrompt {
+                    text: "system".into(),
+                    fingerprint: "fp".into(),
+                    extra_system_prompt: None,
+                    source: SystemPromptSource::Native,
+                },
+            })
+        };
+
+        let mut app = make_app();
+        let orphan_child: Event = StoredEvent::new(
+            0,
+            DurableEvent::session(
+                "child-before-root".into(),
+                session_started(
+                    Some(ParentSessionRef {
+                        session_id: "root-session".into(),
+                    }),
+                    "/child",
+                ),
+            ),
+        )
+        .into();
+        apply_event(&mut app, &orphan_child);
+        assert!(app.active_session_id.is_none());
+
+        let root_started: Event = StoredEvent::new(
+            0,
+            DurableEvent::session("root-session".into(), session_started(None, "/root")),
+        )
+        .into();
+        apply_event(&mut app, &root_started);
+        assert_eq!(app.active_session_id.as_deref(), Some("root-session"));
+        assert_eq!(app.working_dir, "/root");
+
+        let child_started: Event = StoredEvent::new(
+            0,
+            DurableEvent::session(
+                "child-session".into(),
+                session_started(
+                    Some(ParentSessionRef {
+                        session_id: "root-session".into(),
+                    }),
+                    "/child",
+                ),
+            ),
+        )
+        .into();
+        apply_event(&mut app, &child_started);
+        assert_eq!(app.active_session_id.as_deref(), Some("root-session"));
+        assert_eq!(app.working_dir, "/root");
+        assert_eq!(app.messages.len(), 1);
+    }
+
+    #[test]
+    fn compaction_ended_skipped_and_failed_clear_compacting_state() {
+        let mut app = make_app();
+        apply_payload(
+            &mut app,
+            EventPayload::Live(LiveEventPayload::CompactionStarted),
+        );
+        assert!(app.is_compacting);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].key.as_deref(), Some("compaction"));
+
+        apply_payload(
+            &mut app,
+            EventPayload::Live(LiveEventPayload::CompactionEnded {
+                outcome: CompactionOutcome::Skipped {
+                    reason: "nothing to compact".into(),
+                },
+            }),
+        );
+        assert!(!app.is_compacting);
+        assert!(app.messages.is_empty());
+        assert!(app.status_text.contains("Compaction skipped"));
+
+        apply_payload(
+            &mut app,
+            EventPayload::Live(LiveEventPayload::CompactionStarted),
+        );
+        assert!(app.is_compacting);
+        apply_payload(
+            &mut app,
+            EventPayload::Live(LiveEventPayload::CompactionEnded {
+                outcome: CompactionOutcome::Failed {
+                    reason: "provider timeout".into(),
+                },
+            }),
+        );
+        assert!(!app.is_compacting);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].role, MessageRole::Error);
+        assert_eq!(app.messages[0].key, None);
+        let body = app.messages[0].body.plain_text();
+        assert!(body.contains("Compaction failed: provider timeout"));
+        assert_eq!(app.status_text, "Ready · compaction failed");
     }
 }

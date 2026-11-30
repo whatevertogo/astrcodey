@@ -323,7 +323,6 @@ function AssistantRunMessage({
                   key={segment.id}
                   block={segment.block}
                   reasoningText={segment.block.reasoningContent ?? null}
-                  showThinking={false}
                 />
               )
             }

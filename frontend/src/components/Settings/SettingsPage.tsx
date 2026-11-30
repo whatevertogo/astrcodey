@@ -8,7 +8,7 @@ import type {
   ProviderSpecView,
 } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
-import { PageHeader } from '../layout'
+import { PageHeader } from '../layout/PageHeader'
 import { Button, Icon, IconButton } from '../ui'
 import { ModelsSettingsSection } from './ModelsSettingsSection'
 import { ProviderDialogs } from './ProviderDialogs'
@@ -21,7 +21,7 @@ import {
 } from './SettingsPanels'
 import {
   DEFAULT_WEB_SEARCH_FORM,
-  deriveThinkingFormValue,
+  deriveModelThinkingForm,
   EMPTY_MODEL_SELECTION,
   modelSelectionFromConfig,
   thinkingFormToRequest,
@@ -161,24 +161,45 @@ export default function SettingsPage({
           selection.modelId,
           selection.smallProfileName || undefined,
           selection.smallModelId || undefined,
-          yoloEnabled ? 'yolo' : 'manual'
+          configView?.approvalMode ?? 'manual'
         )
-        await refreshConfig()
+        const nextConfig = await api.getConfig()
+        setConfigView(nextConfig)
+        setSelection(
+          modelSelectionFromConfig(nextConfig, nextConfig.profiles)
+        )
         bumpModelRefreshKey()
         setFeedback({ kind: 'success', message: '已保存' })
       } catch (error) {
-        await refreshConfig()
+        const latestConfig = await api.getConfig().catch(() => null)
+        if (latestConfig) {
+          setConfigView(latestConfig)
+          setSelection(
+            modelSelectionFromConfig(latestConfig, latestConfig.profiles)
+          )
+        }
         throw error
       }
     })
-  }, [
-    bumpModelRefreshKey,
-    configView,
-    refreshConfig,
-    runOperation,
-    selection,
-    yoloEnabled,
-  ])
+  }, [bumpModelRefreshKey, configView, runOperation, selection])
+
+  const handleSavePermissions = useCallback(() => {
+    if (!configView) return
+    return runOperation({ kind: 'save-permissions' }, async () => {
+      await api.updateActiveSelection(
+        configView.activeProfile,
+        configView.activeModel,
+        configView.activeSmallProfile ?? undefined,
+        configView.activeSmallModel ?? undefined,
+        yoloEnabled ? 'yolo' : 'manual'
+      )
+      const nextConfig = await api.getConfig()
+      setConfigView(nextConfig)
+      setYoloEnabled(nextConfig.approvalMode === 'yolo')
+      bumpModelRefreshKey()
+      setFeedback({ kind: 'success', message: '已保存权限设置' })
+    })
+  }, [bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
   const handleThinkingFormChange = useCallback((value: ThinkingFormValue) => {
     setSelection((current) => ({ ...current, thinkingFormValue: value }))
@@ -199,7 +220,9 @@ export default function SettingsPage({
         const response = await api.updateWebSearchConfig(
           webSearchFormToRequest(webSearchForm)
         )
-        await refreshConfig()
+        const nextConfig = await api.getConfig()
+        setConfigView(nextConfig)
+        setWebSearchForm(webSearchFormFromConfig(nextConfig.webSearch))
         setFeedback({
           kind: 'success',
           message: response.warning
@@ -207,7 +230,7 @@ export default function SettingsPage({
             : '已保存网络搜索设置',
         })
       }),
-    [refreshConfig, runOperation, webSearchForm]
+    [runOperation, webSearchForm]
   )
 
   const handleReload = useCallback(
@@ -304,11 +327,15 @@ export default function SettingsPage({
           const response = await api.updateActiveSelection(
             profile.name,
             modelId,
-            selection.smallProfileName || undefined,
-            selection.smallModelId || undefined,
-            yoloEnabled ? 'yolo' : 'manual'
+            configView?.activeSmallProfile ?? undefined,
+            configView?.activeSmallModel ?? undefined,
+            configView?.approvalMode ?? 'manual'
           )
-          await refreshConfig()
+          const nextConfig = await api.getConfig()
+          setConfigView(nextConfig)
+          setSelection(
+            modelSelectionFromConfig(nextConfig, nextConfig.profiles)
+          )
           bumpModelRefreshKey()
           setFeedback({
             kind: 'success',
@@ -319,7 +346,7 @@ export default function SettingsPage({
         }
       )
     },
-    [bumpModelRefreshKey, refreshConfig, runOperation, selection, yoloEnabled]
+    [bumpModelRefreshKey, configView, runOperation]
   )
 
   const handleRemoveProvider = useCallback(
@@ -348,12 +375,10 @@ export default function SettingsPage({
       setSelection((current) => {
         const next = { ...current, ...patch }
         if (patch.profileName !== undefined || patch.modelId !== undefined) {
-          const ps = configView?.profiles ?? []
-          const profile = ps.find((p) => p.name === next.profileName)
-          const model = profile?.models.find((m) => m.id === next.modelId)
-          next.thinkingFormValue = deriveThinkingFormValue(
-            model?.thinkingCapability,
-            model?.thinking
+          next.thinkingFormValue = deriveModelThinkingForm(
+            configView?.profiles ?? EMPTY_PROFILES,
+            next.profileName,
+            next.modelId
           )
         }
         return next
@@ -442,7 +467,7 @@ export default function SettingsPage({
           setYoloEnabled(enabled)
           setFeedback(null)
         }}
-        onSave={() => void handleSave()}
+        onSave={() => void handleSavePermissions()}
       />
     )
   } else {
@@ -484,7 +509,13 @@ export default function SettingsPage({
 
       <main className="min-h-0 flex-1 overflow-y-auto px-[var(--layout-page-padding-x)] py-7">
         <div className="mx-auto grid w-full max-w-[1040px] gap-7 lg:grid-cols-[176px_minmax(0,1fr)]">
-          <SettingsNavigation section={section} onChange={setSection} />
+          <SettingsNavigation
+            section={section}
+            onChange={(nextSection) => {
+              setSection(nextSection)
+              setFeedback(null)
+            }}
+          />
           <section className="min-w-0">
             <div className="mb-4 flex min-w-0 items-start justify-between gap-4">
               <div className="min-w-0">

@@ -375,6 +375,13 @@ pub fn provider_transcript(messages: Vec<LlmMessage>) -> Vec<LlmMessage> {
         .collect()
 }
 
+/// [`provider_transcript`] 的共享版本，复用 `Arc<LlmMessage>` 避免深拷贝消息体。
+pub fn provider_transcript_shared(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
+    let mut messages = provider_visible_shared_messages(messages);
+    messages.retain(|message| message.role != LlmRole::System);
+    messages
+}
+
 /// 归一化 durable transcript，同时保持每条保留消息的来源元数据。
 pub fn provider_transcript_messages(messages: Vec<TranscriptMessage>) -> Vec<TranscriptMessage> {
     let mut messages = provider_visible_entries(messages);
@@ -706,15 +713,22 @@ pub fn provider_request_messages(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmM
                         provider_call_id: Some(provider_id),
                         ..
                     } => {
-                        provider_ids.insert(call_id.clone(), provider_id.clone());
-                        let provider_id = provider_id.clone();
+                        let restored_id = if call_id != provider_id {
+                            provider_ids.insert(call_id.clone(), provider_id.clone());
+                            Some(provider_id.clone())
+                        } else {
+                            provider_ids.remove(call_id);
+                            None
+                        };
                         if let LlmContent::ToolCall {
                             call_id,
                             provider_call_id,
                             ..
                         } = &mut Arc::make_mut(&mut message).content[index]
                         {
-                            *call_id = provider_id;
+                            if let Some(restored_id) = restored_id {
+                                *call_id = restored_id;
+                            }
                             *provider_call_id = None;
                         }
                     },
@@ -1416,6 +1430,39 @@ mod tests {
         assert_eq!(*shared[1], assistant_text);
         assert_eq!(*shared[2], assistant_tool_call);
         assert!(Arc::ptr_eq(&shared[3], &visible[2]));
+    }
+
+    #[test]
+    fn provider_request_keeps_matching_tool_result_shared_and_transcript_shared_drops_system() {
+        let call = Arc::new(LlmMessage {
+            role: LlmRole::Assistant,
+            content: vec![LlmContent::ToolCall {
+                call_id: "call-1".into(),
+                provider_call_id: Some("call-1".into()),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+                raw_arguments: None,
+            }],
+            name: None,
+            reasoning_content: None,
+        });
+        let result = Arc::new(LlmMessage::tool("read", "call-1", "payload", false));
+        let outbound = provider_request_messages(vec![Arc::clone(&call), Arc::clone(&result)]);
+        assert!(matches!(
+            &outbound[0].content[0],
+            LlmContent::ToolCall {
+                call_id,
+                provider_call_id: None,
+                ..
+            } if call_id == "call-1"
+        ));
+        assert!(Arc::ptr_eq(&result, &outbound[1]));
+
+        let system = Arc::new(LlmMessage::system("sys"));
+        let user = Arc::new(LlmMessage::user("hi"));
+        let transcript = provider_transcript_shared(vec![system, Arc::clone(&user)]);
+        assert_eq!(transcript.len(), 1);
+        assert!(Arc::ptr_eq(&user, &transcript[0]));
     }
 
     #[test]

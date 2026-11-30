@@ -5,7 +5,7 @@ use astrcode_protocol::events::ClientNotification;
 use axum::response::Response;
 
 use super::{HttpState, bad_request_response, internal_error_response};
-use crate::config_manager::ConfigUpdateError;
+use crate::config_manager::{ConfigUpdateError, PreparedConfigError};
 
 pub(in crate::http) mod config;
 pub(in crate::http) mod event_consumers;
@@ -36,6 +36,39 @@ impl ConfigUpdateHttpError {
     }
 }
 
+pub(in crate::http) fn config_update_error_response<E>(
+    error: ConfigUpdateError<E>,
+    store_error_code: &'static str,
+    mutation_response: impl FnOnce(E) -> Response,
+) -> Response {
+    match error {
+        ConfigUpdateError::Mutation(error) => mutation_response(error),
+        ConfigUpdateError::Resolve(error) => bad_request_response("invalid_config", error),
+        ConfigUpdateError::Provider(error) => bad_request_response("invalid_provider", error),
+        ConfigUpdateError::ExtensionValidation(error) => {
+            bad_request_response("invalid_extension_config", error)
+        },
+        ConfigUpdateError::ExtensionCandidate(error) => {
+            internal_error_response("extension_candidate_failed", error)
+        },
+        ConfigUpdateError::Store(error) => internal_error_response(store_error_code, error),
+        ConfigUpdateError::Transaction(error) => {
+            internal_error_response("config_publication_failed", error)
+        },
+    }
+}
+
+fn infallible_mutation_response(infallible: std::convert::Infallible) -> Response {
+    match infallible {}
+}
+
+pub(in crate::http) fn prepared_config_error_response(
+    error: PreparedConfigError,
+    store_error_code: &'static str,
+) -> Response {
+    config_update_error_response(error, store_error_code, infallible_mutation_response)
+}
+
 pub(in crate::http) async fn update_config<T>(
     state: &HttpState,
     update: impl FnOnce(&mut Config) -> Result<T, ConfigRequestError>,
@@ -46,28 +79,12 @@ pub(in crate::http) async fn update_config<T>(
         .config_manager()
         .update_and_save(update)
         .await
-        .map_err(|error| match error {
-            ConfigUpdateError::Mutation(error) => {
-                ConfigUpdateHttpError(Box::new(bad_request_response(error.code, error.message)))
-            },
-            ConfigUpdateError::Resolve(error) => {
-                ConfigUpdateHttpError(Box::new(bad_request_response("invalid_config", error)))
-            },
-            ConfigUpdateError::Provider(error) => {
-                ConfigUpdateHttpError(Box::new(bad_request_response("invalid_provider", error)))
-            },
-            ConfigUpdateError::ExtensionValidation(error) => ConfigUpdateHttpError(Box::new(
-                bad_request_response("invalid_extension_config", error),
-            )),
-            ConfigUpdateError::ExtensionCandidate(error) => ConfigUpdateHttpError(Box::new(
-                internal_error_response("extension_candidate_failed", error),
-            )),
-            ConfigUpdateError::Store(error) => {
-                ConfigUpdateHttpError(Box::new(internal_error_response("save_failed", error)))
-            },
-            ConfigUpdateError::Transaction(error) => ConfigUpdateHttpError(Box::new(
-                internal_error_response("config_publication_failed", error),
-            )),
+        .map_err(|error| {
+            ConfigUpdateHttpError(Box::new(config_update_error_response(
+                error,
+                "save_failed",
+                |error| bad_request_response(error.code, error.message),
+            )))
         })?;
     Ok(result)
 }

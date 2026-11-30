@@ -355,7 +355,7 @@ pub(in crate::http) fn control_from_phase(
     control_from_state(phase, has_messages, None)
 }
 
-fn control_from_state(
+pub(in crate::http) fn control_from_state(
     phase: Phase,
     has_messages: bool,
     active_turn_id: Option<String>,

@@ -118,6 +118,7 @@ pub struct ExtensionRunner {
 }
 
 /// Immutable registration and handler view for one extension-runtime generation.
+#[derive(Clone)]
 pub(crate) struct ExtensionView {
     generation: u64,
     index: Arc<HandlerIndex>,
@@ -1689,10 +1690,14 @@ impl ExtensionView {
                 Ok(None)
             },
             HookMode::NonBlocking => {
-                let handler = Arc::clone(handler);
+                let view = self.clone();
+                let extension_id_owned = extension_id.to_owned();
+                let future = invoke(Arc::clone(handler));
                 self.spawn_extension_task(extension_id, task_name, async move {
-                    let _call_lifetime = cancellation.drop_guard();
-                    if let Err(e) = invoke(handler).await {
+                    if let Err(e) = view
+                        .run_recorded_hook(&extension_id_owned, hook_name, cancellation, future)
+                        .await
+                    {
                         tracing::warn!(error = %e, "non-blocking {} handler failed", task_name);
                     }
                 });
@@ -2220,7 +2225,7 @@ impl ExtensionView {
             let Some(result) = self
                 .dispatch_hook_by_mode(
                     extension_id,
-                    ("lifecycle", "lifecycle"),
+                    (event.as_str(), event.as_str()),
                     *mode,
                     handler,
                     move |handler: Arc<dyn LifecycleHandler>| async move {

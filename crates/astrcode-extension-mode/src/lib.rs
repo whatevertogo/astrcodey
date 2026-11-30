@@ -20,7 +20,7 @@ mod prompts;
 mod store;
 mod tools;
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest},
@@ -42,8 +42,9 @@ use serde_json::json;
 use crate::{
     catalog::{ModeCatalog, ModeId, builtin_catalog},
     tools::{
-        SWITCH_MODE_TOOL_NAME, UPSERT_PLAN_TOOL_NAME, handle_switch_mode, handle_upsert_plan,
-        switch_mode_tool_definition, upsert_plan_tool_definition,
+        ModeTransitionSource, SWITCH_MODE_TOOL_NAME, UPSERT_PLAN_TOOL_NAME, apply_mode_transition,
+        handle_switch_mode, handle_upsert_plan, switch_mode_tool_definition,
+        upsert_plan_tool_definition,
     },
 };
 
@@ -228,54 +229,57 @@ impl CommandHandler for ModeSlashCommandHandler {
     async fn execute(&self, ctx: CommandContext) -> Result<ExtensionCommandResult, ExtensionError> {
         let extension_data_dir = ctx.paths().require_session_data_dir()?;
         let mode_root = store::mode_dir_from_base(extension_data_dir);
-        let mut state = store::load_mode_state(&mode_root).map_err(ExtensionError::Internal)?;
-
-        let target_mode = match ctx.argument().trim() {
-            "" => {
-                // 切换：code → plan, plan → code
-                if state.current_mode == "plan" {
-                    "code"
-                } else {
-                    "plan"
-                }
-            },
-            other => other,
-        };
-
-        let mode_id = ModeId::from_raw(target_mode);
-        if self.catalog.get(&mode_id).is_none() {
-            return Ok(ExtensionCommandResult::display(
-                format!("Unknown mode '{target_mode}'. Available: code, plan"),
-                true,
-            ));
-        }
-
-        if state.current_mode == target_mode {
-            return Ok(ExtensionCommandResult::display_with_status(
-                format!("Already in {target_mode} mode"),
-                false,
-                StatusItemUpdatePayload {
-                    id: "mode".into(),
-                    text: target_mode.to_string(),
-                },
-            ));
-        }
-
-        state.current_mode = target_mode.to_string();
-        if target_mode == "plan" {
-            state.user_initiated = true;
-        }
-        store::save_mode_state(&mode_root, &state).map_err(ExtensionError::Internal)?;
-
-        Ok(ExtensionCommandResult::display_with_status(
-            format!("Switched to {target_mode} mode"),
-            false,
-            StatusItemUpdatePayload {
-                id: "mode".into(),
-                text: target_mode.to_string(),
-            },
-        ))
+        execute_mode_command(ctx.argument(), &mode_root, &self.catalog)
     }
+}
+
+fn execute_mode_command(
+    argument: &str,
+    mode_root: &Path,
+    catalog: &ModeCatalog,
+) -> Result<ExtensionCommandResult, ExtensionError> {
+    let trimmed = argument.trim();
+    if !trimmed.is_empty() && catalog.get(&ModeId::from_raw(trimmed)).is_none() {
+        return Ok(ExtensionCommandResult::display(
+            format!("Unknown mode '{trimmed}'. Available: code, plan"),
+            true,
+        ));
+    }
+
+    let (switched, target_mode) = store::update_mode_state(mode_root, |state| {
+        let target_id = if trimmed.is_empty() {
+            // 切换：code → plan, plan → code
+            if state.current_mode == "plan" {
+                ModeId::code()
+            } else {
+                ModeId::plan()
+            }
+        } else {
+            ModeId::from_raw(trimmed)
+        };
+        let changed = apply_mode_transition(
+            state,
+            catalog,
+            &target_id,
+            ModeTransitionSource::SlashCommand,
+        )?;
+        Ok((changed, (changed, target_id.to_string())))
+    })
+    .map_err(ExtensionError::Internal)?;
+
+    let message = if switched {
+        format!("Switched to {target_mode} mode")
+    } else {
+        format!("Already in {target_mode} mode")
+    };
+    Ok(ExtensionCommandResult::display_with_status(
+        message,
+        false,
+        StatusItemUpdatePayload {
+            id: "mode".into(),
+            text: target_mode,
+        },
+    ))
 }
 
 #[async_trait::async_trait]
@@ -308,4 +312,77 @@ impl ProviderContributionHandler for ModeProviderHandler {
 
 fn mode_tool_prompt() -> ToolPromptMetadata {
     ToolPromptMetadata::new(String::new()).prompt_tag(ToolPromptTag::Planning)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir()
+            .join("astrcode-mode-command-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn slash_command_records_pending_transitions_and_resets_user_initiated_on_exit() {
+        let root = test_root("slash-transitions");
+        let mode_root = root.join("mode");
+        let plan_dir = root.join("plan");
+        let catalog = builtin_catalog();
+
+        execute_mode_command("", &mode_root, &catalog).unwrap();
+        let entered = store::load_mode_state(&mode_root).unwrap();
+        assert_eq!(entered.current_mode, "plan");
+        assert_eq!(entered.previous_mode.as_deref(), Some("code"));
+        assert!(entered.user_initiated);
+        assert_eq!(
+            entered
+                .pending_transition
+                .as_ref()
+                .map(|pending| pending.context.as_str()),
+            Some(prompts::plan_entry_prompt().trim())
+        );
+
+        // User slash command / Shift+Tab toggle back to code injects exit prompt and clears flag.
+        execute_mode_command("code", &mode_root, &catalog).unwrap();
+        let exited = store::load_mode_state(&mode_root).unwrap();
+        assert_eq!(exited.current_mode, "code");
+        assert_eq!(exited.previous_mode.as_deref(), Some("plan"));
+        assert!(!exited.user_initiated);
+        assert!(
+            exited
+                .pending_transition
+                .as_ref()
+                .is_some_and(|pending| pending.context.contains("exited plan mode"))
+        );
+
+        // Entering `/mode plan` then letting `switchMode` exit injects approval-gated prompt and
+        // resets `user_initiated`.
+        execute_mode_command("plan", &mode_root, &catalog).unwrap();
+        store::save_plan(&plan_dir, "# Plan\n\n## Goal\nShip fix.\n").unwrap();
+        let tool_exit = handle_switch_mode(
+            serde_json::from_value(json!({ "mode": "code" })).unwrap(),
+            &mode_root,
+            &plan_dir,
+            &catalog,
+        )
+        .unwrap();
+        assert!(!tool_exit.is_error);
+        let after_tool_exit = store::load_mode_state(&mode_root).unwrap();
+        assert_eq!(after_tool_exit.current_mode, "code");
+        assert_eq!(after_tool_exit.previous_mode.as_deref(), Some("plan"));
+        assert!(!after_tool_exit.user_initiated);
+        assert_eq!(
+            after_tool_exit
+                .pending_transition
+                .as_ref()
+                .map(|pending| pending.context.as_str()),
+            Some(prompts::plan_exit_prompt().trim())
+        );
+    }
 }

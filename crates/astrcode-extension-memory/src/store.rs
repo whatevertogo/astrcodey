@@ -488,8 +488,9 @@ impl MemoryStore {
         let query_lower = query.to_lowercase();
         for (category, items) in &parsed.sections {
             for item in items {
-                if item.to_lowercase().contains(&query_lower) {
-                    let line = format!("[{category}] {item}");
+                let body = item.strip_prefix("- ").unwrap_or(item.as_str());
+                if body.to_lowercase().contains(&query_lower) {
+                    let line = format!("[{category}] {body}");
                     if !results.iter().any(|r| r == &line) {
                         results.push(line);
                     }
@@ -595,11 +596,8 @@ impl MemoryStore {
             }
 
             if score > 0.0 {
-                let truncated = if content.len() > max_chars_per_file {
-                    format!(
-                        "{}…",
-                        truncate_to_char_boundary(content, max_chars_per_file)
-                    )
+                let truncated = if content.chars().count() > max_chars_per_file {
+                    format!("{}…", char_prefix(content, max_chars_per_file))
                 } else {
                     content.clone()
                 };
@@ -755,15 +753,15 @@ fn sanitize_content(content: &str) -> String {
 }
 
 pub(crate) fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
+    astrcode_extension_sdk::types::utf8_prefix(s, max_bytes)
+}
 
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+pub(crate) fn char_prefix(s: &str, max_chars: usize) -> &str {
+    let max_bytes = s
+        .char_indices()
+        .nth(max_chars)
+        .map_or(s.len(), |(index, _)| index);
+    truncate_to_char_boundary(s, max_bytes)
 }
 
 /// 判断关键词是否像代码实体（路径、扩展名、CamelCase）。
@@ -892,6 +890,18 @@ mod tests {
             "decision"
         );
         assert_eq!(truncate_to_char_boundary("你好 world", 4), "你");
+    }
+
+    #[test]
+    fn search_deduplicates_markdown_fallback_entries_against_index() {
+        let temp = TempDir::new().unwrap();
+        let store = MemoryStore::new(temp.path().to_path_buf(), MemoryStoreScope::Project).unwrap();
+        store
+            .append("decision", "Use PostgreSQL for billing")
+            .unwrap();
+
+        let results = store.search("postgresql", 10).unwrap();
+        assert_eq!(results, vec!["[decision] Use PostgreSQL for billing"]);
     }
 
     #[test]

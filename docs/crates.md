@@ -6,14 +6,14 @@
 
 ## 总览
 
-AstrCode 当前 workspace 有 29 个成员：`crates/` 下 28 个 crate，加上 `src-tauri` 的桌面壳 `astrcode-desktop`。
+AstrCode 当前 workspace 有 31 个成员：`crates/` 下 30 个 crate，加上 `src-tauri` 的桌面壳 `astrcode-desktop`。
 
 整体分层可以按依赖方向理解：
 
-1. 基础领域与线缆契约层：`astrcode-core`、`astrcode-session-projection`、`astrcode-protocol`；S5R 线缆契约在 `astrcode-extension-sdk::wire` 内保持独立模块边界。
+1. 基础领域与线缆契约层：`astrcode-paths`、`astrcode-core`、`astrcode-session-projection`、`astrcode-protocol`；S5R 线缆契约在 `astrcode-extension-sdk::wire` 内保持独立模块边界。
 2. 基础能力实现层：`astrcode-ai`、`astrcode-storage`、`astrcode-context`、`astrcode-log`。
 3. 会话运行时层：`astrcode-session`。
-4. 扩展系统层：作者面 `astrcode-extension-sdk`、外部进程运行时 `astrcode-extension-worker`、宿主 `astrcode-extensions`，以及 `astrcode-bundled-extensions` 和各 `astrcode-extension-*` 内置扩展。
+4. 扩展系统层：作者面 `astrcode-extension-sdk`、S5R 子进程运行时 `astrcode-s5r-runtime`、外部进程运行时 `astrcode-extension-worker`、宿主 `astrcode-extensions`，以及 `astrcode-bundled-extensions` 和各 `astrcode-extension-*` 内置扩展。
 5. 服务与客户端层：`astrcode-server`、`astrcode-client`。
 6. 用户入口层：`astrcode-cli`、`astrcode-desktop`。
 7. 辅助评测层：`astrcode-eval`。
@@ -26,6 +26,7 @@ AstrCode 当前 workspace 有 29 个成员：`crates/` 下 28 个 crate，加上
 
 | Crate | 路径 | 类型 | 主要用途 |
 |---|---|---|---|
+| `astrcode-paths` | `crates/astrcode-paths` | lib | 进程级产品目录与数据路径叶子原语 |
 | `astrcode-core` | `crates/astrcode-core` | lib | 稳定领域契约：事件、工具、配置、LLM 与基础 session 类型 |
 | `astrcode-protocol` | `crates/astrcode-protocol` | lib | JSON-RPC、HTTP DTO、事件通知、协议版本等 wire 类型 |
 | `astrcode-ai` | `crates/astrcode-ai` | lib | OpenAI/Anthropic provider、流式解码、重试 |
@@ -33,7 +34,8 @@ AstrCode 当前 workspace 有 29 个成员：`crates/` 下 28 个 crate，加上
 | `astrcode-session-projection` | `crates/astrcode-session-projection` | lib | session read model、summary 和纯事件 reducer |
 | `astrcode-context` | `crates/astrcode-context` | lib | prompt 组装、上下文裁剪、token 预算、compact |
 | `astrcode-session` | `crates/astrcode-session` | lib | session/turn 运行时、工具管线、权限链、compact 持久化 |
-| `astrcode-extension-sdk` | `crates/astrcode-extension-sdk` | lib | 扩展作者 API、Host 客户端，以及逻辑隔离的 S5R wire/peer 契约 |
+| `astrcode-extension-sdk` | `crates/astrcode-extension-sdk` | lib | 扩展作者 API、Host 客户端，以及逻辑隔离的 S5R wire 契约 |
+| `astrcode-s5r-runtime` | `crates/astrcode-s5r-runtime` | lib + bin | S5R 子进程帧传输、Peer 状态机、I/O driver 与 conformance |
 | `astrcode-extension-worker` | `crates/astrcode-extension-worker` | lib | s5r worker 运行时：`run_stdio`、handler dispatch、远程 `HostClient` |
 | `astrcode-extensions` | `crates/astrcode-extensions` | lib | 扩展加载、hook 分发、host router、s5r 子进程运行 |
 | `astrcode-bundled-extensions` | `crates/astrcode-bundled-extensions` | lib | 第一方内置扩展组合根 |
@@ -56,6 +58,14 @@ AstrCode 当前 workspace 有 29 个成员：`crates/` 下 28 个 crate，加上
 | `astrcode-eval` | `crates/astrcode-eval` | lib | 评测 case、runner、judge、metrics、report |
 | `astrcode-desktop` | `src-tauri` | bin | Tauri v2 桌面壳、sidecar HTTP server 管理 |
 
+## `astrcode-paths`
+
+路径：`crates/astrcode-paths`
+
+职责：进程级产品用户目录与数据路径叶子原语（如 `~/.astrcode` 解析）。独立为小型叶子 crate，避免日志或桌面壳仅为目录定位而依赖完整的 `astrcode-core`。
+
+依赖边界：无 workspace 内部依赖（仅依赖外部 `dirs` 等轻量库）。`astrcode-core::config::defaults` 对其进行 re-export，下游业务代码优先经 `astrcode-core` 访问，而 `astrcode-log` 与 `astrcode-desktop` 可直接依赖它。
+
 ## `astrcode-core`
 
 路径：`crates/astrcode-core`
@@ -64,7 +74,7 @@ AstrCode 当前 workspace 有 29 个成员：`crates/` 下 28 个 crate，加上
 
 主要模块：
 
-- `config`：配置系统。拆分为 raw/effective/defaults/resolve 等模块，区分原始配置、解析后配置、默认值和合并逻辑；`defaults` 同时拥有产品级用户目录与数据目录。
+- `config`：配置系统。拆分为 `raw`、`effective`、`defaults` 等模块，区分原始配置、解析后有效配置、默认值与合并逻辑；`defaults` 同时拥有产品级用户目录与数据目录。
 - `types`：核心标识符和共享数据类型，例如 session/project 相关 id。
 - `event`：分离的 durable/live payload、未分配序号的事件信封与 `StoredEvent`，是 EventLog 和 UI 投影的事实来源。
 - `llm`：`LlmProvider` 抽象、消息、内容块、模型限制、流式事件和收集工具。
@@ -73,7 +83,7 @@ AstrCode 当前 workspace 有 29 个成员：`crates/` 下 28 个 crate，加上
 - `permission`：权限审批模式和审批结果等通用类型。
 - `message_attachment`：消息附件契约；read 工具图片和 artifact 读取契约位于 `tool`。
 
-依赖边界：无 workspace 内部依赖，只依赖 serde、tokio、uuid、jiff、thiserror、tracing 等基础库。它是 workspace 的根契约层，下游应通过完整模块路径导入，例如 `astrcode_core::event::EventPayload`。
+依赖边界：workspace 内仅依赖叶子路径原语 `astrcode-paths`，其余只依赖 serde、tokio、uuid、jiff、thiserror、tracing 等基础库。它是 workspace 的根契约层，下游应通过完整模块路径导入，例如 `astrcode_core::event::EventPayload`。
 
 测试线索：主要是模块内单元测试。改动这里影响面最大，通常需要按受影响契约跑对应下游 crate 测试，必要时跑全 workspace clippy/test。
 
@@ -248,23 +258,30 @@ pipeline 不再接收第二份 `turn_id`。前端同样不复制 conversation ph
 - `frontmatter`、`shell`：扩展文件解析和宿主 shell 检测。
 - `builder`：进程内扩展 handler 辅助函数。
 - `manifest`：扩展 manifest 校验。
-- `wire`：S5R wire DTO、稳定错误码、Host operation catalog、frame 与角色化 `Peer` 状态机；是物理并入 SDK、逻辑独立的线缆边界。
+- `wire`：S5R wire DTO、稳定错误码与 Host operation catalog；是物理并入 SDK、逻辑独立的线缆契约边界（帧传输与 `Peer` 状态机下沉在 `astrcode-s5r-runtime`）。
 - `s5r`：面向作者的 S5R 类型与 `HandlerResult` 领域转换。
 - `session`：扩展侧 session 相关 re-export。
-- `prelude`：面向进程内扩展的便捷导入集合；s5r worker 的 `worker_prelude` 与运行时组装位于 `astrcode-extension-worker`。
-- `testing`：只在 `testing` feature 下导出的 context builder、mock host 与 registration/lifecycle harness。
+- `testing`：只在 `testing` feature 下导出的 context builder 与 `MockExtensionHost`。
 
-依赖边界：依赖 `astrcode-core`。worker prelude 组合 `sdk::wire` DTO 与 handler 所需的精选 SDK/domain 类型，但不暴露宿主实现 crate；bundled（进程内）
+依赖边界：只依赖 `astrcode-core`。worker prelude 组合 `sdk::wire` DTO 与 handler 所需的精选 SDK/domain 类型，但不暴露宿主实现 crate；bundled（进程内）
 作者面可共享更多 core 类型。两类扩展都通过 capability-gated typed host API 访问宿主能力；
 运行时负责注入不可伪造的 extension/session/turn 归属。
 
 测试线索：`builder.rs`、`manifest.rs` 有单元测试。修改 SDK 类型等同修改扩展 ABI，需要同步内置扩展和 s5r 测试。
 
+## `astrcode-s5r-runtime`
+
+路径：`crates/astrcode-s5r-runtime`
+
+职责：S5R 3.0 子进程运行时基础设施，承载宿主（`astrcode-extensions`）与子进程 worker（`astrcode-extension-worker`）共用的帧编解码、角色化 `Peer` 握手状态机、异步读写/流式/取消 I/O driver，以及开启 `conformance` feature 时的 `s5r-conformance` 线缆验收二进制。
+
+依赖边界：只依赖 `astrcode-extension-sdk`（消费 `wire` 模块中的协议契约）；工作区内只允许 `astrcode-extensions` 与 `astrcode-extension-worker` 依赖它，不属于扩展作者直接使用的 API 面。
+
 ## `astrcode-extension-worker`
 
 路径：`crates/astrcode-extension-worker`
 
-职责：s5r worker（子进程）侧运行时。磁盘扩展通过它把 handler 暴露给宿主；authoring 与 wire 契约均由 SDK 拥有。
+职责：s5r worker（子进程）侧运行时。磁盘扩展通过它把 handler 暴露给宿主；authoring 与 wire 契约由 SDK 拥有，底层帧与 Peer 运行时复用 `astrcode-s5r-runtime`。
 
 主要模块：
 
@@ -275,7 +292,7 @@ pipeline 不再接收第二份 `turn_id`。前端同样不复制 conversation ph
 - `worker_prelude`：磁盘扩展作者的一站式导入集合。
 - `testing`：只在 `testing` feature 下导出的 scoped `HostApi` transport seam；raw invoke 不进入默认生产 API。
 
-依赖边界：只依赖 `astrcode-extension-sdk`，不依赖宿主内部 crate。
+依赖边界：只依赖 `astrcode-extension-sdk` 和 `astrcode-s5r-runtime`，不依赖宿主内部 crate。
 
 测试线索：`worker/registry.rs`、`worker/host.rs` 等模块内测试覆盖 handler dispatch、取消和宿主调用错误路径。
 
@@ -294,8 +311,8 @@ pipeline 不再接收第二份 `turn_id`。前端同样不复制 conversation ph
 - `s5r_handler`：S5R handler 返回值解析。
 - `s5r_ext`：s5r 子进程扩展协议、session、加载和运行。
 
-依赖边界：依赖 `astrcode-core`、`astrcode-context`、`astrcode-session-projection`、
-`astrcode-storage` 和 `astrcode-extension-sdk`。它不依赖某个
+依赖边界：依赖 `astrcode-core`、`astrcode-session-projection`、
+`astrcode-storage`、`astrcode-extension-sdk` 和 `astrcode-s5r-runtime`。它不依赖 `astrcode-context` 或某个
 具体内置扩展；内置扩展组合在 `astrcode-bundled-extensions`。
 
 测试线索：`tests/loader_integration_test.rs`、`tests/s5r_e2e_test.rs`、`tests/workspace_read_security.rs` 覆盖加载、s5r 端到端和 workspace read 安全边界；`tests/s5r-guest` 是测试用 guest 程序。
@@ -651,7 +668,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 - broadcast lag 时通过 rehydrate/snapshot 机制让客户端恢复。
 - extension runtime 在 bootstrap 后绑定到 session manager、event bus、host services。
 
-依赖边界：依赖几乎所有核心实现 crate：`astrcode-ai`、`astrcode-bundled-extensions`、`astrcode-context`、`astrcode-core`、`astrcode-extensions`、`astrcode-log`、`astrcode-protocol`、`astrcode-session`、`astrcode-session-projection`、`astrcode-storage`。它是后端 composition root；具体工具仅通过 bundled extension composition 接入。
+依赖边界：依赖几乎所有核心实现 crate：`astrcode-ai`、`astrcode-bundled-extensions`、`astrcode-context`、`astrcode-core`、`astrcode-extension-sdk`、`astrcode-extensions`、`astrcode-log`、`astrcode-protocol`、`astrcode-session`、`astrcode-session-projection`、`astrcode-storage`。它是后端 composition root；具体工具仅通过 bundled extension composition 接入。
 
 测试线索：`tests/http_routes.rs`、`tests/session_operations_test.rs`、`tests/turn_scheduler_behavior_test.rs`、`tests/extension_integration_test.rs` 覆盖 HTTP、session operations、turn scheduler 和扩展集成；模块内测试覆盖 child session、session manager、HTTP projection 等。
 
@@ -701,7 +718,7 @@ Feature：
 
 - `dev-mode`：启用可选依赖 `astrcode-eval`。
 
-依赖边界：依赖 client、server、protocol、core、log，并可选依赖 eval。CLI 同时可作为前端和本地 server 的启动入口；扩展作者契约由 server 在协议边界映射，TUI 不直接依赖 extension-sdk 或 context。
+依赖边界：依赖 client、server、protocol、core、extension-sdk、log，并可选依赖 eval。CLI 同时可作为前端和本地 server 的启动入口，并直接消费 extension-sdk 的 UI spec / slash command 契约进行终端渲染，不直接依赖 context。
 
 测试线索：`tests/end_to_end.rs` 覆盖端到端行为；TUI 子模块有较多单元测试，尤其是 viewport、render spec、streaming chunking、session picker、child agent store。
 
@@ -721,7 +738,7 @@ Feature：
 - 环境变量：`ASTRCODE_LOG` 覆盖 stderr level，`ASTRCODE_LOG_FILE` 覆盖 file level。
 - 清理策略：保留 30 天日志，并兼容清理 legacy daily log 文件名。
 
-依赖边界：依赖 `astrcode-core` 的产品级默认数据目录。它被 CLI/server/desktop 等入口使用。
+依赖边界：仅依赖 `astrcode-paths` 解析进程级默认数据目录，不依赖 `astrcode-core`。它被 CLI/server 等入口使用。
 
 测试线索：单元测试覆盖日志文件名不复用、latest pointer、旧日志清理。
 
@@ -770,6 +787,6 @@ feature 可选依赖它。
 - 前端通过 HTTP API + SSE 与后端通信，并使用 `tauri-plugin-http` 绕过平台 webview 网络栈差异。
 - 用 `fs2` 文件锁和 instance info 管理单实例。
 
-依赖边界：不依赖 workspace 内部 Rust crate；通过 sidecar 进程和 HTTP 协议与后端交互。
+依赖边界：内部仅依赖 `astrcode-paths` 解析 `~/.astrcode` 数据目录与单实例锁路径；通过 sidecar 进程和 HTTP 协议与后端交互。
 
 测试线索：当前该 crate 主要依赖编译检查和桌面集成验证；改 commands 或 sidecar 协议时应同步前端调用方。

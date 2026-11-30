@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::SessionMeta;
-use crate::{EventConsumerState, StorageError, durable_write::replace_durable_file};
+use crate::{
+    EventConsumerState, StorageError,
+    durable_write::replace_durable_file,
+    traits::{ConsumerStateEdit, validate_consumer_seq_bound},
+};
 
 const EVENT_CONSUMER_STATE_VERSION: u8 = 3;
 
@@ -113,13 +117,6 @@ pub(super) async fn write_event_consumer_state(
     .await
 }
 
-/// consumer 状态编辑的结果:`Changed` 先把变更后的状态落盘再返回,
-/// `Unchanged` 直接返回、不写磁盘。
-pub(super) enum ConsumerStateEdit<T> {
-    Changed(T),
-    Unchanged(T),
-}
-
 impl SessionMeta {
     /// 在 commit lane 与 consumer state lane 下执行一个 consumer 状态的
     /// read-modify-write 周期。
@@ -138,12 +135,8 @@ impl SessionMeta {
             StorageError::Io(std::io::Error::other("event consumer state lane closed"))
         })?;
         let event_count = self.log.count();
-        if let Some((noun, seq)) = seq_bound
-            && seq >= event_count
-        {
-            return Err(StorageError::InvalidId(format!(
-                "event consumer {noun} {seq} is beyond the session event log"
-            )));
+        if let Some((noun, seq)) = seq_bound {
+            validate_consumer_seq_bound(noun, seq, event_count)?;
         }
         let path = event_consumer_state_path(&self.dir, consumer_id)?;
         let mut state = read_event_consumer_state(&path).await?;

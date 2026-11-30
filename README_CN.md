@@ -55,7 +55,7 @@ AstrCode 需要配置 LLM Provider 和 API Key 才能正常运行。建议在首
 | 主配置 | `~/.astrcode/config.toml` | LLM Provider、模型、运行时参数 |
 | 项目配置 | `<workspace>/.astrcode/config.toml` | 项目级覆盖（可选） |
 | 全局 MCP | `~/.astrcode/mcp.json` | MCP 服务器配置 |
-| 项目 MCP | `<workspace>/.astrcode/mcp.json` | 项目级 MCP 配置（可选） |
+| 项目 MCP | `<workspace>/.astrcode/mcp.json` | 项目级 MCP 配置（默认关闭，需设置 `ASTRCODE_ENABLE_PROJECT_MCP=1` 启用） |
 
 ### LLM Provider 配置
 
@@ -163,7 +163,7 @@ export DEEPSEEK_API_KEY="sk-..."
 | `url` | 是（http） | MCP 服务器的 HTTP 端点 |
 | `headers` | 否 | MCP 端点的自定义 HTTP 头 |
 
-MCP 服务器在扩展初始化时启动，通过长连接进程池跨 turn 复用。全局服务器（`~/.astrcode/mcp.json`）在启动时预热；项目级服务器（`<workspace>/.astrcode/mcp.json`）在会话创建或恢复时后台预热。仅当后台预热尚未完成时，首个 turn 才会同步等待一次。
+MCP 服务器在扩展初始化时启动，通过长连接进程池跨 turn 复用。全局服务器（`~/.astrcode/mcp.json`）在启动时预热；项目级服务器（`<workspace>/.astrcode/mcp.json`，默认关闭，需设置 `ASTRCODE_ENABLE_PROJECT_MCP=1` 启用）在会话创建或恢复时后台预热。仅当后台预热尚未完成时，首个 turn 才会同步等待一次。
 
 ### 扩展配置
 
@@ -177,10 +177,10 @@ version = "1"
 "astrcode-channels" = true
 ```
 
-要启用 memory 扩展，在 `runtime.extensionStates` 中设置 `"astrcode.memory": true`。
-要启用 channels 扩展，设置 `"astrcode-channels": true`，并在 `extensions` 中配置 Telegram 通道。
+要启用 memory 扩展，在 `runtime.extensionStates` 中设置 `"astrcode.memory" = true`。
+要启用 channels 扩展，设置 `"astrcode-channels" = true`，并在 `extensions` 中配置 Telegram 通道。
 Telegram 通道配置位于 `extensions.astrcode-channels.telegram`；除非显式设置
-`allowAllChats: true`，否则应填写 `allowedChatIds` 白名单。
+`allowAllChats = true`，否则应填写 `allowedChatIds` 白名单。
 
 ```toml
 [extensions.astrcode-channels.telegram]
@@ -195,11 +195,14 @@ allowedChatIds = ["123456789"]
 
 | 扩展 | Crate | 说明 |
 |---|---|---|
+| **Coding** | `astrcode-extension-coding` | 9 个第一方工作区与受监管 shell 工具（`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`） |
 | **Agent Tools** | `astrcode-extension-agent-tools` | 子 Agent 委派、Agent 发现 |
 | **MCP** | `astrcode-extension-mcp` | MCP 协议客户端（常驻进程池、后台预热、并发合并） |
 | **Skill** | `astrcode-extension-skill` | 斜杠命令技能发现与调度 |
+| **Session Commands** | `astrcode-extension-session-commands` | 声明式 `/compact` 与 `/model` 宿主会话命令 |
 | **Todo Tool** | `astrcode-extension-todo-tool` | 进度追踪 Todo 工具 |
 | **Mode** | `astrcode-extension-mode` | Agent 运行模式切换（Code / Plan），含 Exit Gate、计划 Artifact 持久化、快捷键与状态栏注册 |
+| **Ask User** | `astrcode-extension-ask-user` | 结构化用户交互提问（`askUser`）与挂起状态恢复 |
 | **Goal** | `astrcode-extension-goal` | Codex 风格会话目标、Token 预算、自动延续 |
 | **Memory** | `astrcode-extension-memory` | 项目作用域的 Markdown 记忆存储（默认关闭） |
 | **Channels** | `astrcode-extension-channels` | Telegram 通道桥接，可从外部聊天使用 AstrCode（默认关闭） |
@@ -213,7 +216,7 @@ provider = "deepseek"
 deepseekApiKeyEnv = "DEEPSEEK_API_KEY"
 ```
 
-完整选项见[配置指南](docs/configuration.md#web-tools-extension)。
+完整选项见[配置指南](docs/configuration.md#83-astrcode-web-tools)。
 
 ## 快速开始
 
@@ -336,12 +339,13 @@ AstrCode 使用存储在 `~/.astrcode/config.toml` 的 TOML 配置系统。配�
 
 ## Crate 一览
 
-Cargo workspace 在 [`crates/`](crates/) 下包含 **28 个 crate**，另有 [`src-tauri/`](src-tauri/) 作为桌面壳（workspace 共 **29 个成员**）。按架构分层如下（详见[架构设计](docs/architecture.md)）。
+Cargo workspace 在 [`crates/`](crates/) 下包含 **30 个 crate**，另有 [`src-tauri/`](src-tauri/) 作为桌面壳（workspace 共 **31 个成员**）。按架构分层如下（详见[架构设计](docs/architecture.md)）。
 
 ### Layer 0：基础契约层
 
 | Crate | 说明 |
 |---|---|
+| [`astrcode-paths`](crates/astrcode-paths) | 进程级产品用户目录与数据路径叶子原语 |
 | [`astrcode-core`](crates/astrcode-core) | 共享领域类型、trait、配置系统与提示词组合 |
 | [`astrcode-session-projection`](crates/astrcode-session-projection) | 纯 durable-event reducer 与 session read model |
 | [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 线协议类型、命令、事件与 HTTP/UI DTO |
@@ -365,14 +369,16 @@ Cargo workspace 在 [`crates/`](crates/) 下包含 **28 个 crate**，另有 [`s
 
 | Crate | 说明 |
 |---|---|
-| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | 扩展作者 API，以及共享的 S5R wire、帧、Peer 与 Host operation 契约 |
+| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | 扩展作者 API，以及共享的 S5R wire DTO 与 Host operation 契约 |
+| [`astrcode-s5r-runtime`](crates/astrcode-s5r-runtime) | S5R 子进程帧传输、Peer 握手状态机、I/O driver 与 conformance 运行器 |
 | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 子进程 worker 运行时、handler 分发与远程类型化 `HostClient` |
 | [`astrcode-extensions`](crates/astrcode-extensions) | 宿主侧扩展生命周期、钩子分发、能力门控与磁盘 IPC 加载 |
 | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：注册全部第一方扩展 crate |
 | [`astrcode-extension-agent-tools`](crates/astrcode-extension-agent-tools) | 子 Agent 委派与 Agent 发现（兼容 Claude Code 格式） |
-| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | 只通过 SDK Host 能力实现的 8 个第一方工具：read、read_tool_result、write、edit、patch、glob、grep、shell |
+| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | 只通过 SDK Host 能力实现的 9 个第一方工具：read、read_tool_result、write、edit、patch、glob、grep、shell、shell_poll |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP 客户端：stdio/HTTP 传输、常驻进程池、预热与健康检查 |
 | [`astrcode-extension-skill`](crates/astrcode-extension-skill) | 斜杠命令技能发现与 Skill 工具调度 |
+| [`astrcode-extension-session-commands`](crates/astrcode-extension-session-commands) | 声明式 `/compact` 与 `/model` 宿主会话命令 |
 | [`astrcode-extension-todo-tool`](crates/astrcode-extension-todo-tool) | 进度追踪 Todo 工具 |
 | [`astrcode-extension-mode`](crates/astrcode-extension-mode) | Code / Plan 模式切换、Exit Gate、计划 Artifact、快捷键与状态栏 |
 | [`astrcode-extension-ask-user`](crates/astrcode-extension-ask-user) | 结构化用户提问、挂起交互状态与受保护回复 |
@@ -413,7 +419,7 @@ Agent 循环（`astrcode-session`）采用分阶段流水线模式：
 4. **执行工具** — 并行批量执行，支持 pre/post 钩子，结果持久化
 5. **循环或返回** — 有工具调用则回到步骤 1；纯文本回复则终止
 
-Agent 支持运行模式切换（Code / Plan）。Plan 模式下只暴露只读工具和计划管理工具，通过 Exit Gate（自审清单 + 必填 heading 校验）控制退出条件，计划 Artifact 持久化到 `<session>/plan/plan.md`。模式指令通过 `BeforeProviderRequest` 注入，不影响 system prompt 的 KV 缓存。
+Agent 支持运行模式切换（Code / Plan）。Plan 模式下只暴露只读工具和计划管理工具，通过 Exit Gate（自审清单 + 必填 heading 校验）控制退出条件，计划 Artifact 持久化到 `<session>/extension_data/astrcode-mode/plan/plan.md`。模式指令通过 `BeforeProviderRequest` 注入，不影响 system prompt 的 KV 缓存。
 
 `ToolPipeline` 结构体负责工具预处理、并行调度和结果持久化。`SharedTurnContext` 携带会话级标识。`consume_llm_stream` 返回 `StreamOutcome` 枚举（`Complete` | `ToolCalls`），让循环体读起来是一组线性排列的命名阶段。
 
@@ -528,11 +534,14 @@ Identity → System → Task Guidelines → Communication → Environment
 | 命令 | 说明 |
 |---|---|
 | `/new` | 创建新会话 |
-| `/resume <id>` 或 `/r <id>` | 恢复之前的会话 |
-| `/sessions` 或 `/ls` | 打开会话选择器 |
-| `/compact` | 压缩当前会话上下文 |
-| `/help` 或 `/?` | 显示帮助信息 |
-| `/quit` 或 `/q` | 退出 astrcode |
+| `/resume [id]` | 打开会话选择器或恢复之前的会话 |
+| `/model [model]` | 打开模型选择器或切换当前激活模型 |
+| `/compact [turns]` | 压缩当前会话上下文 |
+| `/mode [code\|plan]` | 切换或指定 Agent 运行模式 |
+| `/goal ...` | 管理会话长期目标与 Token 预算 |
+| `/recap` | 生成当前会话的精炼进展回顾 |
+| `/help` | 显示命令帮助 |
+| `/quit` | 退出 astrcode |
 
 扩展可在运行时注册额外的斜杠命令和快捷键。
 

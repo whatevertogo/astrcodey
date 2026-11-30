@@ -54,6 +54,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
             .map_err(invalid_event)?;
 
         let meta = SessionMeta::new(dir, owner_lease, log, projection).await?;
+        meta.record_settled_if_clean().await;
         self.sessions
             .write()
             .await
@@ -112,7 +113,9 @@ impl SessionEventJournal for FileSystemSessionRepository {
             ));
         }
 
-        durability::apply_confirmed_projection(&meta, through_seq).await
+        let stored = durability::apply_confirmed_projection(&meta, through_seq).await?;
+        meta.record_settled_if_clean().await;
+        Ok(stored)
     }
 
     async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
@@ -139,6 +142,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
             ));
         }
         durability::take_uncertain(&meta, through_seq)?;
+        meta.record_settled_if_clean().await;
         Ok(())
     }
 
@@ -185,7 +189,9 @@ impl SessionEventJournal for FileSystemSessionRepository {
             ));
         }
 
-        durability::apply_confirmed_projection(&meta, expected_through_seq).await
+        let stored = durability::apply_confirmed_projection(&meta, expected_through_seq).await?;
+        meta.record_settled_if_clean().await;
+        Ok(stored)
     }
 
     async fn ensure_no_uncertain_durability(
