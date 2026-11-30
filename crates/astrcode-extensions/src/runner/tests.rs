@@ -16,7 +16,7 @@ use astrcode_core::{
     runtime_ports::{
         ProviderRequestAcknowledgements, RuntimePortError, SessionOperationsProvider,
         ToolCatalogCompleteness, ToolCatalogMode, ToolCatalogProvider, ToolCatalogScope,
-        TurnExtensionViewProvider, TurnHooks,
+        TurnExtensionViewProvider,
     },
     tool::{
         SessionToolSelection, ToolCapabilities, ToolExecutionContext, ToolPlanningContext,
@@ -4097,7 +4097,12 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
         ProviderContributionId::new("c1"),
     );
     let settlement_ctx = RuntimeProviderSettlementContext::new(
-        RuntimeHookCallContext::new("session-1", "/workspace", ModelSelection::default(), None),
+        RuntimeHookCallContext::new(
+            "session-1",
+            "/workspace",
+            ModelSelection::simple("mock"),
+            None,
+        ),
         ProviderRequestId::new("req-1"),
     );
     let err = turn_view

@@ -19,13 +19,6 @@ pub use contexts::{
     ProviderSettlementPayload, ToolDiscoveryContext, UserMessageEnvelopeContext,
     UserMessageEnvelopePayload,
 };
-// `extension::internal` is the only public path to dispatcher-owned hook inputs.
-pub use contexts::{
-    HookInput, RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
-    RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
-    RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
-    RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
-};
 pub use handlers::{
     CommandDiscovery, CommandDiscoveryHandler, CommandHandler, ContinueAfterStopHandler,
     DiscoveredCommand, DiscoveredTool, LifecycleHandler, PostCompactHandler, PostToolUseHandler,
