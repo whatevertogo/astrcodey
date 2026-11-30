@@ -1366,6 +1366,7 @@ class _StreamPending:
         self.queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=_STREAM_BUFFER_CAPACITY)
         self.started = False
         self.terminal = False
+        self.stopped = False
         self.forward_task: asyncio.Task[None] | None = None
         self._release_permit = release_permit
 
@@ -1592,8 +1593,10 @@ class _Driver:
     async def _forward_stream(
         self, request_id: str, pending: _StreamPending
     ) -> None:
-        while True:
+        while not pending.stopped:
             event = await pending.forward.get()
+            if pending.stopped:
+                return
             try:
                 await asyncio.wait_for(
                     pending.queue.put(event), _STREAM_BACKPRESSURE_TIMEOUT
@@ -1610,7 +1613,7 @@ class _Driver:
                     cancel_reason="backpressure_timeout",
                 )
                 return
-            if event["type"] in TERMINAL_STREAM_EVENTS:
+            if pending.stopped or event["type"] in TERMINAL_STREAM_EVENTS:
                 return
 
     def _fail_stream(
@@ -1631,6 +1634,7 @@ class _Driver:
 
     @staticmethod
     def _stop_forward(pending: _StreamPending) -> None:
+        pending.stopped = True
         task = pending.forward_task
         if task is not None and task is not asyncio.current_task():
             task.cancel()
