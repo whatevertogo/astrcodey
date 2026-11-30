@@ -546,6 +546,7 @@ mod tests {
         replay_max_seq: Option<u64>,
     ) -> LiveStreamState {
         LiveStreamState {
+            _event_bus: Arc::new(ServerEventBus::new()),
             event_rx,
             notification_rx,
             session_id,
