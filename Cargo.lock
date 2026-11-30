@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-ai"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "async-trait",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-builtin-extensions"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-bundled-extensions"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-builtin-extensions",
  "astrcode-extension-channels",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-cli"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "arboard",
  "astrcode-core",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-context"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "criterion",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-core"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-infra",
  "async-trait",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-desktop"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "anyhow",
  "astrcode-infra",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-eval"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "astrcode-infra",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-channels"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-coding"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-mcp"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-memory"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-sdk"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "async-trait",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-web-tools"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-worker"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "astrcode-s5r-runtime",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extensions"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "arc-swap",
  "astrcode-core",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-infra"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "dirs",
  "jiff",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-protocol"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "serde",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-runtime"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-ai",
  "astrcode-bundled-extensions",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-s5r-runtime"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-server"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "agent-client-protocol",
  "astrcode-builtin-extensions",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-session"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "arc-swap",
  "astrcode-context",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-session-projection"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "jiff",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-storage"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "astrcode-core",
  "astrcode-session-projection",
