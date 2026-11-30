@@ -1388,7 +1388,9 @@ mod tests {
             PeerInfo,
             frame::FrameError,
             manifest::InitializeManifest,
-            protocol::{FeatureName, InvokeMsg, ModelStreamEvent, WireMessage, encode_wire_message},
+            protocol::{
+                FeatureName, InvokeMsg, ModelStreamEvent, WireMessage, encode_wire_message,
+            },
         },
     };
 

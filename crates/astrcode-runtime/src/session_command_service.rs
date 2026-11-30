@@ -227,10 +227,7 @@ impl SessionCommandService {
             .map_err(HandlerError::from)
     }
 
-    pub async fn repair_stale_session(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<(), HandlerError> {
+    pub async fn repair_stale_session(&self, session_id: &SessionId) -> Result<(), HandlerError> {
         self.scheduler
             .repair_stale(session_id)
             .await

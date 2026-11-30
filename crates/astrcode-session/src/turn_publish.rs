@@ -404,9 +404,9 @@ mod tests {
         event::{CustomEventData, DurableEventPayload, EventPayload, LiveEventPayload},
         hooks::{
             ContinueAfterStopResult, LifecycleEvent, PostToolUseResult, PreToolUseAdmission,
-            ProviderEvent, ProviderResult, RuntimeContinueAfterStopContext, RuntimeLifecycleContext,
-            RuntimePostToolUseContext, RuntimePreToolUseContext, RuntimeProviderContext,
-            RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
+            ProviderEvent, ProviderResult, RuntimeContinueAfterStopContext,
+            RuntimeLifecycleContext, RuntimePostToolUseContext, RuntimePreToolUseContext,
+            RuntimeProviderContext, RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
             runtime_pre_tool_use_context,
         },
         runtime_ports::{RuntimePortError, TurnHooks},

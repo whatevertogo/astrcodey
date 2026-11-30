@@ -316,8 +316,8 @@ mod tests {
         config::ContextSettings,
         llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, ModelLimits, testing::NeverLlm},
         runtime_ports::{
-            NoopRuntimePorts, RuntimeSnapshotProvider, SessionOperationsProvider, TurnExtensionView,
-            TurnExtensionViewProvider,
+            NoopRuntimePorts, RuntimeSnapshotProvider, SessionOperationsProvider,
+            TurnExtensionView, TurnExtensionViewProvider,
         },
     };
     use tokio::sync::mpsc;

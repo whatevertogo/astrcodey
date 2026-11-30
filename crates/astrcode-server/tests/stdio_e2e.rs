@@ -216,8 +216,8 @@ fn require_stdio_e2e() -> Option<String> {
 async fn test_e2e_create_session_and_prompt() {
     let bin = require_stdio_e2e().expect("e2e prerequisites");
 
-    let client = StdioClient::spawn(&bin, &[])
-        .unwrap_or_else(|e| panic!("Failed to spawn server: {e}"));
+    let client =
+        StdioClient::spawn(&bin, &[]).unwrap_or_else(|e| panic!("Failed to spawn server: {e}"));
     let mut stream = client.subscribe();
 
     client

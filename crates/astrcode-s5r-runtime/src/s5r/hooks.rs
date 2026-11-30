@@ -508,13 +508,12 @@ mod tests {
                 .effect,
             HandlerEffect::Ok
         );
-        let contributions = HandlerResult::try_from(PreCompactResult::Contributions(
-            CompactContributions {
+        let contributions =
+            HandlerResult::try_from(PreCompactResult::Contributions(CompactContributions {
                 instructions: vec!["preserve the plan".into()],
                 retained_context: Vec::new(),
-            },
-        ))
-        .unwrap();
+            }))
+            .unwrap();
         assert_eq!(contributions.effect, HandlerEffect::CompactContributions);
         assert_eq!(
             contributions.data["instructions"],

@@ -6,10 +6,6 @@ use std::{
     time::Duration,
 };
 
-use astrcode_core::{
-    event::{EventDeliveryReceipt, EventSendError},
-    types::{EventId, SessionId},
-};
 pub use astrcode_core::hooks::{
     HookInput, RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
     RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
@@ -22,9 +18,19 @@ pub use astrcode_core::hooks::{
     runtime_prompt_build_context, runtime_provider_context, runtime_provider_settlement_context,
     runtime_user_message_envelope_context,
 };
+use astrcode_core::{
+    event::{EventDeliveryReceipt, EventSendError},
+    types::{EventId, SessionId},
+};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+pub use super::registration_validation::{
+    canonical_registration_name, canonicalize_command_name, custom_event_subscription_matches,
+    extension_http_route_patterns_conflict, fixed_hook_mode, has_duplicate_registration_name,
+    hook_mode_is_supported, match_extension_http_route, normalize_custom_event_subscription,
+    validate_custom_event_subscription, validate_extension_http_route,
+};
 use super::{
     CommandCompletionContext, CommandContext, CommandDiscoveryContext, CustomEventContext,
     CustomEventDeclaration, CustomEventDelivery, CustomEventEmitter, ExtensionCallContext,
@@ -32,12 +38,6 @@ use super::{
     ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookContext, HttpContext,
     ProviderContributionId, ProviderSettlementPayload, StopReason, ToolContext,
     ToolDiscoveryContext, ToolPlanContext,
-};
-pub use super::registration_validation::{
-    canonical_registration_name, canonicalize_command_name, custom_event_subscription_matches,
-    extension_http_route_patterns_conflict, fixed_hook_mode, has_duplicate_registration_name,
-    hook_mode_is_supported, match_extension_http_route, normalize_custom_event_subscription,
-    validate_custom_event_subscription, validate_extension_http_route,
 };
 use crate::{config::ModelSelection, host::ExtensionHost, tool::ToolDefinition};
 

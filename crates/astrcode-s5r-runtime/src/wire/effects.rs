@@ -29,12 +29,8 @@ pub enum HandlerEffect {
 #[serde(tag = "message_effect", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderContributionEffect {
     Unchanged {},
-    ReplaceMessages {
-        messages: Vec<LlmMessage>,
-    },
-    AppendMessages {
-        messages: Vec<LlmMessage>,
-    },
+    ReplaceMessages { messages: Vec<LlmMessage> },
+    AppendMessages { messages: Vec<LlmMessage> },
 }
 
 /// Strict S5R result data for the provider-contribution prepare phase.
@@ -86,9 +82,7 @@ impl HandlerResult {
 impl From<CustomEventDisposition> for HandlerResult {
     fn from(disposition: CustomEventDisposition) -> Self {
         match disposition {
-            CustomEventDisposition::Ack => {
-                Self::effect(HandlerEffect::CustomEventAck, Value::Null)
-            },
+            CustomEventDisposition::Ack => Self::effect(HandlerEffect::CustomEventAck, Value::Null),
             CustomEventDisposition::Retry { reason } => Self::effect(
                 HandlerEffect::CustomEventRetry,
                 serde_json::json!({ "reason": reason }),

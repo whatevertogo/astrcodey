@@ -25,8 +25,6 @@ mod slash;
 pub(in crate::handler) mod turn;
 
 pub use actor::CommandHandle;
-use model_selection::ModelSelectionController;
-
 pub(crate) use astrcode_runtime::session_command_contract::{
     CommandInvocation, CommandOutcome, HandlerError, PromptSubmission,
 };
@@ -34,6 +32,7 @@ pub(crate) use astrcode_runtime::session_command_contract::{
 pub(crate) use astrcode_runtime::{
     session_command_contract::CommandList, turn_scheduler::TurnCompletion,
 };
+use model_selection::ModelSelectionController;
 
 /// 命令处理器，处理客户端命令并通过广播通道发送通知。
 pub(crate) struct CommandHandler {

@@ -6,14 +6,14 @@
 //! [`astrcode_extension_sdk::extension::ExtensionPackageManifest`] is the
 //! package-file discovery metadata.
 
+pub use astrcode_extension_sdk::wire::{
+    CompactEvent, ContinueAfterStopLimit, HookMode, LifecycleEvent,
+};
 use astrcode_extension_sdk::wire::{
     ExtensionCapability, SlashCommand, TransportFeature,
     custom_event::{CustomEventDeclaration, CustomEventSubscription},
     extension_http::ExtensionHttpRoute,
     service::ServiceDependencyDto,
-};
-pub use astrcode_extension_sdk::wire::{
-    CompactEvent, ContinueAfterStopLimit, HookMode, LifecycleEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

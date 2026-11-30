@@ -530,8 +530,9 @@ mod tests {
 
     use astrcode_core::{
         hooks::{
-            LifecycleEvent, PromptContributions, RuntimeLifecycleContext, RuntimePromptBuildContext,
-            RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
+            LifecycleEvent, PromptContributions, RuntimeLifecycleContext,
+            RuntimePromptBuildContext, RuntimeUserMessageEnvelopeContext,
+            UserMessageEnvelopeResult,
         },
         runtime_ports::{
             PromptContributor, RuntimePortError, RuntimeSnapshotProvider, RuntimeSnapshotState,

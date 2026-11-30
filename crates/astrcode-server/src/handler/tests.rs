@@ -855,9 +855,9 @@ fn test_runtime_with_runner(
         Arc::clone(&runtime_services),
         vec![],
     ));
-    let child_sessions = Arc::new(astrcode_runtime::child_session::ChildSessionCoordinator::new(
-        Arc::clone(&session_manager),
-    ));
+    let child_sessions = Arc::new(
+        astrcode_runtime::child_session::ChildSessionCoordinator::new(Arc::clone(&session_manager)),
+    );
     let scheduler = Arc::new(astrcode_runtime::TurnScheduler::new(
         Arc::clone(&session_manager),
         Arc::new(astrcode_runtime::TurnRegistry::new()),
@@ -898,9 +898,9 @@ fn session_commands_extension() -> Arc<dyn Extension> {
 
 fn test_scheduler(runtime: &Arc<ServerRuntime>) -> Arc<astrcode_runtime::TurnScheduler> {
     let session_manager = runtime.session_manager().clone();
-    let child_sessions = Arc::new(astrcode_runtime::child_session::ChildSessionCoordinator::new(
-        Arc::clone(&session_manager),
-    ));
+    let child_sessions = Arc::new(
+        astrcode_runtime::child_session::ChildSessionCoordinator::new(Arc::clone(&session_manager)),
+    );
     Arc::new(astrcode_runtime::TurnScheduler::new(
         session_manager,
         Arc::new(astrcode_runtime::TurnRegistry::new()),

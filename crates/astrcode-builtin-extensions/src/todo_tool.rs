@@ -400,10 +400,12 @@ impl ProgressReminder {
 
     async fn load_state(&self) -> Result<ProgressReminderState, String> {
         let path = self.root.join(REMINDER_STATE_FILE);
-        Ok(astrcode_extension_sdk::hostpaths::read_json_state_async(path)
-            .await
-            .map_err(|error| format!("read reminder state: {error}"))?
-            .unwrap_or_default())
+        Ok(
+            astrcode_extension_sdk::hostpaths::read_json_state_async(path)
+                .await
+                .map_err(|error| format!("read reminder state: {error}"))?
+                .unwrap_or_default(),
+        )
     }
 
     #[cfg(test)]
