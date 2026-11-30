@@ -234,7 +234,7 @@ mod tests {
     use astrcode_storage::ToolResultArtifactRef;
 
     use super::*;
-    use crate::tool_results::{MAX_INLINE_TOOL_RESULT_BYTES, should_auto_persist_tool_result};
+    use crate::tool_results::{TOOL_RESULT_INLINE_LIMIT_BYTES, should_auto_persist_tool_result};
 
     #[test]
     fn replace_content_resets_persisted_artifact_state_to_inline() {
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(commit.artifact_state(), ToolResultArtifactState::Persisted);
         assert!(commit.metadata.contains_key("artifactId"));
 
-        let rewritten = "x".repeat(MAX_INLINE_TOOL_RESULT_BYTES + 64);
+        let rewritten = "x".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES + 64);
         commit.replace_content(rewritten.clone());
 
         assert_eq!(commit.artifact_state(), ToolResultArtifactState::Inline);
