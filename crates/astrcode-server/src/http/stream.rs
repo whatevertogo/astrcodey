@@ -41,6 +41,7 @@ use super::{
     projection::{live::event_to_deltas, replay::event_to_replay_deltas},
     session_read_error_response,
 };
+use crate::server_event_bus::ServerEventBus;
 
 type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
 
@@ -48,6 +49,8 @@ type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
 ///
 /// 从 `stream::unfold` 的匿名元组中抽出，提高可读性并方便未来扩展。
 struct LiveStreamState {
+    /// 保活网关广播发送端，确保活跃 SSE 连接生命周期内全局通知流不被提前关闭。
+    _event_bus: Arc<ServerEventBus>,
     event_rx: broadcast::Receiver<Arc<Event>>,
     notification_rx: broadcast::Receiver<ClientNotification>,
     session_id: SessionId,
@@ -118,15 +121,10 @@ pub(in crate::http) async fn session_stream(
     drop(snapshot);
     let child_session_tracker = ChildSessionTracker::new(child_sessions.clone(), last_child_phase);
 
-    http_state
-        .app
-        .event_bus()
-        .register_conversation_children(&session_id, &child_sessions);
-    let event_rx = http_state
-        .app
-        .event_bus()
-        .subscribe_conversation_events(&session_id);
-    let notification_rx = http_state.app.event_bus().subscribe_global_notifications();
+    let event_bus = Arc::clone(http_state.app.event_bus());
+    event_bus.register_conversation_children(&session_id, &child_sessions);
+    let event_rx = event_bus.subscribe_conversation_events(&session_id);
+    let notification_rx = event_bus.subscribe_global_notifications();
     let requested_cursor = query.cursor.as_deref().map(parse_replay_cursor).transpose();
     let replay_result = match requested_cursor {
         Ok(Some(cursor)) => replay_after_cursor(http_state.app.runtime(), &session_id, cursor)
@@ -171,6 +169,7 @@ pub(in crate::http) async fn session_stream(
 
     let live_stream = stream::unfold(
         LiveStreamState {
+            _event_bus: event_bus,
             event_rx,
             notification_rx,
             session_id,
