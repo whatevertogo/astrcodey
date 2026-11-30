@@ -2,10 +2,10 @@
 
 use astrcode_core::config::Config;
 use astrcode_protocol::events::ClientNotification;
+use astrcode_runtime::config_manager::{ConfigUpdateError, PreparedConfigError};
 use axum::response::Response;
 
 use super::{HttpState, bad_request_response, internal_error_response};
-use crate::config_manager::{ConfigUpdateError, PreparedConfigError};
 
 pub(in crate::http) mod config;
 pub(in crate::http) mod event_consumers;

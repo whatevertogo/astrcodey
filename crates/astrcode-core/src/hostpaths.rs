@@ -8,6 +8,7 @@ use std::{
 };
 
 use fs2::FileExt;
+use serde::{Serialize, de::DeserializeOwned};
 
 pub use crate::config::defaults::{astrcode_dir, user_home_dir};
 
@@ -142,6 +143,44 @@ where
     })
 }
 
+/// Non-blocking async counterpart to [`read_json_state`].
+pub async fn read_json_state_async<T>(path: impl Into<PathBuf>) -> io::Result<Option<T>>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    let path = path.into();
+    tokio::task::spawn_blocking(move || read_json_state(&path))
+        .await
+        .map_err(|err| io::Error::other(format!("state task failed: {err}")))?
+}
+
+/// Non-blocking async counterpart to [`write_json_state`].
+pub async fn write_json_state_async<T>(path: impl Into<PathBuf>, value: &T) -> io::Result<()>
+where
+    T: Serialize + Sync,
+{
+    let path = path.into();
+    let json = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        with_state_file_lock(&path, || write_file_atomic(&path, &json))
+    })
+    .await
+    .map_err(|err| io::Error::other(format!("state task failed: {err}")))?
+}
+
+/// Non-blocking async counterpart to [`update_json_state`].
+pub async fn update_json_state_async<T, R, F>(path: impl Into<PathBuf>, update: F) -> io::Result<R>
+where
+    T: Serialize + DeserializeOwned + Send + 'static,
+    R: Send + 'static,
+    F: FnOnce(Option<T>) -> io::Result<(Option<T>, R)> + Send + 'static,
+{
+    let path = path.into();
+    tokio::task::spawn_blocking(move || update_json_state(&path, update))
+        .await
+        .map_err(|err| io::Error::other(format!("state task failed: {err}")))?
+}
+
 fn write_json_state_unlocked<T: serde::Serialize>(path: &Path, state: &T) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
     write_file_atomic(path, &json)
@@ -248,5 +287,41 @@ mod tests {
         );
         assert!(is_path_within(Path::new("workspace/src/main.rs"), root));
         assert!(!is_path_within(Path::new("workspace/../outside"), root));
+    }
+
+    #[tokio::test]
+    async fn json_state_async_round_trips_and_updates() {
+        let root = std::env::temp_dir().join(format!(
+            "astrcode-sdk-hostpaths-async-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("nested").join("state.json");
+
+        assert_eq!(read_json_state_async::<u64>(&path).await.unwrap(), None);
+
+        let initial_ref = String::from("hello");
+        write_json_state_async(&path, &initial_ref.as_str())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_json_state_async::<String>(&path).await.unwrap(),
+            Some("hello".to_string())
+        );
+
+        let prev_len = update_json_state_async(&path, |cur: Option<String>| {
+            let cur = cur.unwrap_or_default();
+            let len = cur.len();
+            Ok((Some(format!("{cur}-world")), len))
+        })
+        .await
+        .unwrap();
+        assert_eq!(prev_len, 5);
+        assert_eq!(
+            read_json_state_async::<String>(&path).await.unwrap(),
+            Some("hello-world".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

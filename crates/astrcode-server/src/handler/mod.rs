@@ -11,11 +11,7 @@ use std::sync::Arc;
 
 use astrcode_core::types::*;
 use astrcode_protocol::commands::UiResponseValue;
-
-use crate::{
-    bootstrap::ServerRuntime, session_command_service::SessionCommandService,
-    turn_scheduler::TurnScheduler,
-};
+use astrcode_runtime::{ServerRuntime, SessionCommandService, TurnScheduler};
 
 mod actor;
 mod model_selection;
@@ -31,11 +27,13 @@ pub(in crate::handler) mod turn;
 pub use actor::CommandHandle;
 use model_selection::ModelSelectionController;
 
-pub(crate) use crate::session_command_contract::{
+pub(crate) use astrcode_runtime::session_command_contract::{
     CommandInvocation, CommandOutcome, HandlerError, PromptSubmission,
 };
 #[cfg(test)]
-pub(crate) use crate::{session_command_contract::CommandList, turn_scheduler::TurnCompletion};
+pub(crate) use astrcode_runtime::{
+    session_command_contract::CommandList, turn_scheduler::TurnCompletion,
+};
 
 /// 命令处理器，处理客户端命令并通过广播通道发送通知。
 pub(crate) struct CommandHandler {

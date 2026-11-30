@@ -12,13 +12,10 @@ use std::sync::{
 use astrcode_core::{
     event::DurableEventPayload,
     llm::{LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRole, ModelLimits},
+    runtime_ports::{RuntimePortError, ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot},
     tool::{Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolOrigin, access::ToolPlan},
     types::{TurnId, new_turn_id},
     user_input::UserInput,
-};
-use astrcode_extension_sdk::{
-    extension::ExtensionError,
-    runtime_ports::{ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot},
 };
 use astrcode_session::{Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeState};
 use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
@@ -73,7 +70,7 @@ impl ToolCatalogProvider for SlowToolCatalog {
     async fn tool_catalog(
         &self,
         _scope: &ToolCatalogScope,
-    ) -> Result<ToolCatalogSnapshot, ExtensionError> {
+    ) -> Result<ToolCatalogSnapshot, RuntimePortError> {
         Ok(ToolCatalogSnapshot::complete(
             self.revision(),
             vec![Arc::new(SlowTool {
@@ -323,7 +320,15 @@ async fn mid_turn_input_is_absorbed_after_tool_round_settles() {
         .position(|message| {
             message.role == LlmRole::Assistant
                 && message.content.iter().any(|content| {
-                    matches!(content, LlmContent::ToolCall { call_id, .. } if call_id == "call-slow")
+                    matches!(
+                        content,
+                        LlmContent::ToolCall {
+                            call_id,
+                            provider_call_id,
+                            ..
+                        } if provider_call_id.as_deref() == Some("call-slow")
+                            || call_id == "call-slow"
+                    )
                 })
         })
         .expect("assistant tool call must be visible to the provider");

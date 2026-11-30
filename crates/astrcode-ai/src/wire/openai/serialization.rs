@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use astrcode_core::{
     config::OpenAiApiMode,
-    llm::{LlmContent, LlmMessage, LlmRole, PromptCacheRetention},
+    llm::{LlmContent, LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver},
     tool::ToolDefinition,
 };
 
@@ -131,7 +131,10 @@ mod strict_tool_tests {
 
 // ─── Chat Completions 消息 ──────────────────────────────────────────────
 
-pub(crate) fn chat_message_to_json(message: &LlmMessage) -> serde_json::Value {
+pub(crate) fn chat_message_to_json<'a>(
+    message: &'a LlmMessage,
+    call_ids: &mut ProviderCallIdResolver<'a>,
+) -> serde_json::Value {
     match message.role {
         LlmRole::Tool => {
             let Some(LlmContent::ToolResult {
@@ -142,9 +145,10 @@ pub(crate) fn chat_message_to_json(message: &LlmMessage) -> serde_json::Value {
             else {
                 return serde_json::json!({"role": "tool", "tool_call_id": "", "content": ""});
             };
+            let resolved_id = call_ids.resolve_tool_result(tool_call_id);
             serde_json::json!({
                 "role": "tool",
-                "tool_call_id": tool_call_id,
+                "tool_call_id": resolved_id,
                 "content": openai_chat_tool_result_content(content),
             })
         },
@@ -160,21 +164,25 @@ pub(crate) fn chat_message_to_json(message: &LlmMessage) -> serde_json::Value {
                 .filter_map(|content| match content {
                     LlmContent::ToolCall {
                         call_id,
+                        provider_call_id,
                         name,
                         arguments,
                         raw_arguments,
-                        ..
-                    } => Some(serde_json::json!({
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": tool_call_arguments_text(
-                                arguments,
-                                raw_arguments.as_deref(),
-                            )
-                        }
-                    })),
+                    } => {
+                        let resolved_id =
+                            call_ids.resolve_tool_call(call_id, provider_call_id.as_deref());
+                        Some(serde_json::json!({
+                            "id": resolved_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": tool_call_arguments_text(
+                                    arguments,
+                                    raw_arguments.as_deref(),
+                                )
+                            }
+                        }))
+                    },
                     _ => None,
                 })
                 .collect();
@@ -234,7 +242,10 @@ fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
 
 // ─── Responses 输入项 ──────────────────────────────────────────────────
 
-pub(crate) fn responses_input_items(message: &LlmMessage) -> Vec<serde_json::Value> {
+pub(crate) fn responses_input_items<'a>(
+    message: &'a LlmMessage,
+    call_ids: &mut ProviderCallIdResolver<'a>,
+) -> Vec<serde_json::Value> {
     match message.role {
         LlmRole::User => vec![serde_json::json!({
             "role": "user",
@@ -249,15 +260,17 @@ pub(crate) fn responses_input_items(message: &LlmMessage) -> Vec<serde_json::Val
             for content in &message.content {
                 if let LlmContent::ToolCall {
                     call_id,
+                    provider_call_id,
                     name,
                     arguments,
                     raw_arguments,
-                    ..
                 } = content
                 {
+                    let resolved_id =
+                        call_ids.resolve_tool_call(call_id, provider_call_id.as_deref());
                     items.push(serde_json::json!({
                         "type": "function_call",
-                        "call_id": call_id,
+                        "call_id": resolved_id,
                         "name": name,
                         "arguments": tool_call_arguments_text(
                             arguments,
@@ -276,11 +289,14 @@ pub(crate) fn responses_input_items(message: &LlmMessage) -> Vec<serde_json::Val
                     tool_call_id,
                     content,
                     ..
-                } => Some(serde_json::json!({
-                    "type": "function_call_output",
-                    "call_id": tool_call_id,
-                    "output": openai_responses_tool_result_output(content),
-                })),
+                } => {
+                    let resolved_id = call_ids.resolve_tool_result(tool_call_id);
+                    Some(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": resolved_id,
+                        "output": openai_responses_tool_result_output(content),
+                    }))
+                },
                 _ => None,
             })
             .collect(),
@@ -340,7 +356,7 @@ pub(crate) fn prompt_cache_retention_wire_value(
 mod tests {
     use astrcode_core::{
         event::stable_hash_hex,
-        llm::{LlmContent, LlmMessage, LlmRole},
+        llm::{LlmContent, LlmMessage, LlmRole, ProviderCallIdResolver},
     };
 
     use super::{chat_message_to_json, responses_input_items};
@@ -365,7 +381,7 @@ mod tests {
             reasoning_content: Some("private reasoning".into()),
         };
 
-        let value = chat_message_to_json(&message);
+        let value = chat_message_to_json(&message, &mut ProviderCallIdResolver::new());
 
         assert_eq!(value["role"], "assistant");
         assert_eq!(value["content"], "checking");
@@ -398,8 +414,8 @@ mod tests {
             reasoning_content: None,
         };
 
-        let chat = chat_message_to_json(&message);
-        let responses = responses_input_items(&message);
+        let chat = chat_message_to_json(&message, &mut ProviderCallIdResolver::new());
+        let responses = responses_input_items(&message, &mut ProviderCallIdResolver::new());
 
         assert_eq!(chat["tool_calls"][0]["function"]["arguments"], raw);
         assert_eq!(responses[0]["arguments"], raw);

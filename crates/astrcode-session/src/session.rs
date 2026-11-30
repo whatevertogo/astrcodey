@@ -6,13 +6,13 @@ use astrcode_core::{
     event::{
         DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload, PersistedSystemPrompt,
     },
+    hooks::{LifecycleEvent, runtime_lifecycle_context},
     tool::{
         SessionToolSelection, ToolResultArtifactError, ToolResultArtifactReader,
         ToolResultArtifactSlice,
     },
     types::*,
 };
-use astrcode_extension_sdk::extension::{LifecycleEvent, internal::runtime_lifecycle_context};
 use astrcode_session_projection::SessionReadModel;
 use astrcode_storage::{
     CompactSnapshotInput, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,

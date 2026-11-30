@@ -700,58 +700,50 @@ pub struct LlmRequest {
     pub max_output_tokens: Option<usize>,
 }
 
-/// 出站请求恢复 provider 调用 ID；存储与指纹继续使用运行时调用身份。
-pub fn provider_request_messages(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
-    let mut provider_ids = std::collections::HashMap::new();
-    messages
-        .into_iter()
-        .map(|mut message| {
-            for index in 0..message.content.len() {
-                match &message.content[index] {
-                    LlmContent::ToolCall {
-                        call_id,
-                        provider_call_id: Some(provider_id),
-                        ..
-                    } => {
-                        let restored_id = if call_id != provider_id {
-                            provider_ids.insert(call_id.clone(), provider_id.clone());
-                            Some(provider_id.clone())
-                        } else {
-                            provider_ids.remove(call_id);
-                            None
-                        };
-                        if let LlmContent::ToolCall {
-                            call_id,
-                            provider_call_id,
-                            ..
-                        } = &mut Arc::make_mut(&mut message).content[index]
-                        {
-                            if let Some(restored_id) = restored_id {
-                                *call_id = restored_id;
-                            }
-                            *provider_call_id = None;
-                        }
-                    },
-                    LlmContent::ToolResult { tool_call_id, .. } => {
-                        if let Some(provider_id) = provider_ids.get(tool_call_id).cloned()
-                            && let LlmContent::ToolResult { tool_call_id, .. } =
-                                &mut Arc::make_mut(&mut message).content[index]
-                        {
-                            *tool_call_id = provider_id;
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            message
-        })
-        .collect()
+/// 按消息顺序将运行时 `call_id` 还原为出站 wire 所需的 `provider_call_id`。
+///
+/// 无重映射时 `HashMap::new()` 零堆分配；发生重映射时仅借用消息切片内的 `&'a str`，
+/// 避免构造 [`LlmRequest`] 时深拷贝共享消息。
+#[derive(Debug, Default)]
+pub struct ProviderCallIdResolver<'a> {
+    remapped: std::collections::HashMap<&'a str, &'a str>,
+}
+
+impl<'a> ProviderCallIdResolver<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn resolve_tool_call(
+        &mut self,
+        call_id: &'a str,
+        provider_call_id: Option<&'a str>,
+    ) -> &'a str {
+        match provider_call_id {
+            Some(provider_id) if provider_id != call_id => {
+                self.remapped.insert(call_id, provider_id);
+                provider_id
+            },
+            Some(_) => {
+                self.remapped.remove(call_id);
+                call_id
+            },
+            None => call_id,
+        }
+    }
+
+    pub fn resolve_tool_result(&self, tool_call_id: &'a str) -> &'a str {
+        self.remapped
+            .get(tool_call_id)
+            .copied()
+            .unwrap_or(tool_call_id)
+    }
 }
 
 impl LlmRequest {
     pub fn new(messages: Vec<Arc<LlmMessage>>, tools: Vec<ToolDefinition>) -> Self {
         Self {
-            messages: provider_request_messages(messages),
+            messages,
             tools,
             max_output_tokens: None,
         }
@@ -1162,8 +1154,30 @@ pub async fn collect_stream_text(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn provider_request_restores_ids_without_mutating_runtime_history() {
+    fn provider_call_id_resolver_restores_ids_and_clears_reused_entries() {
+        let mut resolver = ProviderCallIdResolver::new();
+        assert_eq!(resolver.resolve_tool_call("runtime-0", Some("0")), "0");
+        assert_eq!(resolver.resolve_tool_result("runtime-0"), "0");
+        assert_eq!(resolver.resolve_tool_call("runtime-1", Some("0")), "0");
+        assert_eq!(resolver.resolve_tool_result("runtime-1"), "0");
+
+        // Reusing a previously remapped call_id with an identical provider_call_id clears
+        // the stale mapping; `None` leaves synthetic calls untouched.
+        assert_eq!(
+            resolver.resolve_tool_call("runtime-0", Some("runtime-0")),
+            "runtime-0"
+        );
+        assert_eq!(resolver.resolve_tool_result("runtime-0"), "runtime-0");
+        assert_eq!(resolver.resolve_tool_call("synthetic", None), "synthetic");
+        assert_eq!(resolver.resolve_tool_result("synthetic"), "synthetic");
+        assert_eq!(resolver.resolve_tool_result("runtime-1"), "0");
+    }
+
+    #[test]
+    fn llm_request_new_preserves_zero_copy_arc_sharing() {
         let mut messages = Vec::new();
         for index in 0..2 {
             let id = format!("runtime-{index}");
@@ -1182,20 +1196,10 @@ mod tests {
             messages.push(Arc::new(LlmMessage::tool("read", &id, "result", false)));
         }
         let request = LlmRequest::new(messages.clone(), Vec::new());
-        for index in 0..2 {
-            assert!(
-                matches!(&request.messages[index * 2].content[0], LlmContent::ToolCall { call_id, provider_call_id: None, .. } if call_id == "0")
-            );
-            assert!(
-                matches!(&request.messages[index * 2 + 1].content[0], LlmContent::ToolResult { tool_call_id, .. } if tool_call_id == "0")
-            );
-            assert!(
-                matches!(&messages[index * 2].content[0], LlmContent::ToolCall { call_id, provider_call_id: Some(provider_id), .. } if call_id == &format!("runtime-{index}") && provider_id == "0")
-            );
+        for (expected, actual) in messages.iter().zip(&request.messages) {
+            assert!(Arc::ptr_eq(expected, actual));
         }
     }
-
-    use super::*;
 
     #[test]
     fn token_usage_respects_inclusive_and_component_accounting() {
@@ -1433,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_request_keeps_matching_tool_result_shared_and_transcript_shared_drops_system() {
+    fn llm_request_keeps_shared_messages_and_transcript_shared_drops_system() {
         let call = Arc::new(LlmMessage {
             role: LlmRole::Assistant,
             content: vec![LlmContent::ToolCall {
@@ -1447,16 +1451,9 @@ mod tests {
             reasoning_content: None,
         });
         let result = Arc::new(LlmMessage::tool("read", "call-1", "payload", false));
-        let outbound = provider_request_messages(vec![Arc::clone(&call), Arc::clone(&result)]);
-        assert!(matches!(
-            &outbound[0].content[0],
-            LlmContent::ToolCall {
-                call_id,
-                provider_call_id: None,
-                ..
-            } if call_id == "call-1"
-        ));
-        assert!(Arc::ptr_eq(&result, &outbound[1]));
+        let request = LlmRequest::new(vec![Arc::clone(&call), Arc::clone(&result)], Vec::new());
+        assert!(Arc::ptr_eq(&call, &request.messages[0]));
+        assert!(Arc::ptr_eq(&result, &request.messages[1]));
 
         let system = Arc::new(LlmMessage::system("sys"));
         let user = Arc::new(LlmMessage::user("hi"));

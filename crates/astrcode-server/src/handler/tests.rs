@@ -835,13 +835,13 @@ fn test_runtime_with_runner(
         extensions: ExtensionSettings::default(),
     };
     let event_store = Arc::new(InMemoryEventStore::new()) as Arc<dyn SessionStore>;
-    let runtime_services = crate::config_manager::assemble_session_runtime_services(
+    let runtime_services = astrcode_runtime::config_manager::assemble_session_runtime_services(
         llm_provider.clone(),
         llm_provider,
         effective,
         extension_runner.clone(),
     );
-    let config = Arc::new(crate::config_manager::ConfigManager::new(
+    let config = Arc::new(astrcode_runtime::ConfigManager::new(
         Arc::new(astrcode_storage::config_store::FileConfigStore::new(
             std::path::PathBuf::from("target/test-config.toml"),
         )),
@@ -850,30 +850,28 @@ fn test_runtime_with_runner(
         Arc::clone(&runtime_services),
         std::path::PathBuf::from("."),
     ));
-    let session_manager = Arc::new(crate::session_manager::SessionManager::new(
+    let session_manager = Arc::new(astrcode_runtime::SessionManager::new(
         Arc::clone(&event_store),
         Arc::clone(&runtime_services),
         vec![],
     ));
-    let child_sessions = Arc::new(crate::child_session::ChildSessionCoordinator::new(
+    let child_sessions = Arc::new(astrcode_runtime::child_session::ChildSessionCoordinator::new(
         Arc::clone(&session_manager),
     ));
-    let scheduler = Arc::new(crate::turn_scheduler::TurnScheduler::new(
+    let scheduler = Arc::new(astrcode_runtime::TurnScheduler::new(
         Arc::clone(&session_manager),
-        Arc::new(crate::turn_registry::TurnRegistry::new()),
+        Arc::new(astrcode_runtime::TurnRegistry::new()),
         child_sessions,
     ));
-    Arc::new(ServerRuntime {
+    Arc::new(crate::test_support::assemble_server_runtime(
         event_store,
-        config_manager: config,
+        config,
         session_manager,
         scheduler,
         extension_runner,
         runtime_services,
-        transport_profile: Default::default(),
-        startup_working_dir: std::env::temp_dir(),
-        shutdown_token: tokio_util::sync::CancellationToken::new(),
-    })
+        std::env::temp_dir(),
+    ))
 }
 
 fn test_runtime_with_llm(llm_provider: Arc<dyn LlmProvider>) -> Arc<ServerRuntime> {
@@ -898,14 +896,14 @@ fn session_commands_extension() -> Arc<dyn Extension> {
         .expect("session command extension is included in server test features")
 }
 
-fn test_scheduler(runtime: &Arc<ServerRuntime>) -> Arc<crate::turn_scheduler::TurnScheduler> {
+fn test_scheduler(runtime: &Arc<ServerRuntime>) -> Arc<astrcode_runtime::TurnScheduler> {
     let session_manager = runtime.session_manager().clone();
-    let child_sessions = Arc::new(crate::child_session::ChildSessionCoordinator::new(
+    let child_sessions = Arc::new(astrcode_runtime::child_session::ChildSessionCoordinator::new(
         Arc::clone(&session_manager),
     ));
-    Arc::new(crate::turn_scheduler::TurnScheduler::new(
+    Arc::new(astrcode_runtime::TurnScheduler::new(
         session_manager,
-        Arc::new(crate::turn_registry::TurnRegistry::new()),
+        Arc::new(astrcode_runtime::TurnRegistry::new()),
         child_sessions,
     ))
 }
@@ -947,7 +945,9 @@ fn test_event_bus(
     runtime: &Arc<crate::bootstrap::ServerRuntime>,
     event_tx: broadcast::Sender<ClientNotification>,
 ) -> Arc<crate::server_event_bus::ServerEventBus> {
-    let event_bus = Arc::clone(runtime.session_manager().event_bus());
+    let event_bus = Arc::new(crate::server_event_bus::ServerEventBus::from_runtime(
+        Arc::clone(runtime.session_manager().event_bus()),
+    ));
     let mut notifications = event_bus.subscribe_all_notifications();
     tokio::spawn(async move {
         while let Ok(notification) = notifications.recv().await {
@@ -959,7 +959,7 @@ fn test_event_bus(
 
 struct TestCommandActor {
     handle: CommandHandle,
-    session_commands: crate::session_command_service::SessionCommandService,
+    session_commands: astrcode_runtime::SessionCommandService,
     event_bus: Arc<crate::server_event_bus::ServerEventBus>,
 }
 
@@ -1066,10 +1066,10 @@ fn spawn_test_actor(
 ) -> TestCommandActor {
     let scheduler = test_scheduler(&runtime);
     let event_bus = test_event_bus(&runtime, event_tx);
-    let session_commands = crate::session_command_service::SessionCommandService::new(
+    let session_commands = astrcode_runtime::SessionCommandService::new(
         Arc::clone(&runtime),
         Arc::clone(&scheduler),
-        Arc::clone(&event_bus),
+        Arc::clone(event_bus.runtime_bus()),
     );
     let handle = CommandHandler::spawn_actor(
         Arc::clone(&runtime),
@@ -1218,7 +1218,7 @@ async fn collect_turn_ids_until_completed(
 }
 
 async fn wait_until_no_active_turn(
-    scheduler: &crate::turn_scheduler::TurnScheduler,
+    scheduler: &astrcode_runtime::TurnScheduler,
     session_id: &SessionId,
 ) {
     for _ in 0..50 {
@@ -1783,10 +1783,10 @@ async fn repair_stale_session_settles_dangling_tool_call_after_aborted_turn() {
     let event_tx = event_channel(1024);
     let scheduler = test_scheduler(&runtime);
     let event_bus = test_event_bus(&runtime, event_tx);
-    let session_commands = crate::session_command_service::SessionCommandService::new(
+    let session_commands = astrcode_runtime::SessionCommandService::new(
         Arc::clone(&runtime),
         Arc::clone(&scheduler),
-        Arc::clone(&event_bus),
+        Arc::clone(event_bus.runtime_bus()),
     );
     let handler = CommandHandler::new(
         Arc::clone(&runtime),
@@ -1867,10 +1867,10 @@ async fn repair_stale_runs_marks_child_without_active_execution_interrupted() {
     let event_tx = event_channel(1024);
     let scheduler = test_scheduler(&runtime);
     let event_bus = test_event_bus(&runtime, event_tx);
-    let session_commands = crate::session_command_service::SessionCommandService::new(
+    let session_commands = astrcode_runtime::SessionCommandService::new(
         Arc::clone(&runtime),
         Arc::clone(&scheduler),
-        Arc::clone(&event_bus),
+        Arc::clone(event_bus.runtime_bus()),
     );
     let handler = CommandHandler::new(
         Arc::clone(&runtime),
@@ -1945,14 +1945,14 @@ async fn queue_input_started_from_idle_is_cleaned_up() {
         .deliver_input(
             sid.clone(),
             "queued-after-race".into(),
-            crate::turn_scheduler::InputDelivery::QueueIfRunningElseStart,
+            astrcode_runtime::turn_scheduler::InputDelivery::QueueIfRunningElseStart,
         )
         .await
         .unwrap();
 
     assert!(matches!(
         outcome,
-        crate::turn_scheduler::DeliveryOutcome::Started { .. }
+        astrcode_runtime::turn_scheduler::DeliveryOutcome::Started { .. }
     ));
     wait_until_no_active_turn(&scheduler, &sid).await;
     assert_eq!(
@@ -2484,9 +2484,11 @@ async fn skill_slash_command_uses_skill_content_as_user_message() {
     );
     let llm = CapturingLlm::default();
     let captured_messages = Arc::clone(&llm.messages);
-    let runtime =
-        test_runtime_with_extensions(Arc::new(llm), vec![astrcode_extension_skill::extension()])
-            .await;
+    let runtime = test_runtime_with_extensions(
+        Arc::new(llm),
+        vec![astrcode_builtin_extensions::skill::extension()],
+    )
+    .await;
     let event_tx = event_channel(1024);
     let mut event_rx = event_tx.subscribe();
     let handler = spawn_test_actor(Arc::clone(&runtime), event_tx);
@@ -2563,7 +2565,7 @@ async fn session_commands_share_extension_resolution_and_transport_admission() {
         Arc::new(mock_llm()),
         vec![
             session_commands_extension(),
-            astrcode_extension_skill::extension(),
+            astrcode_builtin_extensions::skill::extension(),
             Arc::new(StaticCommandExtension {
                 id: "test-extension",
                 command_name: "reviewnow",

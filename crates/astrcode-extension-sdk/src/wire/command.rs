@@ -1,11 +1,12 @@
 //! Command wire types shared by the host, bundled extensions, and S5R workers.
 
+pub use astrcode_core::command::normalize_slash_command_name;
 use serde::{Deserialize, Serialize};
 
 /// Slash command declared by an extension.
 ///
 /// This is both the authoring type for bundled extensions and the wire
-/// declaration carried by an S5R [`crate::wire::manifest::InitializeManifest`].
+/// declaration carried by an S5R `astrcode_s5r_runtime::wire::manifest::InitializeManifest`.
 /// The SDK authoring surface re-exports it from `extension::hooks::commands`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,16 +59,6 @@ pub enum CommandExecution {
 pub enum SessionCommandKind {
     CompactSession,
     SelectModel,
-}
-
-/// Normalize a slash command name for matching: strip a leading `/`, trim,
-/// and lowercase.
-///
-/// Unlike registration-side canonicalization this never rejects input:
-/// unregistered or malformed slash text falls through to the model as a plain
-/// prompt, so matching must stay total.
-pub fn normalize_slash_command_name(name: &str) -> String {
-    name.trim().trim_start_matches('/').to_ascii_lowercase()
 }
 
 fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

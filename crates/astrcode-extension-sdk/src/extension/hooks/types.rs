@@ -1,40 +1,19 @@
 //! Core types used across the hook system: enums, registration structs, and utility types.
 //!
-//! These are consumed by handler traits, context structs, and result enums.
+//! Pure hook payloads, events, and shared option types live in `astrcode_core::hooks` and are
+//! re-exported here so extension authors have a single stable import surface.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-use astrcode_core::event::EventSendError;
-use serde::{Deserialize, Serialize};
+use astrcode_core::{event::EventSendError, runtime_ports::RuntimePortError};
+pub use astrcode_core::hooks::{
+    CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
+    ContinueAfterStopOptions, ExchangeSummary, HookMode, PromptContributions,
+    ProviderContributionId, ProviderEvent, ProviderRequestId, StatusItemUpdatePayload,
+    ToolHookTarget,
+};
 
 use crate::WireErrorCode;
-pub use crate::wire::manifest::{CompactEvent, ContinueAfterStopLimit, HookMode};
-
-// ─── Tool hook target ──────────────────────────────────────────────────
-
-/// Tool hook scope.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolHookTarget {
-    All,
-    Names(BTreeSet<String>),
-}
-
-impl ToolHookTarget {
-    pub fn all() -> Self {
-        Self::All
-    }
-
-    pub fn names(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self::Names(names.into_iter().map(Into::into).collect())
-    }
-
-    pub fn matches(&self, tool_name: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Names(names) => names.contains(tool_name),
-        }
-    }
-}
 
 // ─── Registration structs ──────────────────────────────────────────────
 
@@ -65,112 +44,6 @@ pub struct ContinueAfterStopRegistration<H: ?Sized> {
 pub struct UserMessageEnvelopeRegistration<H: ?Sized> {
     pub priority: i32,
     pub handler: Arc<H>,
-}
-
-// ─── Contribution types ────────────────────────────────────────────────
-
-/// Prompt contributions provided by an extension in the PromptBuild hook.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PromptContributions {
-    #[serde(default)]
-    pub system_prompts: Vec<String>,
-    #[serde(default)]
-    pub additional_instructions: Vec<String>,
-    #[serde(default)]
-    pub skills: Vec<String>,
-    #[serde(default)]
-    pub agents: Vec<String>,
-}
-
-impl PromptContributions {
-    pub fn merge(&mut self, other: PromptContributions) {
-        self.system_prompts.extend(other.system_prompts);
-        self.additional_instructions
-            .extend(other.additional_instructions);
-        self.skills.extend(other.skills);
-        self.agents.extend(other.agents);
-    }
-}
-
-/// Extension-owned context that must remain visible after a transcript rewrite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CompactRetainedContext {
-    File { path: String, content: String },
-    Note { title: String, body: String },
-}
-
-/// Contributions collected before compacting a transcript snapshot.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompactContributions {
-    pub instructions: Vec<String>,
-    pub retained_context: Vec<CompactRetainedContext>,
-}
-
-impl CompactContributions {
-    pub fn merge(&mut self, other: CompactContributions) {
-        self.instructions.extend(other.instructions);
-        self.retained_context.extend(other.retained_context);
-    }
-}
-
-// ─── Event discriminants ───────────────────────────────────────────────
-
-/// Provider hook trigger timing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderEvent {
-    BeforeRequest,
-    AfterResponse,
-}
-
-/// Host identity for one concrete provider request attempt.
-///
-/// A retry after context compaction receives a new identity. Extensions must use this value only
-/// to correlate a prepared contribution with its eventual durable-success acknowledgement.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderRequestId(String);
-
-impl ProviderRequestId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ProviderRequestId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Extension-owned identity for the exact pending state represented by a provider contribution.
-///
-/// The identity must change whenever that pending state is replaced. The host returns it only
-/// after the corresponding provider request and assistant durable facts have committed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderContributionId(String);
-
-impl ProviderContributionId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ProviderContributionId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
 }
 
 // ─── Extension error ───────────────────────────────────────────────────
@@ -246,54 +119,15 @@ impl ExtensionError {
     }
 }
 
-// ─── ContinueAfterStop limit ───────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ContinueAfterStopOptions {
-    pub max_per_turn: ContinueAfterStopLimit,
-}
-
-impl ContinueAfterStopOptions {
-    pub const fn limited(max_per_turn: u32) -> Self {
-        Self {
-            max_per_turn: ContinueAfterStopLimit::limited(max_per_turn),
+impl From<ExtensionError> for RuntimePortError {
+    fn from(error: ExtensionError) -> Self {
+        match error {
+            ExtensionError::Blocked { reason } => Self::Blocked { reason },
+            ExtensionError::Timeout(ms) => Self::Timeout(ms),
+            ExtensionError::Cancelled => Self::Cancelled,
+            other => Self::Internal(other.to_string()),
         }
     }
-
-    pub const fn unlimited() -> Self {
-        Self {
-            max_per_turn: ContinueAfterStopLimit::unlimited(),
-        }
-    }
-
-    pub const fn allows(self, continuations_this_turn: u32) -> bool {
-        self.max_per_turn.allows(continuations_this_turn)
-    }
-}
-
-impl Default for ContinueAfterStopOptions {
-    fn default() -> Self {
-        Self::unlimited()
-    }
-}
-
-// ─── Status item update ────────────────────────────────────────────────
-
-/// Status bar update attached to a command result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusItemUpdatePayload {
-    pub id: String,
-    pub text: String,
-}
-
-// ─── Exchange summary ──────────────────────────────────────────────────
-
-/// Summary of the current user/assistant message exchange; only populated for the TurnEnd
-/// event.
-#[derive(Debug, Clone)]
-pub struct ExchangeSummary {
-    pub user_message: String,
-    pub assistant_message: String,
 }
 
 #[cfg(test)]
@@ -301,26 +135,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_options_are_unlimited() {
-        assert!(ContinueAfterStopOptions::default().allows(u32::MAX));
-    }
-
-    #[test]
-    fn serializes_unlimited_as_negative_one() {
-        let value = serde_json::to_value(ContinueAfterStopLimit::unlimited()).unwrap();
-        assert_eq!(value, serde_json::json!(-1));
-    }
-
-    #[test]
-    fn deserializes_non_negative_values_as_limited_limit() {
-        let limit: ContinueAfterStopLimit = serde_json::from_value(serde_json::json!(7)).unwrap();
-        assert_eq!(limit, ContinueAfterStopLimit::limited(7));
-    }
-
-    #[test]
-    fn rejects_negative_values_other_than_unlimited_sentinel() {
-        let error = serde_json::from_value::<ContinueAfterStopLimit>(serde_json::json!(-2))
-            .expect_err("negative values other than -1 should be invalid");
-        assert!(error.to_string().contains("must be -1"));
+    fn maps_extension_errors_to_runtime_port_errors() {
+        assert_eq!(
+            RuntimePortError::from(ExtensionError::Blocked {
+                reason: "denied".into(),
+            }),
+            RuntimePortError::Blocked {
+                reason: "denied".into(),
+            }
+        );
+        assert_eq!(
+            RuntimePortError::from(ExtensionError::Timeout(250)),
+            RuntimePortError::Timeout(250)
+        );
+        assert_eq!(
+            RuntimePortError::from(ExtensionError::Cancelled),
+            RuntimePortError::Cancelled
+        );
+        assert_eq!(
+            RuntimePortError::from(ExtensionError::NotFound("missing".into())),
+            RuntimePortError::Internal("Extension not found: missing".into())
+        );
     }
 }

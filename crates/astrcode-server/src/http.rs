@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{SessionManagerError, bootstrap::ServerApp, session_command_contract::HandlerError};
+use crate::{HandlerError, SessionManagerError, bootstrap::ServerApp};
 
 mod auth;
 mod conversation_timeline;

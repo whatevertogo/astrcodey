@@ -10,19 +10,16 @@ use std::{
     time::Duration,
 };
 
-use astrcode_extension_sdk::{
-    extension::ExtensionError,
-    host::HostError,
-    tool::ExecutionMode,
-    wire::{
-        CallContinuation, ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerKind,
-        HandlerResult, StdioFrameTransport,
-        protocol::{CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, ModelStreamEvent, PeerInfo, S5R_STACK},
-    },
-};
+use astrcode_extension_sdk::{extension::ExtensionError, host::HostError, tool::ExecutionMode};
 use astrcode_s5r_runtime::{
     HostInitialization, HostInitialized, InboundInvoke, InvocationResponse, InvokeError, Peer,
     PeerHandle, PeerInvokeHandler,
+    s5r::ToolInvocationPhase,
+    wire::{
+        CallContinuation, ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerKind,
+        HandlerResult, ModelStreamEvent, PeerInfo, StdioFrameTransport,
+        protocol::{CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK},
+    },
 };
 use futures_util::Stream;
 use parking_lot::{Mutex, RwLock};
@@ -353,7 +350,7 @@ impl S5rV3Session {
 
     pub(crate) async fn invoke_handler(
         &self,
-        handler_id: &astrcode_extension_sdk::wire::HandlerId,
+        handler_id: &HandlerId,
         event: Value,
         invoke_context: &InvokeContext,
     ) -> Result<HandlerResult, ExtensionError> {
@@ -363,7 +360,7 @@ impl S5rV3Session {
 
     async fn invoke_handler_in_lane(
         &self,
-        handler_id: &astrcode_extension_sdk::wire::HandlerId,
+        handler_id: &HandlerId,
         event: Value,
         invoke_context: &InvokeContext,
         execution_mode: ExecutionMode,
@@ -384,7 +381,7 @@ impl S5rV3Session {
 
     async fn invoke_handler_unadmitted(
         &self,
-        handler_id: &astrcode_extension_sdk::wire::HandlerId,
+        handler_id: &HandlerId,
         event: Value,
         invoke_context: &InvokeContext,
         timeout: Option<Duration>,
@@ -419,7 +416,7 @@ impl S5rV3Session {
 
     pub(crate) async fn invoke_handler_with_continuations(
         &self,
-        handler_id: &astrcode_extension_sdk::wire::HandlerId,
+        handler_id: &HandlerId,
         event: Value,
         invoke_context: &InvokeContext,
         execution_mode: ExecutionMode,
@@ -459,7 +456,7 @@ impl S5rV3Session {
 
     pub(crate) async fn invoke_handler_once(
         &self,
-        handler_id: &astrcode_extension_sdk::wire::HandlerId,
+        handler_id: &HandlerId,
         event: Value,
         invoke_context: &InvokeContext,
         execution_mode: ExecutionMode,
@@ -533,7 +530,7 @@ fn continuation_call(
         CallContinuation::Tool { name, input } => Ok((
             HandlerId::new(extension_id, HandlerKind::Tool, name)?,
             json!({
-                "phase": astrcode_extension_sdk::s5r::ToolInvocationPhase::Execute,
+                "phase": ToolInvocationPhase::Execute,
                 "arguments": input,
                 "scope": {}
             }),

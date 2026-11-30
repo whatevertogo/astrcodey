@@ -1,7 +1,10 @@
 //! 配置查看 / 重载 / 激活选择路由。
 
 use astrcode_core::{
-    config::{Config, ModelConfig, ModelOptionsConfig, Profile, ProviderCapabilities},
+    config::{
+        Config, ModelConfig, ModelOptionsConfig, Profile, ProviderCapabilities, ProviderSpec,
+        builtin_provider_catalog, profile_has_resolvable_api_key, resolve_thinking_capability,
+    },
     llm::thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping, validate_thinking},
     permission::ApprovalMode,
 };
@@ -26,13 +29,7 @@ use super::{
     super::{HttpState, bad_request_response, internal_error_response},
     ConfigRequestError, prepared_config_error_response, update_config,
 };
-use crate::{
-    bootstrap::{self, BootstrapOptions},
-    config_manager::{
-        ConfigResolve, ProviderSpec, builtin_provider_catalog, profile_has_resolvable_api_key,
-        resolve_thinking_capability,
-    },
-};
+use crate::bootstrap::{self, BootstrapOptions};
 
 pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Response {
     let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;

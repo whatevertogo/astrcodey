@@ -2,17 +2,17 @@ use std::{
     cell::Cell, collections::BTreeSet, future::Future, process::Stdio, sync::Arc, time::Duration,
 };
 
-use astrcode_extension_sdk::wire::{
-    FeatureName, PeerInfo, StdioFrameTransport, WireErrorCode,
-    frame::MAX_FRAME_BYTES,
-    protocol::{
-        CAP_RUNTIME_PING, CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED, CONFORMANCE_STREAM,
-        CONFORMANCE_UNARY, CONFORMANCE_UNKNOWN_ERROR, CONFORMANCE_WAIT_FOR_CANCEL, ErrorPayload,
-        ModelStreamEvent,
-    },
-};
 use astrcode_s5r_runtime::{
     HostInitialization, InboundInvoke, InvocationResponse, InvokeError, Peer, PeerInvokeHandler,
+    wire::{
+        FeatureName, PeerInfo, StdioFrameTransport, WireErrorCode,
+        frame::MAX_FRAME_BYTES,
+        protocol::{
+            CAP_RUNTIME_PING, CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED, CONFORMANCE_STREAM,
+            CONFORMANCE_UNARY, CONFORMANCE_UNKNOWN_ERROR, CONFORMANCE_WAIT_FOR_CANCEL,
+            ErrorPayload, ModelStreamEvent,
+        },
+    },
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};

@@ -1,6 +1,6 @@
 # AstrCode 架构设计
 
-Rust 实现的 AI coding agent，由 `crates/` 下 30 个 crate 与 Tauri 桌面壳组成（共 31 个 workspace 成员），支持 TUI、Web 前端、Desktop GUI 和 ACP 四种前端。
+Rust 实现的 AI coding agent，由 `crates/` 下 23 个 crate 与 Tauri 桌面壳组成（共 24 个 workspace 成员），按 8 层严格单向依赖组织（由 `scripts/check-deps.py` 校验），支持 TUI、Web 前端、Desktop GUI 和 ACP 四种前端。
 
 核心判断：**EventLog 是事实，SessionReadModel 是投影，Agent 是无状态运行时。**
 
@@ -20,7 +20,7 @@ Rust 实现的 AI coding agent，由 `crates/` 下 30 个 crate 与 Tauri 桌面
 - 持久层：`SessionEventJournal` 负责 durable 写入，storage 持有 EventLog 的唯一
   `SessionReadModel` 实例
 - 瞬态层：`SessionRuntimeState` 持有有序 `SessionEventSink`、file observation store、审批状态和工具快照缓存；工具表由每个 Turn 显式持有不可变快照
-- 同一 sid 的所有 `Session` 实例共享同一份 `SessionRuntimeState`；`SessionEventSink` 将已排序事件交给 server 注入的 observer
+- 同一 sid 的所有 `Session` 实例共享同一份 `SessionRuntimeState`；`SessionEventSink` 将已排序事件交给 runtime 注入的 observer
 - 不需要"保存 session"——事件已经写回了
 
 ### Agent — 无状态运行时
@@ -28,7 +28,7 @@ Rust 实现的 AI coding agent，由 `crates/` 下 30 个 crate 与 Tauri 桌面
 - `TurnRunner` 处理完一个回合即丢弃，不持有跨回合状态
 - 从 session projection 读取历史，组装本轮工具和扩展，写回新事件，然后消失
 - Agent 崩溃不影响会话——事件已持久化，重新投影即可继续
-- Agent 循环核心位于 `astrcode-session` crate（`turn_runner.rs` / `turn_stages.rs`），而非 `astrcode-server`
+- Agent 循环核心位于 `astrcode-session` crate（`turn_runner.rs` / `turn_stages.rs`），面向 `astrcode-core::runtime_ports` 执行，不耦合 `astrcode-extension-sdk`、`astrcode-runtime` 或 `astrcode-server`
 
 ### 事件流路径
 
@@ -40,13 +40,14 @@ Session::emit_durable / Session::emit_live
   → SessionEventSink（同一 session 的 bounded FIFO）
     → durable: SessionEventJournal → projection → fan-out
     → live: 跳过 storage/projection → fan-out
-    → ServerEventBus forwarder（attach 后订阅）
-      → ClientNotification broadcast
-        → SSE / ACP 客户端
+    → RuntimeEventBus（无协议领域事件总线，astrcode-runtime）
+      → ServerEventBus（协议网关映射，astrcode-server）
+        → ClientNotification broadcast
+          → TUI/exec（进程内） / SSE / stdio / ACP 客户端
 ```
 
-`ServerEventBus` 不写 EventLog，只做"session broadcast → 客户端通知"的桥接。
-broadcast 发生 lag 时，forwarder 主动推送 `SessionResumed` 快照触发客户端 rehydrate。
+`RuntimeEventBus` 与 `ServerEventBus` 都不写 EventLog：前者在应用内核（`astrcode-runtime`）中维护流式状态并广播无协议 `RuntimeNotification`；后者在协议网关（`astrcode-server`）中将其同步映射为 `ClientNotification`。
+broadcast 发生 lag 时，主动推送 `SessionResumed` 快照触发客户端 rehydrate。
 
 Conversation snapshot、cursor、SSE replay、前端逐帧归并和虚拟化渲染的完整契约见
 [Conversation stream contract](architecture/conversation-stream.md)。
@@ -81,44 +82,52 @@ session-A (root)
 
 ---
 
-## 2. Server 架构
+## 2. Runtime 与 Server 架构
+
+后端拆分为两层职责清晰的 crate：
+
+- **L6 应用内核（`astrcode-runtime`）**：无协议、无传输层依赖的应用内核，承载 `bootstrap`、`ConfigManager`、`SessionManager`、`TurnScheduler`、`TurnRegistry`、`ChildSessionCoordinator`、`ServerSessionOperations`、`SessionCommandService` 与 `RuntimeEventBus`，刻意不依赖 `astrcode-protocol`、`astrcode-server` 或 `astrcode-cli`。
+- **L7 协议网关（`astrcode-server`）**：在 `astrcode-runtime` 之上封装 `ServerApp`、`ServerEventBus`（将 `RuntimeNotification` 映射为 `ClientNotification`）、`CommandHandle` JSON-RPC 命令 actor，以及 Axum HTTP/SSE、stdio JSON-RPC 与 ACP 三类传输协议入口。
 
 ### 三层状态
 
 | 层 | 位置 | 含义 |
 |---|---|---|
-| Durable | `EventLog` / `SessionReadModel` | 持久化、可重放、进程重启后仍成立 |
-| 进程 | `TurnRegistry` | 当前是否有活跃 turn 任务（优化索引，需 `repair_stale` 对齐） |
-| 传输 | `CommandHandler.active_session_id` | stdio/ACP 的「当前会话」；HTTP 在 path 中带 `session_id` |
+| Durable | `EventLog` / `SessionReadModel`（`astrcode-storage` / `astrcode-session-projection`） | 持久化、可重放、进程重启后仍成立 |
+| 进程内核 | `TurnRegistry` / `SessionManager`（`astrcode-runtime`） | 当前是否有活跃 turn 任务（优化索引，需 `repair_stale` 对齐）与进程内会话生命周期 |
+| 传输网关 | `CommandHandler.active_session_id`（`astrcode-server`） | TUI/stdio/ACP 的「当前会话」；HTTP 在 path 中带 `session_id` |
 
 ### 输入投递（`TurnScheduler::deliver_input`）
 
-运行中的 session 收到用户文本时，由**调用方**选择 [`InputDelivery`](../crates/astrcode-server/src/turn_scheduler.rs) 策略，调度层统一执行：
+运行中的 session 收到用户文本时，由**调用方**选择 [`InputDelivery`](../crates/astrcode-runtime/src/turn_scheduler.rs) 策略，调度层统一执行：
 
 | 策略 | turn 运行中 | turn 空闲 | 典型入口 |
-|------|-------------|-------------|----------|
-| `InjectIfRunningElseStart` | 立即 durable `UserMessage`（绑定当前 `turn_id`）；下一 agent step 进入 LLM 上下文（steer） | 开新 turn | TUI `InjectMessage`、HTTP `POST /api/sessions/{id}/inject`、`SessionOperations::inject_message` |
-| `QueueIfRunningElseStart` | `pending_queues` FIFO，不打断当前 turn | 开新 turn | HTTP/ACP `submit_input`（连发 prompt） |
+|---|---|---|---|
+| `InjectOnly` | durable `UserInputAccepted`（归属当前 `turn_id`）；下一 agent step 进入 LLM 上下文 | 返回无活跃 turn 错误 | HTTP `POST /api/sessions/{id}/inject`、扩展 `defer_context` |
+| `InjectIfRunningElseStart` | durable `UserInputAccepted`（归属当前 `turn_id`）；下一 agent step 进入 LLM 上下文（steer） | 开新 turn | TUI `InjectMessage`、`SessionOperations::inject_message`、子 session 完成通知 |
+| `QueueIfRunningElseStart` | durable pending FIFO，不打断当前 turn | 开新 turn | HTTP/ACP `submit_input`（连发 prompt）、扩展 `queue_or_start` |
 | `StartNew` | 拒绝（busy） | 开新 turn | 必须独占 turn 的内部路径 |
 
-Turn 结束后，`finish_and_maybe_start_next` 从队列 **FIFO 弹出一条** 并 `start_execution`（与 HTTP 连发 `prompt` 的 queue 语义一致）。
+Turn 结束后，调度层按 FIFO 顺序自动消费下一条排队输入（与 HTTP 连发 `prompt` 的 queue 语义一致）。
 
-stdio `SubmitPrompt` 在 busy 时 fallback 到 inject（交互式 steer）；HTTP `prompt` 使用 queue（程序化连发）。二者都走同一 `deliver_input` gateway，只是策略不同。
+TUI / stdio `SubmitPrompt` 在 busy 时 fallback 到 inject（交互式 steer）；HTTP `prompt` 使用 queue（程序化连发）。二者都走 `astrcode-runtime` 的同一 `deliver_input` gateway，只是策略不同。
 
 ### 启动顺序
 
 ```
-bootstrap_with → ChildSessionCoordinator + TurnScheduler + TurnRegistry
-              → ServerEventBus::new(fanout)
-              → SessionEventReactor::new(scheduler)
-              → SessionManager::bind_event_bus + bind_event_reactor
-              → CommandHandler::spawn_actor
+astrcode_runtime::bootstrap_with
+  → ConfigManager + SessionManager + ChildSessionCoordinator + TurnScheduler + TurnRegistry
+  → RuntimeEventBus + ExtensionRunner + HostRouter 绑定
+  → ServerRuntime / RuntimeApp
+astrcode_server::ServerApp::new(runtime)
+  → ServerEventBus::from_runtime(runtime_event_bus)
+  → CommandHandler::spawn_actor（按需初始化）
 ```
 
 ### 命令路径
 
-- **写**：`ClientCommand` / HTTP POST → `CommandHandle` → `CommandHandler`（Actor 串行）
-- **Turn**：`start_turn` → `start_execution`；HTTP 连发 prompt → `deliver_input(QueueIfRunningElseStart)`；mid-turn 补充 → `deliver_input(InjectIfRunningElseStart)` 或 `InjectMessage`
+- **写**：`ClientCommand`（TUI 进程内直连 / stdio JSON-RPC）或 HTTP POST → `SessionCommandService`（`astrcode-runtime`）/ `CommandHandle`（`astrcode-server` Actor 串行）
+- **Turn**：`start_turn` → `start_execution`；HTTP 连发 prompt → `deliver_input(QueueIfRunningElseStart)`；mid-turn 补充 → `deliver_input(InjectOnly / InjectIfRunningElseStart)`
 - **读（HTTP）**：`ServerRuntime::session_manager()` / `event_store()` → projection DTO
 
 ---
@@ -278,9 +287,7 @@ Session、Step 和结束类事件已发生或正在收尾，注册为 Blocking �
 
 `ExtensionRunner` 在 server 完全启动前允许扩展注册工具，等 session projection 就绪后注入实际宿主能力。子 agent 嵌套深度限制为 3 层，原子计数器保护。
 
-Session 只消费五个窄端口：runtime publication、tool catalog、prompt contribution、
-turn hooks 和 session operations。工具与 prompt 通过 generation 组成一致快照；hooks
-是实时策略面，故意不随工具快照固定，重载后的安全/审批策略可以立即作用于活跃 turn。
+Session 只面向 `astrcode-core::runtime_ports` 的五个窄端口执行（与 `astrcode-extension-sdk` 解耦）：runtime publication、tool catalog、prompt contribution、turn hooks 和 session operations。工具与 prompt 通过 generation 组成一致快照；hooks 是实时策略面，故意不随工具快照固定，重载后的安全/审批策略可以立即作用于活跃 turn。
 
 ### 插件化模式系统
 
@@ -288,7 +295,7 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 
 ### 当前状态
 
-内部插件实现（Coding / MCP client / Skill / Session Commands / Agent-Tool / Todo / Mode / Ask User / Goal / Memory / Channels / Web Tools）统一依赖扩展 SDK；外置扩展通过 s5r 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
+内部插件实现统一依赖 `astrcode-extension-sdk`（其中 7 个纯 SDK 轻量内置扩展 `agent_tools` / `ask_user` / `goal` / `mode` / `session_commands` / `skill` / `todo_tool` 合并在 `astrcode-builtin-extensions`，其余 `coding` / `mcp` / `memory` / `channels` / `web-tools` 各自独立成 crate，统一由 `astrcode-bundled-extensions` 组合注册）；外置扩展通过 s5r 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
 
 ---
 
@@ -296,8 +303,8 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 
 借鉴 OpenCode 的架构：
 
-- **后端**：`astrcode-server` 提供 HTTP/SSE API（Axum），JSON-RPC 2.0 协议
-- **前端**：可以是 TUI（`astrcode-cli`）、Web 浏览器、Desktop GUI（Tauri + React）或 ACP 客户端
+- **应用内核与协议网关**：`astrcode-runtime` 提供无传输层应用内核，`astrcode-server` 在其上提供 HTTP/SSE API（Axum）、stdio JSON-RPC 2.0 与 ACP 协议网关
+- **前端**：可以是 TUI（`astrcode-cli` 进程内直连）、Web 浏览器、Desktop GUI（Tauri + React）或 ACP 客户端
 - HTTP 模块已拆分为 `http/` 子模块：`routes/`（REST 路由）、`projection/`（事件投影）、`stream.rs`（SSE）、`auth.rs`（认证）
 - 路由：sessions CRUD、prompt 提交、compact、abort、fork、SSE 事件流
 - SSE 流携带 `cursor`（event seq），客户端断连后可从 cursor 恢复
@@ -307,9 +314,9 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 
 ### 传输层
 
-- `astrcode-client`：typed JSON-RPC client + stream subscription
-- `astrcode-protocol`：wire types（commands / events / framing / HTTP DTO）独立 crate
-- 支持 stdio transport（`astrcode-server --stdio`）用于嵌入式场景
+- **进程内直连（`astrcode-cli`）**：`tui` 与 `exec` 模式通过 `InProcessClient` 直接在同进程内驱动 `ServerApp::command_handle()` 并订阅 `NotificationStream` 广播通道，无需独立 RPC 客户端 crate 或跨进程序列化，且不依赖 `astrcode-extension-sdk`
+- **`astrcode-protocol`**：wire types（commands / events / framing / HTTP DTO）独立 crate
+- **外部协议入口（`astrcode-server`）**：提供 HTTP/SSE（`astrcode server` / `astrcode-http-server`）、stdio JSON-RPC（`astrcode-server`）以及 ACP stdio（`astrcode acp`）
 
 ### Desktop GUI (Tauri)
 

@@ -13,17 +13,13 @@ use astrcode_context::{
 use astrcode_core::{
     compaction::{CompactStrategy, CompactTrigger},
     event::LiveEventPayload,
-    llm::{self, LlmMessage, LlmProvider, LlmRequest},
-    tool::ToolDefinition,
-};
-use astrcode_extension_sdk::{
-    extension::{
-        CompactContributions, CompactRetainedContext, ExtensionError, PreCompactResult,
-        internal::{
-            RuntimeHookCallContext, runtime_post_compact_context, runtime_pre_compact_context,
-        },
+    hooks::{
+        CompactContributions, CompactRetainedContext, PreCompactResult, RuntimeHookCallContext,
+        runtime_post_compact_context, runtime_pre_compact_context,
     },
-    runtime_ports::TurnHooks,
+    llm::{self, LlmMessage, LlmProvider, LlmRequest},
+    runtime_ports::{RuntimePortError, TurnHooks},
+    tool::ToolDefinition,
 };
 use astrcode_storage::CompactSnapshotInput;
 
@@ -358,7 +354,7 @@ async fn collect_compact_contributions(
     trigger: CompactTrigger,
     source_messages: Vec<LlmMessage>,
     retained_file_limit: usize,
-) -> Result<PreCompactOutcome, ExtensionError> {
+) -> Result<PreCompactOutcome, RuntimePortError> {
     let result = extension_runner
         .collect_pre_compact(runtime_pre_compact_context(
             call,
@@ -388,7 +384,7 @@ async fn dispatch_post_compact(
     trigger: CompactTrigger,
     message_count: usize,
     compaction: &CompactResult,
-) -> Result<(), ExtensionError> {
+) -> Result<(), RuntimePortError> {
     extension_runner
         .notify_post_compact(runtime_post_compact_context(
             call,

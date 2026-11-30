@@ -1,7 +1,7 @@
 # AstrCode 扩展系统
 
-> 以当前代码为准（`astrcode-extension-sdk`、
-> `astrcode-extension-worker`、`astrcode-extensions`、`astrcode-server`）。
+> 以当前代码为准（`astrcode-extension-sdk`、`astrcode-s5r-runtime`、
+> `astrcode-extension-worker`、`astrcode-extensions`、`astrcode-runtime`、`astrcode-server`）。
 
 ---
 
@@ -9,7 +9,7 @@
 
 | 层级 | 实现 | 说明 |
 |------|------|------|
-| **内置扩展** | `astrcode-bundled-extensions` + 各 `astrcode-extension-*` | 进程内 Rust，使用与 worker 同源的作用域化宿主 API |
+| **内置扩展** | `astrcode-bundled-extensions` + `astrcode-builtin-extensions` / 各 `astrcode-extension-*` | 进程内 Rust，使用与 worker 同源的作用域化宿主 API |
 | **磁盘扩展** | s5r 子进程 | `~/.astrcode/extensions/`、`<project>/.astrcode/extensions/` |
 | **外部工具** | `astrcode-extension-mcp` | MCP 子进程/HTTP，**不**实现 `Extension` trait |
 
@@ -32,9 +32,8 @@
 | `astrcode-extensions::host_router` | 唯一 `astrcode.*` 宿主能力实现 |
 | `astrcode-extensions::runner` | 统一运行时 manifest、registration 校验、索引发布与生命周期 |
 | `astrcode-extensions::extension_manifest` / `s5r_handler` | typed S5R manifest 规范化与 handler 返回值解析 |
-| `astrcode-extension-sdk::s5r` | wire 协议类型的作者向 re-export 和 `HandlerResult` 领域转换 |
-| `astrcode-extension-sdk::wire` | S5R wire DTO、稳定错误码（`WireErrorCode`）、宿主操作 catalog |
-| `astrcode-s5r-runtime` | `Peer` 握手状态机、帧传输、取消、流式与 `s5r-conformance` |
+| `astrcode-extension-sdk::wire` | 稳定错误码（`WireErrorCode`）、宿主操作 catalog 与跨边界命令/会话 DTO |
+| `astrcode-s5r-runtime` | S5R 3.0 线缆帧（`frame`）、握手 manifest/协议消息与 hook/plan DTO（`wire`、`s5r`）、`Peer` 状态机、多路复用 I/O driver 与 `s5r-conformance` |
 | `astrcode-extension-worker` | Worker 入口、`HandlerRegistry`、远程 `HostClient` |
 
 参考实现：`crates/astrcode-extensions/tests/s5r-guest/`  
@@ -254,14 +253,14 @@ builder 的默认值没有 session、workspace、capability 或可用 backend，
 | 扩展 ID | Crate | 默认 | 说明 |
 |---------|-------|------|------|
 | `astrcode-coding` | `astrcode-extension-coding` | 启用 | `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll` |
-| `astrcode-agent-tools` | `astrcode-extension-agent-tools` | 启用 | 子 Agent 委派与发现 |
+| `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 委派与发现 |
 | `astrcode-mcp` | `astrcode-extension-mcp` | 启用 | MCP 客户端（stdio/HTTP） |
-| `astrcode-skill` | `astrcode-extension-skill` | 启用 | 斜杠命令 Skill 发现与调度 |
-| `astrcode-session-commands` | `astrcode-extension-session-commands` | 启用 | 声明 `/compact`、`/model` 和类型化 Host command intent |
-| `astrcode-todo-tool` | `astrcode-extension-todo-tool` | 启用 | Todo 进度追踪工具 |
-| `astrcode-mode` | `astrcode-extension-mode` | 启用 | Code / Plan 模式切换 |
-| `astrcode-ask-user` | `astrcode-extension-ask-user` | 启用 | `askUser` 结构化用户提问与挂起交互恢复 |
-| `astrcode-goal` | `astrcode-extension-goal` | 启用 | Codex-style session goal 与自动续跑 |
+| `astrcode-skill` | `astrcode-builtin-extensions`（`skill`） | 启用 | 斜杠命令 Skill 发现与调度 |
+| `astrcode-session-commands` | `astrcode-builtin-extensions`（`session_commands`） | 启用 | 声明 `/compact`、`/model` 和类型化 Host command intent |
+| `astrcode-todo-tool` | `astrcode-builtin-extensions`（`todo_tool`） | 启用 | Todo 进度追踪工具 |
+| `astrcode-mode` | `astrcode-builtin-extensions`（`mode`） | 启用 | Code / Plan 模式切换 |
+| `astrcode-ask-user` | `astrcode-builtin-extensions`（`ask_user`） | 启用 | `askUser` 结构化用户提问与挂起交互恢复 |
+| `astrcode-goal` | `astrcode-builtin-extensions`（`goal`） | 启用 | Codex-style session goal 与自动续跑 |
 | `astrcode.memory` | `astrcode-extension-memory` | **关闭** | 项目级 Markdown 记忆 |
 | `astrcode-channels` | `astrcode-extension-channels` | **关闭** | Telegram 通道桥接 |
 | `astrcode-web-tools` | `astrcode-extension-web-tools` | 启用 | `web-search` / `fetch-url` 内置 Web 工具 |

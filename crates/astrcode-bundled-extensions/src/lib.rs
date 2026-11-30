@@ -43,7 +43,7 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
     BundledExtensionSpec {
         id: "astrcode-agent-tools",
         default_enabled: true,
-        factory: astrcode_extension_agent_tools::extension,
+        factory: astrcode_builtin_extensions::agent_tools::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "coding")]
@@ -64,35 +64,35 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
     BundledExtensionSpec {
         id: "astrcode-skill",
         default_enabled: true,
-        factory: astrcode_extension_skill::extension,
+        factory: astrcode_builtin_extensions::skill::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "todo-tool")]
     BundledExtensionSpec {
         id: "astrcode-todo-tool",
         default_enabled: true,
-        factory: astrcode_extension_todo_tool::extension,
+        factory: astrcode_builtin_extensions::todo_tool::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "mode")]
     BundledExtensionSpec {
         id: "astrcode-mode",
         default_enabled: true,
-        factory: astrcode_extension_mode::extension,
+        factory: astrcode_builtin_extensions::mode::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "ask-user")]
     BundledExtensionSpec {
         id: "astrcode-ask-user",
         default_enabled: true,
-        factory: astrcode_extension_ask_user::extension,
+        factory: astrcode_builtin_extensions::ask_user::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "goal")]
     BundledExtensionSpec {
         id: "astrcode-goal",
         default_enabled: true,
-        factory: astrcode_extension_goal::extension,
+        factory: astrcode_builtin_extensions::goal::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "memory")]
@@ -120,7 +120,7 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
     BundledExtensionSpec {
         id: "astrcode-session-commands",
         default_enabled: true,
-        factory: astrcode_extension_session_commands::extension,
+        factory: astrcode_builtin_extensions::session_commands::extension,
         validate_config: reject_non_empty_config,
     },
 ];

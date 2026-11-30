@@ -15,7 +15,7 @@ use compile::{compile_openai_tool_schema, prepare_anthropic_tools};
 use validate::validate_strict_tools;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum StrictToolProvider {
+pub enum StrictToolProvider {
     OpenAi,
     Anthropic,
 }
@@ -27,7 +27,7 @@ pub(crate) enum StrictToolProvider {
 /// though. OpenAI requires every object property to appear in `required`, while Anthropic permits
 /// optional properties but rejects several validation-only keywords. Compiling at this boundary
 /// avoids duplicating provider-specific schemas in every tool implementation.
-pub(crate) fn prepare_strict_tools(
+pub fn prepare_strict_tools(
     tools: &mut [ToolDefinition],
     supports_strict_tool_use: bool,
     provider: StrictToolProvider,

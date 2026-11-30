@@ -9,9 +9,9 @@ use astrcode_core::{
         ProviderAuthScheme, ProviderWireFormat,
     },
     llm::LlmProvider,
+    runtime_ports::{NoopRuntimePorts, ToolCatalogProvider},
     types::{SessionId, new_session_id},
 };
-use astrcode_extension_sdk::runtime_ports::{NoopRuntimePorts, ToolCatalogProvider};
 use astrcode_session::{
     Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices,
     SessionRuntimeState,

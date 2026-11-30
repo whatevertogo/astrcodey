@@ -1,8 +1,9 @@
 //! Worker-side S5R runtime. Authoring contracts remain owned by the SDK and contract crates.
 
 pub(crate) use astrcode_extension_sdk::{
-    WireErrorCode, builder, event, extension, host, llm, model_stream, s5r, session, tool, wire,
+    WireErrorCode, builder, event, extension, host, llm, model_stream, session, tool, wire,
 };
+pub(crate) use astrcode_s5r_runtime::s5r;
 
 mod worker;
 
@@ -26,16 +27,22 @@ pub mod worker_prelude {
     pub use astrcode_extension_sdk::{
         WireErrorCode,
         config::ModelSelection,
-        s5r::hooks::{
-            ContinueAfterStopHookInput, PostCompactHookInput, PostToolUseHookInput,
-            PreCompactHookInput, PromptBuildHookInput, ProviderContributionHookInput,
-            ProviderHookInput, ToolUseHookInput,
-        },
         wire::session_inspect::{
             HostSessionInspectRequest, SessionHistorySnapshotOutput, SessionInspectListItem,
             SessionInspectListOutput, SessionInspectProviderMessagesOutput,
             SessionInspectReadModel, SessionInspectReadModelOutput, SessionInspectSnapshot,
             SessionInspectSnapshotOutput,
+        },
+    };
+    pub use astrcode_s5r_runtime::{
+        s5r::hooks::{
+            ContinueAfterStopHookInput, PostCompactHookInput, PostToolUseHookInput,
+            PreCompactHookInput, PromptBuildHookInput, ProviderContributionHookInput,
+            ProviderHookInput, ToolUseHookInput,
+        },
+        wire::{
+            CallContinuation, HandlerEffect, HandlerResult, ProviderContributionData,
+            ProviderContributionEffect,
         },
     };
 
@@ -57,10 +64,9 @@ pub mod worker_prelude {
         model_stream::{ModelStream, ModelStreamEvent},
         session::tool_selection_to_dto,
         tool::{HostResource, ResourceAccess, ToolPlan, ToolPresentation, ToolResult},
-        wire::session::{SessionMessageOriginDto, SessionPhaseDto, SessionToolSelectionDto},
         wire::{
-            CallContinuation, ErrorPayload, HandlerEffect, HandlerResult, ProviderContributionData,
-            ProviderContributionEffect,
+            ErrorPayload,
+            session::{SessionMessageOriginDto, SessionPhaseDto, SessionToolSelectionDto},
         },
         // worker 模块的 pub 面(HostClient、Host* DTO、context、handler 构造器)即
         // worker 作者面,在此整体导出,避免两处手工清单漂移。

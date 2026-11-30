@@ -1,11 +1,9 @@
 use std::path::Path;
 
 use astrcode_core::{
+    hooks::{PreToolUseAdmission, runtime_pre_tool_use_context},
     permission::ApprovalSource,
     tool::{ExecutionMode, ToolDefinition, ToolPlanningContext, access::ToolPlan},
-};
-use astrcode_extension_sdk::extension::{
-    PreToolUseAdmission, internal::runtime_pre_tool_use_context,
 };
 
 use super::{ToolCalls, events::declare_tool_batch};
@@ -316,18 +314,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use astrcode_core::{
+        hooks::{PreToolUseAdmission, PreToolUseRequirement, RuntimePreToolUseContext},
+        runtime_ports::{RuntimePortError, TurnHooks},
         tool::{
             Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolExecutionResult, ToolOrigin,
             ToolPlanningContext,
         },
         types::{new_session_id, new_turn_id},
-    };
-    use astrcode_extension_sdk::{
-        extension::{
-            ExtensionError, PreToolUseAdmission, PreToolUseRequirement,
-            internal::RuntimePreToolUseContext,
-        },
-        runtime_ports::TurnHooks,
     };
     use astrcode_storage::in_memory::InMemoryEventStore;
     use tokio_util::sync::CancellationToken;
@@ -360,14 +353,14 @@ mod tests {
         async fn transform_tool_input(
             &self,
             _ctx: RuntimePreToolUseContext,
-        ) -> Result<serde_json::Value, ExtensionError> {
+        ) -> Result<serde_json::Value, RuntimePortError> {
             Ok(serde_json::json!({"enabled": "true", "optional": null}))
         }
 
         async fn emit_pre_tool_use(
             &self,
             ctx: RuntimePreToolUseContext,
-        ) -> Result<PreToolUseAdmission, ExtensionError> {
+        ) -> Result<PreToolUseAdmission, RuntimePortError> {
             self.0
                 .admission
                 .lock()

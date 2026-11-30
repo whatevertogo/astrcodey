@@ -13,6 +13,11 @@ use astrcode_core::{
         CustomEventData, DurableEvent, DurableEventPayload, Event, EventSender, LiveEvent,
         LiveEventPayload, PersistedSystemPrompt, SessionStarted, SystemPromptSource,
     },
+    runtime_ports::{
+        ProviderRequestAcknowledgements, RuntimePortError, SessionOperationsProvider,
+        ToolCatalogCompleteness, ToolCatalogMode, ToolCatalogProvider, ToolCatalogScope,
+        TurnExtensionViewProvider, TurnHooks,
+    },
     tool::{
         SessionToolSelection, ToolCapabilities, ToolExecutionContext, ToolPlanningContext,
         access::{HostResource, ResourceLease},
@@ -34,24 +39,22 @@ use astrcode_extension_sdk::{
         HookResult, HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler,
         PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
         PreCompactHandler, PreCompactResult, PreToolUseAdmission, PreToolUseContext,
-        PreToolUseHandler, PreToolUseResult, ProviderContext, ProviderEvent, ProviderHandler,
-        ProviderRequestId, ProviderResult, Registrar, SessionCommandKind, SlashCommand, StopReason,
-        ToolContext, ToolDiscovery, ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler,
-        ToolHookTarget, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        PreToolUseHandler, PreToolUseResult, ProviderContext, ProviderContributionId,
+        ProviderEvent, ProviderHandler, ProviderRequestId, ProviderResult, Registrar,
+        SessionCommandKind, SlashCommand, StopReason, ToolContext, ToolDiscovery,
+        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookTarget,
+        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
             RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimePreToolUseContext,
-            RuntimeUserMessageEnvelopeContext, runtime_continue_after_stop_context,
-            runtime_pre_tool_use_context, runtime_provider_context,
-            runtime_user_message_envelope_context, wait_extension_tasks,
+            RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
+            runtime_continue_after_stop_context, runtime_pre_tool_use_context,
+            runtime_provider_context, runtime_user_message_envelope_context, wait_extension_tasks,
         },
     },
     host::{
         ExtensionHost, HostProcessHandleOutput, HostProcessListOutput, HostProcessStartRequest,
         HostSessionStateReadRequest, HostSessionStateWriteRequest,
-    },
-    runtime_ports::{
-        ToolCatalogCompleteness, ToolCatalogMode, ToolCatalogProvider, ToolCatalogScope,
     },
     tool::{ToolDefinition, ToolExecutionPolicy, ToolOrigin, ToolPlan, ToolResult},
 };
@@ -66,7 +69,7 @@ use super::{
     CustomEventConsumerAction, CustomEventSession, ExtensionHttpDispatchResult, ExtensionRunner,
     ExtensionRuntimeState, SourceGenerationEntry,
 };
-use crate::host_router::{HostBackends, build_host_router_with_public_http_dispatcher};
+use crate::host_router::{HostBackends, HostRouter, build_host_router_with_public_http_dispatcher};
 
 fn extension_manifest(
     id: impl Into<String>,
@@ -3992,4 +3995,124 @@ async fn custom_event_delivery_has_session_state_and_quiescence_blocks_new_admis
     assert!(!runner.observe_custom_event(Arc::new(Event::from(event)), session.clone()));
 
     runner.resume_custom_event_session(&session_id, session);
+}
+
+#[tokio::test]
+async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_handler_type() {
+    use astrcode_core::tool::{
+        CreateRootSessionRequest, CreateSessionRequest, SessionAccess, SessionApiError,
+        SessionDeliveryOutcome, SessionHandle, SessionOperations, SessionStatus, SubmitTurnRequest,
+        SubmitTurnResult,
+    };
+
+    struct NoopSessionOps;
+
+    #[async_trait::async_trait]
+    impl SessionOperations for NoopSessionOps {
+        async fn create_root_session(
+            &self,
+            _request: CreateRootSessionRequest,
+        ) -> Result<SessionHandle, SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn create_session(
+            &self,
+            _parent_session_id: &str,
+            _request: CreateSessionRequest,
+        ) -> Result<SessionHandle, SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn inject_message(
+            &self,
+            _access: SessionAccess<'_>,
+            _content: String,
+        ) -> Result<SessionDeliveryOutcome, SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn submit_turn(
+            &self,
+            _request: SubmitTurnRequest,
+        ) -> Result<SubmitTurnResult, SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn query_session(
+            &self,
+            _access: SessionAccess<'_>,
+        ) -> Result<SessionStatus, SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn recycle_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn delete_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn restore_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+
+        async fn resolve_tool_approval(
+            &self,
+            _target_session_id: &str,
+            _call_id: &str,
+            _decision: astrcode_core::permission::ApprovalDecision,
+        ) -> Result<(), SessionApiError> {
+            Err(SessionApiError::Unsupported("noop".into()))
+        }
+    }
+
+    let publisher_token = Arc::new(());
+    let publisher_captured = Arc::clone(&publisher_token);
+    let session_ops: Arc<dyn SessionOperations> = Arc::new(NoopSessionOps);
+    let (startup_tx, startup_rx) = mpsc::unbounded_channel();
+    let custom_router = Arc::new(HostRouter::from_backends(HostBackends::default()));
+
+    let runner = ExtensionRunner::builder(Duration::from_secs(1))
+        .with_host_router(Arc::clone(&custom_router))
+        .with_runtime_change_publisher(move |_| {
+            let _keep = &publisher_captured;
+        })
+        .with_session_ops(Arc::clone(&session_ops))
+        .with_startup_event_channel(startup_tx)
+        .build();
+
+    assert!(Arc::ptr_eq(&runner.host_router(), &custom_router));
+    assert!(runner.session_ops().is_some());
+    assert_eq!(Arc::strong_count(&publisher_token), 2);
+    assert_eq!(Arc::strong_count(&session_ops), 2);
+    assert!(!startup_rx.is_closed());
+
+    let turn_view = TurnExtensionViewProvider::turn_extension_view(&runner);
+    let mut bad_acks = ProviderRequestAcknowledgements::default();
+    bad_acks.push_runtime(
+        "wrong-handler".into(),
+        Arc::new(42_usize),
+        ProviderContributionId::new("c1"),
+    );
+    let settlement_ctx = RuntimeProviderSettlementContext::new(
+        RuntimeHookCallContext::new("session-1", "/workspace", ModelSelection::default(), None),
+        ProviderRequestId::new("req-1"),
+    );
+    let err = turn_view
+        .turn_hooks()
+        .acknowledge_provider_request(settlement_ctx, bad_acks)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RuntimePortError::internal("invalid provider acknowledgement handler type")
+    );
+
+    assert!(runner.shutdown().await.is_empty());
+    assert!(runner.session_ops().is_none());
+    assert_eq!(Arc::strong_count(&publisher_token), 1);
+    assert_eq!(Arc::strong_count(&session_ops), 1);
+    assert!(startup_rx.is_closed());
 }

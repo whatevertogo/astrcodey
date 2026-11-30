@@ -6,7 +6,7 @@ mod registry;
 
 use std::{collections::BTreeSet, future::Future, io, pin::Pin, sync::Arc};
 
-use astrcode_extension_sdk::wire::ProcessStdioTransport;
+use astrcode_s5r_runtime::wire::{HandlerEffect, HandlerResult, ProcessStdioTransport};
 pub use astrcode_s5r_runtime::InvocationCancellation as CancelToken;
 pub use builder::{
     command_handler, continuation_handler, continuation_handler_args, continue_after_stop_handler,
@@ -66,7 +66,6 @@ use crate::{
         CompactEvent, ContinueAfterStopOptions, CustomEventSubscription, ExtensionCapability,
         HookMode, LifecycleEvent, TransportFeature,
     },
-    wire::{HandlerEffect, HandlerResult},
     worker::{
         host::{V3PeerHostApi, with_host_api},
         registry::HandlerRegistry,
@@ -334,7 +333,7 @@ impl Worker {
     /// 注册 durable rewrite 成功后的 post-compact 通知 hook。
     ///
     /// Handler 必须返回
-    /// [`astrcode_extension_sdk::wire::HandlerResult::ok`](astrcode_extension_sdk::wire::HandlerResult::ok)；
+    /// [`astrcode_s5r_runtime::wire::HandlerResult::ok`](astrcode_s5r_runtime::wire::HandlerResult::ok)；
     /// 宿主拒绝任何 contribution 或附带数据的结果。
     pub fn on_post_compact(
         &mut self,
@@ -346,7 +345,7 @@ impl Worker {
         Ok(self.hook_registration(index))
     }
 
-    /// 注册仅由 [`astrcode_extension_sdk::wire::CallContinuation::Hook`](astrcode_extension_sdk::wire::CallContinuation::Hook) 调用的 handler。
+    /// 注册仅由 [`astrcode_s5r_runtime::wire::CallContinuation::Hook`](astrcode_s5r_runtime::wire::CallContinuation::Hook) 调用的 handler。
     ///
     /// 该 handler 不会声明为宿主事件订阅；需要订阅宿主事件时使用 [`Self::hook`]。
     pub fn continuation_hook_handler(
@@ -396,8 +395,10 @@ impl Worker {
 
     /// Runs this worker over the S5R 3.0 stdio transport.
     pub async fn run_stdio(mut self) -> Result<(), ErrorPayload> {
-        use astrcode_extension_sdk::wire::{FeatureName, PeerInfo as V3PeerInfo};
-        use astrcode_s5r_runtime::{Peer as V3Peer, WorkerInitialization};
+        use astrcode_s5r_runtime::{
+            Peer as V3Peer, WorkerInitialization,
+            wire::{FeatureName, PeerInfo as V3PeerInfo, frame::FrameError},
+        };
 
         let extension_id = self.registry.extension_id().to_owned();
         let supported = BTreeSet::from([
@@ -448,9 +449,11 @@ impl Worker {
         });
         let driver_result = match driver.run(handler).await {
             Ok(()) => Ok(()),
-            Err(astrcode_s5r_runtime::PeerError::Frame(
-                astrcode_extension_sdk::wire::frame::FrameError::Io(error),
-            )) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+            Err(astrcode_s5r_runtime::PeerError::Frame(FrameError::Io(error)))
+                if error.kind() == io::ErrorKind::UnexpectedEof =>
+            {
+                Ok(())
+            },
             Err(error) => Err(v3_peer_error_to_payload(error)),
         };
         run_shutdown_hook(shutdown, driver_result).await
@@ -483,63 +486,62 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
     async fn invoke(
         &self,
         invocation: astrcode_s5r_runtime::InboundInvoke,
-    ) -> Result<
-        astrcode_s5r_runtime::InvocationResponse,
-        astrcode_extension_sdk::wire::protocol::ErrorPayload,
-    > {
-        if invocation.request.operation == astrcode_extension_sdk::wire::protocol::CAP_RUNTIME_PING
-        {
+    ) -> Result<astrcode_s5r_runtime::InvocationResponse, ErrorPayload> {
+        use astrcode_s5r_runtime::wire::{
+            ModelStreamEvent,
+            protocol::{
+                CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED,
+                CONFORMANCE_STREAM, CONFORMANCE_UNARY, CONFORMANCE_UNKNOWN_ERROR,
+                CONFORMANCE_WAIT_FOR_CANCEL,
+            },
+        };
+
+        if invocation.request.operation == CAP_RUNTIME_PING {
             return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(
                 json!({ "ok": true }),
             ));
         }
         match invocation.request.operation.as_str() {
-            astrcode_extension_sdk::wire::protocol::CONFORMANCE_UNARY => {
+            CONFORMANCE_UNARY => {
                 return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(
                     invocation.request.input,
                 ));
             },
-            astrcode_extension_sdk::wire::protocol::CONFORMANCE_STREAM => {
+            CONFORMANCE_STREAM => {
                 let output = invocation.request.input;
                 let events = futures_util::stream::iter([
-                    astrcode_extension_sdk::wire::protocol::ModelStreamEvent::Started,
-                    astrcode_extension_sdk::wire::protocol::ModelStreamEvent::ContentDelta {
+                    ModelStreamEvent::Started,
+                    ModelStreamEvent::ContentDelta {
                         content: "first".into(),
                     },
-                    astrcode_extension_sdk::wire::protocol::ModelStreamEvent::ContentDelta {
+                    ModelStreamEvent::ContentDelta {
                         content: "second".into(),
                     },
-                    astrcode_extension_sdk::wire::protocol::ModelStreamEvent::Completed { output },
+                    ModelStreamEvent::Completed { output },
                 ]);
                 return Ok(astrcode_s5r_runtime::InvocationResponse::Stream(Box::pin(
                     events,
                 )));
             },
-            astrcode_extension_sdk::wire::protocol::CONFORMANCE_NESTED => {
+            CONFORMANCE_NESTED => {
                 let output = invocation
                     .nested
-                    .invoke(
-                        astrcode_extension_sdk::wire::protocol::CONFORMANCE_HOST_ECHO,
-                        invocation.request.input,
-                    )
+                    .invoke(CONFORMANCE_HOST_ECHO, invocation.request.input)
                     .await
                     .map_err(|error| {
-                        astrcode_extension_sdk::wire::protocol::ErrorPayload::new(
-                            astrcode_extension_sdk::wire::WireErrorCode::NestedFailed,
-                            error.to_string(),
-                        )
+                        ErrorPayload::new(WireErrorCode::NestedFailed, error.to_string())
                     })?;
                 return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(output));
             },
-            astrcode_extension_sdk::wire::protocol::CONFORMANCE_WAIT_FOR_CANCEL => {
+            CONFORMANCE_WAIT_FOR_CANCEL => {
                 invocation.cancellation.cancelled().await;
-                return Err(astrcode_extension_sdk::wire::protocol::ErrorPayload::new(
-                    astrcode_extension_sdk::wire::WireErrorCode::Cancelled,
+                return Err(ErrorPayload::new(
+                    WireErrorCode::Cancelled,
                     "conformance invocation cancelled",
                 ));
             },
-            astrcode_extension_sdk::wire::protocol::CONFORMANCE_UNKNOWN_ERROR => {
-                return Err(astrcode_extension_sdk::wire::protocol::ErrorPayload {
+            CONFORMANCE_UNKNOWN_ERROR => {
+                return Err(ErrorPayload {
                     code: "future_conformance_error".into(),
                     message: "unknown error code preservation probe".into(),
                     hint: None,
@@ -549,10 +551,8 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
             },
             _ => {},
         }
-        if invocation.request.operation
-            != astrcode_extension_sdk::wire::protocol::CAP_HANDLER_INVOKE
-        {
-            return Err(astrcode_extension_sdk::wire::protocol::ErrorPayload::new(
+        if invocation.request.operation != CAP_HANDLER_INVOKE {
+            return Err(ErrorPayload::new(
                 WireErrorCode::UnknownCapability,
                 format!(
                     "worker does not handle capability {}",
@@ -569,8 +569,8 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
         )
         .await?;
         let output = serde_json::to_value(result).map_err(|error| {
-            astrcode_extension_sdk::wire::protocol::ErrorPayload::new(
-                astrcode_extension_sdk::wire::WireErrorCode::SerializationFailed,
+            ErrorPayload::new(
+                WireErrorCode::SerializationFailed,
                 format!("serialize S5R 3.0 handler result: {error}"),
             )
         })?;
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn hook_registration_guard_modifies_and_preserves_chaining() {
-        use astrcode_extension_sdk::wire::manifest::ManifestHook;
+        use astrcode_s5r_runtime::wire::manifest::ManifestHook;
 
         let mut worker = Worker::new("test-extension", "0.1.0");
         let handler =

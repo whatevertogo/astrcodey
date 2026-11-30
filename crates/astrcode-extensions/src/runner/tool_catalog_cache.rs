@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
-use astrcode_extension_sdk::runtime_ports::{
+use astrcode_core::runtime_ports::{
     ToolCatalogCompleteness, ToolCatalogScope, ToolCatalogSnapshot,
 };
 use parking_lot::Mutex;
@@ -164,7 +164,7 @@ mod tests {
     fn scope(working_dir: &str) -> ToolCatalogScope {
         ToolCatalogScope {
             working_dir: working_dir.into(),
-            mode: astrcode_extension_sdk::runtime_ports::ToolCatalogMode::WithDiscovery,
+            mode: astrcode_core::runtime_ports::ToolCatalogMode::WithDiscovery,
         }
     }
 

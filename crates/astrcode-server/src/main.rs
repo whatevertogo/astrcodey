@@ -18,7 +18,7 @@ use astrcode_server::transport::{StdioTransport, write_error_response, write_ini
 
 #[tokio::main]
 async fn main() {
-    let _guard = astrcode_log::init();
+    let _guard = astrcode_infra::log::init();
     tracing::info!("astrcode-server starting");
 
     let runtime = match astrcode_server::bootstrap::bootstrap_with(

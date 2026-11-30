@@ -8,11 +8,10 @@ use astrcode_context::{
 };
 use astrcode_core::{
     compaction::CompactStrategy,
+    hooks::RuntimeHookCallContext,
     llm::{LlmMessage, LlmProvider},
+    runtime_ports::TurnHooks,
     tool::ToolDefinition,
-};
-use astrcode_extension_sdk::{
-    extension::internal::RuntimeHookCallContext, runtime_ports::TurnHooks,
 };
 
 use super::{

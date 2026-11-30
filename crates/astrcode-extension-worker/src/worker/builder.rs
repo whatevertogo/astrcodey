@@ -2,10 +2,14 @@
 
 use std::{future::Future, sync::Arc};
 
-use astrcode_extension_sdk::s5r::hooks::{
-    ContinueAfterStopHookInput, PostCompactHookInput, PostToolUseHookInput, PreCompactHookInput,
-    PromptBuildHookInput, ProviderContributionHookInput, ProviderHookInput, ToolUseHookInput,
-    prompt_contributions_to_wire, provider_contribution_to_wire,
+use astrcode_s5r_runtime::{
+    s5r::hooks::{
+        ContinueAfterStopHookInput, PostCompactHookInput, PostToolUseHookInput,
+        PreCompactHookInput, PromptBuildHookInput, ProviderContributionHookInput,
+        ProviderHookInput, ToolUseHookInput, prompt_contributions_to_wire,
+        provider_contribution_to_wire,
+    },
+    wire::{ErrorPayload, HandlerResult, ProviderContributionData},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -17,7 +21,6 @@ use crate::{
         PreCompactResult, PreToolUseResult, PromptContributions, ProviderResult,
         ToolInputTransformResult,
     },
-    wire::{ErrorPayload, HandlerResult, ProviderContributionData},
     worker::registry::{
         CommandHandlerFn, ContinuationHandlerFn, CustomEventHandlerFn, HookHandlerFn,
         HttpHandlerFn, ToolHandlerFn, ToolPlannerFn, WorkerCallContext, WorkerCommandContext,
@@ -284,7 +287,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use astrcode_extension_sdk::wire::HandlerEffect;
+    use astrcode_s5r_runtime::wire::HandlerEffect;
     use serde::Deserialize;
     use serde_json::json;
 

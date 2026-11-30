@@ -1,84 +1,53 @@
-//! 客户端事件 fan-out。
+//! 客户端协议事件 fan-out。
 //!
-//! Session 事件按 conversation 分发，非事件通知走全局通道。
+//! 桥接无协议内核 [`RuntimeEventBus`]，将领域通知同步投影为 [`ClientNotification`]。
 
 use std::{collections::HashMap, sync::Arc};
 
-use astrcode_core::{
-    event::{
-        AssistantDelta, CustomEventAudience, DurableEventPayload, Event, EventPayload,
-        LiveEventPayload, Phase,
-    },
-    types::{MessageId, SessionId},
-};
+use astrcode_core::{event::Event, types::SessionId};
 use astrcode_protocol::events::ClientNotification;
+use astrcode_runtime::{RuntimeEventBus, RuntimeNotification, StreamingSnapshot};
 use astrcode_session::SessionEventObserver;
 use astrcode_session_projection::SessionReadModel;
-use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
-use crate::protocol_mapping::session_snapshot;
+use crate::protocol_mapping::runtime_notification_to_client_notification;
 
-pub(crate) struct StreamingSnapshot {
-    pub message_id: String,
-    pub text: String,
-    pub reasoning_content: Option<String>,
-}
-
-struct StreamingState {
-    message_id: MessageId,
-    text: String,
-    reasoning: String,
-}
-
-#[derive(Clone)]
-enum SessionRoute {
-    Conversation(SessionId),
-    AgentChild(SessionId),
-}
-
-impl SessionRoute {
-    fn root_session_id(&self) -> &SessionId {
-        match self {
-            Self::Conversation(session_id) | Self::AgentChild(session_id) => session_id,
-        }
-    }
-
-    fn forwards_to_root(&self, payload: &EventPayload) -> bool {
-        match self {
-            Self::Conversation(_) => true,
-            Self::AgentChild(_) => agent_session_progress(payload).is_some(),
-        }
-    }
+struct NotificationChannels {
+    all_notifications: broadcast::Sender<ClientNotification>,
+    global_notifications: broadcast::Sender<ClientNotification>,
 }
 
 pub struct ServerEventBus {
-    all_notifications: broadcast::Sender<ClientNotification>,
-    global_notifications: broadcast::Sender<ClientNotification>,
-    conversation_events: Mutex<HashMap<SessionId, broadcast::Sender<Arc<Event>>>>,
-    session_routes: Mutex<HashMap<SessionId, SessionRoute>>,
-    streaming: Mutex<HashMap<SessionId, Arc<Mutex<StreamingState>>>>,
-    downstream_observers: Mutex<Vec<Arc<dyn SessionEventObserver>>>,
+    runtime: Arc<RuntimeEventBus>,
+    channels: Arc<NotificationChannels>,
 }
 
 impl ServerEventBus {
-    const EVENT_CHANNEL_CAPACITY: usize = 1024;
+    const EVENT_CHANNEL_CAPACITY: usize = RuntimeEventBus::EVENT_CHANNEL_CAPACITY;
 
     pub fn new() -> Self {
-        let (all_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
-        let (global_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
-        Self {
-            all_notifications,
-            global_notifications,
-            conversation_events: Mutex::new(HashMap::new()),
-            session_routes: Mutex::new(HashMap::new()),
-            streaming: Mutex::new(HashMap::new()),
-            downstream_observers: Mutex::new(Vec::new()),
-        }
+        Self::from_runtime(Arc::new(RuntimeEventBus::new()))
     }
 
-    pub(crate) fn add_observer(&self, observer: Arc<dyn SessionEventObserver>) {
-        self.downstream_observers.lock().push(observer);
+    pub fn from_runtime(runtime: Arc<RuntimeEventBus>) -> Self {
+        let (all_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
+        let (global_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
+        let channels = Arc::new(NotificationChannels {
+            all_notifications,
+            global_notifications,
+        });
+        let weak_channels = Arc::downgrade(&channels);
+        runtime.add_notification_listener(move |notification| {
+            if let Some(channels) = weak_channels.upgrade() {
+                forward_runtime_notification(&channels, notification);
+            }
+        });
+        Self { runtime, channels }
+    }
+
+    pub fn runtime_bus(&self) -> &Arc<RuntimeEventBus> {
+        &self.runtime
     }
 
     /// Subscribe to the complete transport-facing notification stream.
@@ -87,22 +56,18 @@ impl ServerEventBus {
     /// events and is intended for transports such as stdio/TUI that expose one
     /// process-wide notification channel.
     pub fn subscribe_all_notifications(&self) -> broadcast::Receiver<ClientNotification> {
-        self.all_notifications.subscribe()
+        self.channels.all_notifications.subscribe()
     }
 
     pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<ClientNotification> {
-        self.global_notifications.subscribe()
+        self.channels.global_notifications.subscribe()
     }
 
     pub fn subscribe_conversation_events(
         &self,
         session_id: &SessionId,
     ) -> broadcast::Receiver<Arc<Event>> {
-        let mut fanouts = self.conversation_events.lock();
-        fanouts
-            .entry(session_id.clone())
-            .or_insert_with(|| broadcast::channel(Self::EVENT_CHANNEL_CAPACITY).0)
-            .subscribe()
+        self.runtime.subscribe_conversation_events(session_id)
     }
 
     pub(crate) fn register_conversation_children(
@@ -110,254 +75,107 @@ impl ServerEventBus {
         conversation_session_id: &SessionId,
         child_sessions: &HashMap<SessionId, SessionId>,
     ) {
-        if child_sessions.is_empty() {
-            return;
-        }
-
-        let mut routes = self.session_routes.lock();
-        routes
-            .entry(conversation_session_id.clone())
-            .or_insert_with(|| SessionRoute::Conversation(conversation_session_id.clone()));
-        for (initial_child_id, leaf_child_id) in child_sessions {
-            let route = SessionRoute::AgentChild(conversation_session_id.clone());
-            routes.insert(initial_child_id.clone(), route.clone());
-            routes.insert(leaf_child_id.clone(), route);
-        }
+        self.runtime
+            .register_conversation_children(conversation_session_id, child_sessions);
     }
 
     pub(crate) fn send_session_resumed(&self, state: &SessionReadModel) {
-        self.send_notification(ClientNotification::SessionResumed {
-            session_id: state.identity.session_id.to_string(),
-            snapshot: session_snapshot(state),
-        });
+        self.runtime.send_session_resumed(state);
     }
 
+    #[cfg(test)]
     pub(crate) fn send_status_item_update(&self, id: String, text: String) {
-        self.send_notification(ClientNotification::StatusItemUpdate { id, text });
+        self.runtime.send_status_item_update(id, text);
     }
 
+    #[cfg(test)]
     pub(crate) fn send_extension_command_result(
         &self,
         command_name: String,
         content: String,
         is_error: bool,
     ) {
-        self.send_notification(ClientNotification::ExtensionCommandResult {
-            command_name,
-            content,
-            is_error,
-        });
+        self.runtime
+            .send_extension_command_result(command_name, content, is_error);
     }
 
     pub fn send_notification(&self, notification: ClientNotification) {
         match notification {
             ClientNotification::Event(event) => self.publish_event(Arc::new(event)),
             notification => {
-                let send_global = self.global_notifications.receiver_count() > 0;
-                let send_all = self.all_notifications.receiver_count() > 0;
-                if send_global && send_all {
-                    let _ = self.global_notifications.send(notification.clone());
-                    let _ = self.all_notifications.send(notification);
-                } else if send_global {
-                    let _ = self.global_notifications.send(notification);
-                } else if send_all {
-                    let _ = self.all_notifications.send(notification);
-                }
+                let send_global = self.channels.global_notifications.receiver_count() > 0;
+                let send_all = self.channels.all_notifications.receiver_count() > 0;
+                send_to_channels(&self.channels, notification, send_global, send_all);
             },
         }
     }
 
     pub fn publish_event(&self, event: Arc<Event>) {
-        let route = self.resolve_and_remember_event_route(&event);
-        self.update_streaming_snapshot(&event);
-        self.send_to_existing_conversation_fanout(&event.session_id, Arc::clone(&event));
-        if route.root_session_id() != &event.session_id && route.forwards_to_root(&event.payload) {
-            self.send_to_existing_conversation_fanout(route.root_session_id(), Arc::clone(&event));
-        }
-        self.broadcast_global_custom_event(&event);
-        if self.all_notifications.receiver_count() > 0 {
-            let _ = self
-                .all_notifications
-                .send(ClientNotification::Event((*event).clone()));
-        }
-        let observers = self.downstream_observers.lock().clone();
-        for observer in observers {
-            observer.publish(Arc::clone(&event));
-        }
-    }
-
-    fn broadcast_global_custom_event(&self, event: &Event) {
-        if self.global_notifications.receiver_count() == 0 {
-            return;
-        }
-        let Some(LiveEventPayload::CustomEvent(custom_event)) = event.payload.as_live() else {
-            return;
-        };
-        if custom_event.audience != CustomEventAudience::Global {
-            return;
-        }
-        let _ = self
-            .global_notifications
-            .send(ClientNotification::GlobalCustomEvent {
-                session_id: event.session_id.to_string(),
-                extension_id: custom_event.extension_id.clone(),
-                event_type: custom_event.event_type.clone(),
-                schema_version: custom_event.schema_version,
-                payload: custom_event.payload.clone(),
-            });
+        self.runtime.publish_event(event);
     }
 
     pub fn detach(&self, session_id: &SessionId) {
-        self.forget_session_routes(session_id);
-    }
-
-    fn forget_session_routes(&self, session_id: &SessionId) {
-        self.streaming.lock().remove(session_id);
-        self.conversation_events.lock().remove(session_id);
-        self.session_routes.lock().retain(|session, route| {
-            session != session_id && route.root_session_id() != session_id
-        });
+        self.runtime.detach(session_id);
     }
 
     pub(crate) fn streaming_snapshot(&self, session_id: &SessionId) -> Option<StreamingSnapshot> {
-        let active = self.streaming.lock().get(session_id).cloned()?;
-        let snapshot = {
-            let state = active.lock();
-            StreamingSnapshot {
-                message_id: state.message_id.to_string(),
-                text: state.text.clone(),
-                reasoning_content: (!state.reasoning.is_empty()).then(|| state.reasoning.clone()),
+        self.runtime.streaming_snapshot(session_id)
+    }
+}
+
+fn forward_runtime_notification(
+    channels: &NotificationChannels,
+    notification: &RuntimeNotification,
+) {
+    match notification {
+        RuntimeNotification::Event(_) => {
+            if channels.all_notifications.receiver_count() > 0 {
+                let _ = channels
+                    .all_notifications
+                    .send(runtime_notification_to_client_notification(notification));
             }
-        };
-        // The message can settle or be replaced while the snapshot text is copied.
-        self.streaming
-            .lock()
-            .get(session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &active))
-            .then_some(snapshot)
+        },
+        RuntimeNotification::GlobalCustomEvent { .. } => {
+            if channels.global_notifications.receiver_count() > 0 {
+                let _ = channels
+                    .global_notifications
+                    .send(runtime_notification_to_client_notification(notification));
+            }
+        },
+        RuntimeNotification::SessionResumed { .. }
+        | RuntimeNotification::ExtensionCommandResult { .. }
+        | RuntimeNotification::StatusItemUpdate { .. }
+        | RuntimeNotification::ExtensionRegistryChanged => {
+            let send_global = channels.global_notifications.receiver_count() > 0;
+            let send_all = channels.all_notifications.receiver_count() > 0;
+            if !send_global && !send_all {
+                return;
+            }
+            let mapped = runtime_notification_to_client_notification(notification);
+            send_to_channels(channels, mapped, send_global, send_all);
+        },
     }
+}
 
-    fn existing_conversation_fanout(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<broadcast::Sender<Arc<Event>>> {
-        self.conversation_events.lock().get(session_id).cloned()
-    }
-
-    fn send_to_existing_conversation_fanout(&self, session_id: &SessionId, event: Arc<Event>) {
-        if let Some(fanout) = self.existing_conversation_fanout(session_id) {
-            let _ = fanout.send(event);
-        }
-    }
-
-    fn resolve_and_remember_event_route(&self, event: &Event) -> SessionRoute {
-        let mut routes = self.session_routes.lock();
-        match &event.payload {
-            EventPayload::Durable(DurableEventPayload::SessionStarted(started)) => {
-                let route = match &started.parent {
-                    None => SessionRoute::Conversation(event.session_id.clone()),
-                    Some(parent) => {
-                        let root_id = match routes.get(&parent.session_id) {
-                            Some(parent_route) => parent_route.root_session_id().clone(),
-                            None => parent.session_id.clone(),
-                        };
-                        SessionRoute::AgentChild(root_id)
-                    },
-                };
-                routes.insert(event.session_id.clone(), route.clone());
-                route
-            },
-            EventPayload::Durable(DurableEventPayload::AgentSessionSpawned {
-                child_session_id,
-                ..
-            }) => {
-                let route = if let Some(existing) = routes.get(&event.session_id) {
-                    existing.clone()
-                } else {
-                    let route = SessionRoute::Conversation(event.session_id.clone());
-                    routes.insert(event.session_id.clone(), route.clone());
-                    route
-                };
-                routes.insert(
-                    child_session_id.clone(),
-                    SessionRoute::AgentChild(route.root_session_id().clone()),
-                );
-                route
-            },
-            _ => {
-                if let Some(existing) = routes.get(&event.session_id) {
-                    return existing.clone();
-                }
-                let route = SessionRoute::Conversation(event.session_id.clone());
-                routes.insert(event.session_id.clone(), route.clone());
-                route
-            },
-        }
-    }
-
-    fn update_streaming_snapshot(&self, event: &Event) {
-        match &event.payload {
-            EventPayload::Live(LiveEventPayload::AssistantMessageStarted { message_id }) => {
-                self.streaming.lock().insert(
-                    event.session_id.clone(),
-                    Arc::new(Mutex::new(StreamingState {
-                        message_id: message_id.clone(),
-                        text: String::new(),
-                        reasoning: String::new(),
-                    })),
-                );
-            },
-            EventPayload::Live(LiveEventPayload::AssistantMessageDelta { delta, .. }) => {
-                let state = self.streaming.lock().get(&event.session_id).cloned();
-                if let Some(state) = state {
-                    let mut state = state.lock();
-                    match delta {
-                        AssistantDelta::Text(delta) => state.text.push_str(delta),
-                        AssistantDelta::Reasoning(delta) => state.reasoning.push_str(delta),
-                    }
-                }
-            },
-            EventPayload::Durable(
-                DurableEventPayload::AssistantMessage { .. }
-                | DurableEventPayload::AssistantAttemptSettled { .. }
-                | DurableEventPayload::TurnEnded { .. },
-            ) => {
-                self.streaming.lock().remove(&event.session_id);
-            },
-            _ => {},
-        }
+fn send_to_channels(
+    channels: &NotificationChannels,
+    notification: ClientNotification,
+    send_global: bool,
+    send_all: bool,
+) {
+    if send_global && send_all {
+        let _ = channels.global_notifications.send(notification.clone());
+        let _ = channels.all_notifications.send(notification);
+    } else if send_global {
+        let _ = channels.global_notifications.send(notification);
+    } else if send_all {
+        let _ = channels.all_notifications.send(notification);
     }
 }
 
 impl SessionEventObserver for ServerEventBus {
     fn publish(&self, event: Arc<Event>) {
         self.publish_event(event);
-    }
-}
-
-pub(crate) fn agent_session_progress(payload: &EventPayload) -> Option<(Phase, Option<String>)> {
-    match payload {
-        EventPayload::Durable(payload) => match payload {
-            DurableEventPayload::TurnStarted => Some((Phase::Thinking, None)),
-            DurableEventPayload::ToolCallRequested { tool_name, .. } => {
-                Some((Phase::CallingTool, Some(tool_name.clone())))
-            },
-            DurableEventPayload::ToolCallSettled { .. } => Some((Phase::Thinking, None)),
-            DurableEventPayload::TurnEnded { .. } => Some((Phase::Idle, None)),
-            DurableEventPayload::ErrorOccurred { .. } => Some((Phase::Error, None)),
-            _ => None,
-        },
-        EventPayload::Live(payload) => match payload {
-            LiveEventPayload::AgentRunStarted => Some((Phase::Thinking, None)),
-            LiveEventPayload::AssistantMessageStarted { .. } => Some((Phase::Streaming, None)),
-            LiveEventPayload::ToolCallPreviewStarted { .. } => Some((Phase::Streaming, None)),
-            LiveEventPayload::ToolExecutionStarted { tool_name, .. } => {
-                Some((Phase::CallingTool, Some(tool_name.clone())))
-            },
-            LiveEventPayload::AgentRunEnded { .. } => Some((Phase::Idle, None)),
-            LiveEventPayload::ErrorOccurred { .. } => Some((Phase::Error, None)),
-            _ => None,
-        },
     }
 }
 
@@ -371,7 +189,8 @@ impl Default for ServerEventBus {
 mod tests {
     use astrcode_core::{
         event::{
-            DurableEvent, LiveEvent, PersistedSystemPrompt, SessionStarted, StoredEvent,
+            AssistantDelta, CustomEventAudience, DurableEvent, DurableEventPayload, EventPayload,
+            LiveEvent, LiveEventPayload, PersistedSystemPrompt, SessionStarted, StoredEvent,
             SystemPromptSource,
         },
         tool::SessionToolSelection,
@@ -422,17 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_without_subscriber_does_not_create_conversation_fanout() {
-        let bus = ServerEventBus::new();
-        let session_id = SessionId::new("session-1");
-
-        bus.publish_event(turn_started(&session_id));
-
-        assert!(bus.existing_conversation_fanout(&session_id).is_none());
-    }
-
-    #[test]
-    fn streaming_state_is_retained_only_while_an_assistant_message_is_active() {
+    fn streaming_state_is_forwarded_from_runtime_event_bus() {
         let bus = ServerEventBus::new();
         let session_id = SessionId::new("session-1");
         let start = || LiveEventPayload::AssistantMessageStarted {
@@ -442,65 +251,42 @@ mod tests {
             message_id: "message-1".into(),
             delta,
         };
-        let tool_delta = || LiveEventPayload::ToolCallArgumentsDelta {
-            message_id: "message-1".into(),
-            call_id: "call-1".into(),
-            delta: "{}".into(),
-        };
         let publish = |payload| bus.publish_event(live(session_id.clone(), payload));
-
-        publish(tool_delta());
-        publish(delta(AssistantDelta::Text("stray text".into())));
-        assert!(bus.streaming.lock().is_empty());
 
         publish(start());
         publish(delta(AssistantDelta::Text("answer".into())));
-        publish(tool_delta());
         publish(delta(AssistantDelta::Reasoning("thought".into())));
         let snapshot = bus.streaming_snapshot(&session_id).unwrap();
         assert_eq!(snapshot.message_id, "message-1");
         assert_eq!(snapshot.text, "answer");
         assert_eq!(snapshot.reasoning_content.as_deref(), Some("thought"));
 
-        bus.publish_event(durable(
-            session_id.clone(),
-            DurableEventPayload::AssistantAttemptSettled {
-                message_id: "message-1".into(),
-                outcome: astrcode_core::event::AssistantAttemptOutcome::Cancelled,
-            },
-        ));
-        publish(tool_delta());
-        assert!(bus.streaming_snapshot(&session_id).is_none());
-        assert!(bus.streaming.lock().is_empty());
-
-        publish(start());
         bus.detach(&session_id);
-        publish(delta(AssistantDelta::Text("late text".into())));
-        assert!(bus.streaming.lock().is_empty());
+        assert!(bus.streaming_snapshot(&session_id).is_none());
     }
 
-    #[tokio::test]
-    async fn all_notifications_include_events_and_global_notifications() {
+    #[test]
+    fn all_notifications_receive_runtime_events_synchronously() {
         let bus = ServerEventBus::new();
         let session_id = SessionId::new("session-1");
         let mut all_rx = bus.subscribe_all_notifications();
 
         bus.publish_event(turn_started(&session_id));
-        bus.send_notification(ClientNotification::ExtensionRegistryChanged);
+        bus.runtime_bus().notify_extension_registry_changed();
 
-        let notification = all_rx.recv().await.expect("event notification");
+        let notification = all_rx.try_recv().expect("event notification");
         match notification {
             ClientNotification::Event(event) => assert_eq!(event.session_id, session_id),
             other => panic!("expected event notification, got {other:?}"),
         }
         assert!(matches!(
-            all_rx.recv().await,
+            all_rx.try_recv(),
             Ok(ClientNotification::ExtensionRegistryChanged)
         ));
     }
 
-    #[tokio::test]
-    async fn semantic_notifications_preserve_transport_wire_shape() {
+    #[test]
+    fn semantic_notifications_preserve_transport_wire_shape_synchronously() {
         let bus = ServerEventBus::new();
         let mut rx = bus.subscribe_global_notifications();
 
@@ -508,13 +294,13 @@ mod tests {
         bus.send_status_item_update("mode".into(), "plan".into());
         bus.send_extension_command_result("review".into(), "done".into(), false);
 
-        let resumed = serde_json::to_value(rx.recv().await.expect("session resumed")).unwrap();
+        let resumed = serde_json::to_value(rx.try_recv().expect("session resumed")).unwrap();
         assert_eq!(resumed["event"], "session_resumed");
         assert_eq!(resumed["data"]["session_id"], "session-1");
         assert_eq!(resumed["data"]["snapshot"]["session_id"], "session-1");
         assert_eq!(resumed["data"]["snapshot"]["working_dir"], "/workspace");
 
-        let status = serde_json::to_value(rx.recv().await.expect("status update")).unwrap();
+        let status = serde_json::to_value(rx.try_recv().expect("status update")).unwrap();
         assert_eq!(
             status,
             serde_json::json!({
@@ -526,7 +312,7 @@ mod tests {
             })
         );
 
-        let result = serde_json::to_value(rx.recv().await.expect("command result")).unwrap();
+        let result = serde_json::to_value(rx.try_recv().expect("command result")).unwrap();
         assert_eq!(
             result,
             serde_json::json!({
@@ -567,7 +353,7 @@ mod tests {
                 child.clone(),
                 LiveEventPayload::AssistantMessageDelta {
                     message_id: "message-1".into(),
-                    delta: astrcode_core::event::AssistantDelta::Text("token".into()),
+                    delta: AssistantDelta::Text("token".into()),
                 },
             ));
         }

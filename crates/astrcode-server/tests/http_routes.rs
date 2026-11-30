@@ -41,9 +41,9 @@ use astrcode_server::{
     bootstrap::{ServerApp, ServerRuntime},
     http::router as app_router,
     test_support::{
-        ChildSessionCoordinator, ConfigManager, MAX_PROMPT_TEXT_BYTES, ServerRuntimeTestExt,
-        SessionManager, TurnRegistry, TurnScheduler, assemble_server_runtime,
-        router_with_event_bus, session_started_event_for_test,
+        ChildSessionCoordinator, ConfigManager, MAX_PROMPT_TEXT_BYTES, SessionManager,
+        TurnRegistry, TurnScheduler, assemble_server_runtime, router_with_event_bus,
+        session_started_event_for_test,
     },
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
@@ -3036,6 +3036,11 @@ async fn runtime_with_event_store(
         Arc::clone(&capabilities),
         vec![],
     ));
+    astrcode_server::bootstrap::bind_runtime_change_publisher_for_test(
+        &extension_runner,
+        &capabilities,
+        &session_manager,
+    );
     let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
     let scheduler = Arc::new(TurnScheduler::new(
         Arc::clone(&session_manager),

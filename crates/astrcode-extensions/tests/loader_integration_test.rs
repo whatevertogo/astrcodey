@@ -8,6 +8,10 @@ use std::{
     },
 };
 
+use astrcode_core::{
+    runtime_ports::{RuntimeSnapshotProvider, RuntimeSnapshotState},
+    transport::{TransportFeature, TransportProfile},
+};
 use astrcode_extension_sdk::{
     builder::{
         command, command_handler, http_handler, http_route, keybinding, manifest, status_item,
@@ -18,9 +22,7 @@ use astrcode_extension_sdk::{
         ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionManifest,
         ExtensionStartContext, Registrar,
     },
-    runtime_ports::{RuntimeSnapshotProvider, RuntimeSnapshotState},
     tool::{ToolPlan, ToolResult},
-    transport::{TransportFeature, TransportProfile},
 };
 use astrcode_extensions::{
     loader::{

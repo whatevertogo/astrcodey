@@ -10,7 +10,7 @@ Combines three layers without false negatives:
      that crate alone, without propagating across downstream reverse dependencies; note that
      `#[cfg(any(test, feature = "testing"))]` is intentionally treated as `PRODUCTION` because
      CI compiles with `--all-features`).
-3. Reverse transitive dependency closure over all 31 workspace crates (reusing `check-deps.py`).
+3. Reverse transitive dependency closure over all workspace crates (reusing `check-deps.py`).
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def _load_check_deps_module(script_dir: Path):
 
 _CHECK_DEPS = _load_check_deps_module(Path(__file__).resolve().parent)
 
-WORKSPACE_THRESHOLD_FOR_ALL = 20
+WORKSPACE_THRESHOLD_FOR_ALL = 16
 
 GLOBAL_RUST_TRIGGERS: frozenset[str] = frozenset(
     {
@@ -68,7 +68,7 @@ AUDIT_TRIGGERS: frozenset[str] = frozenset(
 S5R_CONFORMANCE_CRATES: frozenset[str] = frozenset(
     {
         "astrcode-core",
-        "astrcode-paths",
+        "astrcode-infra",
         "astrcode-extension-sdk",
         "astrcode-s5r-runtime",
         "astrcode-extension-worker",
@@ -79,7 +79,7 @@ S5R_CONFORMANCE_CRATES: frozenset[str] = frozenset(
 PYTHON_CONFORMANCE_CRATES: frozenset[str] = frozenset(
     {
         "astrcode-core",
-        "astrcode-paths",
+        "astrcode-infra",
         "astrcode-extension-sdk",
         "astrcode-s5r-runtime",
     }

@@ -1,12 +1,13 @@
 //! Traced framing helpers for the S5R subprocess runtime.
 //!
 //! Frame primitives (`FrameTransport`, `FrameError`, `StdioFrameTransport`)
-//! stay in `astrcode_extension_sdk::wire::frame`; these runtime-side helpers
-//! wrap read/write with the stable `s5r.frame` span so host and worker logs
-//! record frame direction and byte counts.
+//! live in [`crate::wire::frame`]; these runtime-side helpers wrap read/write
+//! with the stable `s5r.frame` span so host and worker logs record frame
+//! direction and byte counts.
 
-use astrcode_extension_sdk::wire::frame::{FrameError, FrameTransport};
 use tracing::Instrument;
+
+use crate::wire::frame::{FrameError, FrameTransport};
 
 pub async fn read_traced_frame<T>(transport: &T) -> Result<Vec<u8>, FrameError>
 where

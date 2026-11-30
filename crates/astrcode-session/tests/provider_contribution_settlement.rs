@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8,17 +9,16 @@ use std::{
 
 use astrcode_core::{
     event::DurableEventPayload,
+    hooks::{
+        ProviderContributionId, ProviderResult, RuntimeProviderContext,
+        RuntimeProviderSettlementContext,
+    },
     llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, LlmTokenUsage, ModelLimits},
-    types::{new_session_id, new_turn_id},
-};
-use astrcode_extension_sdk::{
-    extension::{
-        ExtensionError, PreparedProviderContribution, ProviderContext, ProviderContributionHandler,
-        ProviderContributionId, ProviderResult, ProviderSettlementContext,
-    },
     runtime_ports::{
-        NoopRuntimePorts, ProviderRequestAcknowledgements, ProviderRequestPreparation, TurnHooks,
+        NoopRuntimePorts, ProviderRequestAcknowledgements, ProviderRequestPreparation,
+        RuntimePortError, TurnHooks,
     },
+    types::{new_session_id, new_turn_id},
 };
 use astrcode_session::{Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeState};
 use astrcode_storage::{EventReader, SessionStore, in_memory::InMemoryEventStore};
@@ -26,26 +26,15 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 mod common;
 
-struct InertContributionHandler;
-
-#[async_trait::async_trait]
-impl ProviderContributionHandler for InertContributionHandler {
-    async fn prepare(
-        &self,
-        _ctx: ProviderContext,
-    ) -> Result<Option<PreparedProviderContribution>, ExtensionError> {
-        unreachable!("the test runtime prepares its opaque acknowledgement directly")
-    }
-
-    async fn acknowledge(&self, _ctx: ProviderSettlementContext) -> Result<(), ExtensionError> {
-        unreachable!("the test runtime observes settlement at the runtime port")
-    }
+#[derive(Default)]
+struct RecordingAckHandler {
+    acknowledged: AtomicUsize,
 }
 
 struct RecordingHooks {
     store: Arc<InMemoryEventStore>,
-    original_handler: Arc<dyn ProviderContributionHandler>,
-    current_handler: RwLock<Arc<dyn ProviderContributionHandler>>,
+    original_handler: Arc<RecordingAckHandler>,
+    current_handler: RwLock<Arc<RecordingAckHandler>>,
     prepares: AtomicUsize,
     acknowledgements: AtomicUsize,
     acknowledged_after_durable_facts: AtomicBool,
@@ -54,8 +43,7 @@ struct RecordingHooks {
 
 impl RecordingHooks {
     fn new(store: Arc<InMemoryEventStore>) -> Arc<Self> {
-        let original_handler: Arc<dyn ProviderContributionHandler> =
-            Arc::new(InertContributionHandler);
+        let original_handler = Arc::new(RecordingAckHandler::default());
         Arc::new(Self {
             store,
             original_handler: Arc::clone(&original_handler),
@@ -68,7 +56,7 @@ impl RecordingHooks {
     }
 
     fn reload_handler(&self) {
-        *self.current_handler.write().unwrap() = Arc::new(InertContributionHandler);
+        *self.current_handler.write().unwrap() = Arc::new(RecordingAckHandler::default());
     }
 }
 
@@ -76,13 +64,14 @@ impl RecordingHooks {
 impl TurnHooks for RecordingHooks {
     async fn prepare_provider_request(
         &self,
-        _ctx: astrcode_extension_sdk::extension::internal::RuntimeProviderContext,
-    ) -> Result<ProviderRequestPreparation, ExtensionError> {
+        _ctx: RuntimeProviderContext,
+    ) -> Result<ProviderRequestPreparation, RuntimePortError> {
         self.prepares.fetch_add(1, Ordering::SeqCst);
+        let ack_handler = self.current_handler.read().unwrap().clone();
         let mut acknowledgements = ProviderRequestAcknowledgements::default();
         acknowledgements.push_runtime(
             "test-contribution".into(),
-            self.current_handler.read().unwrap().clone(),
+            Arc::new(Arc::clone(&ack_handler)) as Arc<dyn Any + Send + Sync>,
             ProviderContributionId::new("pending-1"),
         );
         Ok(ProviderRequestPreparation::from_runtime(
@@ -93,20 +82,28 @@ impl TurnHooks for RecordingHooks {
 
     async fn acknowledge_provider_request(
         &self,
-        ctx: astrcode_extension_sdk::extension::internal::RuntimeProviderSettlementContext,
+        ctx: RuntimeProviderSettlementContext,
         acknowledgements: ProviderRequestAcknowledgements,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<(), RuntimePortError> {
         let entries = acknowledgements.into_runtime_entries().collect::<Vec<_>>();
-        self.acknowledged_original_handler.store(
-            entries.len() == 1 && Arc::ptr_eq(&entries[0].1, &self.original_handler),
-            Ordering::SeqCst,
-        );
+        let acknowledged_original = entries.len() == 1
+            && entries[0].0 == "test-contribution"
+            && entries[0].2 == ProviderContributionId::new("pending-1")
+            && entries[0]
+                .1
+                .downcast_ref::<Arc<RecordingAckHandler>>()
+                .is_some_and(|handler| {
+                    handler.acknowledged.fetch_add(1, Ordering::SeqCst);
+                    Arc::ptr_eq(handler, &self.original_handler)
+                });
+        self.acknowledged_original_handler
+            .store(acknowledged_original, Ordering::SeqCst);
 
         let events = self
             .store
             .replay_events(ctx.call().session_id())
             .await
-            .map_err(|error| ExtensionError::Internal(error.to_string()))?;
+            .map_err(|error| RuntimePortError::Internal(error.to_string()))?;
         let assistant = events.iter().rposition(|event| {
             matches!(event.payload, DurableEventPayload::AssistantMessage { .. })
         });
@@ -300,6 +297,22 @@ async fn contribution_settlement_requires_durable_success_and_keeps_exact_handle
     assert!(succeeded.output.is_ok(), "{:?}", succeeded.output);
     assert_eq!(retry_hooks.prepares.load(Ordering::SeqCst), 2);
     assert_eq!(retry_hooks.acknowledgements.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        retry_hooks
+            .original_handler
+            .acknowledged
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        retry_hooks
+            .current_handler
+            .read()
+            .unwrap()
+            .acknowledged
+            .load(Ordering::SeqCst),
+        0
+    );
     assert!(
         retry_hooks
             .acknowledged_after_durable_facts

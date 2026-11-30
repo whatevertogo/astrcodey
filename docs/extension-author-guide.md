@@ -149,7 +149,7 @@ workspace/process/network/session/model/event operation 在 HostRouter 再按 le
 优先于手写 JSON:`pre_tool_use_handler`、`tool_input_transform_handler`、
 `post_tool_use_handler`、`provider_handler`、`provider_contribution_handler`、
 `continue_after_stop_handler`、`prompt_build_handler`、`pre_compact_handler`、
-`post_compact_handler`(输入 DTO 见 `astrcode_extension_sdk::s5r::hooks`)。注意
+`post_compact_handler`(输入 DTO 已由 `worker_prelude` 直接导出,定义位于 `astrcode_s5r_runtime::s5r::hooks`)。注意
 `PreCompactResult::Block` 在 S5R 上不受支持,类型化构造器会提前拒绝。
 
 ## 调用宿主能力
@@ -468,7 +468,7 @@ let output = with_host_api(Arc::new(MockHost), async {
 
 ## 外置 agent-tool 类插件
 
-内置的 `astrcode-extension-agent-tools` 是**进程内**扩展（`Extension` trait +
+内置的 `astrcode-builtin-extensions::agent_tools` 是**进程内**扩展（`Extension` trait +
 `ctx.host().session_control()` 类型化调用）。
 若你要做**磁盘外置**、独立二进制分发的 agent 委派插件，走 **s5r Worker**，通过 `HostClient` 调用 `astrcode.session.control.*`。
 
@@ -476,7 +476,7 @@ let output = with_host_api(Arc::new(MockHost), async {
 
 | 目标 | 推荐 |
 |------|------|
-| 与内置 agent-tools 完全等价（同步等待子 Agent、`tool_selection` 禁嵌套 agent 等） | 在仓库内新增 `astrcode-extension-*` **bundled**  crate，用 `prelude` |
+| 与内置 agent-tools 完全等价（同步等待子 Agent、`tool_selection` 禁嵌套 agent 等） | 在仓库内新增 `astrcode-builtin-extensions` 模块或独立 `astrcode-extension-*` **bundled** crate，使用 `astrcode-extension-sdk` |
 | 独立安装包、`extension.json` 启动、用户目录分发 | s5r **Worker** + 下文结构 |
 | 仅需「后台派生子 Agent + 完成后通知」 | 外置 Worker **可行**（`wait_for_result: false`） |
 | 必须由外置插件**同步等待**长任务结果 | 用 `Worker::background_host()` + root session 域（见下文「后台任务与外置 agent」）；handler 内 `wait_for_result: true` 仍被宿主拒绝 |
@@ -755,7 +755,7 @@ Claude 名称 `Task` 会被规范化为 AstrCode 工具名 `agent`。最终有�
 外置二进制可：
 
 - 在插件内**复制/简化**扫描逻辑（只依赖 `std` + 简单 frontmatter 解析），或
-- 把若干内置 agent 编进 `include_str!`（参考 `astrcode-extension-agent-tools/src/builtin_agents/`）。
+- 把若干内置 agent 编进 `include_str!`（参考 `crates/astrcode-builtin-extensions/src/agent_tools/builtin_agents/`）。
 
 ### 与 AstrCode 的衔接（数据流）
 
@@ -777,7 +777,7 @@ sequenceDiagram
 
 | 用途 | 位置 |
 |------|------|
-| 内置 agent 完整逻辑（进程内） | `crates/astrcode-extension-agent-tools/` |
+| 内置 agent 完整逻辑（进程内） | `crates/astrcode-builtin-extensions/src/agent_tools/` |
 | s5r Worker 写法 | `crates/astrcode-extensions/tests/s5r-guest/src/main.rs` |
 | E2E | `cargo test -p astrcode-extensions --test s5r_e2e_test` |
 

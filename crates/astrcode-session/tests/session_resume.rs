@@ -7,21 +7,18 @@ use std::sync::{
 
 use astrcode_core::{
     event::{PersistedSystemPrompt, SystemPromptSource},
+    hooks::{
+        LifecycleEvent, PromptContributions, RuntimeLifecycleContext, RuntimePromptBuildContext,
+    },
     llm::{LlmError, LlmEvent, LlmProvider, ModelLimits, testing::NeverLlm},
+    runtime_ports::{
+        NoopRuntimePorts, PromptContributor, RuntimePortError, ToolCatalogProvider,
+        ToolCatalogScope, ToolCatalogSnapshot, TurnHooks,
+    },
     tool::{
         SessionToolSelection, Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolOrigin,
     },
     types::{SessionId, ToolCallId, new_session_id, new_turn_id},
-};
-use astrcode_extension_sdk::{
-    extension::{
-        ExtensionError, LifecycleEvent, PromptContributions,
-        internal::{RuntimeLifecycleContext, RuntimePromptBuildContext},
-    },
-    runtime_ports::{
-        NoopRuntimePorts, PromptContributor, ToolCatalogProvider, ToolCatalogScope,
-        ToolCatalogSnapshot, TurnHooks,
-    },
 };
 use astrcode_session::{
     Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices,
@@ -49,7 +46,7 @@ impl TurnHooks for RecordingLifecycleHooks {
         &self,
         event: LifecycleEvent,
         _ctx: RuntimeLifecycleContext,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<(), RuntimePortError> {
         if event == LifecycleEvent::SessionStart {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
@@ -66,7 +63,7 @@ impl ToolCatalogProvider for ReadWriteToolCatalog {
     async fn tool_catalog(
         &self,
         _scope: &ToolCatalogScope,
-    ) -> Result<ToolCatalogSnapshot, ExtensionError> {
+    ) -> Result<ToolCatalogSnapshot, RuntimePortError> {
         Ok(ToolCatalogSnapshot::complete(
             self.revision(),
             vec![Arc::new(NamedTool("read")), Arc::new(NamedTool("write"))],
@@ -108,8 +105,8 @@ impl PromptContributor for FailingPromptContributor {
     async fn collect_prompt_contributions(
         &self,
         _ctx: RuntimePromptBuildContext,
-    ) -> Result<PromptContributions, ExtensionError> {
-        Err(ExtensionError::Internal(
+    ) -> Result<PromptContributions, RuntimePortError> {
+        Err(RuntimePortError::Internal(
             "intentional prompt failure".into(),
         ))
     }

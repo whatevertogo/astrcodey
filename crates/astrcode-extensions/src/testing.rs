@@ -18,10 +18,11 @@ pub async fn extension_runner_with_extensions(
     host_router: Option<Arc<HostRouter>>,
     extensions: Vec<Arc<dyn Extension>>,
 ) -> Result<Arc<ExtensionRunner>, ExtensionError> {
-    let runner = Arc::new(ExtensionRunner::new(operation_timeout));
+    let mut builder = ExtensionRunner::builder(operation_timeout);
     if let Some(router) = host_router {
-        runner.bind_host_router(router);
+        builder = builder.with_host_router(router);
     }
+    let runner = Arc::new(builder.build());
     for ext in extensions {
         let extension_id = ext.manifest().id().to_owned();
         let registered = match runner.register(ext).await {

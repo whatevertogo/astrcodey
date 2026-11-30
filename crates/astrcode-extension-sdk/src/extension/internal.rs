@@ -8,44 +8,38 @@ use std::{
 
 use astrcode_core::{
     event::{EventDeliveryReceipt, EventSendError},
-    message_attachment::MessageAttachment,
-    types::{EventId, SessionId, ToolCallId},
+    types::{EventId, SessionId},
+};
+pub use astrcode_core::hooks::{
+    HookInput, RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
+    RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
+    RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
+    RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext, append_provider_messages,
+    append_user_message_text, replace_post_tool_result, replace_pre_tool_input,
+    replace_provider_messages, replace_user_message_text, runtime_continue_after_stop_context,
+    runtime_lifecycle_context, runtime_lifecycle_for_step_start, runtime_post_compact_context,
+    runtime_post_tool_use_context, runtime_pre_compact_context, runtime_pre_tool_use_context,
+    runtime_prompt_build_context, runtime_provider_context, runtime_provider_settlement_context,
+    runtime_user_message_envelope_context,
 };
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CommandCompletionContext, CommandContext, CommandDiscoveryContext, ContinueAfterStopPayload,
-    CustomEventContext, CustomEventDeclaration, CustomEventDelivery, CustomEventEmitter,
-    ExchangeSummary, ExtensionCallContext, ExtensionConfig, ExtensionHttpRequest,
-    ExtensionHttpRoute, ExtensionPaths, ExtensionStartContext, ExtensionStopContext,
-    ExtensionTasks, HookContext, HttpContext, LifecyclePayload, PostCompactPayload,
-    PostToolUsePayload, PreCompactPayload, PreToolUsePayload, PromptBuildPayload,
-    ProviderContributionId, ProviderPayload, ProviderRequestId, ProviderSettlementPayload,
-    StopReason, ToolContext, ToolDiscoveryContext, ToolPlanContext, UserMessageEnvelopePayload,
+    CommandCompletionContext, CommandContext, CommandDiscoveryContext, CustomEventContext,
+    CustomEventDeclaration, CustomEventDelivery, CustomEventEmitter, ExtensionCallContext,
+    ExtensionConfig, ExtensionHttpRequest, ExtensionHttpRoute, ExtensionPaths,
+    ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookContext, HttpContext,
+    ProviderContributionId, ProviderSettlementPayload, StopReason, ToolContext,
+    ToolDiscoveryContext, ToolPlanContext,
 };
-pub use super::{
-    hooks::{
-        HookInput, RuntimeContinueAfterStopContext, RuntimeHookCallContext,
-        RuntimeLifecycleContext, RuntimePostCompactContext, RuntimePostToolUseContext,
-        RuntimePreCompactContext, RuntimePreToolUseContext, RuntimePromptBuildContext,
-        RuntimeProviderContext, RuntimeProviderSettlementContext,
-        RuntimeUserMessageEnvelopeContext,
-    },
-    registration_validation::{
-        canonical_registration_name, canonicalize_command_name, custom_event_subscription_matches,
-        extension_http_route_patterns_conflict, fixed_hook_mode, has_duplicate_registration_name,
-        hook_mode_is_supported, match_extension_http_route, normalize_custom_event_subscription,
-        validate_custom_event_subscription, validate_extension_http_route,
-    },
+pub use super::registration_validation::{
+    canonical_registration_name, canonicalize_command_name, custom_event_subscription_matches,
+    extension_http_route_patterns_conflict, fixed_hook_mode, has_duplicate_registration_name,
+    hook_mode_is_supported, match_extension_http_route, normalize_custom_event_subscription,
+    validate_custom_event_subscription, validate_extension_http_route,
 };
-use crate::{
-    config::ModelSelection,
-    host::ExtensionHost,
-    llm::LlmMessage,
-    permission::ApprovalMode,
-    tool::{ToolDefinition, ToolResult},
-};
+use crate::{config::ModelSelection, host::ExtensionHost, tool::ToolDefinition};
 
 /// Host-bound event ingress. Extension authors emit through [`CustomEventEmitter`].
 #[async_trait]
@@ -185,93 +179,6 @@ where
     HookContext::from_runtime(call, input)
 }
 
-pub fn runtime_continue_after_stop_context(
-    call: RuntimeHookCallContext,
-    assistant_text: impl Into<String>,
-    finish_reason: impl Into<String>,
-    continuations_this_turn: u32,
-) -> RuntimeContinueAfterStopContext {
-    HookInput::new(
-        call,
-        ContinueAfterStopPayload::new(assistant_text, finish_reason, continuations_this_turn),
-    )
-}
-
-pub fn runtime_user_message_envelope_context(
-    call: RuntimeHookCallContext,
-    text: impl Into<String>,
-    attachments: Vec<MessageAttachment>,
-) -> RuntimeUserMessageEnvelopeContext {
-    HookInput::new(call, UserMessageEnvelopePayload::new(text, attachments))
-}
-
-pub fn replace_user_message_text(context: &mut RuntimeUserMessageEnvelopeContext, text: String) {
-    context.replace_text(text);
-}
-
-pub fn append_user_message_text(context: &mut RuntimeUserMessageEnvelopeContext, text: &str) {
-    context.append_text(text);
-}
-
-pub fn runtime_pre_tool_use_context(
-    call: RuntimeHookCallContext,
-    call_id: ToolCallId,
-    tool_name: impl Into<String>,
-    tool_input: serde_json::Value,
-    approval_mode: ApprovalMode,
-    available_tools: Vec<ToolDefinition>,
-) -> RuntimePreToolUseContext {
-    HookInput::new(
-        call,
-        PreToolUsePayload::new(
-            call_id,
-            tool_name,
-            tool_input,
-            approval_mode,
-            available_tools,
-        ),
-    )
-}
-
-pub fn replace_pre_tool_input(
-    context: &mut RuntimePreToolUseContext,
-    tool_input: serde_json::Value,
-) {
-    context.replace_tool_input(tool_input);
-}
-
-pub fn runtime_post_tool_use_context(
-    call: RuntimeHookCallContext,
-    call_id: ToolCallId,
-    tool_name: impl Into<String>,
-    tool_input: serde_json::Value,
-    tool_result: ToolResult,
-) -> RuntimePostToolUseContext {
-    HookInput::new(
-        call,
-        PostToolUsePayload::new(call_id, tool_name, tool_input, tool_result),
-    )
-}
-
-pub fn replace_post_tool_result(context: &mut RuntimePostToolUseContext, content: String) {
-    context.replace_result_content(content);
-}
-
-pub fn runtime_provider_context(
-    call: RuntimeHookCallContext,
-    request_id: ProviderRequestId,
-    messages: Vec<std::sync::Arc<LlmMessage>>,
-) -> RuntimeProviderContext {
-    HookInput::new(call, ProviderPayload::new(request_id, messages))
-}
-
-pub fn runtime_provider_settlement_context(
-    call: RuntimeHookCallContext,
-    request_id: ProviderRequestId,
-) -> RuntimeProviderSettlementContext {
-    RuntimeProviderSettlementContext::new(call, request_id)
-}
-
 pub fn author_provider_settlement_context(
     call: ExtensionCallContext,
     runtime: &RuntimeProviderSettlementContext,
@@ -282,65 +189,6 @@ pub fn author_provider_settlement_context(
         ProviderSettlementPayload::new(runtime.request_id().clone(), contribution_id),
     );
     HookContext::from_runtime(call, &input)
-}
-
-pub fn replace_provider_messages(context: &mut RuntimeProviderContext, messages: Vec<LlmMessage>) {
-    context.replace_messages(messages);
-}
-
-pub fn append_provider_messages(context: &mut RuntimeProviderContext, messages: Vec<LlmMessage>) {
-    context.append_messages(messages);
-}
-
-pub fn runtime_prompt_build_context(
-    call: RuntimeHookCallContext,
-    tools: Vec<ToolDefinition>,
-) -> RuntimePromptBuildContext {
-    HookInput::new(call, PromptBuildPayload::new(tools))
-}
-
-pub fn runtime_pre_compact_context(
-    call: RuntimeHookCallContext,
-    trigger: astrcode_core::compaction::CompactTrigger,
-    source_messages: Vec<LlmMessage>,
-    retained_file_limit: usize,
-) -> RuntimePreCompactContext {
-    HookInput::new(
-        call,
-        PreCompactPayload::new(trigger, source_messages, retained_file_limit),
-    )
-}
-
-pub fn runtime_post_compact_context(
-    call: RuntimeHookCallContext,
-    trigger: astrcode_core::compaction::CompactTrigger,
-    message_count: usize,
-    pre_tokens: usize,
-    post_tokens: usize,
-    summary: String,
-) -> RuntimePostCompactContext {
-    HookInput::new(
-        call,
-        PostCompactPayload::new(trigger, message_count, pre_tokens, post_tokens, summary),
-    )
-}
-
-pub fn runtime_lifecycle_context(
-    call: RuntimeHookCallContext,
-    last_exchange: Option<ExchangeSummary>,
-    mid_turn_user_messages_synced: u32,
-) -> RuntimeLifecycleContext {
-    HookInput::new(
-        call,
-        LifecyclePayload::new(last_exchange).for_step_start(mid_turn_user_messages_synced),
-    )
-}
-
-pub fn runtime_lifecycle_for_step_start(
-    context: RuntimeLifecycleContext,
-    mid_turn_user_messages_synced: u32,
-) -> RuntimeLifecycleContext {
-    context.map_payload(|payload| payload.for_step_start(mid_turn_user_messages_synced))
 }
 
 pub fn tool_discovery_context(

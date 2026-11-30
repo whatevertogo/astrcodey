@@ -1,19 +1,19 @@
 //! S5R subprocess extension runtime.
 //!
-//! Owns the peer state machine ([`peer`]) and the explicitly-owned I/O driver
-//! ([`peer_runtime`]) that host and worker both consume. The wire *contract*
-//! (messages, framing, operation catalog) stays in
-//! `astrcode_extension_sdk::wire`; this crate turns a ready [`Peer`] into a
-//! running subprocess session.
+//! Owns the S5R subprocess wire framing, handshake manifest, and peer protocol
+//! ([`wire`], [`s5r`]), together with the peer state machine ([`peer`]) and the
+//! explicitly-owned I/O driver ([`peer_runtime`]) that host and worker both consume.
 //!
 //! It lives outside the SDK because the SDK is the authoring surface, while
-//! this is runtime machinery shared by `astrcode-extensions` (host) and
+//! this is subprocess runtime machinery shared by `astrcode-extensions` (host) and
 //! `astrcode-extension-worker` (worker); moving it into either side would
 //! invert the host/worker dependency direction.
 
 mod frame;
 pub mod peer;
 pub mod peer_runtime;
+pub mod s5r;
+pub mod wire;
 
 pub use peer::{
     HostInitialization, HostInitialized, Peer, PeerError, Ready, Uninitialized,

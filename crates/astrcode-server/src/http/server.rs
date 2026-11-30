@@ -26,7 +26,7 @@ use crate::{bootstrap::ServerApp, server_event_bus::ServerEventBus};
 
 type RouterParts = (Router, Arc<ServerEventBus>);
 
-const MAX_PROMPT_HTTP_BODY_BYTES: usize = crate::turn_scheduler::MAX_PROMPT_TEXT_BYTES
+const MAX_PROMPT_HTTP_BODY_BYTES: usize = astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
     + astrcode_core::message_attachment::MAX_ATTACHMENTS
         * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
     + 64 * 1024;

@@ -60,7 +60,10 @@ pub(super) async fn invoke(
 ) -> Result<Value, ErrorPayload> {
     match operation {
         HostOperation::SessionStateRead => {
-            dispatch(operation, input, |request| read_state(request, ctx)).await
+            dispatch(operation, input, |request| {
+                read_state(request, ctx, state_writes)
+            })
+            .await
         },
         HostOperation::SessionStateWrite => {
             dispatch(operation, input, |request| {
@@ -81,16 +84,17 @@ pub(super) async fn invoke(
 async fn read_state(
     request: HostSessionStateReadRequest,
     ctx: &InvokeContext,
+    state_writes: &SessionStateWriteGates,
 ) -> Result<HostSessionStateReadOutput, ErrorPayload> {
     let key = request.key;
     let base = ctx
         .session_store_dir
         .as_ref()
-        .cloned()
         .ok_or_else(|| backend_unavailable("session_store_dir missing"))?;
-    let extension_id = ctx.extension_id.clone();
+    let path = extension_data_dir(base, &ctx.extension_id).join(key);
+    let state_guard = state_writes.lock(&path).await;
     let content = run_blocking_io(move || {
-        let path = extension_data_dir(&base, &extension_id).join(key);
+        let _state_guard = state_guard;
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -178,5 +182,74 @@ fn event_emit_error(error: ExtensionError) -> ErrorPayload {
             ErrorPayload::new(WireErrorCode::EmitFailed, error.to_string())
         },
         error => ErrorPayload::new(WireErrorCode::EmitFailed, error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use astrcode_extension_sdk::extension::internal::extension_tasks;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_state_serializes_with_same_path_write_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let gates = Arc::new(SessionStateWriteGates::default());
+        let ctx = InvokeContext {
+            extension_id: "ext-state".into(),
+            session_store_dir: Some(temp.path().to_path_buf()),
+            tasks: Some(extension_tasks("ext-state")),
+            ..InvokeContext::default()
+        };
+        let same_path = extension_data_dir(temp.path(), "ext-state").join("active.json");
+        write_state(
+            HostSessionStateWriteRequest {
+                key: "other.json".into(),
+                content: "other-value".into(),
+            },
+            &ctx,
+            &gates,
+        )
+        .await
+        .unwrap();
+
+        let held_write_guard = gates.lock(&same_path).await;
+        let unrelated = read_state(
+            HostSessionStateReadRequest {
+                key: "other.json".into(),
+            },
+            &ctx,
+            &gates,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unrelated.content.as_deref(), Some("other-value"));
+
+        let read_gates = Arc::clone(&gates);
+        let read_ctx = ctx.clone();
+        let mut blocked_read = tokio::spawn(async move {
+            read_state(
+                HostSessionStateReadRequest {
+                    key: "active.json".into(),
+                },
+                &read_ctx,
+                &read_gates,
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut blocked_read)
+                .await
+                .is_err(),
+            "read_state must wait while the same key's write gate is held"
+        );
+
+        write_file_atomic(&same_path, "committed-value").unwrap();
+        drop(held_write_guard);
+
+        let output = blocked_read.await.unwrap().unwrap();
+        assert_eq!(output.content.as_deref(), Some("committed-value"));
     }
 }

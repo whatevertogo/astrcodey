@@ -2,7 +2,7 @@ FROM rustlang/rust:nightly-bookworm@sha256:1bb02816a99b185e05389d95b6a7f203ebd88
 
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release -p astrcode-cli --features dev-mode
+RUN cargo build --locked --release -p astrcode-cli
 
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
 

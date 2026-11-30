@@ -1,7 +1,9 @@
 //! Session error type.
 
-use astrcode_core::types::{SessionId, ToolCallId, TurnId};
-use astrcode_extension_sdk::extension::ExtensionError;
+use astrcode_core::{
+    runtime_ports::RuntimePortError,
+    types::{SessionId, ToolCallId, TurnId},
+};
 use astrcode_storage::StorageError;
 
 use crate::session_event_sink::SessionEventPublishError;
@@ -14,7 +16,7 @@ pub enum SessionError {
     #[error("Event publish error: {0}")]
     EventPublish(#[from] SessionEventPublishError),
     #[error("Extension error: {0}")]
-    Extension(#[from] ExtensionError),
+    Extension(#[from] RuntimePortError),
     #[error("extension runtime changed during session preparation after {attempts} attempts")]
     RuntimeUnstable { attempts: usize },
     #[error("session parent chain contains a cycle at {session_id}")]

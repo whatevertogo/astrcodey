@@ -4,18 +4,14 @@ use std::sync::Arc;
 
 use astrcode_core::{
     config::ModelSelection,
-    llm::{LlmMessage, LlmProviderBindings},
-    types::*,
-};
-use astrcode_extension_sdk::{
-    extension::{
-        ExchangeSummary, ExtensionError, LifecycleEvent,
-        internal::{
-            RuntimeHookCallContext, RuntimeLifecycleContext, RuntimeProviderContext,
-            runtime_lifecycle_context, runtime_provider_context,
-        },
+    hooks::{
+        ExchangeSummary, LifecycleEvent, ProviderRequestId, RuntimeHookCallContext,
+        RuntimeLifecycleContext, RuntimeProviderContext, runtime_lifecycle_context,
+        runtime_provider_context,
     },
-    runtime_ports::TurnHooks,
+    llm::{LlmMessage, LlmProviderBindings},
+    runtime_ports::{RuntimePortError, TurnHooks},
+    types::*,
 };
 use astrcode_session_projection::SessionReadModel;
 use tokio_util::sync::CancellationToken;
@@ -118,7 +114,7 @@ impl SharedTurnContext {
     /// 构造 provider hook 的 ctx，附带本次 LLM 请求的 messages（共享 `Arc`，零拷贝）。
     pub(crate) fn provider_ctx(
         &self,
-        request_id: astrcode_extension_sdk::extension::ProviderRequestId,
+        request_id: ProviderRequestId,
         messages: Vec<Arc<LlmMessage>>,
     ) -> RuntimeProviderContext {
         runtime_provider_context(self.hook_call_context(), request_id, messages)
@@ -153,7 +149,7 @@ pub enum TurnError {
     #[error("Tool error: {0}")]
     Tool(#[from] astrcode_core::tool::ToolError),
     #[error("Extension error: {0}")]
-    Extension(#[from] ExtensionError),
+    Extension(#[from] RuntimePortError),
     #[error("{0}")]
     Session(#[from] crate::SessionError),
     #[error("session projection error: {0}")]

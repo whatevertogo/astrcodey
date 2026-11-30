@@ -6,7 +6,7 @@
 //! machine, and the adapter that presents the remote extension as the same
 //! in-process [`Extension`] contracts bundled extensions implement.
 //!
-//! See `astrcode-extension-sdk::s5r` for the shared protocol types and
+//! See `astrcode-s5r-runtime::s5r` for the shared protocol types and
 //! `docs/architecture/s5r-3-implementation.md` for the protocol decisions.
 
 mod session_support;
@@ -32,6 +32,9 @@ use astrcode_extension_sdk::{
         ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         internal::extension_config_value,
     },
+    tool::{ExecutionMode, ToolPlan},
+};
+use astrcode_s5r_runtime::{
     s5r::{
         ToolInvocationPhase, ToolInvocationRequest, ToolInvocationScope, ToolPlanDto,
         hooks::{
@@ -40,7 +43,6 @@ use astrcode_extension_sdk::{
             ProviderContributionHookInput, ProviderHookInput, ToolUseHookInput,
         },
     },
-    tool::{ExecutionMode, ToolPlan},
     wire::{HandlerEffect, HandlerId, HandlerKind, HandlerResult},
 };
 use serde_json::{Value, json};
@@ -400,7 +402,7 @@ fn require_transport_invoke_ctx(
     })
 }
 
-/// Serializes a typed hook input DTO (`astrcode_extension_sdk::s5r::hooks`) to the wire
+/// Serializes a typed hook input DTO (`astrcode_s5r_runtime::s5r::hooks`) to the wire
 /// `input` field. Worker-side typed handlers deserialize the same DTO, so the payload
 /// shape has a single source.
 fn serialize_hook_input(input: impl serde::Serialize) -> Result<Value, ExtensionError> {
@@ -928,9 +930,7 @@ impl astrcode_extension_sdk::extension::ServiceHandler for S5rServiceHandler {
                 ExtensionError::Host(error) => error,
                 other => HostError::new(WireErrorCode::DispatchFailed, other.to_string()),
             })?;
-        if result.effect != astrcode_extension_sdk::wire::HandlerEffect::Ok
-            || !result.continuations.is_empty()
-        {
+        if result.effect != HandlerEffect::Ok || !result.continuations.is_empty() {
             return Err(HostError::new(
                 WireErrorCode::InvalidInput,
                 "invalid service handler result",

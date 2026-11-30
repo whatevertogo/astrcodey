@@ -8,7 +8,7 @@ pub mod extension;
 
 // Shared primitives moved to astrcode-core (both the host runtime and
 // bundled extensions consume them); re-exported here to keep the SDK path stable.
-pub use astrcode_core::{discovery, frontmatter, hostpaths, shell, time};
+pub use astrcode_core::{discovery, frontmatter, hostpaths, runtime_ports, shell, time, transport};
 
 pub mod config {
     pub use astrcode_core::config::ModelSelection;
@@ -144,10 +144,7 @@ pub mod builder;
 pub mod host;
 pub mod manifest;
 pub mod model_stream;
-pub mod runtime_ports;
-pub mod s5r;
 pub mod session;
-pub mod transport;
 pub mod wire;
 
 pub use wire::WireErrorCode;

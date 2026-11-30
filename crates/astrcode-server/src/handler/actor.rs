@@ -6,14 +6,13 @@
 use std::sync::Arc;
 
 use astrcode_protocol::commands::ClientCommand;
+use astrcode_runtime::{
+    ServerRuntime, SessionCommandService,
+    turn_scheduler::{TurnCompletion, TurnCompletionEvent, TurnScheduler},
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{CommandHandler, HandlerError};
-use crate::{
-    bootstrap::ServerRuntime,
-    session_command_service::SessionCommandService,
-    turn_scheduler::{TurnCompletion, TurnCompletionEvent, TurnScheduler},
-};
 
 /// Command actor 队列容量；满时 `send().await` 对调用方施加背压。
 pub(in crate::handler) const COMMAND_ACTOR_CAPACITY: usize = 256;

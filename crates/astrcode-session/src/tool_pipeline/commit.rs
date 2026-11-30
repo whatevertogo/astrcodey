@@ -3,9 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use astrcode_extension_sdk::extension::{
-    PostToolUseResult, internal::runtime_post_tool_use_context,
-};
+use astrcode_core::hooks::{PostToolUseResult, runtime_post_tool_use_context};
 
 use super::{
     ToolCalls,

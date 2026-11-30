@@ -1,7 +1,7 @@
 use std::{io, os::unix::process::CommandExt, process::Command};
 
 pub(crate) fn normalize_tmp_launch() -> io::Result<()> {
-    let Some(executable) = astrcode_paths::trusted_tmp_launch_path(&std::env::current_exe()?)?
+    let Some(executable) = astrcode_infra::trusted_tmp_launch_path(&std::env::current_exe()?)?
     else {
         return Ok(());
     };

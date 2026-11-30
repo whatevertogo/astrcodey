@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use astrcode_core::{
     llm::{
-        LlmContent, LlmMessage, LlmRole,
+        LlmContent, LlmMessage, LlmRole, ProviderCallIdResolver,
         thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping},
     },
     tool::ToolDefinition,
@@ -141,8 +141,10 @@ fn convert_messages(
 ) -> (Option<serde_json::Value>, Vec<serde_json::Value>) {
     let mut system_blocks: Vec<serde_json::Value> = Vec::new();
     let mut api_messages: Vec<serde_json::Value> = Vec::new();
+    let mut call_ids = ProviderCallIdResolver::new();
 
     for msg in messages {
+        let msg = msg.as_ref();
         match msg.role {
             LlmRole::System => {
                 let text = msg.joined_text("\n");
@@ -155,13 +157,13 @@ fn convert_messages(
                 }
             },
             LlmRole::User => {
-                api_messages.push(AnthropicMapper::map_user(msg));
+                api_messages.push(AnthropicMapper::map_user(msg, &call_ids));
             },
             LlmRole::Assistant => {
-                api_messages.push(AnthropicMapper::map_assistant(msg));
+                api_messages.push(AnthropicMapper::map_assistant(msg, &mut call_ids));
             },
             LlmRole::Tool => {
-                let block = convert_tool_result_block(msg);
+                let block = convert_tool_result_block(msg, &call_ids);
                 if let Some(last) = api_messages.last_mut()
                     && last["role"] == "user"
                     && has_only_tool_results(last)
@@ -197,7 +199,10 @@ fn convert_messages(
 struct AnthropicMapper;
 
 impl AnthropicMapper {
-    fn map_user(message: &LlmMessage) -> serde_json::Value {
+    fn map_user<'a>(
+        message: &'a LlmMessage,
+        call_ids: &ProviderCallIdResolver<'a>,
+    ) -> serde_json::Value {
         let mut content = message
             .content
             .iter()
@@ -210,7 +215,11 @@ impl AnthropicMapper {
                     tool_call_id,
                     content,
                     is_error,
-                } => Some(Self::tool_result(tool_call_id, content, *is_error)),
+                } => Some(Self::tool_result(
+                    call_ids.resolve_tool_result(tool_call_id),
+                    content,
+                    *is_error,
+                )),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -220,7 +229,10 @@ impl AnthropicMapper {
         serde_json::json!({"role": "user", "content": content})
     }
 
-    fn map_assistant(message: &LlmMessage) -> serde_json::Value {
+    fn map_assistant<'a>(
+        message: &'a LlmMessage,
+        call_ids: &mut ProviderCallIdResolver<'a>,
+    ) -> serde_json::Value {
         let mut content = message
             .content
             .iter()
@@ -228,16 +240,20 @@ impl AnthropicMapper {
                 LlmContent::Text { text } => Some(Self::text(text)),
                 LlmContent::ToolCall {
                     call_id,
+                    provider_call_id,
                     name,
                     arguments,
                     raw_arguments,
-                    ..
-                } => Some(Self::tool_call(
-                    call_id,
-                    name,
-                    arguments,
-                    raw_arguments.as_deref(),
-                )),
+                } => {
+                    let resolved_id =
+                        call_ids.resolve_tool_call(call_id, provider_call_id.as_deref());
+                    Some(Self::tool_call(
+                        resolved_id,
+                        name,
+                        arguments,
+                        raw_arguments.as_deref(),
+                    ))
+                },
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -294,7 +310,10 @@ impl AnthropicMapper {
     }
 }
 
-fn convert_tool_result_block(msg: &LlmMessage) -> serde_json::Value {
+fn convert_tool_result_block<'a>(
+    msg: &'a LlmMessage,
+    call_ids: &ProviderCallIdResolver<'a>,
+) -> serde_json::Value {
     for content in &msg.content {
         if let LlmContent::ToolResult {
             tool_call_id,
@@ -302,7 +321,11 @@ fn convert_tool_result_block(msg: &LlmMessage) -> serde_json::Value {
             is_error,
         } = content
         {
-            return AnthropicMapper::tool_result(tool_call_id, content, *is_error);
+            return AnthropicMapper::tool_result(
+                call_ids.resolve_tool_result(tool_call_id),
+                content,
+                *is_error,
+            );
         }
     }
     AnthropicMapper::tool_result("", "", false)
@@ -374,7 +397,7 @@ mod tests {
     #[test]
     fn user_message_converts_text() {
         let msg = Arc::new(LlmMessage::user("hello"));
-        let json = AnthropicMapper::map_user(&msg);
+        let json = AnthropicMapper::map_user(&msg, &ProviderCallIdResolver::new());
         assert_eq!(json["role"], "user");
         assert_eq!(json["content"][0]["type"], "text");
         assert_eq!(json["content"][0]["text"], "hello");
@@ -392,7 +415,7 @@ mod tests {
             name: None,
             reasoning_content: None,
         };
-        let mapped = AnthropicMapper::map_user(&user_tool_result);
+        let mapped = AnthropicMapper::map_user(&user_tool_result, &ProviderCallIdResolver::new());
         assert_eq!(mapped["content"][0]["content"][0]["type"], "image");
     }
 
@@ -427,12 +450,88 @@ mod tests {
                 name: None,
                 reasoning_content: None,
             };
-            let json = AnthropicMapper::map_assistant(&msg);
+            let json = AnthropicMapper::map_assistant(&msg, &mut ProviderCallIdResolver::new());
             let block = &json["content"][0];
             assert_eq!(block["type"], "tool_use");
             assert_eq!(block["id"], "call_1");
             assert_eq!(block["name"], "read");
             assert_eq!(block["input"], expected, "raw arguments: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn remaps_provider_call_ids_and_clears_reused_ids_across_request_and_count_bodies() {
+        let messages = vec![
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    call_id: "runtime-0".into(),
+                    provider_call_id: Some("toolu_0".into()),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage::tool("read", "runtime-0", "a", false)),
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    call_id: "runtime-1".into(),
+                    provider_call_id: Some("toolu_0".into()),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "b.rs"}),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage {
+                role: LlmRole::User,
+                content: vec![LlmContent::ToolResult {
+                    tool_call_id: "runtime-1".into(),
+                    content: "b".into(),
+                    is_error: false,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    call_id: "runtime-0".into(),
+                    provider_call_id: Some("runtime-0".into()),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "c.rs"}),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage::tool("read", "runtime-0", "c", false)),
+        ];
+        let config = AnthropicRequestConfig {
+            model_id: "claude-test",
+            max_output_tokens: 1024,
+            supports_strict_tool_use: false,
+            thinking: &ThinkingConfig::default(),
+            thinking_capability: None,
+        };
+
+        let request_body = build_request_body(config, &messages, &[], false).unwrap();
+        let count_body = build_count_tokens_body(config, &messages, &[]);
+
+        for body in [&request_body, &count_body] {
+            assert_eq!(body["messages"][0]["content"][0]["id"], "toolu_0");
+            assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], "toolu_0");
+            assert_eq!(body["messages"][2]["content"][0]["id"], "toolu_0");
+            assert_eq!(body["messages"][3]["content"][0]["tool_use_id"], "toolu_0");
+            assert_eq!(body["messages"][4]["content"][0]["id"], "runtime-0");
+            assert_eq!(
+                body["messages"][5]["content"][0]["tool_use_id"],
+                "runtime-0"
+            );
         }
     }
 

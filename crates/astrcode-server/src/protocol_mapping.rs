@@ -1,15 +1,21 @@
 //! Internal domain and extension types mapped at the server protocol boundary.
 
 use astrcode_context::is_compact_summary_message;
-use astrcode_core::llm::{LlmContent, LlmMessage};
+use astrcode_core::{
+    llm::{LlmContent, LlmMessage},
+    types::SessionId,
+};
 use astrcode_extension_sdk::extension::{
     CommandAvailability, CommandExecution, CustomEventDeclaration, CustomEventSourceFilter,
     CustomEventSubscription, ExtensionCapability, ExtensionHttpMethod, Keybinding,
     SessionCommandKind, SlashCommand, StatusItem, TransportFeature,
 };
 use astrcode_protocol::{
-    agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto},
-    events::{KeybindingDto, MessageDto, SessionSnapshot, SlashCommandInfoDto, StatusItemInfoDto},
+    agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
+    events::{
+        ClientNotification, KeybindingDto, MessageDto, SessionSnapshot, SlashCommandInfoDto,
+        StatusItemInfoDto,
+    },
     http::{
         CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
         CustomEventSubscriptionDto, StatusItemDto, TransportFeatureDto,
@@ -19,9 +25,67 @@ use astrcode_protocol::{
         ExtensionHttpMethodDto, MessageRoleDto, SessionCommandKindDto,
     },
 };
+use astrcode_runtime::{
+    RuntimeNotification, runtime_event_bus::AgentSessionProgressView,
+    session_command_contract::CommandInfo,
+};
 use astrcode_session_projection::{AgentSessionLinkView, AgentSessionStatus, SessionReadModel};
 
-use crate::session_command_contract::CommandInfo;
+pub(crate) fn agent_session_progress_to_dto(
+    child_session_id: &SessionId,
+    progress: AgentSessionProgressView,
+) -> AgentSessionUpdateDto {
+    AgentSessionUpdateDto::Progress {
+        child_session_id: child_session_id.to_string(),
+        phase: progress.phase.into(),
+        current_tool: progress.current_tool,
+    }
+}
+
+pub(crate) fn runtime_notification_to_client_notification(
+    notification: &RuntimeNotification,
+) -> ClientNotification {
+    match notification {
+        RuntimeNotification::Event(event) => ClientNotification::Event((**event).clone()),
+        RuntimeNotification::SessionResumed { session_id, state } => {
+            ClientNotification::SessionResumed {
+                session_id: session_id.to_string(),
+                snapshot: session_snapshot(state),
+            }
+        },
+        RuntimeNotification::ExtensionCommandResult {
+            command_name,
+            content,
+            is_error,
+        } => ClientNotification::ExtensionCommandResult {
+            command_name: command_name.clone(),
+            content: content.clone(),
+            is_error: *is_error,
+        },
+        RuntimeNotification::StatusItemUpdate { id, text } => {
+            ClientNotification::StatusItemUpdate {
+                id: id.clone(),
+                text: text.clone(),
+            }
+        },
+        RuntimeNotification::GlobalCustomEvent {
+            session_id,
+            extension_id,
+            event_type,
+            schema_version,
+            payload,
+        } => ClientNotification::GlobalCustomEvent {
+            session_id: session_id.to_string(),
+            extension_id: extension_id.clone(),
+            event_type: event_type.clone(),
+            schema_version: *schema_version,
+            payload: payload.clone(),
+        },
+        RuntimeNotification::ExtensionRegistryChanged => {
+            ClientNotification::ExtensionRegistryChanged
+        },
+    }
+}
 
 pub(crate) fn agent_session_link_to_dto(link: &AgentSessionLinkView) -> AgentSessionLinkDto {
     AgentSessionLinkDto {

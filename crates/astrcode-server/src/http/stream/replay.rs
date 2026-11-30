@@ -126,7 +126,7 @@ async fn latest_event_seq(
     runtime: &ServerRuntime,
     session_id: &SessionId,
 ) -> Result<u64, ReplayError> {
-    match runtime.session_manager.latest_cursor(session_id).await? {
+    match runtime.session_manager().latest_cursor(session_id).await? {
         Some(cursor) => cursor
             .parse()
             .map_err(|source| ReplayError::InvalidStoredCursor { cursor, source }),
@@ -149,7 +149,7 @@ pub(super) async fn replay_after_cursor(
 
     let cursor = requested_seq.to_string();
     let events = runtime
-        .session_manager
+        .session_manager()
         .replay_from_limited(session_id, &Cursor::from(cursor), MAX_REPLAY_EVENTS + 1)
         .await?;
     if events.len() > MAX_REPLAY_EVENTS {

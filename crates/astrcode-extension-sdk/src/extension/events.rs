@@ -4,6 +4,7 @@ use astrcode_core::{
     event::{EventDeliveryReceipt, EventSendError},
     types::{EventId, SessionId},
 };
+pub use astrcode_core::hooks::LifecycleEvent;
 use async_trait::async_trait;
 use serde::Serialize;
 
@@ -16,12 +17,6 @@ pub use crate::wire::custom_event::{
     DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES, DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION,
     MAX_CUSTOM_EVENT_PAYLOAD_BYTES, MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN,
 };
-use crate::wire::effects::{HandlerEffect, HandlerResult};
-// ─── Lifecycle Events ────────────────────────────────────────────────────
-/// Core lifecycle events an extension can subscribe to.
-///
-/// Covers the full lifecycle of sessions, turns, tools, LLM providers, and prompt assembly.
-pub use crate::wire::manifest::LifecycleEvent;
 
 // ─── Custom Event System ───────────────────────────────────────────────────
 
@@ -136,24 +131,6 @@ impl CustomEventDisposition {
     pub fn dead_letter(reason: impl Into<String>) -> Self {
         Self::DeadLetter {
             reason: reason.into(),
-        }
-    }
-}
-
-impl From<CustomEventDisposition> for HandlerResult {
-    fn from(disposition: CustomEventDisposition) -> Self {
-        match disposition {
-            CustomEventDisposition::Ack => {
-                Self::effect(HandlerEffect::CustomEventAck, serde_json::Value::Null)
-            },
-            CustomEventDisposition::Retry { reason } => Self::effect(
-                HandlerEffect::CustomEventRetry,
-                serde_json::json!({ "reason": reason }),
-            ),
-            CustomEventDisposition::DeadLetter { reason } => Self::effect(
-                HandlerEffect::CustomEventDeadLetter,
-                serde_json::json!({ "reason": reason }),
-            ),
         }
     }
 }

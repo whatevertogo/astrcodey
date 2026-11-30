@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use astrcode_extension_sdk::hostpaths::is_path_within;
+use astrcode_core::hostpaths::is_path_within;
 
 use super::{PermissionContext, PermissionPolicy, PolicyDecision, paths::extract_tool_paths};
 

@@ -7,6 +7,7 @@ use astrcode_protocol::http::{
     ConversationBlockDto, ConversationCursorDto, ConversationSnapshotResponseDto,
     ConversationStateResponseDto, ToolApprovalDto, ToolCallStatusDto,
 };
+use astrcode_runtime::StreamingSnapshot;
 use astrcode_session_projection::{PendingToolApprovalView, SessionReadModel};
 
 use super::{
@@ -16,7 +17,7 @@ use super::{
     live::control_from_state,
     session_title_from_working_dir,
 };
-use crate::{protocol_mapping::agent_session_link_to_dto, server_event_bus::StreamingSnapshot};
+use crate::protocol_mapping::agent_session_link_to_dto;
 
 pub(in crate::http) fn conversation_to_dto(
     session: &SessionReadModel,

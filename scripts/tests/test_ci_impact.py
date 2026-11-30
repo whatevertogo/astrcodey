@@ -175,13 +175,14 @@ class WorkspaceImpactGraphTests(unittest.TestCase):
     def test_leaf_extension_selects_reverse_closure_without_desktop(self) -> None:
         plan = compute_impact(
             self.root,
-            ["crates/astrcode-extension-todo-tool/src/lib.rs"],
+            ["crates/astrcode-builtin-extensions/src/todo_tool.rs"],
         )
         self.assertTrue(plan.run_rust)
         self.assertFalse(plan.full_workspace)
         self.assertFalse(plan.needs_desktop)
-        self.assertIn("astrcode-extension-todo-tool", plan.affected_crates)
+        self.assertIn("astrcode-builtin-extensions", plan.affected_crates)
         self.assertIn("astrcode-bundled-extensions", plan.affected_crates)
+        self.assertIn("astrcode-runtime", plan.affected_crates)
         self.assertNotIn("astrcode-desktop", plan.affected_crates)
         self.assertNotIn("astrcode-extension-memory", plan.affected_crates)
 

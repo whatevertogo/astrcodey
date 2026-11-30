@@ -9,15 +9,13 @@ use std::{
 use astrcode_core::{
     compaction::CompactStrategy,
     event::{DurableEvent, DurableEventPayload, EventPayload, LiveEventPayload, StoredEvent},
+    hooks::{
+        CompactContributions, CompactRetainedContext, PreCompactResult, RuntimePostCompactContext,
+        RuntimePreCompactContext,
+    },
+    runtime_ports::{RuntimePortError, TurnHooks},
     tool::ToolResultArtifactSlice,
     types::{Cursor, SessionId, new_message_id, new_session_id},
-};
-use astrcode_extension_sdk::{
-    extension::{
-        CompactContributions, CompactRetainedContext, ExtensionError, PreCompactResult,
-        internal::{RuntimePostCompactContext, RuntimePreCompactContext},
-    },
-    runtime_ports::TurnHooks,
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use astrcode_storage::{
@@ -239,7 +237,7 @@ impl TurnHooks for RecordingHooks {
     async fn collect_pre_compact(
         &self,
         ctx: RuntimePreCompactContext,
-    ) -> Result<PreCompactResult, ExtensionError> {
+    ) -> Result<PreCompactResult, RuntimePortError> {
         self.calls.lock().push("pre");
         assert_eq!(ctx.message_count(), 8);
         if matches!(self.scenario, Scenario::Blocked) {
@@ -269,7 +267,7 @@ impl TurnHooks for RecordingHooks {
     async fn notify_post_compact(
         &self,
         ctx: RuntimePostCompactContext,
-    ) -> Result<(), ExtensionError> {
+    ) -> Result<(), RuntimePortError> {
         assert_eq!(ctx.message_count(), 8);
         assert!(!ctx.summary().is_empty());
         self.calls.lock().push("post");

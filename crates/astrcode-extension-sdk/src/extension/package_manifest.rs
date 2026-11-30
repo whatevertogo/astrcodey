@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// One of three manifest layers: the package file (this type) tells the host
 /// how to start a worker; [`crate::extension::ExtensionManifest`] is the
-/// bundled authoring identity; [`crate::wire::manifest::InitializeManifest`]
+/// bundled authoring identity; `astrcode_s5r_runtime::wire::manifest::InitializeManifest`
 /// is the S5R handshake declaration the worker sends once running. Each layer
 /// carries only what its boundary needs.
 ///

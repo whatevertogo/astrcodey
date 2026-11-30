@@ -8,7 +8,10 @@ use astrcode_extension_sdk::{
         PromptContributions, ProviderContributionId, ProviderResult, ToolInputTransformResult,
     },
     tool::ToolResult,
-    wire::{HandlerEffect, HandlerId, HandlerKind, HandlerResult, ToolOutcome},
+};
+use astrcode_s5r_runtime::wire::{
+    HandlerEffect, HandlerId, HandlerKind, HandlerResult, ProviderContributionData,
+    ProviderContributionEffect, ToolOutcome,
 };
 pub(crate) fn parse_http_response(
     resp: &HandlerResult,
@@ -32,23 +35,19 @@ pub(crate) fn parse_provider_contribution(
     if resp.effect != HandlerEffect::ProviderContribution {
         return Err(unexpected_effect("provider_contribution", resp.effect));
     }
-    let data = serde_json::from_value::<astrcode_extension_sdk::wire::ProviderContributionData>(
-        resp.data.clone(),
-    )
-    .map_err(|error| ExtensionError::Internal(format!("parse provider contribution: {error}")))?;
+    let data: ProviderContributionData = serde_json::from_value(resp.data.clone())
+        .map_err(|e| ExtensionError::Internal(format!("parse provider contribution: {e}")))?;
     if data.contribution_id.trim().is_empty() {
         return Err(ExtensionError::Internal(
             "provider contribution id cannot be empty".into(),
         ));
     }
     let effect = match data.effect {
-        astrcode_extension_sdk::wire::ProviderContributionEffect::Unchanged {} => {
-            PreparedProviderEffect::Unchanged
-        },
-        astrcode_extension_sdk::wire::ProviderContributionEffect::ReplaceMessages { messages } => {
+        ProviderContributionEffect::Unchanged {} => PreparedProviderEffect::Unchanged,
+        ProviderContributionEffect::ReplaceMessages { messages } => {
             PreparedProviderEffect::ReplaceMessages(messages)
         },
-        astrcode_extension_sdk::wire::ProviderContributionEffect::AppendMessages { messages } => {
+        ProviderContributionEffect::AppendMessages { messages } => {
             PreparedProviderEffect::AppendMessages(messages)
         },
     };

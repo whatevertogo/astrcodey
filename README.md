@@ -196,14 +196,14 @@ First-party extensions are wired through [`astrcode-bundled-extensions`](crates/
 | Extension | Crate | Description |
 |---|---|---|
 | **Coding** | `astrcode-extension-coding` | Nine first-party workspace and supervised shell tools (`read`, `read_tool_result`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `shell_poll`) |
-| **Agent Tools** | `astrcode-extension-agent-tools` | Sub-agent delegation, agent discovery |
+| **Agent Tools** | `astrcode-builtin-extensions` (`agent_tools`) | Sub-agent delegation, agent discovery |
 | **MCP** | `astrcode-extension-mcp` | MCP protocol client with persistent process pool, background pre-warm, inflight merge |
-| **Skill** | `astrcode-extension-skill` | Slash-command skill discovery and dispatch |
-| **Session Commands** | `astrcode-extension-session-commands` | Declarative `/compact` and `/model` host session commands |
-| **Todo Tool** | `astrcode-extension-todo-tool` | Progress tracking todo list tool |
-| **Mode** | `astrcode-extension-mode` | Agent running mode switching (Code / Plan), with Exit Gate, plan artifact persistence, keybinding & status item registration |
-| **Ask User** | `astrcode-extension-ask-user` | Structured interactive user prompts (`askUser`) with pending state recovery |
-| **Goal** | `astrcode-extension-goal` | Codex-style session goal tracking, token budgets, and automatic continuation |
+| **Skill** | `astrcode-builtin-extensions` (`skill`) | Slash-command skill discovery and dispatch |
+| **Session Commands** | `astrcode-builtin-extensions` (`session_commands`) | Declarative `/compact` and `/model` host session commands |
+| **Todo Tool** | `astrcode-builtin-extensions` (`todo_tool`) | Progress tracking todo list tool |
+| **Mode** | `astrcode-builtin-extensions` (`mode`) | Agent running mode switching (Code / Plan), with Exit Gate, plan artifact persistence, keybinding & status item registration |
+| **Ask User** | `astrcode-builtin-extensions` (`ask_user`) | Structured interactive user prompts (`askUser`) with pending state recovery |
+| **Goal** | `astrcode-builtin-extensions` (`goal`) | Codex-style session goal tracking, token budgets, and automatic continuation |
 | **Memory** | `astrcode-extension-memory` | Project-scoped markdown memory storage (disabled by default) |
 | **Channels** | `astrcode-extension-channels` | Telegram channel bridge for using AstrCode from an external chat (disabled by default) |
 | **Web Tools** | `astrcode-extension-web-tools` | Built-in `web-search` and `fetch-url` tools (DuckDuckGo default; Brave/Serper/DeepSeek optional) |
@@ -270,8 +270,8 @@ cd frontend && npm ci && npm run dev
 # Tauri desktop app (dev mode)
 cd frontend && npm ci && npm run tauri:dev
 
-# Eval framework (requires dev-mode feature)
-cargo run --features dev-mode -- eval
+# Standalone evaluation framework
+cargo run -p astrcode-eval --
 ```
 
 ## Configuration
@@ -295,16 +295,21 @@ For detailed configuration documentation, see [Configuration Guide](docs/configu
           │   TUI    │  │ Web / Tauri Frontend  │  │ ACP Client│
           │ (ratatui)│  │ React 19 + TypeScript │  │  (stdio)  │
           └────┬─────┘  └────────┬─────────────┘  └─────┬─────┘
-               │                  │ SSE / JSON-RPC       │ ACP JSON-RPC
-               │    stdio         │                      │ over stdio
+               │ in-process      │ HTTP / SSE           │ ACP JSON-RPC
+               │                 │                      │ over stdio
                └────────┬────────┘──────────────────────┘
                    ┌─────┴──────┐
-                   │astrcode-cli│  TUI / exec / server launcher
+                   │astrcode-cli│  TUI / exec / server / acp launcher
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
-                   │astrcode-   │  Session management, JSON-RPC + HTTP handler
-                   │server      │  ACP adapter, transport, concurrency control
+                   │astrcode-   │  HTTP/SSE (Axum), stdio JSON-RPC,
+                   │server      │  ACP gateway, ServerEventBus
+                   └─────┬──────┘
+                         │
+                   ┌─────┴──────┐
+                   │astrcode-   │  Transport-agnostic kernel: SessionManager,
+                   │runtime     │  TurnScheduler, ConfigManager, RuntimeEventBus
                    └─────┬──────┘
                          │
                    ┌─────┴───────┐
@@ -325,87 +330,84 @@ For detailed configuration documentation, see [Configuration Guide](docs/configu
                    ┌──────────────────┴─────────┐
                    │ Extension layer             │
                    │ bundled-extensions          │
-                   │ astrcode-extension-coding   │
-                   │ mode · goal · skill · todo  │
-                   │ agent-tools · mcp · memory  │
+                   │ builtin-extensions (7 mods) │
+                   │ coding · mcp · memory       │
                    │ channels · web-tools + IPC  │
                    └────────────────────────────┘
         ┌─────────────────────────────────────┐
         │              Shared layer            │
-        │ core · protocol · storage · log      │
-        │ client                               │
+        │ infra · core · session-projection    │
+        │ storage · protocol                   │
         └─────────────────────────────────────┘
 ```
 
 ## Crates
 
-The Cargo workspace under [`crates/`](crates/) contains **30 crates**, plus [`src-tauri/`](src-tauri/) as the desktop shell (**31 workspace members** total). Crates are grouped by architectural layer (details in [Architecture](docs/architecture.md)).
+The Cargo workspace under [`crates/`](crates/) contains **23 crates**, plus [`src-tauri/`](src-tauri/) as the desktop shell (**24 workspace members** total). Crates are organized into 8 strict dependency layers enforced by [`scripts/check-deps.py`](scripts/check-deps.py) (details in [Architecture](docs/architecture.md) and [Crate Guide](docs/crates.md)).
 
-### Layer 0: Foundation Contracts
+### L1: Foundation
 
 | Crate | Description |
 |---|---|
-| [`astrcode-paths`](crates/astrcode-paths) | Leaf process-level path primitives for product user and data directories |
-| [`astrcode-core`](crates/astrcode-core) | Shared domain types, traits, config system, and prompt composition |
-| [`astrcode-session-projection`](crates/astrcode-session-projection) | Pure durable-event reducer and session read model |
-| [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 wire types, commands, events, and HTTP/UI DTOs |
+| [`astrcode-infra`](crates/astrcode-infra) | Process-level directory primitives (`paths`) and optional `log` feature initialization |
+| [`astrcode-core`](crates/astrcode-core) | Shared domain contracts, config resolution & `provider_catalog`, `hooks` & `runtime_ports`, `transport`, `command` |
 
-### Layer 1: Core Implementations
+### L2: Primitives
+
+| Crate | Description |
+|---|---|
+| [`astrcode-session-projection`](crates/astrcode-session-projection) | Pure durable-event reducer and session read model |
+
+### L3: Services
 
 | Crate | Description |
 |---|---|
 | [`astrcode-ai`](crates/astrcode-ai) | Multi-provider LLM layer (Anthropic and OpenAI-compatible providers), SSE streaming, and retry |
-| [`astrcode-storage`](crates/astrcode-storage) | JSONL event log, snapshots, config persistence, and file locking |
 | [`astrcode-context`](crates/astrcode-context) | Token estimation, context window budgeting, auto-compact, and prompt engine |
-| [`astrcode-log`](crates/astrcode-log) | File rotation, stderr output, and env-filter logging |
+| [`astrcode-storage`](crates/astrcode-storage) | JSONL event log, snapshots, config persistence, and file locking |
+| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | Pure extension authoring & host-domain API and shared wire operation contracts |
+| [`astrcode-s5r-runtime`](crates/astrcode-s5r-runtime) | S5R 3.0 subprocess wire framing, manifest/protocol messages, hook/plan DTOs, peer state machine, and multiplexed I/O driver |
 
-### Layer 2: Session Runtime
-
-| Crate | Description |
-|---|---|
-| [`astrcode-session`](crates/astrcode-session) | Agent loop: turn runner, tool pipeline, LLM stream, compact orchestration, and runtime services |
-
-### Layer 3: Extension System
+### L4: Domain Engines, Wire Contracts & Concrete Extensions
 
 | Crate | Description |
 |---|---|
-| [`astrcode-extension-sdk`](crates/astrcode-extension-sdk) | Extension authoring API plus the shared S5R wire DTO and host-operation contract |
-| [`astrcode-s5r-runtime`](crates/astrcode-s5r-runtime) | Shared S5R subprocess peer state machine, frame transport, I/O driver, and conformance runner |
-| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime, handler dispatch, and remote typed `HostClient` |
+| [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 wire types, commands, events, and HTTP/UI DTOs |
+| [`astrcode-session`](crates/astrcode-session) | Agent loop executing against `astrcode-core::runtime_ports`: turn runner, tool pipeline, LLM stream, compact orchestration |
 | [`astrcode-extensions`](crates/astrcode-extensions) | Host-side extension lifecycle, hook dispatch, capability gating, and disk IPC loader |
-| [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | Composition root that registers all first-party extension crates |
-| [`astrcode-extension-agent-tools`](crates/astrcode-extension-agent-tools) | Sub-agent delegation and agent discovery (Claude Code compatible) |
+| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime, handler dispatch, and remote typed `HostClient` |
+| [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | Consolidated lightweight pure-SDK built-in extensions (`agent_tools`, `ask_user`, `goal`, `mode`, `session_commands`, `skill`, `todo_tool`) |
 | [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Nine first-party tools—read, read_tool_result, write, edit, patch, glob, grep, shell, and shell_poll—using only SDK host capabilities |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP client: stdio/HTTP transports, persistent process pool, pre-warm, and health checks |
-| [`astrcode-extension-skill`](crates/astrcode-extension-skill) | Slash-command skill discovery and Skill tool dispatch |
-| [`astrcode-extension-session-commands`](crates/astrcode-extension-session-commands) | Declarative `/compact` and `/model` host session commands |
-| [`astrcode-extension-todo-tool`](crates/astrcode-extension-todo-tool) | Progress-tracking todo list tool |
-| [`astrcode-extension-mode`](crates/astrcode-extension-mode) | Code / Plan mode switching, exit gate, plan artifact, keybindings, and status bar |
-| [`astrcode-extension-ask-user`](crates/astrcode-extension-ask-user) | Structured user questions, pending interaction state, and protected replies |
-| [`astrcode-extension-goal`](crates/astrcode-extension-goal) | Codex-style session goals, token budgets, and automatic continuation |
 | [`astrcode-extension-memory`](crates/astrcode-extension-memory) | Project-scoped markdown memory (disabled by default) |
 | [`astrcode-extension-channels`](crates/astrcode-extension-channels) | Telegram channel bridge (disabled by default) |
 | [`astrcode-extension-web-tools`](crates/astrcode-extension-web-tools) | Web search and URL fetch tools with SSRF guards and fetch cache |
 
-### Layer 4: Services & Clients
+### L5: Bundled Extensions
 
 | Crate | Description |
 |---|---|
-| [`astrcode-server`](crates/astrcode-server) | Session manager, JSON-RPC/HTTP/ACP handlers, transport, HTTP projection, and SSE |
-| [`astrcode-client`](crates/astrcode-client) | Typed JSON-RPC client, transport abstraction, and stream subscription |
+| [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | Composition root that registers all first-party extensions |
 
-### Layer 5: User Entry Points
-
-| Crate | Description |
-|---|---|
-| [`astrcode-cli`](crates/astrcode-cli) | CLI entry: TUI (ratatui), headless exec, and server launcher |
-| [`src-tauri/`](src-tauri) | Tauri v2 desktop shell: sidecar management, single-instance coordination, and native dialogs |
-
-### Layer 6: Evaluation
+### L6: Application Kernel
 
 | Crate | Description |
 |---|---|
-| [`astrcode-eval`](crates/astrcode-eval) | Benchmark runner: HTTP server control, event-log metrics, and structured reports |
+| [`astrcode-runtime`](crates/astrcode-runtime) | Transport-agnostic application kernel: `bootstrap`, `config_manager`, `session_manager`, `turn_scheduler`, `child_session`, `session_operations`, `session_command_service`, `runtime_event_bus` |
+
+### L7: Protocol Gateway
+
+| Crate | Description |
+|---|---|
+| [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE, stdio JSON-RPC, and ACP protocol gateway over `astrcode-runtime` |
+
+### L8: Entrypoints
+
+| Crate | Description |
+|---|---|
+| [`astrcode-cli`](crates/astrcode-cli) | CLI entry: in-process TUI (ratatui), headless exec, server, and ACP launcher |
+| [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 desktop shell: sidecar management, single-instance coordination, and native dialogs |
+| [`astrcode-eval`](crates/astrcode-eval) | Standalone `astrcode-eval` benchmark & SWE-bench runner: HTTP server control, event-log metrics, and structured reports |
 
 ## Key Design Decisions
 
@@ -509,7 +511,7 @@ Stable sections (Identity, System, Task Guidelines) come first to leverage promp
 | **Exec** | `cargo run -- exec "prompt"` | Headless single-shot execution, supports `--jsonl`|
 | **Server** | `cargo run -- server [--addr 0.0.0.0:3847]` | HTTP/SSE server with JSON-RPC, session management, real-time event streaming |
 | **ACP** | `cargo run -- acp` | ACP stdio adapter for IDE/editor integration |
-| **Eval** | `cargo run --features dev-mode -- eval` | Run evaluation benchmarks (requires `dev-mode` feature) |
+| **Eval** | `cargo run -p astrcode-eval --` | Standalone evaluation benchmark and SWE-bench runner |
 | **Web** | `cd frontend && npm run dev` | Browser-based chat interface connected to the server via SSE |
 | **Desktop** | `cd frontend && npm run tauri:dev` | Tauri desktop app (auto-launches server as sidecar) |
 

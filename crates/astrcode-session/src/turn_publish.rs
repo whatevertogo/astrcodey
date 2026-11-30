@@ -402,20 +402,16 @@ mod tests {
 
     use astrcode_core::{
         event::{CustomEventData, DurableEventPayload, EventPayload, LiveEventPayload},
+        hooks::{
+            ContinueAfterStopResult, LifecycleEvent, PostToolUseResult, PreToolUseAdmission,
+            ProviderEvent, ProviderResult, RuntimeContinueAfterStopContext, RuntimeLifecycleContext,
+            RuntimePostToolUseContext, RuntimePreToolUseContext, RuntimeProviderContext,
+            RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
+            runtime_pre_tool_use_context,
+        },
+        runtime_ports::{RuntimePortError, TurnHooks},
         types::{new_session_id, new_turn_id},
         user_input::UserInput,
-    };
-    use astrcode_extension_sdk::{
-        extension::{
-            ContinueAfterStopResult, ExtensionError, LifecycleEvent, PostToolUseResult,
-            PreToolUseAdmission, ProviderEvent, ProviderResult, UserMessageEnvelopeResult,
-            internal::{
-                RuntimeContinueAfterStopContext, RuntimeLifecycleContext,
-                RuntimePostToolUseContext, RuntimePreToolUseContext, RuntimeProviderContext,
-                RuntimeUserMessageEnvelopeContext, runtime_pre_tool_use_context,
-            },
-        },
-        runtime_ports::TurnHooks,
     };
     use astrcode_storage::{StorageError, in_memory::InMemoryEventStore};
     use tokio::sync::mpsc;
@@ -713,12 +709,12 @@ mod tests {
         async fn emit_pre_tool_use(
             &self,
             ctx: RuntimePreToolUseContext,
-        ) -> Result<PreToolUseAdmission, ExtensionError> {
+        ) -> Result<PreToolUseAdmission, RuntimePortError> {
             let tx = ctx
                 .call()
                 .event_tx()
                 .cloned()
-                .ok_or_else(|| ExtensionError::Internal("no turn event sender".into()))?;
+                .ok_or_else(|| RuntimePortError::Internal("no turn event sender".into()))?;
             tx.send(EventPayload::Durable(DurableEventPayload::CustomEvent(
                 CustomEventData {
                     extension_id: "emit-probe".into(),
@@ -730,7 +726,7 @@ mod tests {
                     payload: serde_json::json!({ "probe": true }),
                 },
             )))
-            .map_err(|_| ExtensionError::Internal("turn event sender closed".into()))?;
+            .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
             tx.send(EventPayload::Live(LiveEventPayload::CustomEvent(
                 CustomEventData {
                     extension_id: "emit-probe".into(),
@@ -742,14 +738,14 @@ mod tests {
                     payload: serde_json::json!({ "probe": true }),
                 },
             )))
-            .map_err(|_| ExtensionError::Internal("turn event sender closed".into()))?;
+            .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
             Ok(PreToolUseAdmission::Allow)
         }
 
         async fn emit_post_tool_use(
             &self,
             _ctx: RuntimePostToolUseContext,
-        ) -> Result<PostToolUseResult, ExtensionError> {
+        ) -> Result<PostToolUseResult, RuntimePortError> {
             Ok(PostToolUseResult::Allow)
         }
 
@@ -757,21 +753,21 @@ mod tests {
             &self,
             _event: ProviderEvent,
             _ctx: RuntimeProviderContext,
-        ) -> Result<ProviderResult, ExtensionError> {
+        ) -> Result<ProviderResult, RuntimePortError> {
             Ok(ProviderResult::Allow)
         }
 
         async fn emit_continue_after_stop(
             &self,
             _ctx: RuntimeContinueAfterStopContext,
-        ) -> Result<ContinueAfterStopResult, ExtensionError> {
+        ) -> Result<ContinueAfterStopResult, RuntimePortError> {
             Ok(ContinueAfterStopResult::EndTurn)
         }
 
         async fn emit_user_message_envelope(
             &self,
             _ctx: RuntimeUserMessageEnvelopeContext,
-        ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
+        ) -> Result<UserMessageEnvelopeResult, RuntimePortError> {
             Ok(UserMessageEnvelopeResult::Allow)
         }
 
@@ -779,7 +775,7 @@ mod tests {
             &self,
             _event: LifecycleEvent,
             _ctx: RuntimeLifecycleContext,
-        ) -> Result<(), ExtensionError> {
+        ) -> Result<(), RuntimePortError> {
             Ok(())
         }
     }
@@ -792,15 +788,15 @@ mod tests {
             &self,
             event: LifecycleEvent,
             ctx: RuntimeLifecycleContext,
-        ) -> Result<(), ExtensionError> {
+        ) -> Result<(), RuntimePortError> {
             match event {
-                LifecycleEvent::TurnStart => Err(ExtensionError::Internal(
+                LifecycleEvent::TurnStart => Err(RuntimePortError::Internal(
                     "injected turn start failure".into(),
                 )),
                 LifecycleEvent::TurnEnd => {
                     let tx =
                         ctx.call().event_tx().cloned().ok_or_else(|| {
-                            ExtensionError::Internal("no turn event sender".into())
+                            RuntimePortError::Internal("no turn event sender".into())
                         })?;
                     tx.send(EventPayload::Durable(DurableEventPayload::CustomEvent(
                         CustomEventData {
@@ -813,7 +809,7 @@ mod tests {
                             payload: serde_json::json!({}),
                         },
                     )))
-                    .map_err(|_| ExtensionError::Internal("turn event sender closed".into()))
+                    .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))
                 },
                 _ => Ok(()),
             }

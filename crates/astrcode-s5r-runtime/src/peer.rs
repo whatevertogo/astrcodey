@@ -1,17 +1,18 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use astrcode_extension_sdk::wire::{
-    WireErrorCode,
-    frame::{FrameError, FrameTransport},
-    manifest::InitializeManifest,
-    protocol::{
-        ActivateMsg, ActivateOutput, ErrorPayload, FeatureName, InitializeMsg, InitializeOutput,
-        PeerInfo, ProtocolError, ResultKind, ResultMsg, S5R_VERSION, WireMessage,
-        encode_wire_message, negotiate_features, parse_wire_message,
+use crate::{
+    frame::{read_traced_frame, write_traced_frame},
+    wire::{
+        WireErrorCode,
+        frame::{FrameError, FrameTransport},
+        manifest::InitializeManifest,
+        protocol::{
+            ActivateMsg, ActivateOutput, ErrorPayload, FeatureName, InitializeMsg,
+            InitializeOutput, PeerInfo, ProtocolError, ResultKind, ResultMsg, S5R_VERSION,
+            WireMessage, encode_wire_message, negotiate_features, parse_wire_message,
+        },
     },
 };
-
-use crate::frame::{read_traced_frame, write_traced_frame};
 
 pub struct Uninitialized {
     local_peer: PeerInfo,
@@ -76,7 +77,7 @@ impl WorkerInitialization {
 /// An S5R peer whose callable surface is determined by its handshake state.
 ///
 /// ```compile_fail
-/// use astrcode_extension_sdk::wire::{HostInitialized, Peer, ProcessStdioTransport};
+/// use astrcode_s5r_runtime::{HostInitialized, Peer, wire::ProcessStdioTransport};
 ///
 /// fn start_runtime(peer: Peer<ProcessStdioTransport, HostInitialized>) {
 ///     peer.into_runtime();
@@ -527,13 +528,16 @@ impl From<serde_json::Error> for PeerError {
 mod tests {
     use std::sync::Arc;
 
-    use astrcode_extension_sdk::wire::frame::FrameTransport;
     use tokio::{
         io::{DuplexStream, ReadHalf, WriteHalf},
         sync::Mutex,
     };
 
     use super::*;
+    use crate::wire::{
+        frame::{FrameTransport, frame_payload, parse_frame_header},
+        protocol::InvokeMsg,
+    };
 
     #[derive(Clone)]
     struct DuplexTransport {
@@ -572,7 +576,7 @@ mod tests {
                 }
                 header.push(byte);
             }
-            let size = astrcode_extension_sdk::wire::frame::parse_frame_header(&header)?;
+            let size = parse_frame_header(&header)?;
             let mut payload = vec![0; size];
             reader.read_exact(&mut payload).await?;
             Ok(payload)
@@ -581,11 +585,7 @@ mod tests {
         async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError> {
             use tokio::io::AsyncWriteExt;
             let mut writer = self.writer.lock().await;
-            writer
-                .write_all(&astrcode_extension_sdk::wire::frame::frame_payload(
-                    payload,
-                )?)
-                .await?;
+            writer.write_all(&frame_payload(payload)?).await?;
             writer.flush().await?;
             Ok(())
         }
@@ -711,7 +711,7 @@ mod tests {
         let (_host, _worker_peer, _manifest) = host.unwrap();
         let worker = worker.unwrap();
 
-        let message = WireMessage::Invoke(astrcode_extension_sdk::wire::protocol::InvokeMsg {
+        let message = WireMessage::Invoke(InvokeMsg {
             id: "invoke-1".into(),
             operation: "astrcode.test".into(),
             input: serde_json::Value::Null,
