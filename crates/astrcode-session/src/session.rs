@@ -134,7 +134,7 @@ impl Session {
             .await?)
     }
 
-    pub async fn write_tool_artifact(
+    pub(crate) async fn write_tool_artifact(
         &self,
         artifact: ToolResultArtifactInput,
     ) -> Result<ToolResultArtifactRef, SessionError> {

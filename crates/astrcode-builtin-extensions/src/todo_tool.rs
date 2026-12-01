@@ -20,7 +20,7 @@ use astrcode_extension_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(crate) const TODO_WRITE_TOOL_NAME: &str = "todoWrite";
+const TODO_WRITE_TOOL_NAME: &str = "todoWrite";
 
 const TODO_WRITE_DESCRIPTION: &str =
     "Update the session todo list to track multi-step task progress.\n\nWhen NOT to use:\n- \
@@ -173,7 +173,7 @@ struct TodoInputItem {
 
 /// Step executor: the main agent itself or a delegated subagent.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) enum TodoExecutor {
+enum TodoExecutor {
     #[serde(rename = "self")]
     #[default]
     MainAgent,
@@ -184,7 +184,7 @@ pub(crate) enum TodoExecutor {
 /// Execution order of a delegated step relative to other steps.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StepMode {
+enum StepMode {
     Serial,
     Parallel,
 }
@@ -192,7 +192,7 @@ pub(crate) enum StepMode {
 /// Progress item status for the single-agent todo list.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ProgressStatus {
+enum ProgressStatus {
     Pending,
     InProgress,
     Completed,
@@ -201,54 +201,51 @@ pub(crate) enum ProgressStatus {
 /// A single progress todo item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ProgressItem {
-    pub content: String,
-    pub active_form: String,
-    pub status: ProgressStatus,
-    pub executor: TodoExecutor,
+struct ProgressItem {
+    content: String,
+    active_form: String,
+    status: ProgressStatus,
+    executor: TodoExecutor,
     #[serde(default)]
-    pub agent_type: Option<String>,
+    agent_type: Option<String>,
     #[serde(default)]
-    pub mode: Option<StepMode>,
+    mode: Option<StepMode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, Value>,
+    metadata: BTreeMap<String, Value>,
 }
 
 /// Persisted session-local progress list.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ProgressList {
-    pub schema_version: u32,
-    pub items: Vec<ProgressItem>,
-    pub updated_at: String,
+struct ProgressList {
+    schema_version: u32,
+    items: Vec<ProgressItem>,
+    updated_at: String,
 }
 
 /// Result of replacing the todo list.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TodoWriteOutcome {
-    pub old_todos: Vec<ProgressItem>,
-    pub new_todos: Vec<ProgressItem>,
-    pub verification_nudge_needed: bool,
+struct TodoWriteOutcome {
+    old_todos: Vec<ProgressItem>,
+    new_todos: Vec<ProgressItem>,
+    verification_nudge_needed: bool,
 }
 
 /// Session-local progress todo store.
-pub(crate) struct ProgressListStore {
+struct ProgressListStore {
     root: PathBuf,
 }
 
 impl ProgressListStore {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf) -> Self {
         Self { root }
     }
 
-    pub(crate) async fn load_items(&self) -> Result<Vec<ProgressItem>, String> {
+    async fn load_items(&self) -> Result<Vec<ProgressItem>, String> {
         self.load_progress().await.map(|progress| progress.items)
     }
 
-    pub(crate) async fn replace(
-        &self,
-        submitted: Vec<ProgressItem>,
-    ) -> Result<TodoWriteOutcome, String> {
+    async fn replace(&self, submitted: Vec<ProgressItem>) -> Result<TodoWriteOutcome, String> {
         validate_items(&submitted)?;
 
         let old_todos = self.load_items().await?;
@@ -652,22 +649,10 @@ mod tests {
         }
     }
 
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .join("astrcode-todo-tool-tests")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&root);
-        root
-    }
-
-    fn test_store(name: &str) -> ProgressListStore {
-        ProgressListStore::new(test_root(name))
-    }
-
-    fn reminder_root(name: &str) -> PathBuf {
-        let root = test_root(&format!("reminder-{name}"));
-        let _ = std::fs::remove_dir_all(&root);
-        root
+    fn test_store() -> (tempfile::TempDir, ProgressListStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProgressListStore::new(dir.path().to_path_buf());
+        (dir, store)
     }
 
     fn text_exists(messages: &[LlmMessage], needle: &str) -> bool {
@@ -682,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn todo_write_replaces_list_and_returns_metadata() {
-        let store = test_store("replace");
+        let (_dir, store) = test_store();
         let first = handle_todo_write(
             serde_json::from_value(json!({
                 "todos": [
@@ -730,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_multiple_in_progress_items() {
-        let store = test_store("multiple-in-progress");
+        let (_dir, store) = test_store();
         let result = store
             .replace(vec![
                 item(
@@ -750,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_blank_content_and_active_form() {
-        let store = test_store("blank-fields");
+        let (_dir, store) = test_store();
         let blank_content = store
             .replace(vec![item(" ", "Running tests", ProgressStatus::InProgress)])
             .await;
@@ -830,7 +815,7 @@ mod tests {
 
     #[tokio::test]
     async fn clears_store_when_all_items_are_completed() {
-        let store = test_store("clear-completed");
+        let (_dir, store) = test_store();
         store
             .replace(vec![
                 item(
@@ -848,7 +833,7 @@ mod tests {
 
     #[tokio::test]
     async fn verification_nudge_fires_for_completed_multi_step_list_without_verification() {
-        let store = test_store("verification-nudge");
+        let (_dir, store) = test_store();
         let result = store
             .replace(vec![
                 item(
@@ -871,7 +856,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_cycle_is_retryable_and_acknowledges_only_its_exact_revision() {
-        let root = reminder_root("stale");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let store = ProgressListStore::new(root.clone());
         store
             .replace(vec![
@@ -947,8 +933,8 @@ mod tests {
 
     #[tokio::test]
     async fn before_provider_request_skips_empty_todo_reminder() {
-        let root = reminder_root("empty");
-        let reminder = ProgressReminder::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let reminder = ProgressReminder::new(dir.path().to_path_buf());
         reminder
             .save_state(&ProgressReminderState {
                 revision: 0,
@@ -963,11 +949,11 @@ mod tests {
 
     #[tokio::test]
     async fn empty_session_returns_none_without_creating_reminder_state() {
-        let root = reminder_root("fresh-empty");
-        let reminder = ProgressReminder::new(root.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let reminder = ProgressReminder::new(dir.path().to_path_buf());
 
         assert!(reminder.prepare_provider_request().await.unwrap().is_none());
-        assert!(!root.join(REMINDER_STATE_FILE).exists());
+        assert!(!dir.path().join(REMINDER_STATE_FILE).exists());
     }
 
     #[test]

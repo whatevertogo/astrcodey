@@ -120,14 +120,6 @@ impl ProviderWireFormat {
     pub fn is_openai_compatible(self) -> bool {
         matches!(self, Self::OpenAiChatCompletions | Self::OpenAiResponses)
     }
-
-    pub fn openai_api_mode(self) -> Option<OpenAiApiMode> {
-        match self {
-            Self::OpenAiChatCompletions => Some(OpenAiApiMode::ChatCompletions),
-            Self::OpenAiResponses => Some(OpenAiApiMode::Responses),
-            Self::AnthropicMessages => None,
-        }
-    }
 }
 
 /// Provider API key 鉴权方式。
@@ -328,22 +320,6 @@ mod tests {
                 format
             );
         }
-    }
-
-    #[test]
-    fn openai_wire_formats_map_to_internal_api_mode() {
-        assert_eq!(
-            ProviderWireFormat::OpenAiChatCompletions.openai_api_mode(),
-            Some(OpenAiApiMode::ChatCompletions)
-        );
-        assert_eq!(
-            ProviderWireFormat::OpenAiResponses.openai_api_mode(),
-            Some(OpenAiApiMode::Responses)
-        );
-        assert_eq!(
-            ProviderWireFormat::AnthropicMessages.openai_api_mode(),
-            None
-        );
     }
 
     #[test]

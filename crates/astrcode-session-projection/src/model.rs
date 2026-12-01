@@ -16,13 +16,6 @@ use crate::{
     SessionPresentation, SessionSystemPrompt, UnansweredToolCall,
 };
 
-/// 创建 fork session 时记录的来源位置。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ForkSourceRef {
-    pub session_id: SessionId,
-    pub cursor: Cursor,
-}
-
 /// 会话事件流的内部读模型。
 ///
 /// 这是 storage/domain 边界类型，不是 wire DTO。它只能由事件日志重建，并由上层映射
@@ -38,19 +31,17 @@ pub struct SessionReadModel {
     pub agent_sessions: Vec<AgentSessionLinkView>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub session_id: SessionId,
     pub working_dir: String,
     pub model_id: String,
     pub parent: Option<ParentSessionRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forked_from: Option<ForkSourceRef>,
     pub tool_selection: SessionToolSelection,
     pub source_extension: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEventStats {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -70,7 +61,6 @@ impl SessionReadModel {
                 working_dir: started.working_dir.clone(),
                 model_id: started.model_id.clone(),
                 parent: started.parent.clone(),
-                forked_from: None,
                 tool_selection: started.tool_selection.clone(),
                 source_extension: started.source_extension.clone(),
             },

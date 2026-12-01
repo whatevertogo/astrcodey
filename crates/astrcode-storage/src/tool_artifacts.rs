@@ -120,18 +120,16 @@ pub(crate) fn slice_tool_result_content(
         byte_offset,
         max_bytes,
     )?;
-    let mut end = byte_offset.saturating_add(max_bytes).min(content.len());
-    while end > byte_offset && !content.is_char_boundary(end) {
-        end -= 1;
-    }
+    let slice = astrcode_core::types::utf8_prefix(&content[byte_offset..], max_bytes);
+    let end = byte_offset + slice.len();
     Ok(ToolResultArtifactSlice {
         artifact_id: artifact_id.to_string(),
         bytes: content.len(),
         byte_offset,
-        returned_bytes: end - byte_offset,
+        returned_bytes: slice.len(),
         next_byte_offset: (end < content.len()).then_some(end),
         has_more: end < content.len(),
-        content: content[byte_offset..end].to_owned(),
+        content: slice.to_owned(),
     })
 }
 
@@ -220,11 +218,6 @@ fn validate_slice_request(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
     use super::*;
 
     #[test]
@@ -254,30 +247,30 @@ mod tests {
 
     #[test]
     fn writing_same_result_reuses_file_and_collision_uses_suffix() {
-        let dir = unique_test_dir("tool-results");
+        let dir = tempfile::tempdir().unwrap();
         let input = ToolResultArtifactInput {
             call_id: "call-1".into(),
             tool_name: "shell".into(),
             content: "a界bcdef".into(),
         };
 
-        let first = write_tool_result_file(&dir, &input).unwrap();
-        let second = write_tool_result_file(&dir, &input).unwrap();
+        let first = write_tool_result_file(dir.path(), &input).unwrap();
+        let second = write_tool_result_file(dir.path(), &input).unwrap();
         assert_eq!(first.artifact_id, second.artifact_id);
 
         let changed = ToolResultArtifactInput {
             content: "changed".into(),
             ..input
         };
-        let third = write_tool_result_file(&dir, &changed).unwrap();
+        let third = write_tool_result_file(dir.path(), &changed).unwrap();
         assert_ne!(first.artifact_id, third.artifact_id);
 
-        let first_path = dir.join(&first.artifact_id);
-        let third_path = dir.join(&third.artifact_id);
+        let first_path = dir.path().join(&first.artifact_id);
+        let third_path = dir.path().join(&third.artifact_id);
         assert_eq!(std::fs::read_to_string(&first_path).unwrap(), "a界bcdef");
         assert_eq!(std::fs::read_to_string(&third_path).unwrap(), "changed");
         assert!(
-            std::fs::read_dir(&dir).unwrap().all(|entry| !entry
+            std::fs::read_dir(dir.path()).unwrap().all(|entry| !entry
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
@@ -289,8 +282,6 @@ mod tests {
         assert_eq!(page.content, "界b");
         assert_eq!(page.next_byte_offset, Some(5));
         assert!(read_tool_result_file(&first_path, &first.artifact_id, 2, 4).is_err());
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -302,13 +293,5 @@ mod tests {
         assert!(slice.has_more);
 
         assert!(slice_tool_result_content("call.txt", "a界", 2, 4).is_err());
-    }
-
-    fn unique_test_dir(prefix: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after unix epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()))
     }
 }

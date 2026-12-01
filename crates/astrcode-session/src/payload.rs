@@ -12,7 +12,7 @@ use astrcode_core::{
 };
 
 /// JSON-RPC 内部错误码，用于 ErrorOccurred 载荷。
-pub const JSON_RPC_INTERNAL_ERROR: i32 = -32603;
+pub(crate) const JSON_RPC_INTERNAL_ERROR: i32 = -32603;
 
 pub fn turn_ended_payload(reason: TurnEndReason) -> DurableEventPayload {
     DurableEventPayload::TurnEnded { reason }
@@ -25,7 +25,7 @@ pub fn agent_run_completed_payload(reason: &TurnEndReason) -> LiveEventPayload {
 }
 
 /// 构造 session 当前 system prompt 配置的持久事件载荷。
-pub fn system_prompt_configured_payload(
+pub(crate) fn system_prompt_configured_payload(
     text: String,
     fingerprint: String,
     extra_system_prompt: Option<String>,

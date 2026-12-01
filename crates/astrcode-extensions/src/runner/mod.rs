@@ -618,7 +618,7 @@ impl ExtensionRunner {
 
     /// 注册扩展，并向 `start()` 传递宿主启动时已知的项目目录。
     #[cfg(any(test, feature = "testing"))]
-    pub async fn register_with_startup_working_dir(
+    async fn register_with_startup_working_dir(
         &self,
         ext: Arc<dyn Extension>,
         startup_working_dir: Option<&str>,
@@ -635,7 +635,6 @@ impl ExtensionRunner {
                 operation_gate,
                 operation_guard,
                 startup_working_dir,
-                ExtensionOrigin::Direct,
             )
             .await
         }?;
@@ -653,7 +652,6 @@ impl ExtensionRunner {
         operation_gate: Arc<AsyncMutex<()>>,
         operation_guard: OwnedMutexGuard<()>,
         startup_working_dir: Option<&str>,
-        origin: ExtensionOrigin,
     ) -> Result<RegistrationPublication, ExtensionError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(ExtensionError::Internal(
@@ -827,7 +825,7 @@ impl ExtensionRunner {
                     author: manifest,
                     registrations,
                 },
-                origin,
+                origin: ExtensionOrigin::Direct,
                 instance_id,
                 tasks: tasks.clone(),
                 operation_gate,
@@ -1061,11 +1059,6 @@ impl ExtensionRunner {
     /// 返回当前已注册扩展的 id 列表。
     #[cfg(any(test, feature = "testing"))]
     pub async fn registered_extension_ids(&self) -> Vec<String> {
-        self.snapshot_registered_extension_ids().await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    async fn snapshot_registered_extension_ids(&self) -> Vec<String> {
         self.registry
             .extensions
             .read()
@@ -1612,7 +1605,7 @@ impl ExtensionRunner {
             .unwrap_or_else(|error| error.into_inner()) = Some(ops);
     }
 
-    /// 获取共享的 session_ops 引用（供 HandlerTool 使用）。
+    /// 获取共享的 session_ops 引用。
     fn session_ops_ref(&self) -> Arc<StdRwLock<Option<Arc<dyn SessionOperations>>>> {
         Arc::clone(&self.bindings.read().session_ops)
     }
@@ -1807,7 +1800,7 @@ impl ExtensionView {
     // ─── 类型化分发方法 ──────────────────────────────────────────────
 
     /// 按确定顺序折叠所有工具参数变换。
-    pub async fn transform_tool_input(
+    pub(crate) async fn transform_tool_input(
         &self,
         mut ctx: RuntimePreToolUseContext,
     ) -> Result<serde_json::Value, ExtensionError> {
@@ -1837,7 +1830,7 @@ impl ExtensionView {
     }
 
     /// 在同一份最终参数上组合所有 PreToolUse 准入决策。
-    pub async fn emit_pre_tool_use(
+    pub(crate) async fn emit_pre_tool_use(
         &self,
         ctx: RuntimePreToolUseContext,
     ) -> Result<PreToolUseAdmission, ExtensionError> {
@@ -1879,7 +1872,7 @@ impl ExtensionView {
     }
 
     /// PostToolUse 钩子分发。
-    pub async fn emit_post_tool_use(
+    pub(crate) async fn emit_post_tool_use(
         &self,
         ctx: RuntimePostToolUseContext,
     ) -> Result<PostToolUseResult, ExtensionError> {
@@ -1929,7 +1922,7 @@ impl ExtensionView {
     }
 
     /// Provider 钩子分发。
-    pub async fn emit_provider(
+    pub(crate) async fn emit_provider(
         &self,
         event: ProviderEvent,
         ctx: RuntimeProviderContext,
@@ -1990,7 +1983,7 @@ impl ExtensionView {
     }
 
     /// Prepare request-local provider contributions without consuming their backing state.
-    pub async fn prepare_provider_request(
+    pub(crate) async fn prepare_provider_request(
         &self,
         ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, ExtensionError> {
@@ -2068,7 +2061,7 @@ impl ExtensionView {
     }
 
     /// Acknowledge every contribution prepared by this exact extension view.
-    pub async fn acknowledge_provider_request(
+    pub(crate) async fn acknowledge_provider_request(
         &self,
         ctx: RuntimeProviderSettlementContext,
         acknowledgements: ProviderRequestAcknowledgements,
@@ -2112,7 +2105,7 @@ impl ExtensionView {
     }
 
     /// PromptBuild 贡献收集。
-    pub async fn collect_prompt_contributions_typed(
+    pub(crate) async fn collect_prompt_contributions_typed(
         &self,
         ctx: RuntimePromptBuildContext,
     ) -> Result<PromptContributions, ExtensionError> {
@@ -2136,7 +2129,7 @@ impl ExtensionView {
     }
 
     /// Collect ordered contributions before compacting.
-    pub async fn collect_pre_compact(
+    pub(crate) async fn collect_pre_compact(
         &self,
         ctx: RuntimePreCompactContext,
     ) -> Result<PreCompactResult, ExtensionError> {
@@ -2171,7 +2164,7 @@ impl ExtensionView {
     }
 
     /// Notify extensions only after the compact rewrite is durable.
-    pub async fn notify_post_compact(
+    pub(crate) async fn notify_post_compact(
         &self,
         ctx: RuntimePostCompactContext,
     ) -> Result<(), ExtensionError> {
@@ -2194,7 +2187,7 @@ impl ExtensionView {
     ///
     /// 按优先级降序；首个返回 [`ContinueAfterStopResult::ContinueOneStep`] 的 blocking
     /// handler 生效。每个 handler 的每轮预算由插件注册时声明。
-    pub async fn emit_continue_after_stop(
+    pub(crate) async fn emit_continue_after_stop(
         &self,
         ctx: RuntimeContinueAfterStopContext,
     ) -> Result<ContinueAfterStopResult, ExtensionError> {
@@ -2230,7 +2223,7 @@ impl ExtensionView {
     }
 
     /// 用户消息写入 durable transcript 前的 envelope 变换。
-    pub async fn emit_user_message_envelope(
+    pub(crate) async fn emit_user_message_envelope(
         &self,
         ctx: RuntimeUserMessageEnvelopeContext,
     ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
@@ -2280,7 +2273,7 @@ impl ExtensionView {
     /// 的 `?` 正常传播——历史上 callers 拿到 `Ok(Block)` 后没人 match，导致 Block
     /// 形同虚设。这条转换让 lifecycle 的 Block 与 `PreToolUse::Block` 语义对齐：
     /// 都是「显式拦截」，调用方拿到 ExtensionError 后决定中止/降级。
-    pub async fn emit_lifecycle(
+    pub(crate) async fn emit_lifecycle(
         &self,
         event: LifecycleEvent,
         ctx: RuntimeLifecycleContext,
@@ -2358,11 +2351,13 @@ impl ExtensionRunner {
         &self,
         future: impl std::future::Future<Output = Result<T, ExtensionError>>,
     ) -> Result<T, ExtensionError> {
-        run_with_timeout(self.operation_timeout, future).await
+        tokio::time::timeout(self.operation_timeout, future)
+            .await
+            .map_err(|_| ExtensionError::Timeout(self.operation_timeout.as_millis() as u64))?
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn transform_tool_input(
+    #[cfg(test)]
+    async fn transform_tool_input(
         &self,
         ctx: RuntimePreToolUseContext,
     ) -> Result<serde_json::Value, ExtensionError> {
@@ -2377,16 +2372,8 @@ impl ExtensionRunner {
         self.extension_view().await.emit_pre_tool_use(ctx).await
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn emit_post_tool_use(
-        &self,
-        ctx: RuntimePostToolUseContext,
-    ) -> Result<PostToolUseResult, ExtensionError> {
-        self.extension_view().await.emit_post_tool_use(ctx).await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn emit_provider(
+    #[cfg(test)]
+    async fn emit_provider(
         &self,
         event: ProviderEvent,
         ctx: RuntimeProviderContext,
@@ -2394,35 +2381,8 @@ impl ExtensionRunner {
         self.extension_view().await.emit_provider(event, ctx).await
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn collect_prompt_contributions_typed(
-        &self,
-        ctx: RuntimePromptBuildContext,
-    ) -> Result<PromptContributions, ExtensionError> {
-        self.extension_view()
-            .await
-            .collect_prompt_contributions_typed(ctx)
-            .await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn collect_pre_compact(
-        &self,
-        ctx: RuntimePreCompactContext,
-    ) -> Result<PreCompactResult, ExtensionError> {
-        self.extension_view().await.collect_pre_compact(ctx).await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn notify_post_compact(
-        &self,
-        ctx: RuntimePostCompactContext,
-    ) -> Result<(), ExtensionError> {
-        self.extension_view().await.notify_post_compact(ctx).await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn emit_continue_after_stop(
+    #[cfg(test)]
+    async fn emit_continue_after_stop(
         &self,
         ctx: RuntimeContinueAfterStopContext,
     ) -> Result<ContinueAfterStopResult, ExtensionError> {
@@ -2432,8 +2392,8 @@ impl ExtensionRunner {
             .await
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn emit_user_message_envelope(
+    #[cfg(test)]
+    async fn emit_user_message_envelope(
         &self,
         ctx: RuntimeUserMessageEnvelopeContext,
     ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
@@ -2600,15 +2560,6 @@ impl SessionOperationsProvider for ExtensionRunner {
         let guard = ops_ref.read().unwrap_or_else(|e| e.into_inner());
         guard.clone()
     }
-}
-
-async fn run_with_timeout<T>(
-    operation_timeout: Duration,
-    future: impl std::future::Future<Output = Result<T, ExtensionError>>,
-) -> Result<T, ExtensionError> {
-    tokio::time::timeout(operation_timeout, future)
-        .await
-        .map_err(|_| ExtensionError::Timeout(operation_timeout.as_millis() as u64))?
 }
 
 fn provider_hook_name(event: ProviderEvent) -> &'static str {

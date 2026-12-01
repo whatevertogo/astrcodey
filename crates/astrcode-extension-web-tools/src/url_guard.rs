@@ -1,6 +1,6 @@
 use url::Url;
 
-pub(crate) const MAX_URL_LENGTH: usize = 2000;
+const MAX_URL_LENGTH: usize = 2000;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum UrlGuardError {

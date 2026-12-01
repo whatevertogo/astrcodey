@@ -71,7 +71,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
         let meta = self.get_or_open_meta(&session_id).await?;
         let _permit = meta.acquire_confirmed_commit_lane(&session_id).await?;
         let prepared = meta.projection.prepare_batch(events).await?;
-        ensure_log_positioned_for(&meta, &prepared).await?;
+        ensure_log_positioned_for(&meta, &prepared)?;
         let committed = meta.log.append_prepared_batch(prepared).await?;
         let stored = meta.projection.apply_committed(committed).await;
         Ok(stored)
@@ -85,7 +85,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
         let meta = self.get_or_open_meta(&session_id).await?;
         let _permit = meta.acquire_confirmed_commit_lane(&session_id).await?;
         let prepared = meta.projection.prepare_batch(events).await?;
-        ensure_log_positioned_for(&meta, &prepared).await?;
+        ensure_log_positioned_for(&meta, &prepared)?;
 
         // 只在 append 成功后登记 marker:append 失败意味着没有字节被提交
         // (EventLog 会回滚部分写入),无需 durability marker。commit lane 由

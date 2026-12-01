@@ -85,7 +85,7 @@ impl OwnedTaskSet {
         }
     }
 
-    pub(crate) async fn close_admission(&self) {
+    async fn close_admission(&self) {
         self.stop_accepting();
         self.wait_for_admissions().await;
         self.tracker.close();

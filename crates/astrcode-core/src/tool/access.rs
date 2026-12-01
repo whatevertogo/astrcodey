@@ -65,18 +65,10 @@ impl ResourceAccess {
     }
 
     pub fn write_file(path: impl AsRef<Path>) -> Self {
-        Self::file_write(path.as_ref(), false)
-    }
-
-    pub fn write_file_recursive(path: impl AsRef<Path>) -> Self {
-        Self::file_write(path.as_ref(), true)
-    }
-
-    fn file_write(path: &Path, recursive: bool) -> Self {
         Self::File {
             operation: FileOperation::Write,
-            path: path_to_access_string(path),
-            recursive,
+            path: path_to_access_string(path.as_ref()),
+            recursive: false,
         }
     }
 

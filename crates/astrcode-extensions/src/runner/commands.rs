@@ -203,7 +203,10 @@ impl ExtensionView {
 
     /// Resolve visible slash commands and retain lower-priority declarations
     /// for diagnostics.
-    pub async fn resolve_commands_for_typed(&self, working_dir: &str) -> Vec<ResolvedSlashCommand> {
+    pub(crate) async fn resolve_commands_for_typed(
+        &self,
+        working_dir: &str,
+    ) -> Vec<ResolvedSlashCommand> {
         let mut commands = self.collect_commands_for_typed(working_dir).await;
         commands.sort_by(compare_command_registration);
 
@@ -252,7 +255,7 @@ impl ExtensionView {
     /// Host-executed commands never reach this path: the server dispatches them
     /// behind its session operation gate. The `None` handler guard below turns a
     /// violation of that invariant into a typed internal error instead of a panic.
-    pub async fn invoke_resolved_command_typed(
+    pub(crate) async fn invoke_resolved_command_typed(
         &self,
         resolved: &ResolvedSlashCommand,
         arguments: &str,
@@ -289,7 +292,7 @@ impl ExtensionView {
     }
 
     /// Complete arguments for an already-resolved slash command without re-reading the registry.
-    pub async fn complete_resolved_command_typed(
+    pub(crate) async fn complete_resolved_command_typed(
         &self,
         resolved: &ResolvedSlashCommand,
         argument: &str,

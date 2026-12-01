@@ -15,12 +15,10 @@ pub mod session_lineage;
 pub use agents::{AgentSessionLinkView, AgentSessionStatus};
 pub use error::ProjectionError;
 pub use execution::{ActiveStepView, PendingInput, PendingToolApprovalView, SessionExecutionState};
-pub use model::{
-    ForkSourceRef, SessionEventStats, SessionIdentity, SessionReadModel, SessionSummary,
-};
+pub use model::{SessionEventStats, SessionIdentity, SessionReadModel, SessionSummary};
 pub use model_context::{
-    CompactionView, ContextUsageView, SequencedLlmMessage, SessionModelContext,
-    SessionSystemPrompt, UnansweredToolCall,
+    CompactionView, SequencedLlmMessage, SessionModelContext, SessionSystemPrompt,
+    UnansweredToolCall,
 };
 pub use presentation::{SessionArtifactView, SessionPresentation};
 pub use reducer::{

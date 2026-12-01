@@ -76,11 +76,7 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
         }
     }
 
-    let body = if lines.is_empty() {
-        TOOL_GUIDANCE.to_string()
-    } else {
-        format!("{TOOL_GUIDANCE}\n\n{}", lines.join("\n"))
-    };
+    let body = format!("{TOOL_GUIDANCE}\n\n{}", lines.join("\n"));
     Some(body.trim().to_string())
 }
 

@@ -56,19 +56,15 @@ async fn resolve_from_last_known_good_or_default(
 /// 所有配置来源均失败时的兜底：LLM 不可用，HTTP API 仍可工作。
 fn fallback_default_effective() -> EffectiveConfig {
     use astrcode_core::config::{
-        AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings,
+        AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings,
     };
 
     EffectiveConfig {
-        llm: dummy_llm_settings(),
-        small_llm: dummy_llm_settings(),
+        llm: LlmSettings::unconfigured(),
+        small_llm: LlmSettings::unconfigured(),
         context: ContextSettings::default(),
         agent: AgentSettings::default(),
         permissions: Default::default(),
         extensions: ExtensionSettings::default(),
     }
-}
-
-fn dummy_llm_settings() -> astrcode_core::config::LlmSettings {
-    astrcode_core::config::LlmSettings::unconfigured()
 }

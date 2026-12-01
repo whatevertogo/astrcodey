@@ -295,7 +295,7 @@ impl TurnScheduler {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) async fn recycle_completed_session_in_operation(
+    async fn recycle_completed_session_in_operation(
         &self,
         operation: SessionOperationGuard,
         turn_id: &TurnId,

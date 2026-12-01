@@ -36,7 +36,7 @@ impl TurnShutdownHandle {
         Self::with_finalization(cancellation, abort_handle, Arc::new(Mutex::new(None)))
     }
 
-    pub(crate) fn with_finalization(
+    fn with_finalization(
         cancellation: CancellationToken,
         abort_handle: AbortHandle,
         finalization: SharedTurnFinalization,

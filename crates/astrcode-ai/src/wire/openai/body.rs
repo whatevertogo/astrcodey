@@ -81,10 +81,6 @@ pub(crate) fn build_input_token_count_body(
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
 ) -> serde_json::Value {
-    let config = OpenAiRequestConfig {
-        api_mode: OpenAiApiMode::Responses,
-        ..config
-    };
     let system = system_text(messages);
     let mut body = build_responses_body(config, messages, tools, &system);
     if let Some(obj) = body.as_object_mut() {

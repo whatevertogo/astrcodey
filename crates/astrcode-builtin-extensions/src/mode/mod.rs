@@ -326,23 +326,13 @@ fn mode_tool_prompt() -> ToolPromptMetadata {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .join("astrcode-mode-command-tests")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&root);
-        root
-    }
 
     #[tokio::test]
     async fn slash_command_records_pending_transitions_and_resets_user_initiated_on_exit() {
-        let root = test_root("slash-transitions");
-        let mode_root = root.join("mode");
-        let plan_dir = root.join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let mode_root = dir.path().join("mode");
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         execute_mode_command("", &mode_root, &catalog)

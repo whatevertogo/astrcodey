@@ -22,9 +22,7 @@ use super::{
     routes::{config, event_consumers, extensions, lifecycle, models, sessions},
     stream,
 };
-use crate::{bootstrap::ServerApp, server_event_bus::ServerEventBus};
-
-type RouterParts = (Router, Arc<ServerEventBus>);
+use crate::bootstrap::ServerApp;
 
 const MAX_PROMPT_HTTP_BODY_BYTES: usize = astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
     + astrcode_core::message_attachment::MAX_ATTACHMENTS
@@ -42,12 +40,10 @@ pub enum HttpServerError {
 
 /// Build an axum router for the HTTP/SSE API.
 pub fn router(server_app: Arc<ServerApp>) -> Result<Router, HttpServerError> {
-    let (router, _) = router_parts(server_app);
-    Ok(router)
+    Ok(router_parts(server_app))
 }
 
-fn router_parts(server_app: Arc<ServerApp>) -> RouterParts {
-    let event_bus = Arc::clone(server_app.event_bus());
+fn router_parts(server_app: Arc<ServerApp>) -> Router {
     let conversation_timeline = Arc::new(EventLogConversationTimeline::new(Arc::clone(
         server_app.runtime().event_store(),
     )));
@@ -183,13 +179,11 @@ fn router_parts(server_app: Arc<ServerApp>) -> RouterParts {
         .layer(DefaultBodyLimit::max(
             astrcode_extension_sdk::extension::MAX_EXTENSION_HTTP_BODY_BYTES,
         ));
-    let app = Router::new()
+    Router::new()
         .merge(management_api)
         .merge(public_extension_http)
         .layer(cors)
-        .with_state(state);
-
-    (app, event_bus)
+        .with_state(state)
 }
 
 /// Convenience wrapper: build router and run until graceful shutdown.

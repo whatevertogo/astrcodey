@@ -47,7 +47,7 @@ const LATEST_LOG_PATH_FILE: &str = "latest.logpath";
 const DEFAULT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Default log directory: `~/.astrcode/logs/`.
-pub fn default_log_dir() -> PathBuf {
+fn default_log_dir() -> PathBuf {
     crate::paths::astrcode_dir().join("logs")
 }
 
@@ -269,7 +269,6 @@ fn is_legacy_daily_log_file(file_name: &str) -> bool {
 mod tests {
     use std::{
         fs::{self, File},
-        path::PathBuf,
         thread,
         time::{Duration, SystemTime},
     };
@@ -278,12 +277,11 @@ mod tests {
 
     #[test]
     fn next_log_path_does_not_reuse_existing_file() {
-        let dir = test_log_dir("unique");
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
-        let first = next_log_path(&dir);
+        let first = next_log_path(dir.path());
         File::create(&first).unwrap();
-        let second = next_log_path(&dir);
+        let second = next_log_path(dir.path());
 
         assert_ne!(first, second);
         assert!(
@@ -293,30 +291,26 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("-1.log")
         );
-        cleanup_test_dir(&dir);
     }
 
     #[test]
     fn latest_log_pointer_records_current_log_path() {
-        let dir = test_log_dir("latest");
-        fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("astrcode-20260504-120000-42.log");
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("astrcode-20260504-120000-42.log");
 
-        remember_latest_log(&dir, &log_path);
+        remember_latest_log(dir.path(), &log_path);
 
-        let latest = fs::read_to_string(dir.join(LATEST_LOG_PATH_FILE)).unwrap();
+        let latest = fs::read_to_string(dir.path().join(LATEST_LOG_PATH_FILE)).unwrap();
         assert_eq!(latest, log_path.display().to_string());
-        cleanup_test_dir(&dir);
     }
 
     #[test]
     fn cleanup_old_logs_keeps_recent_and_foreign_files() {
-        let dir = test_log_dir("cleanup");
-        fs::create_dir_all(&dir).unwrap();
-        let old_log = dir.join("astrcode-20240101-000000-1.log");
-        let legacy_log = dir.join("astrcode.2024-01-01");
-        let recent_log = dir.join("astrcode-20260504-120000-1.log");
-        let foreign = dir.join("other.log");
+        let dir = tempfile::tempdir().unwrap();
+        let old_log = dir.path().join("astrcode-20240101-000000-1.log");
+        let legacy_log = dir.path().join("astrcode.2024-01-01");
+        let recent_log = dir.path().join("astrcode-20260504-120000-1.log");
+        let foreign = dir.path().join("other.log");
         File::create(&old_log).unwrap();
         File::create(&legacy_log).unwrap();
         let cutoff = SystemTime::now();
@@ -324,31 +318,11 @@ mod tests {
         File::create(&recent_log).unwrap();
         File::create(&foreign).unwrap();
 
-        cleanup_logs_before(&dir, cutoff);
+        cleanup_logs_before(dir.path(), cutoff);
 
         assert!(!old_log.exists());
         assert!(!legacy_log.exists());
         assert!(recent_log.exists());
         assert!(foreign.exists());
-        cleanup_test_dir(&dir);
-    }
-
-    fn test_log_dir(name: &str) -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "astrcode-log-test-{name}-{}-{:?}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        dir
-    }
-
-    fn cleanup_test_dir(dir: &Path) {
-        if dir.starts_with(std::env::temp_dir()) {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
 }

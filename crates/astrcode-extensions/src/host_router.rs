@@ -246,7 +246,7 @@ fn ensure_invoke_active(ctx: &InvokeContext) -> Result<(), ErrorPayload> {
 
 /// Shared publication gate for calls retained by one extension generation.
 #[derive(Clone)]
-pub struct ExtensionGenerationGate(Arc<AtomicBool>);
+pub(crate) struct ExtensionGenerationGate(Arc<AtomicBool>);
 
 impl ExtensionGenerationGate {
     pub(crate) fn candidate() -> Self {
@@ -273,9 +273,8 @@ impl Default for ExtensionGenerationGate {
 }
 
 /// Host-internal owner identity for one instantiated extension generation.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ExtensionInstanceId(uuid::Uuid);
+pub(crate) struct ExtensionInstanceId(uuid::Uuid);
 
 impl ExtensionInstanceId {
     pub(crate) fn new() -> Self {
@@ -291,40 +290,39 @@ impl Default for ExtensionInstanceId {
 
 /// 单次 guest→host invoke 的运行时上下文。
 #[derive(Clone, Default)]
-pub struct InvokeContext {
-    pub extension_id: String,
-    #[doc(hidden)]
-    pub extension_instance_id: ExtensionInstanceId,
-    pub session_id: Option<String>,
+pub(crate) struct InvokeContext {
+    pub(crate) extension_id: String,
+    pub(crate) extension_instance_id: ExtensionInstanceId,
+    pub(crate) session_id: Option<String>,
     /// 当前宿主工具调用 ID；非工具入口不存在该归属。
-    pub tool_call_id: Option<String>,
-    pub session_store_dir: Option<PathBuf>,
-    pub session_ops: Option<Arc<dyn SessionOperations>>,
+    pub(crate) tool_call_id: Option<String>,
+    pub(crate) session_store_dir: Option<PathBuf>,
+    pub(crate) session_ops: Option<Arc<dyn SessionOperations>>,
     /// Session-owned read-before-edit observations used by workspace Host operations.
-    pub file_observation_store: Option<Arc<dyn FileObservationStore>>,
+    pub(crate) file_observation_store: Option<Arc<dyn FileObservationStore>>,
     /// Durable tool-result artifact reader scoped by the current session.
-    pub tool_result_reader: Option<Arc<dyn ToolResultArtifactReader>>,
+    pub(crate) tool_result_reader: Option<Arc<dyn ToolResultArtifactReader>>,
     /// 操作拥有者固定的 provider generation；无作用域和启动期调用不存在。
-    pub llm_providers: Option<LlmProviderBindings>,
-    pub event_tx: Option<EventSender>,
-    pub event_causation: Option<(EventId, u8)>,
+    pub(crate) llm_providers: Option<LlmProviderBindings>,
+    pub(crate) event_tx: Option<EventSender>,
+    pub(crate) event_causation: Option<(EventId, u8)>,
     /// Present only for tool execution; every actual Host operation must fit this lease.
-    pub resource_lease: Option<ResourceLease>,
+    pub(crate) resource_lease: Option<ResourceLease>,
     /// Tool planning contexts reject every nested Host operation.
-    pub planning: bool,
-    pub working_dir: Option<String>,
-    pub cancel_token: Option<CancellationToken>,
-    pub tasks: Option<ExtensionTasks>,
-    pub event_declarations: HashMap<String, CustomEventDeclaration>,
-    pub declared_capabilities: Vec<ExtensionCapability>,
-    pub generation_gate: ExtensionGenerationGate,
+    pub(crate) planning: bool,
+    pub(crate) working_dir: Option<String>,
+    pub(crate) cancel_token: Option<CancellationToken>,
+    pub(crate) tasks: Option<ExtensionTasks>,
+    pub(crate) event_declarations: HashMap<String, CustomEventDeclaration>,
+    pub(crate) declared_capabilities: Vec<ExtensionCapability>,
+    pub(crate) generation_gate: ExtensionGenerationGate,
     /// Extension-to-extension HTTP dispatcher bound to the caller's runtime snapshot.
     pub(crate) public_http_dispatcher: Option<Arc<dyn PublicHttpDispatcher>>,
     pub(crate) service_dispatcher: Option<Arc<crate::runner::service::ServiceDispatcher>>,
     pub(crate) service_chain: Vec<ExtensionInstanceId>,
     /// 调用是否来自 handler 上下文（有父调用，可能持有 admission permit)。
     /// 是 `wait_for_result` 死锁防护的唯一判据；后台任务（无父调用）不持有 permit。
-    pub on_peer_io_thread: bool,
+    pub(crate) on_peer_io_thread: bool,
 }
 
 /// 宿主后端依赖。
@@ -379,10 +377,7 @@ impl HostRouter {
         }
     }
 
-    pub fn with_public_http_dispatcher(
-        mut self,
-        dispatcher: Arc<dyn PublicHttpDispatcher>,
-    ) -> Self {
+    fn with_public_http_dispatcher(mut self, dispatcher: Arc<dyn PublicHttpDispatcher>) -> Self {
         self.extension_http.set_dispatcher(dispatcher);
         self
     }
@@ -398,7 +393,7 @@ impl HostRouter {
     }
 
     /// Drops all transient Host resources owned by a durable session.
-    pub fn cleanup_session_resources(&self, session_id: &str) {
+    pub(crate) fn cleanup_session_resources(&self, session_id: &str) {
         self.process.cleanup_session(session_id);
     }
 
@@ -460,7 +455,7 @@ impl HostRouter {
     }
 
     /// Executes one guest-to-host operation on the caller's async task.
-    pub async fn invoke(
+    pub(crate) async fn invoke(
         &self,
         cap: &str,
         input: Value,
@@ -753,7 +748,7 @@ fn ensure_required_context(
     Ok(())
 }
 
-pub async fn emit_for_sink_confirmed(
+pub(super) async fn emit_for_sink_confirmed(
     extension_id: &str,
     declarations: &HashMap<String, CustomEventDeclaration>,
     event_tx: &EventSender,

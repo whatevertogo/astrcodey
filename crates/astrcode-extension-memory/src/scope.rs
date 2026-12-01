@@ -29,7 +29,7 @@ pub(crate) struct ScopedMemoryStores {
 }
 
 impl ScopedMemoryStores {
-    pub(crate) fn store_for_category(&self, category: &str) -> &MemoryStore {
+    fn store_for_category(&self, category: &str) -> &MemoryStore {
         if category == USER_CATEGORY {
             &self.user
         } else {

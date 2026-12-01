@@ -30,7 +30,8 @@ use astrcode_storage::{SessionReader, StorageError};
 
 use super::{
     HOST_INVOKE_TIMEOUT,
-    session::{message_origin_dto, phase_output, storage_error},
+    session::{message_origin_dto, phase_output},
+    wire_payload,
 };
 
 pub(super) async fn list(
@@ -126,7 +127,7 @@ where
     tokio::time::timeout(HOST_INVOKE_TIMEOUT, future)
         .await
         .map_err(|_| ErrorPayload::new(WireErrorCode::Timeout, format!("{operation} timed out")))?
-        .map_err(storage_error)
+        .map_err(wire_payload)
 }
 
 fn list_item(summary: SessionSummary) -> SessionInspectListItem {

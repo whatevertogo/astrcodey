@@ -35,10 +35,6 @@ pub(crate) fn token_usage_has_value(usage: &LlmTokenUsage) -> bool {
         || usage.total_tokens.is_some()
 }
 
-pub(crate) fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
-    astrcode_core::types::utf8_prefix(value, max_bytes)
-}
-
 /// 根据 `LlmClientConfig` 构建 reqwest client。
 ///
 /// 配置无效时返回 [`LlmError::Transport`]，不在 silently 降级到无 timeout 的默认 client。
@@ -90,9 +86,9 @@ fn apply_auth_header(
 
 /// 构建 provider 基础请求头：用户自定义头 + 鉴权头。
 ///
-/// 三个 provider 的流式与 count_tokens 路径共用同一套基础头，各路径再按需追加协议头
+/// 各 provider 的流式与 count_tokens 路径共用同一套基础头，各路径再按需追加协议头
 /// （如 `Accept: text/event-stream`、`anthropic-version`）。
-pub(crate) fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
+fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = config
         .extra_headers
         .iter()
@@ -227,9 +223,7 @@ where
 }
 
 /// 从 `LlmClientConfig` 的公共字段构建重试策略。
-///
-/// 三个 LLM provider 使用相同的重试参数推导逻辑，提取为公共函数避免重复。
-pub(crate) fn retry_policy_from_config(config: &LlmClientConfig) -> RetryPolicy {
+fn retry_policy_from_config(config: &LlmClientConfig) -> RetryPolicy {
     RetryPolicy {
         max_retries: config.max_retries,
         base_delay_ms: config.retry_base_delay_ms,
@@ -324,7 +318,7 @@ impl HttpPostRequest {
     ///
     /// `stream_replay` 仅流式请求提供：成功响应之后、消费响应体期间的传输错误，
     /// 只有在流尚未开始或输出仍可安全重放时才允许重试。JSON 请求无重放上下文，
-    /// 成功后的读取错误直接返回（与拆分前的历史行为一致）。
+    /// 成功后的读取错误直接返回。
     async fn request_with_retries<T, F, Fut>(
         &self,
         events: Option<&mpsc::UnboundedSender<LlmEvent>>,
@@ -474,7 +468,7 @@ impl HttpPostRequest {
 /// 仅按状态码做重试决策用的预分类；完整分类（读取响应体之后）见 [`classify_error`]。
 ///
 /// 可重试性由 [`LlmError::is_retryable`] 单一来源决定。429 的配额类细分需要响应体，
-/// 重试决策时一律按 `RateLimited` 处理（与拆分前的历史行为一致）。
+/// 重试决策时一律按 `RateLimited` 处理。
 fn retry_classification(status: u16) -> LlmError {
     match status {
         429 => LlmError::RateLimited {
@@ -512,7 +506,7 @@ fn send_retrying_event(
 }
 
 /// 读取非 2xx 响应体；传输失败时记录并返回空串（仍附带 HTTP 状态码）。
-pub(crate) async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
+async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
     match response.text().await {
         Ok(text) => text,
         Err(error) => {
@@ -544,7 +538,7 @@ impl SseStreamSummary {
                  Content-Type: {}, bytes: {}, preview: {}",
                 self.content_type.as_deref().unwrap_or("<missing>"),
                 self.bytes_read,
-                utf8_prefix(&self.body_preview, 256),
+                astrcode_core::types::utf8_prefix(&self.body_preview, 256),
             )));
         }
         Ok(())
@@ -638,10 +632,10 @@ fn consume_decoded_lines(
 
 /// 将 HTTP 状态码与错误响应体归一化为 [`LlmError`]。
 ///
-/// 4xx/5xx 的细分(鉴权/模型/参数/配额/限流/上下文溢出/内容过滤)依据状态码与
-/// 错误体关键词,与 vbot 的 provider 分类一致;`retry_after_ms` 来自 `Retry-After`
-/// 响应头(仅 429 限流时携带)。该分类与 [`LlmError::is_retryable`] 共同构成重试决策。
-pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> LlmError {
+/// 4xx/5xx 的细分（鉴权/模型/参数/配额/限流/上下文溢出/内容过滤）依据状态码与
+/// 错误体关键词；`retry_after_ms` 来自 `Retry-After` 响应头（仅 429 限流时携带）。
+/// 该分类与 [`LlmError::is_retryable`] 共同构成重试决策。
+fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> LlmError {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
     let error_value = parsed
         .as_ref()
@@ -689,7 +683,7 @@ pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &st
 }
 
 /// 从 `Retry-After` 响应头解析退避毫秒数。仅支持 delta-seconds 形式(常见于 LLM API)。
-pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -698,7 +692,7 @@ pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Opti
         .and_then(|seconds| seconds.checked_mul(1000))
 }
 
-pub(crate) fn transport_error(stage: &str, endpoint: &str, error: reqwest::Error) -> LlmError {
+fn transport_error(stage: &str, endpoint: &str, error: reqwest::Error) -> LlmError {
     let source_chain = error_source_chain(&error);
     let endpoint = redacted_endpoint(endpoint);
     LlmError::transport(format!(
@@ -706,7 +700,7 @@ pub(crate) fn transport_error(stage: &str, endpoint: &str, error: reqwest::Error
     ))
 }
 
-pub(crate) fn stream_body_error(
+fn stream_body_error(
     endpoint: &str,
     status: u16,
     content_type: Option<&str>,
@@ -745,7 +739,7 @@ fn error_source_chain(error: &reqwest::Error) -> String {
     message
 }
 
-pub(crate) fn redacted_endpoint(endpoint: &str) -> String {
+fn redacted_endpoint(endpoint: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(endpoint) else {
         return endpoint
             .split_once('?')
@@ -818,7 +812,7 @@ impl ScriptedLlmServer {
         &self.base_url
     }
 
-    pub(crate) fn request_count(&self) -> u32 {
+    fn request_count(&self) -> u32 {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -912,13 +906,6 @@ mod tests {
             matches!(events.as_slice(), [LlmEvent::Done { finish_reason }] if finish_reason == "stop"),
             "unexpected events: {events:?}"
         );
-    }
-
-    #[test]
-    fn utf8_prefix_respects_byte_limits_and_character_boundaries() {
-        assert_eq!(utf8_prefix("abc", 8), "abc");
-        assert_eq!(utf8_prefix("ab界", 4), "ab");
-        assert_eq!(utf8_prefix("界", 0), "");
     }
 
     #[test]

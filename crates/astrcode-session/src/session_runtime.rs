@@ -94,7 +94,7 @@ fn map_event_publish_error(error: SessionEventPublishError) -> EventSendError {
     }
 }
 
-pub struct PendingApprovalRegistration<'a> {
+pub(crate) struct PendingApprovalRegistration<'a> {
     runtime: &'a ApprovalRuntime,
     call_id: ToolCallId,
     registration: Arc<()>,
@@ -193,10 +193,6 @@ impl ApprovalRuntime {
             .map_err(|_| ToolApprovalResolveError::ReceiverDropped {
                 call_id: call_id.clone(),
             })
-    }
-
-    fn cancel_pending(&self) {
-        self.pending.lock().clear();
     }
 }
 
@@ -373,7 +369,7 @@ impl SessionRuntimeState {
         Arc::clone(&self.event_sink)
     }
 
-    pub fn approval_history(&self) -> Arc<ApprovalHistoryStore> {
+    pub(crate) fn approval_history(&self) -> Arc<ApprovalHistoryStore> {
         Arc::clone(&self.approvals.history)
     }
 
@@ -454,7 +450,7 @@ impl SessionRuntimeState {
             .map(|_| ())
     }
 
-    pub fn register_pending_approval(
+    pub(crate) fn register_pending_approval(
         &self,
         call_id: ToolCallId,
         sender: oneshot::Sender<ApprovalDecision>,
@@ -468,10 +464,6 @@ impl SessionRuntimeState {
         decision: ApprovalDecision,
     ) -> Result<(), ToolApprovalResolveError> {
         self.approvals.resolve(call_id, decision)
-    }
-
-    pub fn cancel_pending_approvals(&self) {
-        self.approvals.cancel_pending();
     }
 }
 

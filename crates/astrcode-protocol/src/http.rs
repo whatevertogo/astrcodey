@@ -405,7 +405,7 @@ pub struct ConversationControlStateDto {
     pub phase: PhaseDto,
     pub can_submit_prompt: bool,
     pub can_request_compact: bool,
-    /// 活跃 turn ID，v1 snapshot 暂无。
+    /// 活跃 turn ID；空闲时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
     /// 当前 LLM HTTP 请求的瞬态重试状态；恢复或 turn 结束后清空。
@@ -526,17 +526,15 @@ pub enum ToolCallStatusDto {
     Interrupted,
 }
 
-impl ToolCallStatusDto {
-    pub const ALL: &'static [Self] = &[
-        Self::Preparing,
-        Self::Pending,
-        Self::Running,
-        Self::Complete,
-        Self::Failed,
-        Self::Cancelled,
-        Self::Interrupted,
-    ];
-}
+impl_wire_values!(ToolCallStatusDto {
+    Preparing,
+    Pending,
+    Running,
+    Complete,
+    Failed,
+    Cancelled,
+    Interrupted,
+});
 
 /// SSE 信封。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

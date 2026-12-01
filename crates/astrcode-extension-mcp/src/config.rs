@@ -99,7 +99,7 @@ fn project_mcp_enabled() -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn load_config_from_paths(
+fn load_config_from_paths(
     global_path: &Path,
     project_path: &Path,
     working_dir: &str,
@@ -292,16 +292,14 @@ fn resolve_cwd(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::fs;
 
     use super::*;
 
     #[test]
     fn missing_config_returns_empty_servers() {
-        let root = unique_temp_dir("missing");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let config = load_config_from_paths(
             &root.join("global.json"),
             &root.join("project.json"),
@@ -315,8 +313,8 @@ mod tests {
 
     #[test]
     fn project_overrides_global_when_enabled() {
-        let root = unique_temp_dir("override");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         let project = root.join("project.json");
         fs::write(
@@ -339,8 +337,8 @@ mod tests {
 
     #[test]
     fn fingerprint_changes_when_config_content_changes() {
-        let root = unique_temp_dir("fingerprint");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         let project = root.join("project.json");
         fs::write(
@@ -362,8 +360,8 @@ mod tests {
 
     #[test]
     fn project_config_is_gated() {
-        let root = unique_temp_dir("gated");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let project = root.join("project.json");
         fs::write(
             &project,
@@ -384,8 +382,8 @@ mod tests {
 
     #[test]
     fn malformed_config_is_diagnostic_not_panic() {
-        let root = unique_temp_dir("malformed");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(&global, "{not-json").unwrap();
 
@@ -402,8 +400,8 @@ mod tests {
 
     #[test]
     fn invalid_servers_are_skipped() {
-        let root = unique_temp_dir("invalid");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(
             &global,
@@ -427,8 +425,8 @@ mod tests {
 
     #[test]
     fn parses_http_server_config() {
-        let root = unique_temp_dir("http");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(
             &global,
@@ -458,8 +456,8 @@ mod tests {
 
     #[test]
     fn http_server_without_url_is_skipped() {
-        let root = unique_temp_dir("http-no-url");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(&global, r#"{"mcpServers":{"bad":{"type":"http"}}}"#).unwrap();
 
@@ -476,8 +474,8 @@ mod tests {
 
     #[test]
     fn http_server_with_unknown_type_is_skipped() {
-        let root = unique_temp_dir("bad-type");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(
             &global,
@@ -498,8 +496,8 @@ mod tests {
 
     #[test]
     fn mixed_stdio_and_http_servers() {
-        let root = unique_temp_dir("mixed");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(
             &global,
@@ -525,8 +523,8 @@ mod tests {
 
     #[test]
     fn stdio_default_when_type_missing() {
-        let root = unique_temp_dir("default-type");
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let global = root.join("global.json");
         fs::write(
             &global,
@@ -544,13 +542,5 @@ mod tests {
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].transport, McpTransport::Stdio);
         assert_eq!(config.servers[0].command, "python");
-    }
-
-    fn unique_temp_dir(name: &str) -> PathBuf {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("astrcode-mcp-{name}-{suffix}"))
     }
 }

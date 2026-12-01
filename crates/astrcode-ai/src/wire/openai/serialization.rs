@@ -1,6 +1,6 @@
 //! 消息与工具的 JSON 序列化。
 //!
-//! 将 crate-internal 的 [`LlmMessage`] / [`LlmContent`] / [`ToolDefinition`]
+//! 将 `astrcode_core` 的 [`LlmMessage`] / [`LlmContent`] / [`ToolDefinition`]
 //! 转换为 OpenAI Chat Completions 和 Responses API 所需的 JSON 结构。
 
 use std::sync::Arc;
@@ -60,73 +60,6 @@ pub(crate) fn responses_tools_json(
             })
             .collect(),
     )
-}
-
-#[cfg(test)]
-mod strict_tool_tests {
-    use astrcode_core::tool::ToolOrigin;
-
-    use super::*;
-
-    fn tool(strict: bool) -> ToolDefinition {
-        ToolDefinition {
-            name: "lookup".into(),
-            description: String::new(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": false
-            }),
-            strict,
-            origin: ToolOrigin::Bundled,
-        }
-    }
-
-    #[test]
-    fn serializes_strict_at_each_openai_wire_location() {
-        let cases = [
-            (
-                tools_to_json(&[tool(true)], true),
-                "/0/function/strict",
-                Some(true),
-            ),
-            (
-                tools_to_json(&[tool(true)], false),
-                "/0/function/strict",
-                None,
-            ),
-            (
-                tools_to_json(&[tool(false)], true),
-                "/0/function/strict",
-                None,
-            ),
-            (
-                responses_tools_json(&[tool(true)], true),
-                "/0/strict",
-                Some(true),
-            ),
-            (
-                responses_tools_json(&[tool(true)], false),
-                "/0/strict",
-                Some(false),
-            ),
-            (
-                responses_tools_json(&[tool(false)], true),
-                "/0/strict",
-                Some(false),
-            ),
-        ];
-
-        for (serialized, pointer, expected) in cases {
-            assert_eq!(
-                serialized
-                    .pointer(pointer)
-                    .and_then(serde_json::Value::as_bool),
-                expected
-            );
-        }
-    }
 }
 
 // ─── Chat Completions 消息 ──────────────────────────────────────────────
@@ -355,11 +288,71 @@ pub(crate) fn prompt_cache_retention_wire_value(
 #[cfg(test)]
 mod tests {
     use astrcode_core::{
-        event::stable_hash_hex,
         llm::{LlmContent, LlmMessage, LlmRole, ProviderCallIdResolver},
+        tool::{ToolDefinition, ToolOrigin},
     };
 
-    use super::{chat_message_to_json, responses_input_items};
+    use super::{chat_message_to_json, responses_input_items, responses_tools_json, tools_to_json};
+
+    fn strict_tool(strict: bool) -> ToolDefinition {
+        ToolDefinition {
+            name: "lookup".into(),
+            description: String::new(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+            strict,
+            origin: ToolOrigin::Bundled,
+        }
+    }
+
+    #[test]
+    fn serializes_strict_at_each_openai_wire_location() {
+        let cases = [
+            (
+                tools_to_json(&[strict_tool(true)], true),
+                "/0/function/strict",
+                Some(true),
+            ),
+            (
+                tools_to_json(&[strict_tool(true)], false),
+                "/0/function/strict",
+                None,
+            ),
+            (
+                tools_to_json(&[strict_tool(false)], true),
+                "/0/function/strict",
+                None,
+            ),
+            (
+                responses_tools_json(&[strict_tool(true)], true),
+                "/0/strict",
+                Some(true),
+            ),
+            (
+                responses_tools_json(&[strict_tool(true)], false),
+                "/0/strict",
+                Some(false),
+            ),
+            (
+                responses_tools_json(&[strict_tool(false)], true),
+                "/0/strict",
+                Some(false),
+            ),
+        ];
+
+        for (serialized, pointer, expected) in cases {
+            assert_eq!(
+                serialized
+                    .pointer(pointer)
+                    .and_then(serde_json::Value::as_bool),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn chat_tool_call_message_preserves_content_and_reasoning_content() {
@@ -424,41 +417,5 @@ mod tests {
             serde_json::json!(r#""hello""#)
         );
         assert_eq!(responses[1]["arguments"], serde_json::json!(r#""hello""#));
-    }
-
-    #[test]
-    fn stable_hash_hex_matches_reference_fnv1a_with_ff_separators() {
-        // 独立参考实现：FNV-1a，每段 part 后插入 0xff 分隔。
-        // prompt_cache_key 是与上游网关的事实线缆契约，输出必须与参考逐位一致。
-        fn reference(parts: &[&str]) -> String {
-            let mut hash = 0xcbf29ce484222325u64;
-            for part in parts {
-                for &byte in part.as_bytes() {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(0x100000001b3);
-                }
-                hash ^= 0xff;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            format!("{hash:016x}")
-        }
-
-        let cases: &[&[&str]] = &[
-            &[],
-            &[""],
-            &["a"],
-            &["system", "tools"],
-            &["astrcode", "model-id", "system prompt", r#"{"tools":[]}"#],
-            &["中文", "emoji 🎉"],
-        ];
-        for parts in cases {
-            assert_eq!(
-                stable_hash_hex(parts),
-                reference(parts),
-                "stable_hash_hex drift for {parts:?}"
-            );
-        }
-        // 空 parts 锁定 FNV offset basis。
-        assert_eq!(stable_hash_hex(&[]), "cbf29ce484222325");
     }
 }

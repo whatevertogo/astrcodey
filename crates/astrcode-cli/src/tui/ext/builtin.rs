@@ -15,7 +15,7 @@ use crate::tui::render::{RenderKeyValue, RenderSpec, RenderTone};
 
 // ─── Read ─────────────────────────────────────────────────────────────────
 
-pub struct ReadRenderer;
+struct ReadRenderer;
 
 impl ToolRenderer for ReadRenderer {
     fn tool_name(&self) -> &str {
@@ -66,7 +66,7 @@ impl ToolRenderer for ReadRenderer {
 
 // ─── Write ────────────────────────────────────────────────────────────────
 
-pub struct WriteRenderer;
+struct WriteRenderer;
 
 impl ToolRenderer for WriteRenderer {
     fn tool_name(&self) -> &str {
@@ -132,7 +132,7 @@ impl ToolRenderer for WriteRenderer {
 
 // ─── Edit ─────────────────────────────────────────────────────────────────
 
-pub struct EditRenderer;
+struct EditRenderer;
 
 impl ToolRenderer for EditRenderer {
     fn tool_name(&self) -> &str {
@@ -229,9 +229,9 @@ fn preview_summary_box(
     }
 }
 
-pub struct ShellRenderer;
+struct ShellRenderer;
 
-pub struct ShellPollRenderer;
+struct ShellPollRenderer;
 
 impl ToolRenderer for ShellRenderer {
     fn tool_name(&self) -> &str {
@@ -287,7 +287,7 @@ fn render_shell_result(result: &ToolResult) -> Option<RenderSpec> {
 
 // ─── Grep ─────────────────────────────────────────────────────────────────
 
-pub struct GrepRenderer;
+struct GrepRenderer;
 
 impl ToolRenderer for GrepRenderer {
     fn tool_name(&self) -> &str {
@@ -329,7 +329,7 @@ impl ToolRenderer for GrepRenderer {
 
 // ─── Find ─────────────────────────────────────────────────────────────────
 
-pub struct FindRenderer;
+struct FindRenderer;
 
 impl ToolRenderer for FindRenderer {
     fn tool_name(&self) -> &str {
@@ -376,7 +376,7 @@ impl ToolRenderer for FindRenderer {
 
 // ─── Patch ────────────────────────────────────────────────────────────────
 
-pub struct PatchRenderer;
+struct PatchRenderer;
 
 impl ToolRenderer for PatchRenderer {
     fn tool_name(&self) -> &str {
@@ -419,7 +419,7 @@ impl ToolRenderer for PatchRenderer {
 
 // ─── Agent ────────────────────────────────────────────────────────────────
 
-pub struct AgentRenderer;
+struct AgentRenderer;
 
 impl ToolRenderer for AgentRenderer {
     fn tool_name(&self) -> &str {
@@ -480,7 +480,7 @@ fn format_duration(ms: u64) -> String {
 
 // ─── SwitchMode ───────────────────────────────────────────────────────────
 
-pub struct SwitchModeRenderer;
+struct SwitchModeRenderer;
 
 impl ToolRenderer for SwitchModeRenderer {
     fn tool_name(&self) -> &str {
@@ -534,7 +534,7 @@ impl ToolRenderer for SwitchModeRenderer {
 
 // ─── UpsertSessionPlan ────────────────────────────────────────────────────
 
-pub struct UpsertSessionPlanRenderer;
+struct UpsertSessionPlanRenderer;
 
 impl ToolRenderer for UpsertSessionPlanRenderer {
     fn tool_name(&self) -> &str {

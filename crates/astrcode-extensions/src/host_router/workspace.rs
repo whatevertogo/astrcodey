@@ -399,14 +399,10 @@ fn read_paginated_text(
     let mut file = options.open(path).map_err(io_error)?;
     let mut buffer = [0_u8; 64 * 1024];
     let mut utf8_tail = Vec::new();
-    let mut output = Vec::new();
-    let mut selected_line = Vec::new();
+    let mut collector = PaginatedLineCollector::new(requested_offset, line_limit, max_output_bytes);
     let mut total_lines = 0usize;
-    let mut returned_lines = 0usize;
     let mut bytes = 0usize;
     let mut line_has_bytes = false;
-    let mut output_full = false;
-    let line_limit = line_limit.unwrap_or(usize::MAX);
 
     loop {
         let read = file.read(&mut buffer).map_err(io_error)?;
@@ -419,33 +415,12 @@ fn read_paginated_text(
         }
         for byte in &buffer[..read] {
             if *byte == b'\n' {
-                finish_paginated_line(
-                    &mut selected_line,
-                    &mut output,
-                    &mut returned_lines,
-                    &mut output_full,
-                    max_output_bytes,
-                    total_lines,
-                    requested_offset,
-                    line_limit,
-                )?;
+                collector.finish_line(total_lines)?;
                 total_lines = total_lines.saturating_add(1);
                 line_has_bytes = false;
             } else {
                 line_has_bytes = true;
-                if !output_full
-                    && total_lines >= requested_offset
-                    && total_lines < requested_offset.saturating_add(line_limit)
-                {
-                    selected_line.push(*byte);
-                    if selected_line.len() > max_output_bytes {
-                        if returned_lines == 0 {
-                            return Err(line_too_large(total_lines, max_output_bytes));
-                        }
-                        selected_line.clear();
-                        output_full = true;
-                    }
-                }
+                collector.push_byte(total_lines, *byte)?;
             }
         }
     }
@@ -453,71 +428,93 @@ fn read_paginated_text(
         return Ok(None);
     }
     if line_has_bytes {
-        finish_paginated_line(
-            &mut selected_line,
-            &mut output,
-            &mut returned_lines,
-            &mut output_full,
-            max_output_bytes,
-            total_lines,
-            requested_offset,
-            line_limit,
-        )?;
+        collector.finish_line(total_lines)?;
         total_lines = total_lines.saturating_add(1);
     }
     let line_offset = requested_offset.min(total_lines);
-    let content = String::from_utf8(output)
+    let content = String::from_utf8(collector.output)
         .map_err(|error| io_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
     Ok(Some(PaginatedText {
         content,
         bytes,
         total_lines,
-        returned_lines,
-        has_more_lines: line_offset.saturating_add(returned_lines) < total_lines,
+        returned_lines: collector.returned_lines,
+        has_more_lines: line_offset.saturating_add(collector.returned_lines) < total_lines,
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_paginated_line(
-    selected_line: &mut Vec<u8>,
-    output: &mut Vec<u8>,
-    returned_lines: &mut usize,
-    output_full: &mut bool,
-    max_output_bytes: usize,
-    line_index: usize,
+struct PaginatedLineCollector {
+    output: Vec<u8>,
+    selected_line: Vec<u8>,
+    returned_lines: usize,
+    output_full: bool,
     requested_offset: usize,
     line_limit: usize,
-) -> Result<(), ErrorPayload> {
-    if line_index < requested_offset
-        || line_index >= requested_offset.saturating_add(line_limit)
-        || *output_full
-    {
-        selected_line.clear();
-        return Ok(());
-    }
-    if selected_line.last() == Some(&b'\r') {
-        selected_line.pop();
-    }
-    let separator_bytes = usize::from(*returned_lines > 0);
-    if output
-        .len()
-        .saturating_add(separator_bytes)
-        .saturating_add(selected_line.len())
-        > max_output_bytes
-    {
-        if output.is_empty() {
-            return Err(line_too_large(line_index, max_output_bytes));
+    max_output_bytes: usize,
+}
+
+impl PaginatedLineCollector {
+    fn new(requested_offset: usize, line_limit: Option<usize>, max_output_bytes: usize) -> Self {
+        Self {
+            output: Vec::new(),
+            selected_line: Vec::new(),
+            returned_lines: 0,
+            output_full: false,
+            requested_offset,
+            line_limit: line_limit.unwrap_or(usize::MAX),
+            max_output_bytes,
         }
-        *output_full = true;
-        selected_line.clear();
-        return Ok(());
     }
-    if *returned_lines > 0 {
-        output.push(b'\n');
+
+    fn is_in_window(&self, line_index: usize) -> bool {
+        line_index >= self.requested_offset
+            && line_index < self.requested_offset.saturating_add(self.line_limit)
     }
-    output.append(selected_line);
-    *returned_lines = returned_lines.saturating_add(1);
-    Ok(())
+
+    fn push_byte(&mut self, line_index: usize, byte: u8) -> Result<(), ErrorPayload> {
+        if !self.output_full && self.is_in_window(line_index) {
+            self.selected_line.push(byte);
+            if self.selected_line.len() > self.max_output_bytes {
+                if self.returned_lines == 0 {
+                    return Err(line_too_large(line_index, self.max_output_bytes));
+                }
+                self.selected_line.clear();
+                self.output_full = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_line(&mut self, line_index: usize) -> Result<(), ErrorPayload> {
+        if !self.is_in_window(line_index) || self.output_full {
+            self.selected_line.clear();
+            return Ok(());
+        }
+        if self.selected_line.last() == Some(&b'\r') {
+            self.selected_line.pop();
+        }
+        let separator_bytes = usize::from(self.returned_lines > 0);
+        if self
+            .output
+            .len()
+            .saturating_add(separator_bytes)
+            .saturating_add(self.selected_line.len())
+            > self.max_output_bytes
+        {
+            if self.output.is_empty() {
+                return Err(line_too_large(line_index, self.max_output_bytes));
+            }
+            self.output_full = true;
+            self.selected_line.clear();
+            return Ok(());
+        }
+        if self.returned_lines > 0 {
+            self.output.push(b'\n');
+        }
+        self.output.append(&mut self.selected_line);
+        self.returned_lines = self.returned_lines.saturating_add(1);
+        Ok(())
+    }
 }
 
 fn line_too_large(line_index: usize, max_output_bytes: usize) -> ErrorPayload {
@@ -567,14 +564,7 @@ fn bounded_text_lines(
             > max_output_bytes
         {
             if output.is_empty() {
-                return Err(ErrorPayload::new(
-                    WireErrorCode::FileTooLarge,
-                    format!(
-                        "line {} exceeds the {max_output_bytes}-byte workspace read output limit",
-                        line_offset + 1
-                    ),
-                )
-                .with_hint("use grep or a process tool to inspect an exceptionally long line"));
+                return Err(line_too_large(line_offset, max_output_bytes));
             }
             break;
         }
@@ -650,9 +640,7 @@ fn list_with_access(
         .require_git(false)
         .follow_links(false)
         .max_depth(Some(depth))
-        .filter_entry(move |entry| {
-            traversable_entry(&filter_root, entry, false, true, allow_sensitive_paths)
-        });
+        .filter_entry(move |entry| traversable_entry(&filter_root, entry, allow_sensitive_paths));
     for entry in walker.build() {
         let entry = entry.map_err(io_error)?;
         if entry.depth() == 0 {
@@ -779,16 +767,8 @@ fn grep_with_access(
             continue;
         };
         let relative = relative_path_string(&canonical_root, &path);
-        let file_entries = grep_file_entries(
-            &relative,
-            &content,
-            &regex,
-            request.multiline,
-            request.mode,
-            request.before_context,
-            request.after_context,
-            max_line_chars,
-        );
+        let file_entries =
+            grep_file_entries(&relative, &content, &regex, &request, max_line_chars);
         for entry in file_entries {
             if logical_entries < offset {
                 logical_entries += 1;
@@ -842,19 +822,15 @@ fn compile_path_filters(filters: &[String]) -> Result<Vec<GlobMatcher>, ErrorPay
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_file_entries(
     path: &str,
     content: &str,
     regex: &Regex,
-    multiline: bool,
-    mode: HostWorkspaceGrepMode,
-    before_context: usize,
-    after_context: usize,
+    request: &HostWorkspaceGrepRequest,
     max_line_chars: usize,
 ) -> Vec<HostWorkspaceGrepEntry> {
     let lines = content.lines().collect::<Vec<_>>();
-    let matching_lines = if multiline {
+    let matching_lines = if request.multiline {
         multiline_matches(content, regex)
     } else {
         lines
@@ -867,7 +843,7 @@ fn grep_file_entries(
         return Vec::new();
     }
 
-    match mode {
+    match request.mode {
         HostWorkspaceGrepMode::FilesWithMatches => {
             vec![HostWorkspaceGrepEntry::File { path: path.into() }]
         },
@@ -890,14 +866,16 @@ fn grep_file_entries(
                     line_truncated,
                     before_context: context_lines(
                         &lines,
-                        start.saturating_sub(before_context),
+                        start.saturating_sub(request.before_context),
                         start,
                         max_line_chars,
                     ),
                     after_context: context_lines(
                         &lines,
                         (end + 1).min(lines.len()),
-                        (end + 1).saturating_add(after_context).min(lines.len()),
+                        (end + 1)
+                            .saturating_add(request.after_context)
+                            .min(lines.len()),
                         max_line_chars,
                     ),
                 }
@@ -1195,7 +1173,7 @@ fn write_with_access(
     let content = request.content.as_str();
     enforce_content_limit(content)?;
     enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
-    let (parent, file_name, _) =
+    let (parent, file_name) =
         resolve_write_target(root, relative_path, capability, request.create_dirs)?;
     let path = parent.join(file_name);
     reject_symlink_target(&path, capability)?;
@@ -1422,7 +1400,7 @@ pub(super) fn resolve_write_target(
     relative_path: &str,
     capability: &str,
     create_dirs: bool,
-) -> Result<(PathBuf, OsString, bool), ErrorPayload> {
+) -> Result<(PathBuf, OsString), ErrorPayload> {
     let relative = Path::new(relative_path);
     if relative.is_absolute() {
         return resolve_absolute_write_target(relative_path, create_dirs);
@@ -1439,8 +1417,7 @@ pub(super) fn resolve_write_target(
     let relative_parent = relative.parent().unwrap_or_else(|| Path::new(""));
     reject_symlink_components(&canonical_root, relative_parent, capability)?;
     let parent = canonical_root.join(relative_parent);
-    let parent_created = !parent.exists();
-    if parent_created {
+    if !parent.exists() {
         if !create_dirs {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
@@ -1456,7 +1433,7 @@ pub(super) fn resolve_write_target(
             "path escapes the workspace root",
         ));
     }
-    Ok((canonical_parent, file_name, parent_created))
+    Ok((canonical_parent, file_name))
 }
 
 /// 绝对路径写入目标：作者显式命名，无工作区根约束；仍拒绝 NUL、`..` 与空文件名。
@@ -1464,7 +1441,7 @@ pub(super) fn resolve_write_target(
 fn resolve_absolute_write_target(
     relative_path: &str,
     create_dirs: bool,
-) -> Result<(PathBuf, OsString, bool), ErrorPayload> {
+) -> Result<(PathBuf, OsString), ErrorPayload> {
     if relative_path.contains('\0') {
         return Err(ErrorPayload::new(
             WireErrorCode::InvalidInput,
@@ -1481,8 +1458,7 @@ fn resolve_absolute_write_target(
         })?
         .to_owned();
     let parent = absolute.parent().unwrap_or_else(|| Path::new(""));
-    let parent_created = !parent.exists();
-    if parent_created {
+    if !parent.exists() {
         if !create_dirs {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
@@ -1492,7 +1468,7 @@ fn resolve_absolute_write_target(
         std::fs::create_dir_all(parent).map_err(io_error)?;
     }
     let canonical_parent = std::fs::canonicalize(parent).map_err(io_error)?;
-    Ok((canonical_parent, file_name, parent_created))
+    Ok((canonical_parent, file_name))
 }
 
 fn reject_symlink_components(
@@ -1652,13 +1628,7 @@ fn relative_path_string(root: &Path, path: &Path) -> String {
     }
 }
 
-fn traversable_entry(
-    root: &Path,
-    entry: &DirEntry,
-    include_ignored: bool,
-    include_hidden: bool,
-    allow_sensitive_paths: bool,
-) -> bool {
+fn traversable_entry(root: &Path, entry: &DirEntry, allow_sensitive_paths: bool) -> bool {
     if entry.depth() == 0 {
         return true;
     }
@@ -1668,11 +1638,7 @@ fn traversable_entry(
             continue;
         };
         if (!allow_sensitive_paths && name.to_str().is_some_and(is_sensitive_component))
-            || (!include_ignored && IGNORED_DIRECTORIES.iter().any(|ignored| name == *ignored))
-            || (!include_hidden
-                && name
-                    .to_str()
-                    .is_some_and(|name| name.starts_with('.') && name != "." && name != ".."))
+            || IGNORED_DIRECTORIES.iter().any(|ignored| name == *ignored)
         {
             return false;
         }

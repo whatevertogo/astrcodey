@@ -8,7 +8,7 @@ const CHILD_SCHEMA_KEYWORDS: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItem
 const DEFINITION_KEYWORDS: [&str; 3] = ["$defs", "definitions", "patternProperties"];
 
 /// 遍历所有子 schema；回调返回 `false` 时提前停止。三种遍历器共享的骨架。
-pub(super) fn for_each_child_schema_mut(
+fn for_each_child_schema_mut(
     schema: &mut Map<String, Value>,
     mut visit: impl FnMut(&mut Value) -> bool,
 ) -> bool {

@@ -435,7 +435,7 @@ pub fn visual_lines(text: &str, width: usize) -> Vec<String> {
     layout_visual_text(text, width, None).lines
 }
 
-pub(crate) fn tone_style(tone: &RenderTone, theme: &Theme) -> Style {
+fn tone_style(tone: &RenderTone, theme: &Theme) -> Style {
     match tone {
         RenderTone::Default => theme.body,
         RenderTone::Muted => theme.dim,

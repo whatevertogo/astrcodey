@@ -672,32 +672,24 @@ s5r_hook_handler!(
     parse_post_tool_use_result
 );
 
-struct S5rProviderHandler {
-    session: Arc<S5rSession>,
-    ext_id: String,
-    on: String,
-}
-
-#[async_trait::async_trait]
-impl ProviderHandler for S5rProviderHandler {
-    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
-        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let input = serialize_hook_input(ProviderHookInput {
-            request_id: ctx.request_id().to_string(),
-            session_id: ctx.session_id().to_string(),
-            working_dir: ctx.working_dir().display().to_string(),
-            model: ctx.model().clone(),
-            messages: ctx
-                .shared_messages()
-                .iter()
-                .map(|m| (**m).clone())
-                .collect(),
-        })?;
-        let response =
-            invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
-        parse_provider_result(&response)
-    }
-}
+s5r_hook_handler!(
+    S5rProviderHandler,
+    ProviderHandler,
+    ProviderContext,
+    ProviderResult,
+    |ctx| ProviderHookInput {
+        request_id: ctx.request_id().to_string(),
+        session_id: ctx.session_id().to_string(),
+        working_dir: ctx.working_dir().display().to_string(),
+        model: ctx.model().clone(),
+        messages: ctx
+            .shared_messages()
+            .iter()
+            .map(|m| (**m).clone())
+            .collect(),
+    },
+    parse_provider_result
+);
 
 struct S5rProviderContributionHandler {
     session: Arc<S5rSession>,

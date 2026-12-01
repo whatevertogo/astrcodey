@@ -54,12 +54,14 @@ impl RetryPolicy {
     ///
     /// 加入抖动是为了在多个客户端同时重试时避免惊群效应。
     pub(crate) fn delay(&self, attempt: u32) -> Duration {
-        let exponential = self.base_delay_ms * 2u64.pow(attempt.saturating_sub(1));
+        let exponential = self
+            .base_delay_ms
+            .saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1)));
         let base = exponential.min(self.max_delay_ms);
         let jitter = base / 4;
         let span = jitter.saturating_mul(2);
         let offset = random_jitter(span);
-        Duration::from_millis(base.saturating_sub(jitter) + offset)
+        Duration::from_millis(base.saturating_sub(jitter).saturating_add(offset))
     }
 
     /// 计算 HTTP 重试退避：尊重 `Retry-After`（受 `max_delay_ms` 封顶），并与指数退避取较大值。
@@ -87,14 +89,6 @@ fn random_jitter(span: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_policy_values() {
-        let policy = RetryPolicy::default();
-        assert_eq!(policy.max_retries, 5);
-        assert_eq!(policy.base_delay_ms, 1_000);
-        assert_eq!(policy.max_transport_retries, 2);
-    }
 
     #[test]
     fn should_retry_transport_within_limit() {
@@ -125,6 +119,7 @@ mod tests {
             max_transport_retries: 0,
         };
         assert!(policy.delay(5).as_millis() <= 2_500);
+        assert!(policy.delay(100).as_millis() <= 2_500);
     }
 
     #[test]

@@ -404,7 +404,7 @@ async fn discover_from_dir(
             result.failures.push(ExtensionLoadFailure {
                 source_key: None,
                 extension_id: None,
-                message: e.clone(),
+                message: e,
                 duration_ms: None,
             });
             return result;
@@ -419,7 +419,7 @@ async fn discover_from_dir(
                 result.failures.push(ExtensionLoadFailure {
                     source_key: disk_source_key(&path).await,
                     extension_id: None,
-                    message: message.clone(),
+                    message,
                     duration_ms: Some(started.elapsed().as_millis() as u64),
                 });
             },
@@ -595,33 +595,25 @@ fn hash_fingerprint_component(hasher: &mut Sha256, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::fs;
 
     use super::*;
 
     #[tokio::test]
     async fn extension_dirs_are_sorted_and_manifest_bound() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("astrcode-ext-loader-{suffix}"));
-        fs::create_dir_all(root.join("zeta")).unwrap();
-        fs::create_dir_all(root.join("alpha")).unwrap();
-        fs::create_dir_all(root.join("ignored")).unwrap();
-        fs::write(root.join("zeta").join("extension.json"), "{}").unwrap();
-        fs::write(root.join("alpha").join("extension.json"), "{}").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("zeta")).unwrap();
+        fs::create_dir_all(root.path().join("alpha")).unwrap();
+        fs::create_dir_all(root.path().join("ignored")).unwrap();
+        fs::write(root.path().join("zeta").join("extension.json"), "{}").unwrap();
+        fs::write(root.path().join("alpha").join("extension.json"), "{}").unwrap();
 
-        let dirs = extension_dirs(&root).await.unwrap();
+        let dirs = extension_dirs(root.path()).await.unwrap();
         let names = dirs
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
             .collect::<Vec<_>>();
 
-        fs::remove_dir_all(&root).unwrap();
         assert_eq!(names, vec!["alpha", "zeta"]);
     }
 

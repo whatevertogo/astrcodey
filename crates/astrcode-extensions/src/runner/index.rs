@@ -16,6 +16,7 @@ pub(super) type ToolUseExtensionHandler<H> = (String, ToolHookTarget, Arc<H>);
 type ContinueAfterStopExtensionHandler<H> = (String, ContinueAfterStopOptions, Arc<H>);
 pub(super) type SimpleExtensionHandler<H> = (String, Arc<H>);
 type CustomEventExtensionHandler = (String, CustomEventSubscription, Arc<dyn CustomEventHandler>);
+type StaticCommandEntry = (String, SlashCommand, Option<Arc<dyn CommandHandler>>);
 type Prioritized<T> = (i32, T);
 type PrioritizedEvent<K, T> = (K, i32, T);
 
@@ -55,7 +56,6 @@ pub(super) struct HttpRouteEntry {
 /// 在每次 registration 发布后从所有运行时清单重建，确保分发时无需遍历+排序。
 /// 各列表按 priority 降序排列，provider/lifecycle 按 event 分组。
 #[derive(Default)]
-#[allow(clippy::type_complexity)]
 pub(super) struct HandlerIndex {
     pub(super) generation: u64,
     pub(super) services: std::collections::BTreeMap<ServiceKey, super::service::ServiceEntry>,
@@ -74,8 +74,8 @@ pub(super) struct HandlerIndex {
     pub(super) custom_event: Vec<CustomEventExtensionHandler>,
     pub(super) static_tools: Vec<StaticToolEntry>,
     pub(super) tool_discoveries: Vec<ToolDiscoveryEntry>,
-    pub(super) static_commands: Vec<(String, SlashCommand, Option<Arc<dyn CommandHandler>>)>,
-    pub(super) command_discoveries: Vec<(String, Arc<dyn CommandDiscoveryHandler>)>,
+    pub(super) static_commands: Vec<StaticCommandEntry>,
+    pub(super) command_discoveries: Vec<SimpleExtensionHandler<dyn CommandDiscoveryHandler>>,
     pub(super) keybindings: Vec<Keybinding>,
     pub(super) status_items: Vec<StatusItem>,
     pub(super) http_routes: Vec<HttpRouteEntry>,

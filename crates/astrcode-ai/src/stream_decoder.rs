@@ -5,11 +5,11 @@
 //! - [`Utf8StreamDecoder`]：跨 chunk 处理多字节 UTF-8 边界和坏字节。
 
 /// 流解码器内部缓冲上限（16 MiB）。
-pub const MAX_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// 流解码器错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamDecoderError {
+pub(crate) enum StreamDecoderError {
     BufferOverflow,
 }
 
@@ -34,19 +34,19 @@ impl std::error::Error for StreamDecoderError {}
 ///
 /// TCP 是字节流协议，一个完整的 SSE 行可能被分成多个 chunk。
 /// 本结构在内部拼接不完整的行，每遇到换行符时产出一条完整行。
-pub struct SseLineReader {
+pub(crate) struct SseLineReader {
     buffer: String,
 }
 
 impl SseLineReader {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buffer: String::new(),
         }
     }
 
     /// 追加一个文本 chunk，返回本次产出的完整行列表。
-    pub fn push_chunk(&mut self, text: &str) -> Result<Vec<String>, StreamDecoderError> {
+    pub(crate) fn push_chunk(&mut self, text: &str) -> Result<Vec<String>, StreamDecoderError> {
         if self.buffer.len().saturating_add(text.len()) > MAX_STREAM_BUFFER_BYTES {
             return Err(StreamDecoderError::BufferOverflow);
         }
@@ -66,7 +66,7 @@ impl SseLineReader {
     }
 
     /// 流结束后刷新缓冲区，返回残留的最后一行（如果有）。
-    pub fn flush(&mut self) -> Option<String> {
+    pub(crate) fn flush(&mut self) -> Option<String> {
         let remaining = std::mem::take(&mut self.buffer);
         let trimmed = remaining.trim().to_string();
         if trimmed.is_empty() {
@@ -77,31 +77,25 @@ impl SseLineReader {
     }
 }
 
-impl Default for SseLineReader {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // ─── Utf8StreamDecoder ──────────────────────────────────────────────────
 
 /// 流式 UTF-8 解码器，处理分块字节流中的多字节字符边界和坏字节。
 ///
 /// - `push()` 追加新字节块并返回已确认完整的 UTF-8 文本
 /// - `finish()` 在流结束时刷新尾部缓冲，对坏字节做容错恢复（替换为 U+FFFD）
-pub struct Utf8StreamDecoder {
+pub(crate) struct Utf8StreamDecoder {
     pending: Vec<u8>,
 }
 
 impl Utf8StreamDecoder {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pending: Vec::new(),
         }
     }
 
     /// 追加一个新的字节块，并返回当前已经确认完整的 UTF-8 文本。
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<String>, StreamDecoderError> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Option<String>, StreamDecoderError> {
         if chunk.is_empty() {
             return Ok(None);
         }
@@ -109,13 +103,17 @@ impl Utf8StreamDecoder {
             return Err(StreamDecoderError::BufferOverflow);
         }
         self.pending.extend_from_slice(chunk);
-        Ok(self.decode_available())
+        Ok(self.decode(false))
     }
 
     /// 在流结束时刷新尾部缓冲。
     ///
     /// 如果尾部是损坏/不完整 UTF-8，替换为 U+FFFD 并继续。
-    pub fn finish(&mut self) -> Option<String> {
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        self.decode(true)
+    }
+
+    fn decode(&mut self, flush_incomplete: bool) -> Option<String> {
         if self.pending.is_empty() {
             return None;
         }
@@ -137,10 +135,11 @@ impl Utf8StreamDecoder {
 
                     if let Some(invalid_len) = error.error_len() {
                         tracing::warn!(
-                            "stream decoder recovered invalid utf-8 sequence at stream end: \
-                             valid_up_to={}, invalid_len={}, bytes={}",
+                            "stream decoder recovered invalid utf-8 sequence: valid_up_to={}, \
+                             invalid_len={}, flush_incomplete={}, bytes={}",
                             valid_up_to,
                             invalid_len,
+                            flush_incomplete,
                             debug_utf8_bytes(&self.pending, valid_up_to, Some(invalid_len))
                         );
                         decoded.push(char::REPLACEMENT_CHARACTER);
@@ -148,7 +147,7 @@ impl Utf8StreamDecoder {
                         if self.pending.is_empty() {
                             break;
                         }
-                    } else {
+                    } else if flush_incomplete {
                         tracing::warn!(
                             "stream decoder recovered incomplete utf-8 tail at stream end: \
                              valid_up_to={}, bytes={}",
@@ -158,61 +157,17 @@ impl Utf8StreamDecoder {
                         decoded.push(char::REPLACEMENT_CHARACTER);
                         self.pending.clear();
                         break;
+                    } else {
+                        if valid_up_to > 0 {
+                            self.pending.drain(..valid_up_to);
+                        }
+                        break;
                     }
                 },
             }
         }
 
         (!decoded.is_empty()).then_some(decoded)
-    }
-
-    fn decode_available(&mut self) -> Option<String> {
-        let mut decoded = String::new();
-
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(text) => {
-                    decoded.push_str(text);
-                    self.pending.clear();
-                    return (!decoded.is_empty()).then_some(decoded);
-                },
-                Err(error) => {
-                    let valid_up_to = error.valid_up_to();
-                    if valid_up_to > 0 {
-                        decoded.push_str(valid_utf8_prefix(&self.pending[..valid_up_to]));
-                    }
-
-                    let Some(invalid_len) = error.error_len() else {
-                        if decoded.is_empty() {
-                            return None;
-                        }
-                        let tail = self.pending.split_off(valid_up_to);
-                        self.pending = tail;
-                        return Some(decoded);
-                    };
-
-                    tracing::warn!(
-                        "stream decoder recovered invalid utf-8 sequence: valid_up_to={}, \
-                         invalid_len={}, bytes={}",
-                        valid_up_to,
-                        invalid_len,
-                        debug_utf8_bytes(&self.pending, valid_up_to, Some(invalid_len))
-                    );
-
-                    decoded.push(char::REPLACEMENT_CHARACTER);
-                    self.pending.drain(..valid_up_to + invalid_len);
-                    if self.pending.is_empty() {
-                        return Some(decoded);
-                    }
-                },
-            }
-        }
-    }
-}
-
-impl Default for Utf8StreamDecoder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

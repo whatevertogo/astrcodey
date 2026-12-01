@@ -4,9 +4,9 @@
 //! state machines, and `transport` owns response byte decoding. Provider
 //! wrappers stay thin and only connect config/model state to these pieces.
 
-pub(crate) mod body;
-pub(crate) mod parser;
-pub(crate) mod serialization;
+mod body;
+mod parser;
+mod serialization;
 pub(crate) mod transport;
 
 pub(crate) use body::{

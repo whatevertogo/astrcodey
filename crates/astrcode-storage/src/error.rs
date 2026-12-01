@@ -1,6 +1,4 @@
 //! [`StorageError`] —— 存储操作错误类型。
-//!
-//! 从 `storage` 根模块拆出,仅含错误枚举。
 
 use std::path::PathBuf;
 
@@ -53,8 +51,7 @@ pub enum StorageError {
     Unsupported(String),
 }
 
-/// `append_events` 契约要求返回与输入等长的批次；实现返回更短的批次属于实现 bug，
-/// 两个单事件入口在此收敛为同一个不可达兜底。
+/// `append_events` 契约要求返回与输入等长的批次；实现返回更短的批次属于实现 bug。
 pub(crate) fn short_batch_result() -> StorageError {
     StorageError::InvalidEvent("batch append returned fewer events than submitted".into())
 }

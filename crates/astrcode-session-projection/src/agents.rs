@@ -4,10 +4,8 @@ use astrcode_core::{
     event::{AgentSessionOutcome, DurableEventPayload, StoredEvent},
     types::{SessionId, ToolCallId},
 };
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSessionStatus {
     Running,
     Completed,
@@ -15,19 +13,15 @@ pub enum AgentSessionStatus {
 }
 
 /// 父会话派生的子 Agent 会话链接。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSessionLinkView {
     pub child_session_id: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<ToolCallId>,
     pub agent_name: String,
     pub task: String,
     pub status: AgentSessionStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_session_id: Option<SessionId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 

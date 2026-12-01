@@ -155,11 +155,8 @@ impl SessionStore for FileSystemSessionRepository {
         {
             let extension_name = extension_dir
                 .file_name()
-                .ok_or_else(|| StorageError::InvalidId("unexpected session dir path".into()))?
-                .to_string_lossy();
-            let recycled = subagents_dir
-                .join(".recycled")
-                .join(extension_name.as_ref());
+                .ok_or_else(|| StorageError::InvalidId("unexpected session dir path".into()))?;
+            let recycled = subagents_dir.join(".recycled").join(extension_name);
             tokio::fs::create_dir_all(&recycled).await?;
             let dir_name = dir
                 .file_name()
@@ -190,9 +187,7 @@ impl SessionStore for FileSystemSessionRepository {
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
         let extension_name = extension_dir
             .file_name()
-            .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?
-            .to_string_lossy()
-            .to_string();
+            .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
         let recycled_root = extension_dir
             .parent() // .recycled/
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
@@ -200,7 +195,7 @@ impl SessionStore for FileSystemSessionRepository {
             .parent() // subagents/
             .ok_or_else(|| StorageError::InvalidId("unexpected recycled path".into()))?;
 
-        let dest_parent = subagents_dir.join(&extension_name);
+        let dest_parent = subagents_dir.join(extension_name);
         tokio::fs::create_dir_all(&dest_parent).await?;
         let dest = dest_parent.join(session_id.as_str());
 

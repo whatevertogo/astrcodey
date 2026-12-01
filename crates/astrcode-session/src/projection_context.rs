@@ -45,6 +45,7 @@ pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
 #[cfg(test)]
 mod tests {
     use astrcode_core::{
+        event::ContextTokenAnchor,
         llm::{LlmContent, LlmMessage, LlmRole, TranscriptMessageOrigin},
         types::new_session_id,
     };
@@ -129,7 +130,7 @@ mod tests {
         for invisible in [LlmMessage::system("stale"), LlmMessage::assistant("")] {
             let mut model = sample_model();
             model.model_context.messages[1].message = Arc::new(invisible);
-            model.model_context.usage = Some(astrcode_session_projection::ContextUsageView {
+            model.model_context.usage = Some(ContextTokenAnchor {
                 context_tokens: 180_000,
                 model_context_window: 200_000,
                 covered_message_count: 3,

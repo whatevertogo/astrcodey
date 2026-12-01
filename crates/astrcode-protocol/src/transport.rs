@@ -15,8 +15,6 @@ pub enum TransportError {
     Connection(String),
     #[error("Connection closed")]
     Disconnected,
-    #[error("Stream disconnected")]
-    StreamDisconnected,
     #[error("Server error: {0}")]
     Server(String),
     #[error("Unexpected response")]

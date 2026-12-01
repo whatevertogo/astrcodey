@@ -130,6 +130,8 @@ impl ConfigTransactionTasks {
     async fn drain(&self) {
         loop {
             let completed = self.state.completed.notified();
+            tokio::pin!(completed);
+            completed.as_mut().enable();
             if self.state.pending.load(Ordering::Acquire) == 0 {
                 return;
             }

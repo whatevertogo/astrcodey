@@ -5,7 +5,7 @@ use astrcode_core::{
     tool::ToolResultArtifactSlice,
     types::{Cursor, SessionId, ToolCallId, utf8_prefix},
 };
-use astrcode_session_projection::{AgentSessionLinkView, SessionReadModel, SessionSummary};
+use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -191,7 +191,7 @@ impl EventConsumerState {
                 seq,
                 revision: self.revision,
                 attempts,
-                last_error: truncate_utf8(error, EVENT_CONSUMER_ERROR_MAX_BYTES),
+                last_error: utf8_prefix(error, EVENT_CONSUMER_ERROR_MAX_BYTES).to_owned(),
             },
         );
         Ok(())
@@ -300,13 +300,6 @@ pub(crate) fn parse_cursor(cursor: &Cursor) -> Result<u64, StorageError> {
     cursor
         .parse()
         .map_err(|_| StorageError::InvalidId(format!("Invalid cursor: {cursor}")))
-}
-
-/// 按字节上限截断字符串，回退到最后一个 UTF-8 字符边界。
-///
-/// 供消费方审计记录与 event log 解析预览共用。
-pub(crate) fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    utf8_prefix(value, max_bytes).to_owned()
 }
 
 #[async_trait::async_trait]
@@ -451,21 +444,6 @@ pub trait SessionReader: Send + Sync {
             Err(StorageError::NotFound(_)) => self.recycled_session_read_model(session_id).await,
             Err(error) => Err(error),
         }
-    }
-
-    async fn session_has_messages(&self, session_id: &SessionId) -> Result<bool, StorageError> {
-        Ok(self.session_read_model(session_id).await?.has_messages())
-    }
-
-    async fn session_agent_sessions(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<AgentSessionLinkView>, StorageError> {
-        Ok(self
-            .session_read_model(session_id)
-            .await?
-            .agent_sessions
-            .clone())
     }
 
     async fn list_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError>;

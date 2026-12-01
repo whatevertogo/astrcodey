@@ -5,7 +5,7 @@ use super::PromptSectionOrder;
 /// 将已渲染的 prompt 拆成 provider 可复用稳定前缀的 system messages。
 ///
 /// Prompt 不是合法的 section 序列时保留原文，避免部分解析导致内容丢失。
-pub fn system_messages_from_prompt(text: &str) -> Vec<LlmMessage> {
+pub(crate) fn system_messages_from_prompt(text: &str) -> Vec<LlmMessage> {
     if text.trim().is_empty() {
         return Vec::new();
     }

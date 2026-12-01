@@ -435,12 +435,8 @@ Review the workspace."#;
 
     #[test]
     fn user_agents_override_builtins_and_sort_deterministically() {
-        let root = std::env::temp_dir()
-            .join("astrcode-agent-tools-tests")
-            .join("discover-priority-and-order");
-        let _ = std::fs::remove_dir_all(&root);
-
-        let outer = root.join("outer");
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
         let home = outer.join("home");
         let workspace = home.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -500,7 +496,5 @@ Review the workspace."#;
             .map(|a| a.id.as_str())
             .collect();
         assert_eq!(custom_ids, vec!["alpha", "zeta"]);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

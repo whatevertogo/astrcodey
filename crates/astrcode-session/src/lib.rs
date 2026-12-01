@@ -38,9 +38,7 @@ pub(crate) mod turn_publish;
 pub(crate) mod turn_runner;
 pub(crate) mod turn_stages;
 
-pub use payload::{
-    agent_session_completed_payload, agent_session_failed_payload, system_prompt_configured_payload,
-};
+pub use payload::{agent_session_completed_payload, agent_session_failed_payload};
 pub use session::{Session, SessionCreateParams, emit_lifecycle_for_read_model};
 pub use session_error::SessionError;
 pub use session_event_sink::{
@@ -59,6 +57,6 @@ pub use session_turn::{
     finalize_aborted_turn, finalize_turn,
 };
 pub use tool_registry::{ToolRegistry, ToolRegistryError};
-pub use turn_context::{TurnError, TurnEventTx};
+pub use turn_context::TurnError;
 pub use turn_handle::{TurnHandle, TurnShutdownHandle};
 pub use turn_runner::{RunTurnResult, TurnFinalization, TurnOutput};

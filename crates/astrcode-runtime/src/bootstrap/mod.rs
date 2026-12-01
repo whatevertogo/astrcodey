@@ -303,7 +303,7 @@ impl ServerRuntime {
     }
 }
 
-pub(crate) fn bind_extension_runtime_change_publisher(
+fn bind_extension_runtime_change_publisher(
     extension_runner: &ExtensionRunner,
     runtime_services: &Arc<SessionRuntimeServices>,
     session_manager: &SessionManager,
@@ -378,15 +378,11 @@ mod tests {
 
     use super::*;
 
-    fn isolated_test_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("astrcode-{name}-{}", uuid::Uuid::new_v4()))
-    }
-
     #[tokio::test]
     async fn load_merged_config_applies_toml_project_overlay() {
-        let root = isolated_test_dir("config-overlay");
-        let home = root.join("home");
-        let workspace = root.join("workspace");
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let workspace = root.path().join("workspace");
         let config_path = home.join(".astrcode").join("config.toml");
         let overlay_path = workspace.join(".astrcode").join("config.toml");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
@@ -439,16 +435,14 @@ id = "overlay-model"
         assert_eq!(config.active_profile, "overlay");
         assert_eq!(config.active_model, "overlay-model");
         assert_eq!(config.profiles[0].name, "overlay");
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "testing")]
     #[tokio::test]
     async fn bootstrap_with_falls_back_when_raw_config_is_unresolvable() {
-        let root = isolated_test_dir("bad-config-fallback");
-        let workspace = root.join("workspace");
-        let config_path = root.join("config.toml");
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let config_path = root.path().join("config.toml");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(
             &config_path,
@@ -488,15 +482,14 @@ activeModel = "missing-model"
         );
 
         runtime.shutdown_extensions().await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "testing")]
     #[tokio::test]
     async fn runtime_app_shutdown_releases_extension_runner_and_event_bus_cycles() {
-        let root = isolated_test_dir("arc-cycle-release");
-        let workspace = root.join("workspace");
-        let config_path = root.join("config.toml");
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let config_path = root.path().join("config.toml");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(&config_path, "version = \"1\"\n").unwrap();
 
@@ -522,6 +515,5 @@ activeModel = "missing-model"
             event_bus_weak.upgrade().is_none(),
             "RuntimeEventBus must be released after RuntimeApp shutdown and drop"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

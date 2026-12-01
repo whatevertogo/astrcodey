@@ -52,7 +52,7 @@ use serde_json::Value;
 
 use super::{
     InvokeContext, acknowledgement, backend_unavailable, dispatch, invalid_group_operation,
-    session_inspect,
+    session_inspect, wire_payload,
 };
 
 const MAX_READ_EVENTS_LIMIT: usize = 500;
@@ -365,7 +365,7 @@ impl SessionGroup {
                     .await
                     .map_err(storage_read_error)?,
             ),
-            Err(error) => return Err(storage_error(error)),
+            Err(error) => return Err(wire_payload(error)),
         };
         Ok(SessionHistorySnapshotOutput {
             lifecycle,
@@ -525,7 +525,7 @@ impl SessionGroup {
             wire_request.user_prompt,
         )
         .wait_for_result(wire_request.wait_for_result);
-        let result = ops.submit_turn(request).await.map_err(session_api_error)?;
+        let result = ops.submit_turn(request).await.map_err(wire_payload)?;
         Ok(submit_turn_output(result))
     }
 
@@ -542,7 +542,7 @@ impl SessionGroup {
         let state = ops
             .session_state(access.as_access())
             .await
-            .map_err(session_api_error)?;
+            .map_err(wire_payload)?;
         Ok(session_state_output(state))
     }
 
@@ -557,7 +557,7 @@ impl SessionGroup {
         authorize_owned_root(&reader, &request.target_session_id, &extension_id).await?;
         ops.recycle_session(SessionAccessPair::same(&request.target_session_id).as_access())
             .await
-            .map_err(session_api_error)?;
+            .map_err(wire_payload)?;
         Ok(acknowledgement())
     }
 
@@ -595,7 +595,7 @@ impl SessionGroup {
                 source_extension: Some(extension_id),
             })
             .await
-            .map_err(session_api_error)?;
+            .map_err(wire_payload)?;
         Ok(create_session_output(handle))
     }
 
@@ -706,7 +706,7 @@ async fn history_target_is_visible(
     match ops.session_state(access.as_access()).await {
         Ok(_) => Ok(true),
         Err(SessionApiError::PermissionDenied(_) | SessionApiError::NotFound(_)) => Ok(false),
-        Err(error) => Err(session_api_error(error)),
+        Err(error) => Err(wire_payload(error)),
     }
 }
 
@@ -793,7 +793,7 @@ async fn create_root_session(
     let handle = ops
         .create_root_session(request)
         .await
-        .map_err(session_api_error)?;
+        .map_err(wire_payload)?;
     if explicit {
         tracing::info!(
             extension_id = %ctx.extension_id,
@@ -907,7 +907,7 @@ async fn create_session(
     let handle = ops
         .create_session(&parent, request)
         .await
-        .map_err(session_api_error)?;
+        .map_err(wire_payload)?;
     Ok(create_session_output(handle))
 }
 
@@ -921,7 +921,7 @@ async fn configure_tools(
     let effective = ops
         .configure_tools(access.as_access(), selection)
         .await
-        .map_err(session_api_error)?;
+        .map_err(wire_payload)?;
     Ok(HostConfigureSessionToolsOutput {
         selection: tool_selection_to_dto(effective),
     })
@@ -945,7 +945,7 @@ async fn submit_turn(
     .notify_parent_on_complete(wire_request.notify_parent_on_complete)
     .recycle_on_complete(wire_request.recycle_on_complete)
     .tool_call_id(ctx.tool_call_id.clone());
-    let result = ops.submit_turn(request).await.map_err(session_api_error)?;
+    let result = ops.submit_turn(request).await.map_err(wire_payload)?;
     Ok(submit_turn_output(result))
 }
 
@@ -1035,7 +1035,7 @@ async fn dispose_session(
     );
     ops.recycle_session(access.as_access())
         .await
-        .map_err(session_api_error)?;
+        .map_err(wire_payload)?;
     Ok(acknowledgement())
 }
 
@@ -1084,7 +1084,7 @@ where
 {
     let ops = required_session_ops_arc(ctx)?;
     let access = session_access_from_id(target_session_id, ctx)?;
-    let result = call(ops, access).await.map_err(session_api_error)?;
+    let result = call(ops, access).await.map_err(wire_payload)?;
     Ok(map_output(result))
 }
 
@@ -1102,9 +1102,7 @@ where
     let ops = required_session_ops_arc(ctx)?;
     let access = session_access_from_id(request.target_session_id, ctx)?;
     let content = non_empty_session_content(request.content)?;
-    let outcome = deliver(ops, access, content)
-        .await
-        .map_err(session_api_error)?;
+    let outcome = deliver(ops, access, content).await.map_err(wire_payload)?;
     Ok(session_delivery_outcome(outcome))
 }
 
@@ -1158,14 +1156,6 @@ fn history_access_from_target(
 ) -> Result<SessionAccessPair, ErrorPayload> {
     let caller = required_history_context(ctx)?;
     Ok(SessionAccessPair::new(caller, request.target_session_id))
-}
-
-fn session_api_error(error: SessionApiError) -> ErrorPayload {
-    super::wire_payload(error)
-}
-
-pub(super) fn storage_error(error: StorageError) -> ErrorPayload {
-    super::wire_payload(error)
 }
 
 fn non_empty_session_content(content: String) -> Result<String, ErrorPayload> {
@@ -1320,7 +1310,7 @@ mod tests {
         ];
 
         for (error, expected) in cases {
-            assert_eq!(session_api_error(error).code_enum(), Some(expected));
+            assert_eq!(wire_payload(error).code_enum(), Some(expected));
         }
     }
 }

@@ -98,7 +98,7 @@ async fn event_consumer_state_persists_pause_and_rejects_stale_checkpoints() {
 
     let session_dir = reopened.find_session_dir(&session_id).await.unwrap();
     let state_path = event_consumer_state_path(&session_dir, "extension:subscription").unwrap();
-    assert!(!state_path.with_extension("json.tmp").exists());
+    assert_eq!(std::fs::read_dir(state_path.parent().unwrap()).unwrap().count(), 1);
 
     let mut persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();

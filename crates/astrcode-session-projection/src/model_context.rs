@@ -5,9 +5,9 @@ use std::{collections::HashSet, sync::Arc};
 use astrcode_core::{
     compaction::CompactStrategy,
     event::{
-        AssistantAttemptOutcome, DurableEvent, DurableEventPayload, PersistedSystemPrompt,
-        StoredEvent, SystemPromptSource, ToolCallOutcome, TranscriptRewriteReason,
-        transcript_prefix_fingerprint,
+        AssistantAttemptOutcome, ContextTokenAnchor, DurableEvent, DurableEventPayload,
+        PersistedSystemPrompt, StoredEvent, SystemPromptSource, ToolCallOutcome,
+        TranscriptRewriteReason, transcript_prefix_fingerprint,
     },
     llm::{
         LlmContent, LlmMessage, LlmRole, TranscriptMessage, TranscriptMessageOrigin,
@@ -15,12 +15,11 @@ use astrcode_core::{
     },
     types::ToolCallId,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::ProjectionError;
 
 /// 一次 compaction 的投影元数据。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompactionView {
     pub trigger: String,
     pub pre_tokens: usize,
@@ -61,9 +60,7 @@ pub struct UnansweredToolCall {
     pub tool_name: String,
 }
 
-pub use astrcode_core::event::ContextTokenAnchor as ContextUsageView;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSystemPrompt {
     pub text: String,
     pub extra: Option<String>,
@@ -75,7 +72,7 @@ pub struct SessionSystemPrompt {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionModelContext {
     pub messages: Vec<SequencedLlmMessage>,
-    pub usage: Option<ContextUsageView>,
+    pub usage: Option<ContextTokenAnchor>,
     pub compactions: Vec<CompactionView>,
 }
 
@@ -197,7 +194,7 @@ pub(crate) fn apply_event(
                 .context_tokens_after_response()
                 .and_then(|tokens| usize::try_from(tokens).ok())
             {
-                context.usage = Some(ContextUsageView {
+                context.usage = Some(ContextTokenAnchor {
                     context_tokens,
                     model_context_window: *model_context_window,
                     covered_message_count: context.messages.len(),

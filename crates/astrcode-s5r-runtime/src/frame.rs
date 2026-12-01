@@ -9,7 +9,7 @@ use tracing::Instrument;
 
 use crate::wire::frame::{FrameError, FrameTransport};
 
-pub async fn read_traced_frame<T>(transport: &T) -> Result<Vec<u8>, FrameError>
+pub(crate) async fn read_traced_frame<T>(transport: &T) -> Result<Vec<u8>, FrameError>
 where
     T: FrameTransport + ?Sized,
 {
@@ -26,7 +26,7 @@ where
     .await
 }
 
-pub async fn write_traced_frame<T>(transport: &T, payload: &[u8]) -> Result<(), FrameError>
+pub(crate) async fn write_traced_frame<T>(transport: &T, payload: &[u8]) -> Result<(), FrameError>
 where
     T: FrameTransport + ?Sized,
 {

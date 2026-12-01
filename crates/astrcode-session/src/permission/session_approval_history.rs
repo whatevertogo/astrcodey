@@ -21,7 +21,7 @@ struct ApprovalHistoryFile {
 }
 
 /// 会话级 AllowAlways / DenyAlways 记忆。
-pub struct ApprovalHistoryStore {
+pub(crate) struct ApprovalHistoryStore {
     inner: Mutex<ApprovalHistoryFile>,
     persistence: AsyncMutex<ApprovalHistoryPersistence>,
 }
@@ -119,11 +119,11 @@ impl ApprovalHistoryStore {
         }
     }
 
-    pub fn is_allowed_always(&self, rule_key: &str) -> bool {
+    pub(crate) fn is_allowed_always(&self, rule_key: &str) -> bool {
         self.inner.lock().allowed_always.contains(rule_key)
     }
 
-    pub fn is_denied_always(&self, rule_key: &str) -> bool {
+    pub(crate) fn is_denied_always(&self, rule_key: &str) -> bool {
         self.inner.lock().denied_always.contains(rule_key)
     }
 

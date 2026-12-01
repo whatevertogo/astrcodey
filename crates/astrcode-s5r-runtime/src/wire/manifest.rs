@@ -302,16 +302,6 @@ impl ManifestHook {
         *slot = priority;
     }
 
-    /// Only tool hooks return `Some`; other families have no `tools` field in the type.
-    pub fn tool_target_mut(&mut self) -> Option<&mut Option<Vec<String>>> {
-        match self {
-            Self::ToolInputTransform(p) | Self::PreToolUse(p) | Self::PostToolUse(p) => {
-                Some(&mut p.tools)
-            },
-            _ => None,
-        }
-    }
-
     /// Set the tool filter; non-tool hooks have no such field in the type and return `false`.
     pub fn set_tool_target(&mut self, tools: Vec<String>) -> bool {
         match self {
