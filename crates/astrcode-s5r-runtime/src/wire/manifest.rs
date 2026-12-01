@@ -10,7 +10,7 @@ pub use astrcode_extension_sdk::wire::{
     CompactEvent, ContinueAfterStopLimit, HookMode, LifecycleEvent,
 };
 use astrcode_extension_sdk::wire::{
-    ExtensionCapability, SlashCommand, TransportFeature,
+    ExtensionCapability, SlashCommand, TransportFeature, WorkbenchView,
     custom_event::{CustomEventDeclaration, CustomEventSubscription},
     extension_http::ExtensionHttpRoute,
     service::ServiceDependencyDto,
@@ -44,6 +44,8 @@ pub struct InitializeManifest {
     pub custom_events: Vec<CustomEventDeclaration>,
     #[serde(default)]
     pub custom_event_subscriptions: Vec<CustomEventSubscription>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workbench_views: Vec<WorkbenchView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +456,7 @@ mod tests {
             http_routes: Vec::new(),
             custom_events: Vec::new(),
             custom_event_subscriptions: Vec::new(),
+            workbench_views: Vec::new(),
         };
         let value = serde_json::to_value(manifest).unwrap();
         assert_eq!(value["hooks"][0]["options"]["max_per_turn"], -1);

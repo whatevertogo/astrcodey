@@ -45,7 +45,7 @@ function ProviderMetadata({
   authScheme,
 }: ProviderMetadataProps) {
   return (
-    <div className="mt-1 flex min-w-0 flex-wrap gap-1.5 text-[11px] text-text-muted">
+    <div className="mt-1 flex min-w-0 flex-wrap gap-1.5 text-[12px] text-text-muted">
       <span>{providerKind}</span>
       <span>·</span>
       <span>{providerWireFormatLabel(wireFormat)}</span>
@@ -123,7 +123,7 @@ export function ProvidersSettingsSection({
                       {profile.name}
                     </span>
                     {isActive && (
-                      <span className="shrink-0 rounded-md bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success">
+                      <span className="shrink-0 rounded-md bg-success-soft px-2 py-0.5 text-[12px] font-medium text-success">
                         当前
                       </span>
                     )}
@@ -226,7 +226,7 @@ export function ProvidersSettingsSection({
                     </span>
                     <span
                       className={cn(
-                        'shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium',
+                        'shrink-0 rounded-md px-2 py-0.5 text-[12px] font-medium',
                         isActive
                           ? 'bg-success-soft text-success'
                           : isConfigured

@@ -19,7 +19,10 @@ use super::{
     HttpState,
     auth::collect_allowed_origins,
     conversation_timeline::EventLogConversationTimeline,
-    routes::{config, event_consumers, extensions, lifecycle, models, sessions},
+    routes::{
+        channels_config, config, event_consumers, extensions, filesystem, lifecycle, models,
+        sessions, ui_kit,
+    },
     stream,
 };
 use crate::bootstrap::ServerApp;
@@ -128,6 +131,10 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route("/api/sessions/{id}/fork", post(sessions::fork_session))
         .route("/api/sessions/{id}", delete(sessions::delete_session))
         .route("/api/projects", delete(sessions::delete_project))
+        .route(
+            "/api/fs/directories",
+            get(filesystem::list_directories).post(filesystem::create_directory),
+        )
         .route("/api/config", get(config::get_config))
         .route(
             "/api/config/provider-catalog",
@@ -154,6 +161,10 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             "/api/config/web-search",
             post(config::update_web_search_config),
         )
+        .route(
+            "/api/config/channels",
+            get(channels_config::get_channels_config).post(channels_config::update_channels_config),
+        )
         .route("/api/extensions", get(extensions::list_extensions))
         .route(
             "/api/extensions/reload",
@@ -161,8 +172,21 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         )
         .route("/api/extensions/set-enabled", post(extensions::set_enabled))
         .route(
+            "/api/extensions/{extension_id}/config",
+            get(extensions::get_extension_config).post(extensions::update_extension_config),
+        )
+        .route(
+            "/api/extensions/{extension_id}/ui/{*asset}",
+            get(extensions::serve_workbench_asset),
+        )
+        .route(
             "/api/extensions/{extension_id}/{*path}",
             any(extensions::dispatch_authenticated_http),
+        )
+        .route("/api/ui-kit/astrcode-ui.css", get(ui_kit::serve_css))
+        .route(
+            "/api/ui-kit/astrcode-bridge.js",
+            get(ui_kit::serve_bridge_js),
         )
         .route("/api/models/current", get(models::get_current_model))
         .route("/api/models", get(models::list_models))

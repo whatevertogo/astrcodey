@@ -87,6 +87,10 @@ pub use tool_plan_context::ToolPlanContext;
 pub use crate::{
     manifest::{ExtensionManifest, ExtensionManifestError},
     transport::TransportFeature,
+    wire::{
+        MAX_WORKBENCH_ASSET_BYTES, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
+        validate_workbench_asset, validate_workbench_view,
+    },
 };
 
 /// Deserialize tool arguments, producing an `InvalidInput` with the JSON path and a schema hint

@@ -30,10 +30,10 @@ use astrcode_protocol::{
         ApplyProviderPresetResponseDto, CommandCompletionResponse, CommandInvokeResponse,
         CompactSessionResponse, ConfigureSessionToolsResponse, ConversationBlockDto,
         ConversationErrorEnvelopeDto, ConversationItemsPageResponseDto,
-        ConversationSnapshotResponseDto, ConversationStateResponseDto, CreateSessionResponseDto,
-        CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto, PromptSubmitResponse,
-        ProviderCatalogResponseDto, SessionListResponseDto, SlashCommandListResponseDto,
-        ToolSelectionDto,
+        ConversationSnapshotResponseDto, ConversationStateResponseDto, CreateDirectoryResponseDto,
+        CreateSessionResponseDto, CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto,
+        ListDirectoriesResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
+        SessionListResponseDto, SlashCommandListResponseDto, ToolSelectionDto,
     },
     wire::{ProviderAuthSchemeDto, ProviderWireFormatDto},
 };
@@ -1042,6 +1042,307 @@ cacheTtlSecs = 600
     let raw = runtime.config_manager().raw_config_snapshot();
     let search = &raw.extensions.as_ref().unwrap()["astrcode-web-tools"]["search"];
     assert!(search.get("deepseekApiKey").is_none());
+}
+
+#[tokio::test]
+async fn channels_config_routes_persist_validate_redact_secrets_and_support_partial_updates() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    let initial_config = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
+    assert_eq!(initial_config["channels"]["enabled"], false);
+    assert_eq!(initial_config["channels"]["qqOfficial"]["hasAppId"], false);
+    assert_eq!(
+        initial_config["channels"]["qqOfficial"]["hasClientSecret"],
+        false
+    );
+
+    let initial_channels = get_json::<serde_json::Value>(app.clone(), "/api/config/channels").await;
+    assert_eq!(initial_channels, initial_config["channels"]);
+
+    // Reject invalid config via extension's `validate_config` (enabled official bot without creds).
+    let invalid_resp = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({
+            "qqOfficial": { "enabled": true }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Save qqOfficial settings while extension remains disabled -> succeeds with helpful warning
+    // and never echoes clientSecret.
+    let save_official = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({
+            "qqOfficial": {
+                "enabled": true,
+                "mode": "webhook",
+                "appId": "102000123",
+                "clientSecret": "super-official-secret",
+                "sandbox": true,
+                "allowedUserIds": [" user-1 ", "user-1", ""],
+                "allowedGroupIds": ["group-1"],
+                "wakePrefixes": [" !ai "]
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(save_official.status(), StatusCode::OK);
+    let save_body: serde_json::Value =
+        serde_json::from_slice(&body_bytes(save_official).await).unwrap();
+    assert_eq!(save_body["success"], true);
+    assert!(
+        save_body["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("disabled"))
+    );
+    assert_eq!(save_body["config"]["enabled"], false);
+    assert_eq!(save_body["config"]["qqOfficial"]["enabled"], true);
+    assert_eq!(save_body["config"]["qqOfficial"]["appId"], "102000123");
+    assert_eq!(save_body["config"]["qqOfficial"]["hasAppId"], true);
+    assert_eq!(save_body["config"]["qqOfficial"]["hasClientSecret"], true);
+    assert_eq!(save_body["config"]["qqOfficial"]["sandbox"], true);
+    assert_eq!(
+        save_body["config"]["qqOfficial"]["allowedUserIds"],
+        serde_json::json!(["user-1"])
+    );
+    assert_eq!(
+        save_body["config"]["qqOfficial"]["wakePrefixes"],
+        serde_json::json!(["!ai"])
+    );
+    assert!(
+        save_body["config"]["qqOfficial"]
+            .get("clientSecret")
+            .is_none(),
+        "plaintext clientSecret must never be returned in HTTP DTO"
+    );
+
+    let after_get = get_json::<serde_json::Value>(app.clone(), "/api/config/channels").await;
+    assert_eq!(after_get["qqOfficial"]["hasClientSecret"], true);
+    assert!(after_get["qqOfficial"].get("clientSecret").is_none());
+
+    // Partial update of qq leaves qqOfficial secret & settings intact.
+    let save_qq = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({
+            "qq": {
+                "enabled": false,
+                "mode": "reverseWs",
+                "accessToken": "qq-ws-token"
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(save_qq.status(), StatusCode::OK);
+    let raw = runtime.config_manager().raw_config_snapshot();
+    let channels_raw = &raw.extensions.as_ref().unwrap()["astrcode-channels"];
+    assert_eq!(
+        channels_raw["qqOfficial"]["clientSecret"],
+        "super-official-secret"
+    );
+    assert_eq!(channels_raw["qq"]["accessToken"], "qq-ws-token");
+
+    // Clear qqOfficial clientSecret explicitly fails if qqOfficial stays enabled;
+    // disabling qqOfficial in the same request allows clearing it cleanly.
+    let clear_resp = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({
+            "qqOfficial": {
+                "enabled": false,
+                "clearClientSecret": true
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let clear_body: serde_json::Value =
+        serde_json::from_slice(&body_bytes(clear_resp).await).unwrap();
+    assert_eq!(clear_body["config"]["qqOfficial"]["hasClientSecret"], false);
+    let raw = runtime.config_manager().raw_config_snapshot();
+    assert!(
+        raw.extensions.as_ref().unwrap()["astrcode-channels"]["qqOfficial"]
+            .get("clientSecret")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn channels_extension_http_routes_work_end_to_end_and_survive_hot_reload() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let config_path = root.path().join("config.toml");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        &config_path,
+        r#"activeProfile = "test"
+activeModel = "test-model"
+
+[[profiles]]
+name = "test"
+providerKind = "openai"
+wireFormat = "openai_chat_completions"
+authScheme = "none"
+baseUrl = "http://127.0.0.1:1"
+apiKey = "test-key"
+
+[[profiles.models]]
+id = "test-model"
+"#,
+    )
+    .unwrap();
+
+    let runtime = Arc::new(
+        astrcode_server::bootstrap::bootstrap_with(astrcode_server::bootstrap::BootstrapOptions {
+            config_path: Some(config_path),
+            working_dir: Some(workspace),
+            ..Default::default()
+        })
+        .await
+        .expect("bootstrap_with should succeed"),
+    );
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    // Reserve an ephemeral free port for the QQ Official webhook listener.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let enable_resp = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({
+            "enabled": true,
+            "qqOfficial": {
+                "enabled": true,
+                "mode": "webhook",
+                "appId": "102000777",
+                "clientSecret": "hot-reload-secret-key",
+                "listenHost": "127.0.0.1",
+                "listenPort": webhook_port,
+                "webhookPath": "/qq/webhook"
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    let (enable_status, enable_raw_body) = response_status_and_body(enable_resp).await;
+    assert_eq!(
+        enable_status,
+        StatusCode::OK,
+        "unexpected enable response: {enable_raw_body}"
+    );
+    let enable_body: serde_json::Value = serde_json::from_str(&enable_raw_body).unwrap();
+    assert!(enable_body.get("warning").is_none());
+
+    let poll_listening = || {
+        let app = app.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                let status = get_json::<serde_json::Value>(
+                    app.clone(),
+                    "/api/extensions/astrcode-channels/status",
+                )
+                .await;
+                if status["qqOfficial"]["state"] == "listening" {
+                    return status;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for qqOfficial webhook listener; last status={status}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
+
+    let initial_status = poll_listening().await;
+    assert_eq!(
+        initial_status["qqOfficial"]["webhookEndpoint"],
+        format!("http://127.0.0.1:{webhook_port}/qq/webhook")
+    );
+
+    // Hot-reload on the SAME listenPort -> bind_tcp_listener_with_retry recovers cleanly from
+    // transient AddrInUse while the retiring generation stops.
+    let reload_resp = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({
+            "qqOfficial": {
+                "allowedUserIds": ["user-open-after-reload"]
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(reload_resp.status(), StatusCode::OK);
+
+    let reloaded_status = poll_listening().await;
+    assert_eq!(
+        reloaded_status["qqOfficial"]["webhookEndpoint"],
+        format!("http://127.0.0.1:{webhook_port}/qq/webhook")
+    );
+
+    // Confirm the newly reloaded webhook server is actually serving requests on the same port.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", webhook_port))
+        .await
+        .expect("reloaded webhook port should accept TCP connections");
+    let body = r#"{"op":13,"d":{"plain_token":"reload-probe","event_ts":"1700000000"}}"#;
+    let req = format!(
+        "POST /qq/webhook HTTP/1.1\r\nHost: 127.0.0.1:{webhook_port}\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(raw_resp.starts_with("HTTP/1.1 200"));
+    assert!(raw_resp.contains("reload-probe"));
+    assert!(raw_resp.contains("\"signature\""));
+
+    let sessions =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/sessions")
+            .await;
+    assert_eq!(sessions["sessions"], serde_json::json!([]));
+
+    let rejected =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/rejected")
+            .await;
+    assert_eq!(rejected["rejected"], serde_json::json!([]));
+
+    // Disable extension so listener is torn down cleanly.
+    let disable_resp = post_json_owned(
+        app.clone(),
+        "/api/config/channels",
+        serde_json::json!({ "enabled": false }).to_string(),
+    )
+    .await;
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+
+    let after_disable = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-channels/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_disable.status(), StatusCode::NOT_FOUND);
+
+    runtime.shutdown_extensions().await;
 }
 
 #[tokio::test]
@@ -2656,6 +2957,234 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     assert_eq!(snapshot.session_id, session_id);
     assert_eq!(snapshot.cursor.value, state.cursor());
     let _ = fs::remove_file(read_fixture);
+}
+
+#[tokio::test]
+async fn filesystem_directory_routes_list_create_and_validate_paths() {
+    fn encode_query_value(raw: &str) -> String {
+        let mut encoded = String::with_capacity(raw.len());
+        for byte in raw.as_bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    encoded.push(char::from(*byte));
+                },
+                _ => {
+                    use std::fmt::Write as _;
+                    let _ = write!(encoded, "%{byte:02X}");
+                },
+            }
+        }
+        encoded
+    }
+
+    let runtime = runtime(Arc::new(ScriptedLlm::new(vec![]))).await;
+    let app = router(runtime).unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().to_string_lossy().into_owned();
+    let encoded_root = encode_query_value(&root_path);
+
+    let initial: ListDirectoriesResponseDto = get_json(
+        app.clone(),
+        &format!("/api/fs/directories?path={encoded_root}"),
+    )
+    .await;
+    assert!(initial.entries.is_empty());
+    assert!(!initial.roots.is_empty());
+
+    let created_resp = post_json_owned(
+        app.clone(),
+        "/api/fs/directories",
+        serde_json::json!({
+            "parentPath": initial.current_path,
+            "name": "astrcode-demo"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(created_resp.status(), StatusCode::OK);
+    let created: CreateDirectoryResponseDto =
+        serde_json::from_slice(&body_bytes(created_resp).await).unwrap();
+    assert_eq!(created.name, "astrcode-demo");
+    assert!(temp.path().join("astrcode-demo").is_dir());
+
+    let after: ListDirectoriesResponseDto = get_json(
+        app.clone(),
+        &format!("/api/fs/directories?path={encoded_root}"),
+    )
+    .await;
+    assert_eq!(after.entries.len(), 1);
+    assert_eq!(after.entries[0].name, "astrcode-demo");
+
+    let invalid_resp = post_json_owned(
+        app,
+        "/api/fs/directories",
+        serde_json::json!({
+            "parentPath": after.current_path,
+            "name": "../bad"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn workbench_ui_kit_assets_and_extension_config_routes_work() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let config_path = root.path().join("config.toml");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        &config_path,
+        r#"activeProfile = "test"
+activeModel = "test-model"
+
+[[profiles]]
+name = "test"
+providerKind = "openai"
+wireFormat = "openai_chat_completions"
+authScheme = "none"
+baseUrl = "http://127.0.0.1:1"
+apiKey = "test-key"
+
+[[profiles.models]]
+id = "test-model"
+"#,
+    )
+    .unwrap();
+
+    let runtime = Arc::new(
+        astrcode_server::bootstrap::bootstrap_with(astrcode_server::bootstrap::BootstrapOptions {
+            config_path: Some(config_path),
+            working_dir: Some(workspace),
+            ..Default::default()
+        })
+        .await
+        .expect("bootstrap_with should succeed"),
+    );
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    let css_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/ui-kit/astrcode-ui.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(css_resp.status(), StatusCode::OK);
+    assert!(
+        css_resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/css")
+    );
+
+    let js_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/ui-kit/astrcode-bridge.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    assert!(
+        js_resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/javascript")
+    );
+
+    let cfg_resp: serde_json::Value =
+        get_json(app.clone(), "/api/extensions/astrcode-channels/config").await;
+    assert_eq!(cfg_resp["enabled"], false);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let enable_resp = post_json_owned(
+        app.clone(),
+        "/api/extensions/astrcode-channels/config",
+        serde_json::json!({
+            "enabled": true,
+            "qqOfficial": {
+                "enabled": true,
+                "mode": "webhook",
+                "appId": "102000888",
+                "clientSecret": "workbench-test-secret",
+                "listenHost": "127.0.0.1",
+                "listenPort": webhook_port
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+
+    let html_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-channels/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let csp = html_resp
+        .headers()
+        .get(axum::http::header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("connect-src 'none'"));
+    assert!(csp.contains("/api/ui-kit/"));
+    assert!(csp.contains("/api/extensions/astrcode-channels/ui/"));
+
+    let app_js_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-channels/ui/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app_js_resp.status(), StatusCode::OK);
+
+    let traversal_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-channels/ui/../secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        traversal_resp.status() == StatusCode::BAD_REQUEST
+            || traversal_resp.status() == StatusCode::NOT_FOUND
+    );
 }
 
 async fn create_session(app: Router) -> String {

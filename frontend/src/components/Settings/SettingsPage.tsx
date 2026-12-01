@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { getStoredTheme, setTheme, type ThemePreference } from '../../lib/theme'
+import {
+  getStoredTheme,
+  setTheme,
+  subscribeTheme,
+  type ThemePreference,
+} from '../../lib/theme'
 import { cn } from '../../lib/utils'
 import * as api from '../../services/api'
 import type {
@@ -109,6 +114,12 @@ export default function SettingsPage({
       cancelled = true
     }
   }, [applyConfig])
+
+  useEffect(() => {
+    return subscribeTheme((preference) => {
+      setThemePreference(preference)
+    })
+  }, [])
 
   const refreshConfig = useCallback(async () => {
     applyConfig(await api.getConfig())
@@ -529,7 +540,7 @@ export default function SettingsPage({
                   {activeSectionMeta.hint}
                 </p>
               </div>
-              <div className="hidden min-w-0 max-w-[360px] rounded-md border border-border bg-surface-soft px-2.5 py-1.5 text-right font-mono text-[11px] text-text-muted lg:block">
+              <div className="hidden min-w-0 max-w-[360px] rounded-md border border-border bg-surface-soft px-2.5 py-1.5 text-right font-mono text-[12px] text-text-muted lg:block">
                 <span className="block truncate">
                   {configView?.configPath ?? ''}
                 </span>

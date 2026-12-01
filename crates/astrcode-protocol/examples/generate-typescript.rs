@@ -136,6 +136,8 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ExtensionServiceBlockDto,
         ToolDefinitionDto,
         ExtensionHttpRouteDto,
+        WorkbenchViewDto,
+        WorkbenchViewSurfaceDto,
         ExtensionDiagnosticsDto,
         ExtensionStageDiagnosticsDto,
         ExtensionListResponseDto,
@@ -162,6 +164,15 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         WebSearchConfigViewDto,
         UpdateWebSearchConfigRequest,
         UpdateWebSearchConfigResponseDto,
+        ChannelsConfigViewDto,
+        TelegramChannelConfigViewDto,
+        QqChannelConfigViewDto,
+        QqOfficialChannelConfigViewDto,
+        UpdateChannelsConfigRequest,
+        UpdateTelegramChannelConfigRequest,
+        UpdateQqChannelConfigRequest,
+        UpdateQqOfficialChannelConfigRequest,
+        UpdateChannelsConfigResponseDto,
         ConfigReloadResponseDto,
         CurrentModelResponseDto,
         AvailableModelDto,
@@ -174,6 +185,8 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ApprovalDecisionDto,
         ApprovalModeDto,
         WebSearchProviderDto,
+        QqTransportModeDto,
+        QqOfficialTransportModeDto,
         CommandAvailabilityDto,
         CommandExecutionDto,
         ExtensionSourceDto,
@@ -188,6 +201,11 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         SessionCommandKindDto,
         ToolOriginDto,
         ExecutionModeDto,
+        DirectoryEntryDto,
+        DirectoryRootDto,
+        ListDirectoriesResponseDto,
+        CreateDirectoryRequest,
+        CreateDirectoryResponseDto,
     );
     Ok(())
 }
@@ -202,6 +220,12 @@ fn write_wire_values(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         &mut output,
         "WEB_SEARCH_PROVIDERS",
         WebSearchProviderDto::ALL,
+    )?;
+    push_wire_values(&mut output, "QQ_TRANSPORT_MODES", QqTransportModeDto::ALL)?;
+    push_wire_values(
+        &mut output,
+        "QQ_OFFICIAL_TRANSPORT_MODES",
+        QqOfficialTransportModeDto::ALL,
     )?;
     push_wire_values(
         &mut output,

@@ -15,6 +15,7 @@ pub mod service;
 pub mod session;
 pub mod session_inspect;
 pub mod stream;
+pub mod workbench;
 
 pub use astrcode_core::{
     hooks::{CompactEvent, ContinueAfterStopLimit, HookMode, LifecycleEvent},
@@ -35,3 +36,7 @@ pub use operation::{
 };
 pub use protocol::ErrorPayload;
 pub use stream::TerminalStream;
+pub use workbench::{
+    MAX_WORKBENCH_ASSET_BYTES, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
+    validate_workbench_asset, validate_workbench_view,
+};

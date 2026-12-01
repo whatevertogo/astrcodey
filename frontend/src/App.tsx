@@ -7,10 +7,17 @@ import ErrorBoundary from './components/ErrorBoundary'
 import TransientHintDialog from './components/TransientHintDialog'
 import { useSidebarResize } from './hooks/useSidebarResize'
 
+const ExtensionWorkbenchHost = lazy(
+  () => import('./components/Workbench/ExtensionWorkbenchHost')
+)
 const PluginsPage = lazy(() => import('./components/Plugins/PluginsPage'))
 const SettingsPage = lazy(() => import('./components/Settings/SettingsPage'))
 
-export type MainView = 'chat' | 'plugins' | 'settings'
+export type MainView =
+  | { kind: 'chat' }
+  | { kind: 'plugins' }
+  | { kind: 'settings' }
+  | { kind: 'extension'; extensionId: string; viewId: string }
 
 function DeferredViewFallback() {
   return (
@@ -23,9 +30,10 @@ function DeferredViewFallback() {
 export default function App() {
   const connectionStatus = useAppStore((s) => s.connectionStatus)
   const initServer = useAppStore((s) => s.initServer)
+  const switchSession = useAppStore((s) => s.switchSession)
   const unsupportedLogCount = useAppStore((s) => s.unsupportedLogCount)
   const corruptLogCount = useAppStore((s) => s.corruptLogCount)
-  const [mainView, setMainView] = useState<MainView>('chat')
+  const [mainView, setMainView] = useState<MainView>({ kind: 'chat' })
 
   const { width, isOpen, toggle, onResizeStart, isResizing } =
     useSidebarResize()
@@ -59,9 +67,12 @@ export default function App() {
             <Sidebar
               activeView={mainView}
               onToggleSidebar={toggle}
-              onOpenChat={() => setMainView('chat')}
-              onOpenPlugins={() => setMainView('plugins')}
-              onOpenSettings={() => setMainView('settings')}
+              onOpenChat={() => setMainView({ kind: 'chat' })}
+              onOpenExtensionView={(extensionId, viewId) =>
+                setMainView({ kind: 'extension', extensionId, viewId })
+              }
+              onOpenPlugins={() => setMainView({ kind: 'plugins' })}
+              onOpenSettings={() => setMainView({ kind: 'settings' })}
             />
           </div>
         )}
@@ -89,21 +100,37 @@ export default function App() {
             </div>
           )}
           <Suspense fallback={<DeferredViewFallback />}>
-            {mainView === 'plugins' && (
+            {mainView.kind === 'extension' && (
+              <ExtensionWorkbenchHost
+                extensionId={mainView.extensionId}
+                viewId={mainView.viewId}
+                isSidebarOpen={isOpen}
+                onToggleSidebar={toggle}
+                onOpenPlugins={() => setMainView({ kind: 'plugins' })}
+                onOpenSession={(sessionId) => {
+                  void switchSession(sessionId)
+                  setMainView({ kind: 'chat' })
+                }}
+              />
+            )}
+            {mainView.kind === 'plugins' && (
               <PluginsPage
                 isSidebarOpen={isOpen}
                 onToggleSidebar={toggle}
-                onOpenSettings={() => setMainView('settings')}
+                onOpenSettings={() => setMainView({ kind: 'settings' })}
+                onOpenExtensionView={(extensionId, viewId) =>
+                  setMainView({ kind: 'extension', extensionId, viewId })
+                }
               />
             )}
-            {mainView === 'settings' && (
+            {mainView.kind === 'settings' && (
               <SettingsPage
                 isSidebarOpen={isOpen}
                 onToggleSidebar={toggle}
-                onOpenPlugins={() => setMainView('plugins')}
+                onOpenPlugins={() => setMainView({ kind: 'plugins' })}
               />
             )}
-            {mainView === 'chat' && (
+            {mainView.kind === 'chat' && (
               <ChatView isSidebarOpen={isOpen} onToggleSidebar={toggle} />
             )}
           </Suspense>

@@ -17,10 +17,15 @@ import type {
   ConversationBlockStatusDto,
   ConversationCursorDto,
   ConversationTimelineCursorDto,
+  CreateDirectoryRequest,
+  CreateDirectoryResponseDto,
   CreateSessionResponseDto,
   CurrentModelResponseDto,
+  DirectoryEntryDto,
+  DirectoryRootDto,
   ExtensionStateDto,
   KeybindingDto,
+  ListDirectoriesResponseDto,
   LlmRetryStatusDto,
   ModelTestResponseDto,
   PhaseDto,
@@ -41,6 +46,8 @@ import type {
   ToolOutputStreamDto,
   UpdateWebSearchConfigRequest,
   WebSearchConfigViewDto,
+  WorkbenchViewDto,
+  WorkbenchViewSurfaceDto,
 } from './generated'
 
 export {
@@ -76,6 +83,7 @@ export function toolCallIsTerminal(status: ToolCallStatus): boolean {
 export type {
   ApplyProviderPresetRequest,
   CommandInvokeResponse,
+  CreateDirectoryRequest,
   UpdateWebSearchConfigRequest,
 }
 
@@ -312,3 +320,15 @@ export type ExtensionStateView = ExtensionStateDto
 export type CurrentModelInfo = CurrentModelResponseDto
 export type AvailableModel = AvailableModelDto
 export type ModelTestResult = ModelTestResponseDto
+
+// ── Filesystem ──
+
+export type DirectoryEntry = DirectoryEntryDto
+export type DirectoryRoot = DirectoryRootDto
+export type ListDirectoriesResponse = ListDirectoriesResponseDto
+export type CreateDirectoryResponse = CreateDirectoryResponseDto
+
+// ── Extension Workbench ──
+
+export type WorkbenchViewInfo = WorkbenchViewDto
+export type WorkbenchViewSurface = WorkbenchViewSurfaceDto

@@ -79,6 +79,7 @@ pub(super) struct HandlerIndex {
     pub(super) keybindings: Vec<Keybinding>,
     pub(super) status_items: Vec<StatusItem>,
     pub(super) http_routes: Vec<HttpRouteEntry>,
+    pub(super) workbench_assets: HashMap<(String, String), WorkbenchAsset>,
     pub(super) extensions: HashMap<String, Arc<ExtensionGenerationEntry>>,
     pub(super) tool_catalog_cache: ToolCatalogCache,
     _publication_leases: Vec<ExtensionIndexLease>,
@@ -108,6 +109,7 @@ pub(super) fn build_handler_index<'a>(
     let mut keybindings = Vec::new();
     let mut status_items = Vec::new();
     let mut http_routes = Vec::new();
+    let mut workbench_assets = HashMap::new();
     let mut indexed_extensions = HashMap::new();
     let mut ordered_extensions = extensions.into_iter().collect::<Vec<_>>();
     let mut publication_leases = Vec::with_capacity(ordered_extensions.len());
@@ -256,6 +258,9 @@ pub(super) fn build_handler_index<'a>(
                     handler: Arc::clone(&registration.handler),
                 }),
         );
+        for asset in registrations.workbench_assets() {
+            workbench_assets.insert((extension_id.clone(), asset.path.clone()), asset.clone());
+        }
         indexed_extensions.insert(extension_id, generation_entry);
     }
 
@@ -281,6 +286,7 @@ pub(super) fn build_handler_index<'a>(
         keybindings,
         status_items,
         http_routes,
+        workbench_assets,
         extensions: indexed_extensions,
         tool_catalog_cache: ToolCatalogCache::default(),
         _publication_leases: publication_leases,

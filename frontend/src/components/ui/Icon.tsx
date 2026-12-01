@@ -22,6 +22,16 @@ export type IconName =
   | 'branch'
   | 'spark'
   | 'globe'
+  | 'chat'
+  | 'radio'
+  | 'sun'
+  | 'moon'
+  | 'check'
+  | 'refresh'
+  | 'search'
+  | 'key'
+  | 'arrow-up'
+  | 'folder-plus'
 
 type IconProps = SVGProps<SVGSVGElement> & {
   name: IconName
@@ -192,6 +202,83 @@ const icons: Record<
       <path d="M3.6 9h16.8" strokeWidth="2" />
       <path d="M3.6 15h16.8" strokeWidth="2" />
       <path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z" strokeWidth="2" />
+    </svg>
+  ),
+  chat: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path
+        d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"
+        strokeWidth="2"
+      />
+    </svg>
+  ),
+  radio: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <circle cx="12" cy="12" r="2" strokeWidth="2" />
+      <path d="M16.24 7.76a6 6 0 0 1 0 8.49" strokeWidth="2" />
+      <path d="M7.76 16.24a6 6 0 0 1 0-8.49" strokeWidth="2" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" strokeWidth="2" />
+      <path d="M4.93 19.07a10 10 0 0 1 0-14.14" strokeWidth="2" />
+    </svg>
+  ),
+  sun: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <circle cx="12" cy="12" r="4" strokeWidth="2" />
+      <path d="M12 2v2" strokeWidth="2" />
+      <path d="M12 20v2" strokeWidth="2" />
+      <path d="m4.93 4.93 1.41 1.41" strokeWidth="2" />
+      <path d="m17.66 17.66 1.41 1.41" strokeWidth="2" />
+      <path d="M2 12h2" strokeWidth="2" />
+      <path d="M20 12h2" strokeWidth="2" />
+      <path d="m6.34 17.66-1.41 1.41" strokeWidth="2" />
+      <path d="m19.07 4.93-1.41 1.41" strokeWidth="2" />
+    </svg>
+  ),
+  moon: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" strokeWidth="2" />
+    </svg>
+  ),
+  check: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <polyline points="20 6 9 17 4 12" strokeWidth="2" />
+    </svg>
+  ),
+  refresh: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path d="M3 12a9 9 0 0 1 15-6.7L21 8" strokeWidth="2" />
+      <path d="M21 3v5h-5" strokeWidth="2" />
+      <path d="M21 12a9 9 0 0 1-15 6.7L3 16" strokeWidth="2" />
+      <path d="M8 16H3v5" strokeWidth="2" />
+    </svg>
+  ),
+  search: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <circle cx="11" cy="11" r="7" strokeWidth="2" />
+      <path d="m21 21-4.35-4.35" strokeWidth="2" />
+    </svg>
+  ),
+  key: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <circle cx="7.5" cy="15.5" r="4.5" strokeWidth="2" />
+      <path d="m21 2-9.6 9.6" strokeWidth="2" />
+      <path d="m15.5 7.5 3 3L22 7l-3-3" strokeWidth="2" />
+    </svg>
+  ),
+  'arrow-up': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path d="M12 19V5" strokeWidth="2" />
+      <polyline points="5 12 12 5 19 12" strokeWidth="2" />
+    </svg>
+  ),
+  'folder-plus': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path
+        d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"
+        strokeWidth="1.8"
+      />
+      <line x1="12" y1="10" x2="12" y2="16" strokeWidth="1.8" />
+      <line x1="9" y1="13" x2="15" y2="13" strokeWidth="1.8" />
     </svg>
   ),
 }

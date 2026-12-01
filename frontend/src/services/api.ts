@@ -1,5 +1,6 @@
 import { getHostBridge } from '../lib/hostBridge'
 import { isTauriEnvironment } from '../lib/tauri'
+import type { RenderSpec } from '../types/render-spec'
 import {
   decodeConversationItemsPage,
   decodeConversationState,
@@ -22,22 +23,24 @@ import type {
   UpdateWebSearchConfigResponseDto,
 } from './generated'
 import type {
-  CreateSessionResponse,
-  CommandCompletionResponse,
-  CommandInvokeResponse,
-  PromptAttachmentWire,
-  PromptSubmitResponse,
-  SessionListResponse,
-  ConversationItemsPage,
-  ConversationState,
   ApplyProviderPresetRequest,
   ApplyProviderPresetResponse,
   ApprovalMode,
+  CommandCompletionResponse,
+  CommandInvokeResponse,
   ConfigView,
+  ConversationItemsPage,
+  ConversationState,
+  CreateDirectoryResponse,
+  CreateSessionResponse,
   CurrentModelInfo,
+  ListDirectoriesResponse,
   ModelTestResult,
+  PromptAttachmentWire,
+  PromptSubmitResponse,
   ProviderCatalogView,
   RemoveProviderPresetResponse,
+  SessionListResponse,
   SlashCommandListResponse,
 } from './types'
 
@@ -316,6 +319,31 @@ export async function deleteProject(
   )
 }
 
+export async function listDirectories(
+  path?: string,
+  showHidden = false
+): Promise<ListDirectoriesResponse> {
+  const params = new URLSearchParams()
+  if (path && path.trim()) {
+    params.set('path', path.trim())
+  }
+  if (showHidden) {
+    params.set('showHidden', 'true')
+  }
+  const query = params.size > 0 ? `?${params.toString()}` : ''
+  return request<ListDirectoriesResponse>(`/api/fs/directories${query}`)
+}
+
+export async function createDirectory(
+  parentPath: string,
+  name: string
+): Promise<CreateDirectoryResponse> {
+  return request<CreateDirectoryResponse>('/api/fs/directories', {
+    method: 'POST',
+    body: JSON.stringify({ parentPath, name }),
+  })
+}
+
 // ── Config / Models ──
 
 export async function getConfig(): Promise<ConfigView> {
@@ -424,6 +452,68 @@ export async function setExtensionEnabled(
     method: 'POST',
     body: JSON.stringify({ extensionId, enabled }),
   })
+}
+
+export function resolveApiUrl(path: string): string {
+  if (!path) return baseUrl || '/'
+  if (path.startsWith('http://') || path.startsWith('https://')) {
+    return path
+  }
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  return `${baseUrl}${normalized}`
+}
+
+export async function requestExtensionHttp<T = unknown>(
+  extensionId: string,
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+  path: string,
+  body?: unknown
+): Promise<T> {
+  const cleanPath = path.trim()
+  if (
+    !cleanPath.startsWith('/') ||
+    cleanPath.includes('..') ||
+    cleanPath.includes('\\')
+  ) {
+    throw new Error(`Invalid extension HTTP path: ${path}`)
+  }
+  const init: RequestInit = { method }
+  if (body !== undefined && method !== 'GET') {
+    init.body = JSON.stringify(body)
+  }
+  return request<T>(
+    `/api/extensions/${encodeURIComponent(extensionId)}${cleanPath}`,
+    init
+  )
+}
+
+export async function getExtensionConfig<T = Record<string, unknown>>(
+  extensionId: string
+): Promise<T> {
+  return request<T>(`/api/extensions/${encodeURIComponent(extensionId)}/config`)
+}
+
+export async function updateExtensionConfig<T = unknown>(
+  extensionId: string,
+  body: Record<string, unknown>
+): Promise<T> {
+  return request<T>(
+    `/api/extensions/${encodeURIComponent(extensionId)}/config`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  )
+}
+
+export async function getExtensionWorkbenchRenderSpec(
+  extensionId: string,
+  path: string
+): Promise<RenderSpec> {
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  return request<RenderSpec>(
+    `/api/extensions/${encodeURIComponent(extensionId)}${normalized}`
+  )
 }
 
 export type ToolGateApprovalDecision = ToolApprovalRequest['decision']

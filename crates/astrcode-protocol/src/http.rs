@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::wire::{
     ApprovalDecisionDto, ApprovalModeDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
     ExtensionSourceDto, ExtensionStageStatusDto, PhaseDto, ProviderAuthSchemeDto,
-    ProviderWireFormatDto, ThinkingCapabilityDto, ToolOriginDto, ToolOutputStreamDto,
-    WebSearchProviderDto, impl_wire_values,
+    ProviderWireFormatDto, QqOfficialTransportModeDto, QqTransportModeDto, ThinkingCapabilityDto,
+    ToolOriginDto, ToolOutputStreamDto, WebSearchProviderDto, impl_wire_values,
 };
 pub use crate::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
@@ -679,6 +679,7 @@ pub struct ConfigViewResponseDto {
     pub active_small_model: Option<String>,
     pub approval_mode: ApprovalModeDto,
     pub web_search: WebSearchConfigViewDto,
+    pub channels: ChannelsConfigViewDto,
     pub profiles: Vec<ProfileDto>,
     pub warning: Option<String>,
 }
@@ -738,6 +739,291 @@ pub struct UpdateWebSearchConfigRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateWebSearchConfigResponseDto {
     pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// 消息通道扩展配置视图（与 `extensions.astrcode-channels` 与
+/// `runtime.extensionStates["astrcode-channels"]` 对齐）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelsConfigViewDto {
+    pub enabled: bool,
+    pub telegram: TelegramChannelConfigViewDto,
+    pub qq: QqChannelConfigViewDto,
+    pub qq_official: QqOfficialChannelConfigViewDto,
+}
+
+/// Telegram Bot 通道配置视图（不包含明文 `botToken`）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramChannelConfigViewDto {
+    pub enabled: bool,
+    pub has_bot_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token_env: Option<String>,
+    pub allowed_chat_ids: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub allow_all_chats: bool,
+    pub group_require_mention: bool,
+    pub wake_prefixes: Vec<String>,
+    pub register_commands: bool,
+    pub streaming: bool,
+    pub send_typing: bool,
+    pub request_timeout_secs: u64,
+    pub poll_timeout_secs: u64,
+    pub max_reply_chars: usize,
+}
+
+/// QQ OneBot v11 通道配置视图（不包含明文 `accessToken`）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QqChannelConfigViewDto {
+    pub enabled: bool,
+    pub instance_id: String,
+    pub mode: QqTransportModeDto,
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub ws_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    pub has_access_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_env: Option<String>,
+    pub allowed_user_ids: Vec<String>,
+    pub allowed_group_ids: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub allow_all_private: bool,
+    pub allow_all_groups: bool,
+    pub group_require_mention: bool,
+    pub wake_prefixes: Vec<String>,
+    pub reply_with_quote: bool,
+    pub reply_with_at_in_group: bool,
+    pub action_timeout_secs: u64,
+    pub reconnect_interval_secs: u64,
+    pub max_reply_chars: usize,
+    pub chunk_delay_ms: u64,
+}
+
+/// QQ 官方机器人通道配置视图（不包含明文 `clientSecret`）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QqOfficialChannelConfigViewDto {
+    pub enabled: bool,
+    pub instance_id: String,
+    pub mode: QqOfficialTransportModeDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub has_app_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id_env: Option<String>,
+    pub has_client_secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env: Option<String>,
+    pub sandbox: bool,
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub webhook_path: String,
+    pub enable_group_c2c: bool,
+    pub enable_public_guild: bool,
+    pub enable_private_guild: bool,
+    pub enable_guild_dm: bool,
+    pub allowed_user_ids: Vec<String>,
+    pub allowed_group_ids: Vec<String>,
+    pub allowed_channel_ids: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub allow_all_private: bool,
+    pub allow_all_groups: bool,
+    pub allow_all_guilds: bool,
+    pub group_require_mention: bool,
+    pub wake_prefixes: Vec<String>,
+    pub request_timeout_secs: u64,
+    pub reconnect_interval_secs: u64,
+    pub max_reply_chars: usize,
+    pub chunk_delay_ms: u64,
+}
+
+/// POST /api/config/channels 请求（支持仅提交需要更新的通道或扩展开关）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChannelsConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<UpdateTelegramChannelConfigRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qq: Option<UpdateQqChannelConfigRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qq_official: Option<UpdateQqOfficialChannelConfigRequest>,
+}
+
+/// Telegram Bot 通道部分更新载荷。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTelegramChannelConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_bot_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_chat_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origins: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_chats: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_require_mention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_commands: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_typing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reply_chars: Option<usize>,
+}
+
+/// QQ OneBot v11 通道部分更新载荷。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateQqChannelConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<QqTransportModeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_access_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_user_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_group_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origins: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_private: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_require_mention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_with_quote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_with_at_in_group: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reply_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_delay_ms: Option<u64>,
+}
+
+/// QQ 官方机器人通道部分更新载荷。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateQqOfficialChannelConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<QqOfficialTransportModeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_client_secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_group_c2c: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_public_guild: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_private_guild: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_guild_dm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_user_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_group_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_channel_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origins: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_private: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_guilds: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_require_mention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reply_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_delay_ms: Option<u64>,
+}
+
+/// POST /api/config/channels 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChannelsConfigResponseDto {
+    pub success: bool,
+    pub config: ChannelsConfigViewDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -873,6 +1159,30 @@ pub struct ExtensionDeclarationDto {
     pub custom_events: Vec<CustomEventDeclarationDto>,
     pub custom_event_subscriptions: Vec<CustomEventSubscriptionDto>,
     pub http_routes: Vec<ExtensionHttpRouteDto>,
+    #[serde(default)]
+    pub workbench_views: Vec<WorkbenchViewDto>,
+}
+
+/// 扩展向前端工作台/侧边栏声明的视图入口。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchViewDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub order: i32,
+    pub surface: WorkbenchViewSurfaceDto,
+}
+
+/// 扩展工作台视图的渲染表面契约。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkbenchViewSurfaceDto {
+    Webview { entry: String },
+    RenderSpec { path: String },
 }
 
 /// Host transport features required before an extension can be loaded.
@@ -1289,6 +1599,54 @@ pub enum ExtensionServiceBlockDto {
     DependencyBlocked {
         provider: String,
     },
+}
+
+/// 单个本地子目录条目。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryEntryDto {
+    pub name: String,
+    pub path: String,
+}
+
+/// 常用目录快速跳转入口（如主目录、桌面、磁盘根路径等）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryRootDto {
+    pub label: String,
+    pub path: String,
+}
+
+/// GET /api/fs/directories 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDirectoriesResponseDto {
+    pub current_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    pub entries: Vec<DirectoryEntryDto>,
+    pub roots: Vec<DirectoryRootDto>,
+}
+
+/// POST /api/fs/directories 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDirectoryRequest {
+    pub parent_path: String,
+    pub name: String,
+}
+
+/// POST /api/fs/directories 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDirectoryResponseDto {
+    pub name: String,
+    pub path: String,
 }
 
 #[cfg(test)]

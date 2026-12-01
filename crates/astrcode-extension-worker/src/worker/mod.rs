@@ -393,6 +393,15 @@ impl Worker {
         Ok(self)
     }
 
+    /// 注册工作台界面声明（可在侧边栏和工作台展示并托管扩展页面）。
+    pub fn workbench_view(
+        &mut self,
+        view: crate::extension::WorkbenchView,
+    ) -> Result<&mut Self, ErrorPayload> {
+        self.registry.register_workbench_view(view)?;
+        Ok(self)
+    }
+
     /// Runs this worker over the S5R 3.0 stdio transport.
     pub async fn run_stdio(mut self) -> Result<(), ErrorPayload> {
         use astrcode_s5r_runtime::{

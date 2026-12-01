@@ -58,7 +58,7 @@ pub mod worker_prelude {
             ExtensionHttpResponse, ExtensionHttpRoute, HookMode, HookResult, LifecycleEvent,
             PostToolUseResult, PreCompactResult, PreToolUseResult, PromptContributions,
             ProviderResult, ServiceKey, SessionCommandKind, SlashCommand, ToolInputTransformResult,
-            TransportFeature,
+            TransportFeature, WorkbenchView, WorkbenchViewSurface,
         },
         llm::LlmMessage,
         model_stream::{ModelStream, ModelStreamEvent},

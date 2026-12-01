@@ -3,20 +3,27 @@ name = "astrcode-extension-channels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Bundled Telegram channel extension"
+description = "Bundled external messaging channel extensions (Telegram, QQ OneBot v11, QQ Official Bot)"
 
 [dependencies]
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 async-trait = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
 parking_lot = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
+astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
 tempfile = { workspace = true }

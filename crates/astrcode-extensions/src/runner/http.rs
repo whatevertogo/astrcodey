@@ -248,6 +248,16 @@ impl ExtensionRunner {
             .dispatch_authenticated_http_route(extension_id, request, body)
             .await
     }
+
+    pub async fn workbench_asset(&self, extension_id: &str, path: &str) -> Option<WorkbenchAsset> {
+        let key = (extension_id.to_owned(), path.to_owned());
+        self.extension_view()
+            .await
+            .index
+            .workbench_assets
+            .get(&key)
+            .cloned()
+    }
 }
 
 struct WeakRunnerPublicHttpDispatcher {
