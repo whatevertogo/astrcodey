@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use astrcode_extension_sdk::extension::{
-    ExtensionHttpAccess, ExtensionHttpMethod, ExtensionHttpRequest,
+    ExtensionHttpAccess, ExtensionHttpMethod, ExtensionHttpRequest, validate_workbench_asset,
 };
 use astrcode_extensions::runner::{
     ExtensionHttpDispatchResult, ExtensionStageDiagnostics, ExtensionStageStatus,
@@ -18,9 +18,9 @@ use astrcode_protocol::{
 };
 use axum::{
     Json,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{OriginalUri, Path, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -29,13 +29,73 @@ use super::{
         HttpState, bad_request_response, error_response, internal_error_response,
         not_found_response,
     },
-    reload_extension_registry, update_config,
+    channels_config, reload_extension_registry, update_config,
 };
 use crate::protocol_mapping::{
     custom_event_declaration_to_dto, custom_event_subscription_to_dto, extension_capability_to_dto,
     extension_http_method_to_dto, keybinding_to_dto, slash_command_to_dto, status_item_to_dto,
-    transport_feature_to_dto,
+    transport_feature_to_dto, workbench_view_to_dto,
 };
+
+fn build_workbench_csp(extension_id: &str, headers: &HeaderMap) -> String {
+    let mut origins = vec![
+        "http://127.0.0.1:*".to_owned(),
+        "http://localhost:*".to_owned(),
+        "http://[::1]:*".to_owned(),
+    ];
+
+    for header_name in [
+        header::HeaderName::from_static("x-forwarded-host"),
+        header::HOST,
+    ] {
+        let Some(raw) = headers.get(&header_name).and_then(|v| v.to_str().ok()) else {
+            continue;
+        };
+        let host = raw.split(',').next().unwrap_or("").trim();
+        let is_valid_host = !host.is_empty()
+            && host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'[' | b']')
+            });
+        if !is_valid_host {
+            continue;
+        }
+        let lower = host.to_ascii_lowercase();
+        if lower.starts_with("127.0.0.1")
+            || lower.starts_with("localhost")
+            || lower.starts_with("[::1]")
+        {
+            continue;
+        }
+        for scheme in ["http", "https"] {
+            let origin = format!("{scheme}://{host}");
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+    }
+
+    let safe_extension_id = !extension_id.is_empty()
+        && extension_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+
+    let mut script_style_sources = Vec::with_capacity(origins.len() * 2);
+    for origin in &origins {
+        script_style_sources.push(format!("{origin}/api/ui-kit/"));
+        if safe_extension_id {
+            script_style_sources.push(format!("{origin}/api/extensions/{extension_id}/ui/"));
+        }
+    }
+
+    let origins_joined = origins.join(" ");
+    let sources_joined = script_style_sources.join(" ");
+    format!(
+        "default-src 'none'; script-src 'self' {sources_joined}; style-src 'self' 'unsafe-inline' \
+         {sources_joined}; img-src 'self' data: {origins_joined}; font-src 'self' data: \
+         {origins_joined}; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src \
+         'none'"
+    )
+}
 
 pub(in crate::http) async fn list_extensions(State(state): State<HttpState>) -> Response {
     Json(ExtensionListResponseDto {
@@ -157,6 +217,157 @@ fn extension_http_response(
             bad_request_response("invalid_extension_http_json", message)
         },
         Err(error) => internal_error_response("extension_http_failed", error),
+    }
+}
+
+pub(in crate::http) async fn serve_workbench_asset(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((extension_id, asset_path)): Path<(String, String)>,
+) -> Response {
+    let trimmed = asset_path.trim();
+    let normalized_path = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    let probe = astrcode_extension_sdk::extension::WorkbenchAsset {
+        path: normalized_path.clone(),
+        content_type: "application/octet-stream".into(),
+        bytes: Vec::new(),
+    };
+    if let Err(reason) = validate_workbench_asset(&probe) {
+        return bad_request_response("invalid_asset_path", reason);
+    }
+
+    let Some(asset) = state
+        .app
+        .runtime()
+        .extension_runner()
+        .workbench_asset(&extension_id, &normalized_path)
+        .await
+    else {
+        return not_found_response("workbench_asset_not_found", "workbench asset not found");
+    };
+
+    let Ok(content_type) = HeaderValue::from_str(&asset.content_type) else {
+        return internal_error_response("invalid_asset_content_type", "invalid asset MIME type");
+    };
+    let csp = build_workbench_csp(&extension_id, &headers);
+    let Ok(csp_header) = HeaderValue::from_str(&csp) else {
+        return internal_error_response("invalid_workbench_csp", "invalid workbench CSP header");
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CONTENT_SECURITY_POLICY, csp_header)
+        .body(Body::from(asset.bytes))
+        .unwrap_or_else(|error| internal_error_response("workbench_asset_failed", error))
+}
+
+pub(in crate::http) async fn get_extension_config(
+    State(state): State<HttpState>,
+    Path(extension_id): Path<String>,
+) -> Response {
+    if extension_id == channels_config::CHANNELS_EXTENSION_ID {
+        return channels_config::get_channels_config(State(state)).await;
+    }
+
+    let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
+    let enabled = astrcode_bundled_extensions::extension_enabled(
+        &effective.extensions.extension_states,
+        &extension_id,
+    );
+    let raw_config = raw
+        .extensions
+        .as_ref()
+        .and_then(|map| map.get(&extension_id))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+
+    Json(serde_json::json!({
+        "extensionId": extension_id,
+        "enabled": enabled,
+        "config": redact_secret_fields(raw_config),
+    }))
+    .into_response()
+}
+
+pub(in crate::http) async fn update_extension_config(
+    State(state): State<HttpState>,
+    Path(extension_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if extension_id == channels_config::CHANNELS_EXTENSION_ID {
+        let request: astrcode_protocol::http::UpdateChannelsConfigRequest =
+            match serde_json::from_slice(&body) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return bad_request_response("invalid_input", error.to_string());
+                },
+            };
+        return channels_config::update_channels_config(State(state), Json(request)).await;
+    }
+
+    let payload = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(val) if val.is_object() => val,
+        Ok(_) => {
+            return bad_request_response(
+                "invalid_input",
+                "extension config payload must be a JSON object",
+            );
+        },
+        Err(error) => {
+            return bad_request_response("invalid_input", error.to_string());
+        },
+    };
+
+    let target_id = extension_id.clone();
+    if let Err(error) = update_config(&state, move |candidate| {
+        let extensions = candidate.extensions.get_or_insert_with(Default::default);
+        extensions.insert(target_id, payload);
+        Ok(())
+    })
+    .await
+    {
+        return error.into_response();
+    }
+
+    state
+        .app
+        .event_bus()
+        .send_notification(astrcode_protocol::events::ClientNotification::ExtensionRegistryChanged);
+    Json(serde_json::json!({ "success": true })).into_response()
+}
+
+fn redact_secret_fields(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let redacted = map
+                .into_iter()
+                .map(|(k, v)| {
+                    let lower = k.to_ascii_lowercase();
+                    let is_secret = !lower.ends_with("env")
+                        && (lower.contains("token")
+                            || lower.contains("secret")
+                            || lower.contains("apikey")
+                            || lower.contains("password"));
+                    if is_secret {
+                        (k, serde_json::json!({ "redacted": true }))
+                    } else {
+                        (k, redact_secret_fields(v))
+                    }
+                })
+                .collect();
+            serde_json::Value::Object(redacted)
+        },
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(redact_secret_fields).collect())
+        },
+        other => other,
     }
 }
 
@@ -311,6 +522,11 @@ fn extension_declaration_dto(
             .http_routes
             .into_iter()
             .map(extension_http_route_dto)
+            .collect(),
+        workbench_views: declaration
+            .workbench_views
+            .into_iter()
+            .map(workbench_view_to_dto)
             .collect(),
     }
 }

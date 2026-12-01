@@ -207,6 +207,7 @@ mod tests {
                 commands: vec![],
                 subscriptions: vec![],
                 http_routes: vec![],
+                workbench_views: vec![],
                 custom_events: vec![],
                 custom_event_subscriptions: vec![],
             },

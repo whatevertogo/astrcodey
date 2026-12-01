@@ -28,7 +28,7 @@ use crate::{
     extension::{
         CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, CustomEventSubscription,
         ExtensionCapability, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute,
-        HookMode, LifecycleEvent, TransportFeature,
+        HookMode, LifecycleEvent, TransportFeature, WorkbenchView,
         internal::{
             canonical_registration_name, canonicalize_command_name,
             extension_http_route_patterns_conflict, fixed_hook_mode,
@@ -36,6 +36,7 @@ use crate::{
             normalize_custom_event_subscription, validate_custom_event_subscription,
             validate_extension_http_route,
         },
+        validate_workbench_view,
     },
 };
 
@@ -923,6 +924,30 @@ impl HandlerRegistry {
             .http_routes
             .push(ManifestHttpRoute { route, handler_id });
         self.http_routes.insert(handler_name, handler);
+        Ok(())
+    }
+
+    pub(crate) fn register_workbench_view(
+        &mut self,
+        mut view: WorkbenchView,
+    ) -> Result<(), ErrorPayload> {
+        view.normalize();
+        if let Err(reason) = validate_workbench_view(&view) {
+            return Err(ErrorPayload::new(WireErrorCode::InvalidInput, reason));
+        }
+        if has_duplicate_registration_name(
+            self.manifest
+                .workbench_views
+                .iter()
+                .map(|existing| existing.id.as_str()),
+            &view.id,
+        ) {
+            return Err(ErrorPayload::new(
+                WireErrorCode::DuplicateRegistration,
+                format!("duplicate workbench view id: {}", view.id),
+            ));
+        }
+        self.manifest.workbench_views.push(view);
         Ok(())
     }
 

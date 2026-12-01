@@ -16,6 +16,7 @@ use crate::{
     config::{QqChannelConfig, QqTransportMode},
     origin::ReplyTarget,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
+    status::{ChannelHealthStateDto, ChannelStatusTracker},
 };
 
 pub(crate) struct QqSink {
@@ -72,13 +73,17 @@ impl ChannelSink for QqSink {
 
 pub(crate) async fn run_qq(
     cfg: QqChannelConfig,
+    hub: Arc<OneBotConnectionHub>,
     router: Arc<ChannelRouter>,
+    status: Arc<ChannelStatusTracker>,
     tasks: ExtensionTasks,
     shutdown: CancellationToken,
 ) {
     let access_token = match cfg.resolve_access_token() {
         Ok(token) => token,
         Err(error) => {
+            status.set_qq_state(ChannelHealthStateDto::Error);
+            status.set_qq_error(Some(error.to_string()));
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 error = %error,
@@ -88,7 +93,6 @@ pub(crate) async fn run_qq(
         },
     };
 
-    let hub = Arc::new(OneBotConnectionHub::default());
     let sink: Arc<dyn ChannelSink> =
         Arc::new(QqSink::new(Arc::clone(&hub), cfg.clone(), shutdown.clone()));
     let policy = AccessPolicy::from_qq(&cfg);
@@ -98,6 +102,7 @@ pub(crate) async fn run_qq(
         router,
         policy,
         sink,
+        status: Arc::clone(&status),
         tasks,
     };
 
@@ -113,6 +118,8 @@ pub(crate) async fn run_qq(
                 .filter(|url| !url.is_empty())
                 .map(str::to_owned)
             else {
+                status.set_qq_state(ChannelHealthStateDto::Error);
+                status.set_qq_error(Some("qq forwardWs mode requires wsUrl".to_owned()));
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
                     "qq forwardWs mode requires wsUrl"

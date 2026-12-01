@@ -8,7 +8,8 @@ use astrcode_core::{
 use astrcode_extension_sdk::extension::{
     CommandAvailability, CommandExecution, CustomEventDeclaration, CustomEventSourceFilter,
     CustomEventSubscription, ExtensionCapability, ExtensionHttpMethod, Keybinding,
-    SessionCommandKind, SlashCommand, StatusItem, TransportFeature,
+    SessionCommandKind, SlashCommand, StatusItem, TransportFeature, WorkbenchView,
+    WorkbenchViewSurface,
 };
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
@@ -18,7 +19,8 @@ use astrcode_protocol::{
     },
     http::{
         CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
-        CustomEventSubscriptionDto, StatusItemDto, TransportFeatureDto,
+        CustomEventSubscriptionDto, StatusItemDto, TransportFeatureDto, WorkbenchViewDto,
+        WorkbenchViewSurfaceDto,
     },
     wire::{
         CommandAvailabilityDto, CommandExecutionDto, ExtensionCapabilityDto,
@@ -235,6 +237,21 @@ pub(crate) fn status_item_to_info_dto(item: StatusItem) -> StatusItemInfoDto {
         id: item.id,
         text: item.text,
         priority: item.priority,
+    }
+}
+
+pub(crate) fn workbench_view_to_dto(view: WorkbenchView) -> WorkbenchViewDto {
+    WorkbenchViewDto {
+        id: view.id,
+        title: view.title,
+        icon: view.icon,
+        order: view.order,
+        surface: match view.surface {
+            WorkbenchViewSurface::Webview { entry } => WorkbenchViewSurfaceDto::Webview { entry },
+            WorkbenchViewSurface::RenderSpec { path } => {
+                WorkbenchViewSurfaceDto::RenderSpec { path }
+            },
+        },
     }
 }
 

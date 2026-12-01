@@ -27,6 +27,7 @@ pub struct ExtensionDeclarationSnapshot {
     pub custom_events: Vec<CustomEventDeclaration>,
     pub custom_event_subscriptions: Vec<CustomEventSubscription>,
     pub http_routes: Vec<ExtensionHttpRoute>,
+    pub workbench_views: Vec<WorkbenchView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,5 +125,6 @@ pub(super) fn declaration_snapshot(
             .iter()
             .map(|registration| registration.route.clone())
             .collect(),
+        workbench_views: registrations.workbench_views().to_vec(),
     }
 }

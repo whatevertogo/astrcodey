@@ -204,6 +204,9 @@ impl Extension for S5rExtension {
                 }),
             );
         }
+        for view in &registration.workbench_views {
+            reg.workbench_view(view.clone());
+        }
         for subscription in &registration.subscriptions {
             let event_name = subscription.event_name();
             let priority = subscription.priority;

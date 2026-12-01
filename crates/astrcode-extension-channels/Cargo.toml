@@ -25,4 +25,5 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
 tempfile = { workspace = true }

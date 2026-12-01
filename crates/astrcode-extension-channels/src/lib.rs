@@ -5,11 +5,13 @@
 
 mod chunking;
 mod config;
+mod http_api;
 mod origin;
 mod qq;
 mod qq_official;
 mod router;
 mod session_store;
+mod status;
 mod telegram;
 
 use std::sync::Arc;
@@ -18,12 +20,16 @@ use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
         Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionError,
-        ExtensionManifest, ExtensionStartContext, ExtensionStopContext, Registrar,
+        ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest, ExtensionStartContext,
+        ExtensionStopContext, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
+use http_api::{ChannelsHttpHandler, ChannelsRuntime};
 use parking_lot::Mutex as ParkingMutex;
+use qq::transport::OneBotConnectionHub;
 use router::ChannelRouter;
 use session_store::SessionStore;
+use status::ChannelStatusTracker;
 use telegram::api::HttpTelegramApi;
 
 pub(crate) const EXTENSION_ID: &str = "astrcode-channels";
@@ -38,13 +44,13 @@ pub fn validate_config(config: &ExtensionConfig) -> Result<(), ExtensionError> {
 }
 
 struct ChannelsExtension {
-    runtime: ParkingMutex<Option<Arc<ChannelRouter>>>,
+    runtime: Arc<ParkingMutex<Option<Arc<ChannelsRuntime>>>>,
 }
 
 impl ChannelsExtension {
     fn new() -> Self {
         Self {
-            runtime: ParkingMutex::new(None),
+            runtime: Arc::new(ParkingMutex::new(None)),
         }
     }
 }
@@ -57,10 +63,53 @@ impl Extension for ChannelsExtension {
             .description(env!("CARGO_PKG_DESCRIPTION"))
             .capability(ExtensionCapability::InputDelivery)
             .capability(ExtensionCapability::NetworkClient)
+            .capability(ExtensionCapability::AuthenticatedHttp)
             .build()
     }
 
-    fn register(&self, _: &mut Registrar) {}
+    fn register(&self, registrar: &mut Registrar) {
+        let handler = Arc::new(ChannelsHttpHandler::new(Arc::clone(&self.runtime)));
+        registrar.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/status")
+                .description("Query live runtime status and counters for configured channels"),
+            handler.clone(),
+        );
+        registrar.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/sessions")
+                .description("List active UMO-to-session bindings"),
+            handler.clone(),
+        );
+        registrar.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/sessions/unbind")
+                .description("Unbind a channel UMO session mapping"),
+            handler.clone(),
+        );
+        registrar.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/rejected")
+                .description("List recently rejected unauthorized channel origins"),
+            handler.clone(),
+        );
+        registrar.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Delete, "/rejected")
+                .description("Clear the rejected channel origins log"),
+            handler.clone(),
+        );
+        registrar.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/test")
+                .description("Test connectivity and credentials for a channel"),
+            handler,
+        );
+        registrar.workbench_view(
+            WorkbenchView::webview("channels", "消息平台", "/index.html")
+                .icon("radio")
+                .order(10),
+        );
+        registrar.workbench_asset(WorkbenchAsset::html(
+            "/index.html",
+            include_str!("../ui/index.html"),
+        ));
+        registrar.workbench_asset(WorkbenchAsset::js("/app.js", include_str!("../ui/app.js")));
+    }
 
     fn validate_config(&self, config: &ExtensionConfig) -> Result<(), ExtensionError> {
         validate_config(config)
@@ -75,7 +124,13 @@ impl Extension for ChannelsExtension {
         })?;
 
         let sessions = SessionStore::load(ctx.paths().global_data_dir())?;
-        let router = Arc::new(ChannelRouter::new(sessions, session_control));
+        let status = Arc::new(ChannelStatusTracker::new(&config));
+        let qq_hub = Arc::new(OneBotConnectionHub::default());
+        let router = Arc::new(ChannelRouter::with_status(
+            sessions,
+            session_control,
+            Arc::clone(&status),
+        ));
 
         if config.telegram.enabled {
             let api = Arc::new(HttpTelegramApi::new());
@@ -85,6 +140,7 @@ impl Extension for ChannelsExtension {
                     config.telegram.clone(),
                     api,
                     Arc::clone(&router),
+                    Arc::clone(&status),
                     ctx.tasks().clone(),
                     ctx.cancellation().clone(),
                 ),
@@ -96,7 +152,9 @@ impl Extension for ChannelsExtension {
                 "qq-onebot-channel",
                 qq::run_qq(
                     config.qq.clone(),
+                    Arc::clone(&qq_hub),
                     Arc::clone(&router),
+                    Arc::clone(&status),
                     ctx.tasks().clone(),
                     ctx.cancellation().clone(),
                 ),
@@ -109,13 +167,19 @@ impl Extension for ChannelsExtension {
                 qq_official::run_qq_official(
                     config.qq_official.clone(),
                     Arc::clone(&router),
+                    Arc::clone(&status),
                     ctx.tasks().clone(),
                     ctx.cancellation().clone(),
                 ),
             );
         }
 
-        *self.runtime.lock() = Some(router);
+        *self.runtime.lock() = Some(Arc::new(ChannelsRuntime {
+            config: config.clone(),
+            router,
+            status,
+            qq_hub,
+        }));
         tracing::info!(
             extension_id = EXTENSION_ID,
             telegram_enabled = config.telegram.enabled,
@@ -196,6 +260,7 @@ mod tests {
             },
         },
         router::{AccessPolicy, ChannelSink},
+        status::ChannelStatusTracker,
         telegram::{
             TelegramSink,
             api::{
@@ -1167,6 +1232,7 @@ mod tests {
             router: Arc::clone(&harness.router),
             policy: AccessPolicy::from_qq(&cfg),
             sink,
+            status: Arc::new(ChannelStatusTracker::default()),
             tasks: tasks.clone(),
         };
 
@@ -1279,6 +1345,7 @@ mod tests {
             router: Arc::clone(&harness.router),
             policy: AccessPolicy::from_qq(&cfg),
             sink,
+            status: Arc::new(ChannelStatusTracker::default()),
             tasks: tasks.clone(),
         };
 
@@ -1638,6 +1705,7 @@ mod tests {
             router: Arc::clone(&harness.router),
             policy: AccessPolicy::from_qq_official(&cfg),
             sink,
+            status: Arc::new(ChannelStatusTracker::default()),
             tasks: tasks.clone(),
             bot_id: Arc::new(ParkingMutex::new(None)),
         };
@@ -1761,6 +1829,7 @@ mod tests {
             router: Arc::clone(&harness.router),
             policy: AccessPolicy::from_qq_official(&cfg),
             sink,
+            status: Arc::new(ChannelStatusTracker::default()),
             tasks: tasks.clone(),
             bot_id: Arc::new(ParkingMutex::new(None)),
         };
@@ -1953,5 +2022,600 @@ mod tests {
 
         shutdown.cancel();
         let _ = server.await;
+    }
+
+    #[test]
+    fn channels_extension_registers_six_authenticated_routes_and_keeps_cli_admission() {
+        let ext = extension();
+        let manifest = ext.manifest();
+        assert!(
+            manifest
+                .capabilities()
+                .contains(&ExtensionCapability::AuthenticatedHttp)
+        );
+        assert!(manifest.required_transport_features().is_empty());
+
+        let mut registrar = Registrar::default();
+        ext.register(&mut registrar);
+        let (_, registrations) = registrar
+            .finish(manifest)
+            .expect("channels HTTP route registrations should be valid");
+
+        let mut routes: Vec<(ExtensionHttpMethod, String, bool)> = registrations
+            .http_routes()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.route.method,
+                    entry.route.path.clone(),
+                    entry.route.access
+                        == astrcode_extension_sdk::extension::ExtensionHttpAccess::Authenticated,
+                )
+            })
+            .collect();
+        routes.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+
+        assert_eq!(
+            routes,
+            vec![
+                (ExtensionHttpMethod::Get, "/rejected".to_owned(), true),
+                (ExtensionHttpMethod::Delete, "/rejected".to_owned(), true),
+                (ExtensionHttpMethod::Get, "/sessions".to_owned(), true),
+                (
+                    ExtensionHttpMethod::Post,
+                    "/sessions/unbind".to_owned(),
+                    true
+                ),
+                (ExtensionHttpMethod::Get, "/status".to_owned(), true),
+                (ExtensionHttpMethod::Post, "/test".to_owned(), true),
+            ]
+        );
+
+        assert_eq!(
+            registrations.workbench_views(),
+            &[
+                WorkbenchView::webview("channels", "消息平台", "/index.html")
+                    .icon("radio")
+                    .order(10)
+            ]
+        );
+        let asset_paths: Vec<&str> = registrations
+            .workbench_assets()
+            .iter()
+            .map(|asset| asset.path.as_str())
+            .collect();
+        assert_eq!(asset_paths, vec!["/index.html", "/app.js"]);
+    }
+
+    #[tokio::test]
+    async fn http_api_exposes_status_rejected_sessions_unbind_and_qq_connections() {
+        use astrcode_extension_sdk::{
+            extension::{ExtensionHttpHandler, ExtensionHttpRequest},
+            testing::HttpContextBuilder,
+        };
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let session_host = Arc::new(FakeSessionHost::default());
+        let host = extension_host(
+            session_host.clone(),
+            HostScope::new(
+                [ExtensionCapability::InputDelivery],
+                [
+                    HostOperation::SessionRootCreate,
+                    HostOperation::SessionRootSubmitTurn,
+                    HostOperation::SessionRootState,
+                    HostOperation::SessionRootDispose,
+                    HostOperation::SessionRootFork,
+                ],
+                false,
+                true,
+            ),
+        );
+        let session_control = host.session_control().unwrap();
+
+        let cfg = crate::config::ChannelsConfig {
+            telegram: TelegramChannelConfig {
+                enabled: true,
+                bot_token: Some("tg-secret".into()),
+                allowed_chat_ids: vec!["chat-1".into()],
+                ..Default::default()
+            },
+            qq: QqChannelConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            qq_official: QqOfficialChannelConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        };
+        let status = Arc::new(ChannelStatusTracker::new(&cfg));
+        status.set_telegram_state(crate::status::ChannelHealthStateDto::Polling);
+        status.set_telegram_metadata(Some("astr_bot".into()), true);
+        status.set_qq_state(crate::status::ChannelHealthStateDto::Listening);
+        status.set_qq_official_state(crate::status::ChannelHealthStateDto::Listening);
+
+        let qq_hub = Arc::new(OneBotConnectionHub::default());
+        let (conn_id, _rx) = qq_hub.allocate_connection(Some("20000".into()));
+
+        let sessions = SessionStore::load(Some(temp_dir.path())).unwrap();
+        let router = Arc::new(ChannelRouter::with_status(
+            sessions,
+            session_control,
+            Arc::clone(&status),
+        ));
+
+        let fake_tg = Arc::new(FakeTelegram::default());
+        let tg_sink = TelegramSink::new(fake_tg, "tg-secret".into(), cfg.telegram.clone());
+        let tg_policy = AccessPolicy::from_telegram(&cfg.telegram);
+        let shutdown = CancellationToken::new();
+
+        // Authorized message creates session-1 and increments inbound/outbound metrics.
+        router
+            .handle_inbound(
+                &tg_policy,
+                &tg_sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::Telegram,
+                        "default",
+                        ChatKind::Direct,
+                        "chat-1",
+                    ),
+                    account_scope: "acct-tg-1".into(),
+                    legacy_chat_key: None,
+                    sender_id: "user-1".into(),
+                    message_id: None,
+                    self_id: None,
+                    mentioned_bot: false,
+                    text: "hello".into(),
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        // Unauthorized messages populate rejected log with deduplication + newest-first order.
+        for text in ["first blocked", "second blocked"] {
+            router
+                .handle_inbound(
+                    &tg_policy,
+                    &tg_sink,
+                    InboundEnvelope {
+                        origin: ChannelOrigin::new(
+                            ChannelPlatform::Telegram,
+                            "default",
+                            ChatKind::Direct,
+                            "stranger-1",
+                        ),
+                        account_scope: "acct-tg-1".into(),
+                        legacy_chat_key: None,
+                        sender_id: "stranger-1".into(),
+                        message_id: None,
+                        self_id: None,
+                        mentioned_bot: false,
+                        text: text.into(),
+                    },
+                    &shutdown,
+                )
+                .await
+                .unwrap();
+        }
+        let official_policy = AccessPolicy::from_qq_official(&cfg.qq_official);
+        let long_text = "x".repeat(100);
+        router
+            .handle_inbound(
+                &official_policy,
+                &tg_sink,
+                InboundEnvelope {
+                    origin: ChannelOrigin::new(
+                        ChannelPlatform::QqOfficial,
+                        "default",
+                        ChatKind::Direct,
+                        "open-user-9",
+                    ),
+                    account_scope: "acct-qq-official".into(),
+                    legacy_chat_key: None,
+                    sender_id: "open-user-9".into(),
+                    message_id: None,
+                    self_id: None,
+                    mentioned_bot: false,
+                    text: long_text,
+                },
+                &shutdown,
+            )
+            .await
+            .unwrap();
+
+        let runtime_slot = Arc::new(ParkingMutex::new(None));
+        let handler = ChannelsHttpHandler::new(Arc::clone(&runtime_slot));
+
+        // 503 when runtime is inactive.
+        let ctx_unavailable = HttpContextBuilder::new(
+            EXTENSION_ID,
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/status"),
+            ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/status"),
+        )
+        .build();
+        assert_eq!(handler.handle(ctx_unavailable).await.unwrap().status, 503);
+
+        *runtime_slot.lock() = Some(Arc::new(ChannelsRuntime {
+            config: cfg,
+            router,
+            status,
+            qq_hub: Arc::clone(&qq_hub),
+        }));
+
+        let dispatch = |method: ExtensionHttpMethod, path: &str, body: Value| {
+            let mut req = ExtensionHttpRequest::new(method, path);
+            req.body = body;
+            HttpContextBuilder::new(
+                EXTENSION_ID,
+                ExtensionHttpRoute::authenticated(method, path),
+                req,
+            )
+            .build()
+        };
+
+        // GET /status
+        let status_resp = handler
+            .handle(dispatch(ExtensionHttpMethod::Get, "/status", Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status, 200);
+        assert_eq!(status_resp.body["enabled"], true);
+        assert_eq!(status_resp.body["activeSessionBindings"], 1);
+        assert_eq!(status_resp.body["rejectedCount"], 2);
+        assert_eq!(status_resp.body["telegram"]["state"], "polling");
+        assert_eq!(status_resp.body["telegram"]["botUsername"], "astr_bot");
+        assert_eq!(status_resp.body["telegram"]["inboundCount"], 1);
+        assert_eq!(status_resp.body["telegram"]["outboundCount"], 1);
+        assert_eq!(status_resp.body["telegram"]["rejectedCount"], 2);
+        assert_eq!(status_resp.body["qq"]["state"], "connected");
+        assert_eq!(status_resp.body["qq"]["activeConnections"], 1);
+        assert_eq!(status_resp.body["qq"]["connectedSelfIds"], json!(["20000"]));
+        assert_eq!(
+            status_resp.body["qqOfficial"]["webhookEndpoint"],
+            "http://127.0.0.1:6196/qq/webhook"
+        );
+        assert_eq!(status_resp.body["qqOfficial"]["rejectedCount"], 1);
+
+        // GET /rejected
+        let rejected_resp = handler
+            .handle(dispatch(ExtensionHttpMethod::Get, "/rejected", Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(rejected_resp.status, 200);
+        let rejected = rejected_resp.body["rejected"].as_array().unwrap();
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected[0]["umo"], "qq_official:default:direct:open-user-9");
+        assert_eq!(rejected[0]["count"], 1);
+        assert!(rejected[0]["preview"].as_str().unwrap().ends_with("..."));
+        assert_eq!(rejected[1]["umo"], "telegram:default:direct:stranger-1");
+        assert_eq!(rejected[1]["count"], 2);
+        assert_eq!(rejected[1]["preview"], "second blocked");
+
+        // DELETE /rejected
+        let cleared_resp = handler
+            .handle(dispatch(
+                ExtensionHttpMethod::Delete,
+                "/rejected",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cleared_resp.status, 200);
+        assert_eq!(cleared_resp.body["cleared"], 2);
+
+        let rejected_after = handler
+            .handle(dispatch(ExtensionHttpMethod::Get, "/rejected", Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(rejected_after.body["rejected"], json!([]));
+
+        // GET /sessions
+        let sessions_resp = handler
+            .handle(dispatch(ExtensionHttpMethod::Get, "/sessions", Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(sessions_resp.status, 200);
+        let bindings = sessions_resp.body["sessions"].as_array().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["accountScope"], "acct-tg-1");
+        assert_eq!(bindings[0]["umo"], "telegram:default:direct:chat-1");
+        assert_eq!(bindings[0]["sessionId"], "session-1");
+        assert_eq!(bindings[0]["platform"], "telegram");
+        assert_eq!(bindings[0]["instanceId"], "default");
+        assert_eq!(bindings[0]["chatKind"], "direct");
+        assert_eq!(bindings[0]["chatId"], "chat-1");
+
+        // Invalid unbind (empty fields) -> 400
+        let bad_unbind = handler
+            .handle(dispatch(
+                ExtensionHttpMethod::Post,
+                "/sessions/unbind",
+                json!({ "accountScope": " ", "umo": "" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_unbind.status, 400);
+
+        // POST /sessions/unbind with disposeSession=true removes session and persists to disk.
+        let unbind_resp = handler
+            .handle(dispatch(
+                ExtensionHttpMethod::Post,
+                "/sessions/unbind",
+                json!({
+                    "accountScope": "acct-tg-1",
+                    "umo": "telegram:default:direct:chat-1",
+                    "disposeSession": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unbind_resp.status, 200);
+        assert_eq!(unbind_resp.body["removed"], true);
+        assert_eq!(unbind_resp.body["sessionId"], "session-1");
+        assert!(
+            session_host
+                .disposed_sessions
+                .lock()
+                .unwrap()
+                .contains("session-1")
+        );
+
+        let sessions_after = handler
+            .handle(dispatch(ExtensionHttpMethod::Get, "/sessions", Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(sessions_after.body["sessions"], json!([]));
+        let reloaded = SessionStore::load(Some(temp_dir.path())).unwrap();
+        assert_eq!(reloaded.len(), 0);
+
+        qq_hub.unregister_connection(conn_id);
+    }
+
+    #[tokio::test]
+    async fn http_api_test_probes_validate_credentials_and_scrub_secrets() {
+        use astrcode_extension_sdk::{
+            extension::{ExtensionHttpHandler, ExtensionHttpRequest},
+            testing::HttpContextBuilder,
+        };
+
+        // 1. Mock Telegram & QQ Official API HTTP servers.
+        let tg_app = axum::Router::new()
+            .route(
+                "/botsecret-tg-token/getMe",
+                axum::routing::post(|| async {
+                    axum::Json(json!({ "ok": true, "result": { "id": 1, "username": "probe_tg_bot" } }))
+                }),
+            )
+            .route(
+                "/botbad-secret-tok/getMe",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "ok": false, "description": "Unauthorized for bad-secret-tok" })),
+                    )
+                }),
+            );
+        let tg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tg_addr = tg_listener.local_addr().unwrap();
+
+        let qq_app = axum::Router::new()
+            .route(
+                "/app/getAppAccessToken",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    if body["clientSecret"] == "good-secret" {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({ "access_token": "tok-official-99", "expires_in": 7200 })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({ "message": format!("bad secret {}", body["clientSecret"]) })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/gateway/bot",
+                axum::routing::get(|| async { axum::Json(json!({ "url": "wss://mock.qq.test/ws" })) }),
+            );
+        let qq_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qq_addr = qq_listener.local_addr().unwrap();
+
+        // 2. Mock OneBot forwardWs server.
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let shutdown = CancellationToken::new();
+        let tg_shutdown = shutdown.clone();
+        let qq_shutdown = shutdown.clone();
+        let ws_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(tg_listener, tg_app)
+                .with_graceful_shutdown(tg_shutdown.cancelled_owned())
+                .await;
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(qq_listener, qq_app)
+                .with_graceful_shutdown(qq_shutdown.cancelled_owned())
+                .await;
+        });
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = ws_shutdown.cancelled() => return,
+                    res = ws_listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else {
+                    return;
+                };
+                #[allow(clippy::result_large_err)]
+                if let Ok(mut ws) = accept_hdr_async(
+                    stream,
+                    |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
+                        assert_eq!(
+                            req.headers()
+                                .get("Authorization")
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer fwd-probe-secret")
+                        );
+                        Ok(res)
+                    },
+                )
+                .await
+                {
+                    let _ = ws.close(None).await;
+                }
+            }
+        });
+
+        let tg_api = HttpTelegramApi::with_base_url(format!("http://{tg_addr}"));
+        let tg_ok = http_api::test_telegram_connection(&tg_api, "secret-tg-token", 5).await;
+        assert!(tg_ok.ok);
+        assert_eq!(tg_ok.details.unwrap()["botUsername"], "probe_tg_bot");
+
+        let tg_err = http_api::test_telegram_connection(&tg_api, "bad-secret-tok", 5).await;
+        assert!(!tg_err.ok);
+        assert!(!tg_err.message.contains("bad-secret-tok"));
+        assert!(tg_err.message.contains("***"));
+
+        let official_ok_api = HttpQqOfficialApi::with_endpoints(
+            "app-ok".into(),
+            "good-secret".into(),
+            format!("http://{qq_addr}"),
+            format!("http://{qq_addr}/app/getAppAccessToken"),
+            5,
+        );
+        let official_ws = http_api::test_qq_official_connection(
+            &official_ok_api,
+            "app-ok",
+            "good-secret",
+            false,
+            QqOfficialTransportMode::Websocket,
+        )
+        .await;
+        assert!(official_ws.ok);
+        assert_eq!(
+            official_ws.details.as_ref().unwrap()["gatewayUrl"],
+            "wss://mock.qq.test/ws"
+        );
+        let serialized_official = serde_json::to_string(&official_ws).unwrap();
+        assert!(!serialized_official.contains("good-secret"));
+        assert!(!serialized_official.contains("tok-official-99"));
+
+        let official_bad_api = HttpQqOfficialApi::with_endpoints(
+            "app-bad".into(),
+            "secret-leak-guard".into(),
+            format!("http://{qq_addr}"),
+            format!("http://{qq_addr}/app/getAppAccessToken"),
+            5,
+        );
+        let official_fail = http_api::test_qq_official_connection(
+            &official_bad_api,
+            "app-bad",
+            "secret-leak-guard",
+            false,
+            QqOfficialTransportMode::Webhook,
+        )
+        .await;
+        assert!(!official_fail.ok);
+        assert!(!official_fail.message.contains("secret-leak-guard"));
+
+        let ws_probe_ok =
+            http_api::test_qq_forward_ws(&format!("ws://{ws_addr}/"), Some("fwd-probe-secret"))
+                .await;
+        assert!(
+            ws_probe_ok.ok,
+            "unexpected ws probe error: {}",
+            ws_probe_ok.message
+        );
+
+        // Also test handler POST /test in reverseWs and missing credentials.
+        let harness = TestHarness::new(&[], true);
+        let cfg = crate::config::ChannelsConfig {
+            qq: QqChannelConfig {
+                enabled: true,
+                mode: QqTransportMode::ReverseWs,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let status = Arc::new(ChannelStatusTracker::new(&cfg));
+        status.set_qq_state(crate::status::ChannelHealthStateDto::Listening);
+        let qq_hub = Arc::new(OneBotConnectionHub::default());
+        let runtime_slot = Arc::new(ParkingMutex::new(Some(Arc::new(ChannelsRuntime {
+            config: cfg,
+            router: harness.router,
+            status,
+            qq_hub: Arc::clone(&qq_hub),
+        }))));
+        let handler = ChannelsHttpHandler::new(runtime_slot);
+
+        let make_test_ctx = |body: Value| {
+            let mut req = ExtensionHttpRequest::new(ExtensionHttpMethod::Post, "/test");
+            req.body = body;
+            HttpContextBuilder::new(
+                EXTENSION_ID,
+                ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Post, "/test"),
+                req,
+            )
+            .build()
+        };
+
+        let rev_idle = handler
+            .handle(make_test_ctx(json!({ "channel": "qq" })))
+            .await
+            .unwrap();
+        assert_eq!(rev_idle.status, 200);
+        assert_eq!(rev_idle.body["ok"], false);
+
+        let (conn_id, _rx) = qq_hub.allocate_connection(Some("8888".into()));
+        let rev_conn = handler
+            .handle(make_test_ctx(json!({ "channel": "qq" })))
+            .await
+            .unwrap();
+        assert_eq!(rev_conn.status, 200);
+        assert_eq!(rev_conn.body["ok"], true);
+        assert_eq!(
+            rev_conn.body["details"]["connectedSelfIds"],
+            json!(["8888"])
+        );
+        qq_hub.unregister_connection(conn_id);
+
+        let bad_mode = handler
+            .handle(make_test_ctx(json!({ "channel": "qq", "mode": "bogus" })))
+            .await
+            .unwrap();
+        assert_eq!(bad_mode.status, 400);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn bind_tcp_listener_with_retry_recovers_after_addr_in_use() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            drop(occupied);
+        });
+
+        let shutdown = CancellationToken::new();
+        let mut retries = 0usize;
+        let listener =
+            crate::status::bind_tcp_listener_with_retry("127.0.0.1", port, 1, &shutdown, |_| {
+                retries += 1
+            })
+            .await
+            .expect("bind retry should acquire port once previous listener closes");
+
+        assert!(retries >= 1, "expected at least one AddrInUse retry");
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        drop(listener);
+        let _ = releaser.await;
     }
 }

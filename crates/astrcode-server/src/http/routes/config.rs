@@ -82,6 +82,10 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
         active_small_model: raw.active_small_model.clone(),
         approval_mode: effective.agent.approval_mode.into(),
         web_search: web_search_config_view(&raw),
+        channels: super::channels_config::channels_config_view(
+            &raw,
+            &effective.extensions.extension_states,
+        ),
         profiles,
         warning: None,
     })

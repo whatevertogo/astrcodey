@@ -12,13 +12,14 @@ use super::{
     ProviderContributionHandler, ProviderEvent, ProviderHandler, SlashCommand,
     ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
     ToolInputTransformHandler, ToolUseRegistration, UserMessageEnvelopeHandler,
-    UserMessageEnvelopeRegistration,
+    UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
     registration_validation::{
         canonical_registration_name, canonicalize_command_name,
         extension_http_route_patterns_conflict, has_duplicate_registration_name,
         lifecycle_event_allows_blocking, normalize_custom_event_subscription,
         validate_custom_event_subscription, validate_extension_http_route,
     },
+    validate_workbench_asset, validate_workbench_view,
 };
 use crate::{
     builder::ExtensionToolDefinition,
@@ -58,6 +59,8 @@ pub struct ExtensionRegistrations {
     commands: Vec<(SlashCommand, Option<Arc<dyn CommandHandler>>)>,
     command_discovery: Vec<Arc<dyn CommandDiscoveryHandler>>,
     http_routes: Vec<ExtensionHttpRouteRegistration>,
+    workbench_views: Vec<WorkbenchView>,
+    workbench_assets: Vec<WorkbenchAsset>,
     keybindings: Vec<Keybinding>,
     status_items: Vec<StatusItem>,
     tool_input_transform: Vec<ToolUseRegistration<dyn ToolInputTransformHandler>>,
@@ -179,6 +182,16 @@ impl Registrar {
         self.registrations
             .http_routes
             .push(ExtensionHttpRouteRegistration { route, handler });
+    }
+
+    pub fn workbench_view(&mut self, mut view: WorkbenchView) {
+        view.normalize();
+        self.registrations.workbench_views.push(view);
+    }
+
+    pub fn workbench_asset(&mut self, mut asset: WorkbenchAsset) {
+        asset.normalize();
+        self.registrations.workbench_assets.push(asset);
     }
 
     pub fn keybinding(&mut self, mut binding: Keybinding) {
@@ -411,6 +424,14 @@ impl ExtensionRegistrations {
 
     pub fn http_routes(&self) -> &[ExtensionHttpRouteRegistration] {
         &self.http_routes
+    }
+
+    pub fn workbench_views(&self) -> &[WorkbenchView] {
+        &self.workbench_views
+    }
+
+    pub fn workbench_assets(&self) -> &[WorkbenchAsset] {
+        &self.workbench_assets
     }
 
     pub fn tool_input_transforms(&self) -> &[ToolUseRegistration<dyn ToolInputTransformHandler>] {
@@ -747,6 +768,43 @@ impl ExtensionRegistrations {
             }
         }
 
+        let mut workbench_ids = HashSet::new();
+        for view in &mut self.workbench_views {
+            view.normalize();
+            validate_workbench_view(view)
+                .map_err(|reason| invalid_registration(extension_id, reason))?;
+            if has_duplicate_registration_name(workbench_ids.iter().copied(), view.id.as_str()) {
+                return Err(invalid_registration(
+                    extension_id,
+                    format!("duplicate workbench view id `{}`", view.id),
+                ));
+            }
+            if matches!(view.surface, WorkbenchViewSurface::RenderSpec { .. }) {
+                require_capability(
+                    extension_id,
+                    capabilities,
+                    true,
+                    "workbench_view",
+                    ExtensionCapability::AuthenticatedHttp,
+                )?;
+            }
+            workbench_ids.insert(view.id.as_str());
+        }
+
+        let mut asset_paths = HashSet::new();
+        for asset in &mut self.workbench_assets {
+            asset.normalize();
+            validate_workbench_asset(asset)
+                .map_err(|reason| invalid_registration(extension_id, reason))?;
+            if has_duplicate_registration_name(asset_paths.iter().copied(), asset.path.as_str()) {
+                return Err(invalid_registration(
+                    extension_id,
+                    format!("duplicate workbench asset path `{}`", asset.path),
+                ));
+            }
+            asset_paths.insert(asset.path.as_str());
+        }
+
         Ok(())
     }
 }
@@ -1034,6 +1092,60 @@ mod tests {
             error,
             RegistrationError::MissingCapability {
                 capability: ExtensionCapability::SessionCommand,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn workbench_view_and_asset_registration_validate_duplicates_and_capabilities() {
+        let mut registrar = Registrar::new();
+        registrar.workbench_view(
+            WorkbenchView::webview("channels", " 消息平台 ", "/index.html")
+                .icon("radio")
+                .order(10),
+        );
+        registrar.workbench_asset(WorkbenchAsset::html("/index.html", "<h1>Channels</h1>"));
+        let (_, registrations) = registrar
+            .finish(manifest("workbench-webview-test").version("1.0.0").build())
+            .expect("webview workbench view and valid asset should pass");
+        assert_eq!(registrations.workbench_views().len(), 1);
+        assert_eq!(registrations.workbench_views()[0].title, "消息平台");
+        assert_eq!(registrations.workbench_assets().len(), 1);
+
+        let mut duplicate = Registrar::new();
+        duplicate.workbench_view(WorkbenchView::webview("panel", "One", "/one.html"));
+        duplicate.workbench_view(WorkbenchView::webview("panel", "Two", "/two.html"));
+        assert!(
+            duplicate
+                .finish(manifest("workbench-dup-test").version("1.0.0").build())
+                .is_err()
+        );
+
+        let mut duplicate_asset = Registrar::new();
+        duplicate_asset.workbench_asset(WorkbenchAsset::html("/index.html", "a"));
+        duplicate_asset.workbench_asset(WorkbenchAsset::html("/index.html", "b"));
+        assert!(
+            duplicate_asset
+                .finish(
+                    manifest("workbench-dup-asset-test")
+                        .version("1.0.0")
+                        .build()
+                )
+                .is_err()
+        );
+
+        let mut render_spec_missing_cap = Registrar::new();
+        render_spec_missing_cap
+            .workbench_view(WorkbenchView::render_spec("stats", "Stats", "/stats"));
+        let err = render_spec_missing_cap
+            .finish(manifest("workbench-cap-test").version("1.0.0").build())
+            .err()
+            .expect("render_spec workbench view must require AuthenticatedHttp");
+        assert!(matches!(
+            err,
+            RegistrationError::MissingCapability {
+                capability: ExtensionCapability::AuthenticatedHttp,
                 ..
             }
         ));

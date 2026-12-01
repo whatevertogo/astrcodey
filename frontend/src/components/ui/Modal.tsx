@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { cn } from '../../lib/utils'
 import { dialogSurface, overlay } from '../../lib/styles'
 import { IconButton } from './IconButton'
@@ -32,7 +33,7 @@ export function Modal({
     dialogRef.current?.focus()
   }, [])
 
-  return (
+  const modalContent = (
     <div
       className={overlay}
       role="presentation"
@@ -50,7 +51,10 @@ export function Modal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-[18px] flex items-center justify-between gap-3">
-          <h2 id="modal-title" className="text-xl font-bold text-text-primary">
+          <h2
+            id="modal-title"
+            className="text-[16px] font-semibold text-text-primary"
+          >
             {title}
           </h2>
           <IconButton icon="close" label="关闭" onClick={onClose} />
@@ -59,4 +63,8 @@ export function Modal({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalContent, document.body)
+    : modalContent
 }

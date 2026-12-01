@@ -13,6 +13,7 @@ use crate::{
     config::TelegramChannelConfig,
     origin::ReplyTarget,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
+    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
 };
 
 const CONFIG_SLEEP_SECS: u64 = 5;
@@ -148,6 +149,7 @@ async fn sync_bot_metadata(
     cfg: &TelegramChannelConfig,
     bot_token: &str,
     state: &mut TelegramPollState,
+    status: &ChannelStatusTracker,
 ) {
     if cfg.streaming && !state.streaming_warned {
         state.streaming_warned = true;
@@ -162,12 +164,18 @@ async fn sync_bot_metadata(
             Ok(username) => {
                 state.bot_username = username;
                 state.bot_username_checked = true;
+                status.set_telegram_metadata(state.bot_username.clone(), state.commands_registered);
+                status.set_telegram_state(ChannelHealthStateDto::Polling);
+                status.set_telegram_error(None);
             },
-            Err(error) => tracing::warn!(
-                extension_id = EXTENSION_ID,
-                error = %error,
-                "telegram getMe failed; group @mention detection unavailable until retry"
-            ),
+            Err(error) => {
+                let safe_error = sanitize_secret(&error.to_string(), bot_token);
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    error = %safe_error,
+                    "telegram getMe failed; group @mention detection unavailable until retry"
+                );
+            },
         }
     }
     if cfg.register_commands && !state.commands_registered {
@@ -175,12 +183,18 @@ async fn sync_bot_metadata(
             .set_commands(bot_token, telegram_commands(), cfg.request_timeout_secs)
             .await
         {
-            Ok(()) => state.commands_registered = true,
-            Err(error) => tracing::warn!(
-                extension_id = EXTENSION_ID,
-                error = %error,
-                "telegram setMyCommands failed"
-            ),
+            Ok(()) => {
+                state.commands_registered = true;
+                status.set_telegram_metadata(state.bot_username.clone(), true);
+            },
+            Err(error) => {
+                let safe_error = sanitize_secret(&error.to_string(), bot_token);
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    error = %safe_error,
+                    "telegram setMyCommands failed"
+                );
+            },
         }
     }
 }
@@ -189,6 +203,7 @@ pub(crate) async fn poll_telegram(
     cfg: TelegramChannelConfig,
     api: Arc<dyn TelegramApi>,
     router: Arc<ChannelRouter>,
+    status: Arc<ChannelStatusTracker>,
     tasks: ExtensionTasks,
     shutdown: CancellationToken,
 ) {
@@ -201,14 +216,24 @@ pub(crate) async fn poll_telegram(
         }
         let bot_token = match cfg.active_bot_token() {
             Ok(Some(token)) => token,
-            inactive => {
-                if let Err(error) = inactive {
-                    tracing::warn!(
-                        extension_id = EXTENSION_ID,
-                        error = %error,
-                        "telegram bot token is not available"
-                    );
+            Ok(None) => {
+                status.set_telegram_state(ChannelHealthStateDto::Error);
+                status.set_telegram_error(Some(
+                    "telegram botToken or botTokenEnv is not configured".to_owned(),
+                ));
+                if !wait_to_retry(&shutdown).await {
+                    break;
                 }
+                continue;
+            },
+            Err(error) => {
+                status.set_telegram_state(ChannelHealthStateDto::Error);
+                status.set_telegram_error(Some(error.to_string()));
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    error = %error,
+                    "telegram bot token is not available"
+                );
                 if !wait_to_retry(&shutdown).await {
                     break;
                 }
@@ -217,7 +242,7 @@ pub(crate) async fn poll_telegram(
         };
 
         state.activate(&bot_token);
-        sync_bot_metadata(api.as_ref(), &cfg, &bot_token, &mut state).await;
+        sync_bot_metadata(api.as_ref(), &cfg, &bot_token, &mut state, &status).await;
 
         let updates = tokio::select! {
             () = shutdown.cancelled() => break,
@@ -231,6 +256,8 @@ pub(crate) async fn poll_telegram(
 
         match updates {
             Ok(updates) => {
+                status.set_telegram_state(ChannelHealthStateDto::Polling);
+                status.set_telegram_error(None);
                 let sink: Arc<dyn ChannelSink> =
                     Arc::new(TelegramSink::new(Arc::clone(&api), bot_token, cfg.clone()));
                 for update in updates {
@@ -248,9 +275,12 @@ pub(crate) async fn poll_telegram(
                 }
             },
             Err(error) => {
+                let safe_error = sanitize_secret(&error.to_string(), &bot_token);
+                status.set_telegram_state(ChannelHealthStateDto::Reconnecting);
+                status.set_telegram_error(Some(safe_error.clone()));
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
-                    error = %error,
+                    error = %safe_error,
                     "telegram getUpdates failed"
                 );
                 if !wait_to_retry(&shutdown).await {

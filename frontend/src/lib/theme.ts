@@ -1,7 +1,22 @@
 export type ThemePreference = 'light' | 'dark' | 'system'
 export type ResolvedTheme = 'light' | 'dark'
 
+type ThemeListener = (
+  preference: ThemePreference,
+  resolved: ResolvedTheme
+) => void
+
 const STORAGE_KEY = 'astrocode-theme'
+const listeners = new Set<ThemeListener>()
+
+function notifyThemeListeners(
+  preference: ThemePreference,
+  resolved: ResolvedTheme
+): void {
+  for (const listener of listeners) {
+    listener(preference, resolved)
+  }
+}
 
 export function getStoredTheme(): ThemePreference {
   const stored = localStorage.getItem(STORAGE_KEY)
@@ -20,6 +35,14 @@ export function resolveTheme(preference: ThemePreference): ResolvedTheme {
   return preference
 }
 
+export function getResolvedTheme(): ResolvedTheme {
+  const attr = document.documentElement.dataset.theme
+  if (attr === 'light' || attr === 'dark') {
+    return attr
+  }
+  return resolveTheme(getStoredTheme())
+}
+
 export function applyTheme(preference: ThemePreference): ResolvedTheme {
   const resolved = resolveTheme(preference)
   document.documentElement.dataset.theme = resolved
@@ -28,7 +51,16 @@ export function applyTheme(preference: ThemePreference): ResolvedTheme {
 
 export function setTheme(preference: ThemePreference): ResolvedTheme {
   localStorage.setItem(STORAGE_KEY, preference)
-  return applyTheme(preference)
+  const resolved = applyTheme(preference)
+  notifyThemeListeners(preference, resolved)
+  return resolved
+}
+
+export function subscribeTheme(listener: ThemeListener): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
 }
 
 export function initTheme(): ThemePreference {
@@ -39,7 +71,8 @@ export function initTheme(): ThemePreference {
     .matchMedia('(prefers-color-scheme: dark)')
     .addEventListener('change', () => {
       if (getStoredTheme() === 'system') {
-        applyTheme('system')
+        const resolved = applyTheme('system')
+        notifyThemeListeners('system', resolved)
       }
     })
 

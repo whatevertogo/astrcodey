@@ -24,7 +24,8 @@ use crate::{
     chunking::split_reply,
     config::{QqChannelConfig, QqOfficialChannelConfig, TelegramChannelConfig},
     origin::{ChatKind, InboundEnvelope, ReplyTarget},
-    session_store::SessionStore,
+    session_store::{ChannelSessionBinding, SessionStore},
+    status::ChannelStatusTracker,
 };
 
 const MAX_GLOBAL_INFLIGHT_TURNS: usize = 32;
@@ -239,15 +240,69 @@ pub(crate) struct ChannelRouter {
     sessions: SessionStore,
     session_control: SessionControlClient,
     concurrency: OriginConcurrency,
+    status: Arc<ChannelStatusTracker>,
 }
 
 impl ChannelRouter {
+    #[cfg(test)]
     pub(crate) fn new(sessions: SessionStore, session_control: SessionControlClient) -> Self {
+        Self::with_status(
+            sessions,
+            session_control,
+            Arc::new(ChannelStatusTracker::default()),
+        )
+    }
+
+    pub(crate) fn with_status(
+        sessions: SessionStore,
+        session_control: SessionControlClient,
+        status: Arc<ChannelStatusTracker>,
+    ) -> Self {
         Self {
             sessions,
             session_control,
             concurrency: OriginConcurrency::default(),
+            status,
         }
+    }
+
+    pub(crate) fn list_sessions(&self) -> Vec<ChannelSessionBinding> {
+        self.sessions.list_all()
+    }
+
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub(crate) async fn unbind_session(
+        &self,
+        account_scope: &str,
+        umo: &str,
+        dispose_session: bool,
+    ) -> Result<Option<String>, ExtensionError> {
+        let Some(session_id) = self.sessions.remove(account_scope, umo, None) else {
+            return Ok(None);
+        };
+        if dispose_session
+            && let Err(error) = self
+                .session_control
+                .dispose_root(HostSessionTargetRequest {
+                    target_session_id: session_id.clone(),
+                })
+                .await
+        {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                umo = %umo,
+                session_id = %session_id,
+                error = %error,
+                "failed to dispose unbound channel root session"
+            );
+        }
+        self.sessions
+            .persist_account(account_scope.to_owned())
+            .await?;
+        Ok(Some(session_id))
     }
 
     pub(crate) fn dispatch_background(
@@ -316,6 +371,7 @@ impl ChannelRouter {
 
     fn admit_inbound(&self, policy: &AccessPolicy, envelope: &InboundEnvelope) -> Option<String> {
         if !policy.authorize(envelope) {
+            self.status.record_rejected(envelope);
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 umo = %envelope.origin.umo(),
@@ -325,7 +381,9 @@ impl ChannelRouter {
             );
             return None;
         }
-        policy.extract_awake_text(envelope)
+        let awake = policy.extract_awake_text(envelope)?;
+        self.status.record_inbound(envelope.origin.platform);
+        Some(awake)
     }
 
     async fn process_authorized(
@@ -338,7 +396,7 @@ impl ChannelRouter {
         let target = envelope.reply_target();
         if let Some(command) = parse_channel_command(&awake_text) {
             let reply = self.execute_command(command, envelope).await?;
-            return send_chunked_reply(sink, &target, &reply, shutdown).await;
+            return self.deliver_reply(sink, &target, &reply, shutdown).await;
         }
 
         let session_id = self.session_for_origin(envelope).await?;
@@ -351,7 +409,21 @@ impl ChannelRouter {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        send_chunked_reply(sink, &target, &reply, shutdown).await
+        self.deliver_reply(sink, &target, &reply, shutdown).await
+    }
+
+    async fn deliver_reply(
+        &self,
+        sink: &dyn ChannelSink,
+        target: &ReplyTarget,
+        reply: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ExtensionError> {
+        send_chunked_reply(sink, target, reply, shutdown).await?;
+        if !shutdown.is_cancelled() {
+            self.status.record_outbound(target.origin.platform);
+        }
+        Ok(())
     }
 
     async fn execute_command(

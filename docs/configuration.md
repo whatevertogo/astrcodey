@@ -502,6 +502,21 @@ allowAllPrivate = true
 
 > **无头通道审批提示**：AstrCode HTTP `server` 模式下 `runtime.approvalMode` 默认为 `"manual"`；当前通道扩展尚未桥接交互式工具审批弹窗，在通道中使用写入/Shell 等工具建议配合 `permissions.allow` 规则或按需调整 `approvalMode`。
 
+#### 后端 HTTP API（配置与运行时管理）
+
+除编辑 `config.toml` 外，`astrcode-server` 与 `astrcode-channels` 暴露了一组同构 HTTP API 供前端或管理界面调用：
+
+- **配置管理（`astrcode-server`）**
+  - `GET /api/config`：响应新增 `channels` 字段（`ChannelsConfigViewDto`），返回扩展开关及各通道脱敏视图（不包含明文 `botToken`、`accessToken`、`clientSecret`，仅返回 `hasBotToken` / `hasAccessToken` / `hasClientSecret` 等状态标志与 `*Env` 字段）。
+  - `GET /api/config/channels`：单独获取当前 `channels` 脱敏配置视图。
+  - `POST /api/config/channels`：支持部分更新顶层 `enabled`（对应 `runtime.extensionStates["astrcode-channels"]`）与任意单个或多个子通道（`telegram` / `qq` / `qqOfficial`）；空字符串或未提交的密钥保持原值，传入 `clearBotToken` / `clearAccessToken` / `clearClientSecret: true` 可清除内联密钥；提交前自动通过 `validate_config` 校验并热重载扩展。
+- **扩展运行态与操作（`astrcode-channels`，`AuthenticatedHttp` 命名空间 `/api/extensions/astrcode-channels/*`）**
+  - `GET /api/extensions/astrcode-channels/status`：返回各通道实时状态（`disabled` / `starting` / `listening` / `polling` / `connected` / `reconnecting` / `error`）、入站/出站/拒绝计数、`lastError`、QQ OneBot 活跃连接数与 `connectedSelfIds`、QQ 官机 Webhook 地址与 `botId` 等。
+  - `GET /api/extensions/astrcode-channels/sessions`：列出持久化在 `channel-sessions.json` 中的 UMO → `sessionId` 映射（含解析出的 `platform`、`instanceId`、`chatKind`、`chatId`）。
+  - `POST /api/extensions/astrcode-channels/sessions/unbind`：解除指定 `(accountScope, umo)` 的会话绑定（可选 `disposeSession: true` 同步回收对应根会话）。
+  - `GET /api/extensions/astrcode-channels/rejected` / `DELETE /api/extensions/astrcode-channels/rejected`：查看或清空最近 50 条未授权来源记录（按 UMO 去重计数，包含 `senderId`、`chatId` 与脱敏消息预览，便于一键加入白名单）。
+  - `POST /api/extensions/astrcode-channels/test`：按 `"telegram"` / `"qq"` / `"qqOfficial"` 探测凭据与连通性（支持传入未保存的表单草稿字段覆盖测试；返回 `{ ok, channel, message, details }`，错误日志已过滤密钥）。
+
 ### 8.5 MCP（**不在** `extensions` 内）
 
 MCP 服务器仅通过 `mcp.json` 配置，由 `astrcode-mcp` 扩展加载。全局配置 `~/.astrcode/mcp.json` 默认启用；项目级配置 `<workspace>/.astrcode/mcp.json` 默认关闭，需显式设置环境变量 `ASTRCODE_ENABLE_PROJECT_MCP=1` 后才会加载。

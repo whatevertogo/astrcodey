@@ -7,7 +7,7 @@ use astrcode_extension_sdk::{
     extension::{
         CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, CustomEventSubscription,
         ExtensionCapability, ExtensionHttpRoute, HookMode, LifecycleEvent, SlashCommand,
-        ToolHookTarget,
+        ToolHookTarget, WorkbenchView,
         internal::{fixed_hook_mode, hook_mode_is_supported},
     },
     tool::{ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolOrigin},
@@ -35,6 +35,7 @@ pub(crate) struct ExtensionRegistration {
     pub(crate) commands: Vec<SlashCommand>,
     pub(crate) subscriptions: Vec<HookSubscription>,
     pub(crate) http_routes: Vec<RegisteredHttpRoute>,
+    pub(crate) workbench_views: Vec<WorkbenchView>,
     pub(crate) custom_events: Vec<CustomEventDeclaration>,
     pub(crate) custom_event_subscriptions: Vec<CustomEventSubscription>,
 }
@@ -203,6 +204,15 @@ fn registration_from_manifest(
         .into_iter()
         .map(|route| normalize_http_route(&extension_id, route))
         .collect::<Result<_, _>>()?;
+    let workbench_views = manifest
+        .workbench_views
+        .into_iter()
+        .map(|mut view| {
+            view.normalize();
+            astrcode_extension_sdk::extension::validate_workbench_view(&view)?;
+            Ok(view)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let custom_events = manifest.custom_events;
     let custom_event_subscriptions = manifest.custom_event_subscriptions;
 
@@ -233,6 +243,7 @@ fn registration_from_manifest(
         commands,
         subscriptions,
         http_routes,
+        workbench_views,
         custom_events,
         custom_event_subscriptions,
     })

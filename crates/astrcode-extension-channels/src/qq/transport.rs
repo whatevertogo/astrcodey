@@ -1,7 +1,7 @@
 //! OneBot v11 Reverse WebSocket and Forward WebSocket transport & connection hub.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::SocketAddr,
     sync::{
         Arc,
@@ -35,6 +35,10 @@ use crate::{
     EXTENSION_ID,
     config::QqChannelConfig,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
+    status::{
+        ChannelHealthStateDto, ChannelStatusTracker, bind_tcp_listener_with_retry,
+        format_host_port, sanitize_secret,
+    },
 };
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
@@ -121,6 +125,16 @@ impl OneBotConnectionHub {
         if let Some(tx) = sender {
             let _ = tx.send(Ok(response));
         }
+    }
+
+    pub(crate) fn connection_snapshot(&self) -> (usize, Vec<String>) {
+        let connections = self.connections.lock();
+        let count = connections.len();
+        let self_ids: BTreeSet<String> = connections
+            .values()
+            .filter_map(|conn| conn.self_id.clone())
+            .collect();
+        (count, self_ids.into_iter().collect())
     }
 
     pub(crate) async fn call_action(
@@ -291,6 +305,7 @@ pub(crate) struct QqDispatchContext {
     pub(crate) router: Arc<ChannelRouter>,
     pub(crate) policy: AccessPolicy,
     pub(crate) sink: Arc<dyn ChannelSink>,
+    pub(crate) status: Arc<ChannelStatusTracker>,
     pub(crate) tasks: ExtensionTasks,
 }
 
@@ -299,29 +314,44 @@ pub(crate) async fn run_reverse_ws(
     access_token: Option<String>,
     shutdown: CancellationToken,
 ) {
-    let host = ctx
-        .cfg
-        .listen_host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let bind_addr = if host.contains(':') {
-        format!("[{host}]:{}", ctx.cfg.listen_port)
-    } else {
-        format!("{host}:{}", ctx.cfg.listen_port)
-    };
-    let listener = match TcpListener::bind((host, ctx.cfg.listen_port)).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(
+    let bind_addr = format_host_port(&ctx.cfg.listen_host, ctx.cfg.listen_port);
+    let listener = match bind_tcp_listener_with_retry(
+        &ctx.cfg.listen_host,
+        ctx.cfg.listen_port,
+        ctx.cfg.reconnect_interval_secs,
+        &shutdown,
+        |error| {
+            ctx.status.set_qq_state(ChannelHealthStateDto::Reconnecting);
+            ctx.status
+                .set_qq_error(Some(format!("bind {bind_addr}: {error}")));
+            tracing::warn!(
                 extension_id = EXTENSION_ID,
                 bind_addr = %bind_addr,
                 error = %error,
-                "qq reverse websocket bind failed"
+                "qq reverse websocket bind address in use; retrying"
             );
+        },
+    )
+    .await
+    {
+        Ok(listener) => listener,
+        Err(error) => {
+            if !shutdown.is_cancelled() {
+                ctx.status.set_qq_state(ChannelHealthStateDto::Error);
+                ctx.status
+                    .set_qq_error(Some(format!("bind {bind_addr}: {error}")));
+                tracing::error!(
+                    extension_id = EXTENSION_ID,
+                    bind_addr = %bind_addr,
+                    error = %error,
+                    "qq reverse websocket bind failed"
+                );
+            }
             return;
         },
     };
+    ctx.status.set_qq_state(ChannelHealthStateDto::Listening);
+    ctx.status.set_qq_error(None);
     tracing::info!(
         extension_id = EXTENSION_ID,
         bind_addr = %bind_addr,
@@ -430,13 +460,22 @@ pub(crate) async fn run_forward_ws(
             break;
         }
         let outcome = run_forward_ws_once(&ctx, &ws_url, access_token.as_deref(), &shutdown).await;
-        if let Err(error) = outcome {
-            tracing::warn!(
-                extension_id = EXTENSION_ID,
-                ws_url = %ws_url,
-                error = %error,
-                "qq forward websocket connection error"
-            );
+        match outcome {
+            Ok(()) if !shutdown.is_cancelled() => {
+                ctx.status.set_qq_state(ChannelHealthStateDto::Reconnecting);
+            },
+            Ok(()) => {},
+            Err(error) => {
+                let safe_error = sanitize_secret(&error, access_token.as_deref().unwrap_or(""));
+                ctx.status.set_qq_state(ChannelHealthStateDto::Reconnecting);
+                ctx.status.set_qq_error(Some(safe_error.clone()));
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    ws_url = %ws_url,
+                    error = %safe_error,
+                    "qq forward websocket connection error"
+                );
+            },
         }
         tokio::select! {
             () = shutdown.cancelled() => break,
@@ -464,6 +503,8 @@ pub(crate) async fn run_forward_ws_once(
         result = connect_async(builder) => result.map_err(|error| error.to_string())?,
     };
 
+    ctx.status.set_qq_state(ChannelHealthStateDto::Connected);
+    ctx.status.set_qq_error(None);
     tracing::info!(
         extension_id = EXTENSION_ID,
         ws_url = %ws_url,

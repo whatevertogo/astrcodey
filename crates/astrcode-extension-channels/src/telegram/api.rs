@@ -55,18 +55,33 @@ pub(crate) trait TelegramApi: Send + Sync {
 }
 
 pub(crate) struct HttpTelegramApi {
+    api_base: String,
     client: reqwest::Client,
 }
 
 impl HttpTelegramApi {
     pub(crate) fn new() -> Self {
+        Self::with_base_url(TELEGRAM_API_BASE.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(api_base: String) -> Self {
         Self {
+            api_base: api_base.trim_end_matches('/').to_owned(),
             client: reqwest::Client::new(),
         }
     }
 
-    fn method_url(bot_token: &str, method: &str) -> String {
-        format!("{TELEGRAM_API_BASE}/bot{bot_token}/{method}")
+    #[cfg(not(test))]
+    fn with_base_url(api_base: String) -> Self {
+        Self {
+            api_base: api_base.trim_end_matches('/').to_owned(),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    fn method_url(&self, bot_token: &str, method: &str) -> String {
+        format!("{}/bot{bot_token}/{method}", self.api_base)
     }
 
     async fn post<T: DeserializeOwned>(
@@ -77,7 +92,7 @@ impl HttpTelegramApi {
         request_timeout_secs: u64,
     ) -> Result<T, TelegramError> {
         self.client
-            .post(Self::method_url(bot_token, method))
+            .post(self.method_url(bot_token, method))
             .timeout(Duration::from_secs(request_timeout_secs.max(1)))
             .json(body)
             .send()

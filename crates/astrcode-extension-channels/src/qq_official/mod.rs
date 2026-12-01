@@ -19,6 +19,7 @@ use crate::{
     config::{QqOfficialChannelConfig, QqOfficialTransportMode},
     origin::ReplyTarget,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
+    status::{ChannelHealthStateDto, ChannelStatusTracker},
 };
 
 pub(crate) struct QqOfficialSink {
@@ -60,12 +61,15 @@ impl ChannelSink for QqOfficialSink {
 pub(crate) async fn run_qq_official(
     cfg: QqOfficialChannelConfig,
     router: Arc<ChannelRouter>,
+    status: Arc<ChannelStatusTracker>,
     tasks: ExtensionTasks,
     shutdown: CancellationToken,
 ) {
     let app_id = match cfg.resolve_app_id() {
         Ok(id) => id,
         Err(error) => {
+            status.set_qq_official_state(ChannelHealthStateDto::Error);
+            status.set_qq_official_error(Some(error.to_string()));
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 error = %error,
@@ -77,6 +81,8 @@ pub(crate) async fn run_qq_official(
     let client_secret = match cfg.resolve_client_secret() {
         Ok(secret) => secret,
         Err(error) => {
+            status.set_qq_official_state(ChannelHealthStateDto::Error);
+            status.set_qq_official_error(Some(error.to_string()));
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 error = %error,
@@ -102,6 +108,7 @@ pub(crate) async fn run_qq_official(
         router,
         policy,
         sink,
+        status: Arc::clone(&status),
         tasks,
         bot_id: Arc::new(ParkingMutex::new(None)),
     };

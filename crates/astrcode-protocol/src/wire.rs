@@ -232,6 +232,29 @@ impl_wire_values!(WebSearchProviderDto {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QqTransportModeDto {
+    ReverseWs,
+    ForwardWs,
+}
+
+impl_wire_values!(QqTransportModeDto {
+    ReverseWs,
+    ForwardWs,
+});
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QqOfficialTransportModeDto {
+    Webhook,
+    Websocket,
+}
+
+impl_wire_values!(QqOfficialTransportModeDto { Webhook, Websocket });
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderWireFormatDto {
     #[serde(rename = "openai_chat_completions")]
     OpenAiChatCompletions,
@@ -452,6 +475,8 @@ mod tests {
             ExtensionStageStatusDto::ALL,
             &["unknown", "running", "succeeded", "failed", "skipped"],
         );
+        assert_wire_values(QqTransportModeDto::ALL, &["reverseWs", "forwardWs"]);
+        assert_wire_values(QqOfficialTransportModeDto::ALL, &["webhook", "websocket"]);
         assert_wire_values(
             MessageRoleDto::ALL,
             &["system", "user", "assistant", "tool"],
