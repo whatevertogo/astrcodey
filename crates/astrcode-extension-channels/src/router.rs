@@ -1,0 +1,672 @@
+//! Unified inbound routing, authorization, built-in channel commands, and per-origin execution.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
+use astrcode_extension_sdk::{
+    extension::{ExtensionError, ExtensionTasks},
+    host::SessionControlClient,
+    wire::session::{
+        HostCreateRootSessionRequest, HostForkRootSessionRequest, HostRootSubmitTurnRequest,
+        HostSessionStateOutput, HostSessionTargetRequest, HostSubmitTurnOutput,
+        SessionLifecycleStateDto, SessionPhaseDto,
+    },
+};
+use parking_lot::Mutex as ParkingMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    EXTENSION_ID,
+    chunking::split_reply,
+    config::{QqChannelConfig, QqOfficialChannelConfig, TelegramChannelConfig},
+    origin::{ChatKind, InboundEnvelope, ReplyTarget},
+    session_store::SessionStore,
+};
+
+const MAX_GLOBAL_INFLIGHT_TURNS: usize = 32;
+const MAX_QUEUED_PER_ORIGIN: usize = 8;
+const TYPING_INTERVAL_SECS: u64 = 4;
+
+#[async_trait::async_trait]
+pub(crate) trait ChannelSink: Send + Sync {
+    fn max_reply_chars(&self) -> usize;
+
+    fn chunk_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    async fn send_reply(
+        &self,
+        target: &ReplyTarget,
+        text: &str,
+        chunk_index: usize,
+    ) -> Result<(), ExtensionError>;
+
+    async fn send_typing(&self, _target: &ReplyTarget) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AccessPolicy {
+    pub(crate) allow_all_private: bool,
+    pub(crate) allow_all_groups: bool,
+    pub(crate) allow_all_guilds: bool,
+    pub(crate) allowed_user_ids: Vec<String>,
+    pub(crate) allowed_group_ids: Vec<String>,
+    pub(crate) allowed_channel_ids: Vec<String>,
+    pub(crate) allowed_chat_ids: Vec<String>,
+    pub(crate) allowed_origins: Vec<String>,
+    pub(crate) group_require_mention: bool,
+    pub(crate) wake_prefixes: Vec<String>,
+}
+
+impl AccessPolicy {
+    pub(crate) fn from_telegram(cfg: &TelegramChannelConfig) -> Self {
+        Self {
+            allow_all_private: cfg.allow_all_chats,
+            allow_all_groups: cfg.allow_all_chats,
+            allow_all_guilds: false,
+            allowed_user_ids: Vec::new(),
+            allowed_group_ids: Vec::new(),
+            allowed_channel_ids: Vec::new(),
+            allowed_chat_ids: cfg.allowed_chat_ids.clone(),
+            allowed_origins: cfg.allowed_origins.clone(),
+            group_require_mention: cfg.group_require_mention,
+            wake_prefixes: cfg.wake_prefixes.clone(),
+        }
+    }
+
+    pub(crate) fn from_qq(cfg: &QqChannelConfig) -> Self {
+        Self {
+            allow_all_private: cfg.allow_all_private,
+            allow_all_groups: cfg.allow_all_groups,
+            allow_all_guilds: false,
+            allowed_user_ids: cfg.allowed_user_ids.clone(),
+            allowed_group_ids: cfg.allowed_group_ids.clone(),
+            allowed_channel_ids: Vec::new(),
+            allowed_chat_ids: Vec::new(),
+            allowed_origins: cfg.allowed_origins.clone(),
+            group_require_mention: cfg.group_require_mention,
+            wake_prefixes: cfg.wake_prefixes.clone(),
+        }
+    }
+
+    pub(crate) fn from_qq_official(cfg: &QqOfficialChannelConfig) -> Self {
+        Self {
+            allow_all_private: cfg.allow_all_private,
+            allow_all_groups: cfg.allow_all_groups,
+            allow_all_guilds: cfg.allow_all_guilds,
+            allowed_user_ids: cfg.allowed_user_ids.clone(),
+            allowed_group_ids: cfg.allowed_group_ids.clone(),
+            allowed_channel_ids: cfg.allowed_channel_ids.clone(),
+            allowed_chat_ids: Vec::new(),
+            allowed_origins: cfg.allowed_origins.clone(),
+            group_require_mention: cfg.group_require_mention,
+            wake_prefixes: cfg.wake_prefixes.clone(),
+        }
+    }
+
+    pub(crate) fn authorize(&self, envelope: &InboundEnvelope) -> bool {
+        let umo = envelope.origin.umo();
+        if self.allowed_origins.iter().any(|allowed| allowed == &umo) {
+            return true;
+        }
+        match envelope.origin.chat_kind {
+            ChatKind::Direct | ChatKind::GuildDirect => {
+                self.allow_all_private
+                    || self
+                        .allowed_user_ids
+                        .iter()
+                        .any(|id| id == &envelope.sender_id)
+                    || self
+                        .allowed_chat_ids
+                        .iter()
+                        .any(|id| id == &envelope.origin.chat_id)
+            },
+            ChatKind::Group => {
+                self.allow_all_groups
+                    || self
+                        .allowed_group_ids
+                        .iter()
+                        .any(|id| id == &envelope.origin.chat_id)
+                    || self
+                        .allowed_chat_ids
+                        .iter()
+                        .any(|id| id == &envelope.origin.chat_id)
+            },
+            ChatKind::GuildChannel => {
+                self.allow_all_guilds
+                    || self
+                        .allowed_channel_ids
+                        .iter()
+                        .any(|id| id == &envelope.origin.chat_id)
+                    || self
+                        .allowed_group_ids
+                        .iter()
+                        .any(|id| id == &envelope.origin.chat_id)
+                    || self
+                        .allowed_chat_ids
+                        .iter()
+                        .any(|id| id == &envelope.origin.chat_id)
+            },
+        }
+    }
+
+    pub(crate) fn extract_awake_text(&self, envelope: &InboundEnvelope) -> Option<String> {
+        let trimmed = envelope.text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if matches!(
+            envelope.origin.chat_kind,
+            ChatKind::Direct | ChatKind::GuildDirect
+        ) {
+            return Some(trimmed.to_owned());
+        }
+
+        let stripped = strip_wake_prefix(trimmed, &self.wake_prefixes);
+        if !self.group_require_mention || envelope.mentioned_bot {
+            let candidate = stripped.unwrap_or(trimmed).trim();
+            return (!candidate.is_empty()).then(|| candidate.to_owned());
+        }
+        stripped
+            .map(str::trim)
+            .filter(|rest| !rest.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+fn strip_wake_prefix<'a>(text: &'a str, prefixes: &[String]) -> Option<&'a str> {
+    prefixes
+        .iter()
+        .map(|prefix| prefix.trim())
+        .filter(|prefix| !prefix.is_empty())
+        .find_map(|prefix| text.strip_prefix(prefix))
+}
+
+struct OriginLane {
+    turn_lock: AsyncMutex<()>,
+    queue_permits: Arc<Semaphore>,
+}
+
+impl OriginLane {
+    fn new() -> Self {
+        Self {
+            turn_lock: AsyncMutex::new(()),
+            queue_permits: Arc::new(Semaphore::new(MAX_QUEUED_PER_ORIGIN)),
+        }
+    }
+}
+
+struct OriginConcurrency {
+    global_permits: Arc<Semaphore>,
+    lanes: ParkingMutex<HashMap<String, Weak<OriginLane>>>,
+}
+
+impl Default for OriginConcurrency {
+    fn default() -> Self {
+        Self {
+            global_permits: Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT_TURNS)),
+            lanes: ParkingMutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl OriginConcurrency {
+    fn acquire_lane(&self, umo: &str) -> Option<(Arc<OriginLane>, OwnedSemaphorePermit)> {
+        let lane = {
+            let mut lanes = self.lanes.lock();
+            if let Some(existing) = lanes.get(umo).and_then(Weak::upgrade) {
+                existing
+            } else {
+                lanes.retain(|_, weak| weak.strong_count() > 0);
+                let created = Arc::new(OriginLane::new());
+                lanes.insert(umo.to_owned(), Arc::downgrade(&created));
+                created
+            }
+        };
+        let queue_permit = Arc::clone(&lane.queue_permits).try_acquire_owned().ok()?;
+        Some((lane, queue_permit))
+    }
+}
+
+pub(crate) struct ChannelRouter {
+    sessions: SessionStore,
+    session_control: SessionControlClient,
+    concurrency: OriginConcurrency,
+}
+
+impl ChannelRouter {
+    pub(crate) fn new(sessions: SessionStore, session_control: SessionControlClient) -> Self {
+        Self {
+            sessions,
+            session_control,
+            concurrency: OriginConcurrency::default(),
+        }
+    }
+
+    pub(crate) fn dispatch_background(
+        self: &Arc<Self>,
+        tasks: &ExtensionTasks,
+        policy: AccessPolicy,
+        sink: Arc<dyn ChannelSink>,
+        envelope: InboundEnvelope,
+    ) {
+        let Some(awake_text) = self.admit_inbound(&policy, &envelope) else {
+            return;
+        };
+        let umo = envelope.origin.umo();
+        let Some((lane, queue_permit)) = self.concurrency.acquire_lane(&umo) else {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                umo = %umo,
+                "dropped inbound message because per-origin queue is full"
+            );
+            return;
+        };
+
+        let router = Arc::clone(self);
+        let shutdown = tasks.cancellation();
+        tasks.spawn("channel-inbound", async move {
+            let _queue_permit = queue_permit;
+            let _turn_guard = tokio::select! {
+                () = shutdown.cancelled() => return,
+                guard = lane.turn_lock.lock() => guard,
+            };
+            let _global_permit = tokio::select! {
+                () = shutdown.cancelled() => return,
+                permit = Arc::clone(&router.concurrency.global_permits).acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            if let Err(error) = router
+                .process_authorized(sink.as_ref(), &envelope, awake_text, &shutdown)
+                .await
+            {
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    umo = %umo,
+                    error = %error,
+                    "channel inbound message handling failed"
+                );
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_inbound(
+        &self,
+        policy: &AccessPolicy,
+        sink: &dyn ChannelSink,
+        envelope: InboundEnvelope,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ExtensionError> {
+        let Some(awake_text) = self.admit_inbound(policy, &envelope) else {
+            return Ok(());
+        };
+        self.process_authorized(sink, &envelope, awake_text, shutdown)
+            .await
+    }
+
+    fn admit_inbound(&self, policy: &AccessPolicy, envelope: &InboundEnvelope) -> Option<String> {
+        if !policy.authorize(envelope) {
+            tracing::warn!(
+                extension_id = EXTENSION_ID,
+                umo = %envelope.origin.umo(),
+                chat_id = %envelope.origin.chat_id,
+                sender_id = %envelope.sender_id,
+                "ignored message from unauthorized channel origin"
+            );
+            return None;
+        }
+        policy.extract_awake_text(envelope)
+    }
+
+    async fn process_authorized(
+        &self,
+        sink: &dyn ChannelSink,
+        envelope: &InboundEnvelope,
+        awake_text: String,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ExtensionError> {
+        let target = envelope.reply_target();
+        if let Some(command) = parse_channel_command(&awake_text) {
+            let reply = self.execute_command(command, envelope).await?;
+            return send_chunked_reply(sink, &target, &reply, shutdown).await;
+        }
+
+        let session_id = self.session_for_origin(envelope).await?;
+        let Some(reply) = self
+            .run_turn_with_typing(sink, &target, session_id, awake_text, shutdown)
+            .await
+        else {
+            return Ok(());
+        };
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        send_chunked_reply(sink, &target, &reply, shutdown).await
+    }
+
+    async fn execute_command(
+        &self,
+        command: ChannelCommand,
+        envelope: &InboundEnvelope,
+    ) -> Result<String, ExtensionError> {
+        let umo = envelope.origin.umo();
+        let legacy_key = envelope.legacy_chat_key.as_deref();
+        match command {
+            ChannelCommand::Help => Ok(help_message()),
+            ChannelCommand::Sid => {
+                let bound = self
+                    .sessions
+                    .get(&envelope.account_scope, &umo, legacy_key)
+                    .unwrap_or_else(|| "none".to_owned());
+                Ok(format!(
+                    "UMO: {umo}\nchatId: {}\nsenderId: {}\nsessionId: {bound}",
+                    envelope.origin.chat_id, envelope.sender_id
+                ))
+            },
+            ChannelCommand::New => self.reset_session(envelope, &umo).await,
+            ChannelCommand::Status => self.session_status_text(envelope, &umo).await,
+            ChannelCommand::Fork => self.fork_active_session(envelope, &umo).await,
+        }
+    }
+
+    async fn reset_session(
+        &self,
+        envelope: &InboundEnvelope,
+        umo: &str,
+    ) -> Result<String, ExtensionError> {
+        let previous = self.sessions.remove(
+            &envelope.account_scope,
+            umo,
+            envelope.legacy_chat_key.as_deref(),
+        );
+        if let Some(session_id) = previous.as_ref() {
+            if let Err(error) = self
+                .session_control
+                .dispose_root(HostSessionTargetRequest {
+                    target_session_id: session_id.clone(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    umo = %umo,
+                    session_id = %session_id,
+                    error = %error,
+                    "failed to dispose old channel root session on /new"
+                );
+            }
+            self.sessions
+                .persist_account(envelope.account_scope.clone())
+                .await?;
+            Ok(format!(
+                "Cleared session {session_id}. Send your next message to start a new AstrCode \
+                 session."
+            ))
+        } else {
+            Ok("No active AstrCode session was bound. Send a message to start one.".to_owned())
+        }
+    }
+
+    async fn session_status_text(
+        &self,
+        envelope: &InboundEnvelope,
+        umo: &str,
+    ) -> Result<String, ExtensionError> {
+        let Some(session_id) = self.sessions.get(
+            &envelope.account_scope,
+            umo,
+            envelope.legacy_chat_key.as_deref(),
+        ) else {
+            return Ok(format!(
+                "UMO: {umo}\nNo active AstrCode session yet. Send any message to start one."
+            ));
+        };
+
+        match self
+            .session_control
+            .root_state(HostSessionTargetRequest {
+                target_session_id: session_id.clone(),
+            })
+            .await
+        {
+            Ok(status) => Ok(format_session_status(&session_id, &status)),
+            Err(error) => Ok(format!(
+                "Bound session {session_id} is unavailable ({error}). Use /new or send a message \
+                 to start a new session."
+            )),
+        }
+    }
+
+    async fn fork_active_session(
+        &self,
+        envelope: &InboundEnvelope,
+        umo: &str,
+    ) -> Result<String, ExtensionError> {
+        let Some(source_session_id) = self.sessions.get(
+            &envelope.account_scope,
+            umo,
+            envelope.legacy_chat_key.as_deref(),
+        ) else {
+            return Ok(
+                "No active AstrCode session to fork. Send a message first to start one.".to_owned(),
+            );
+        };
+        if !self.cached_session_alive(&source_session_id).await {
+            return Ok(format!(
+                "Session {source_session_id} is no longer active. Use /new or send a message to \
+                 create a fresh session."
+            ));
+        }
+
+        let forked = self
+            .session_control
+            .fork_root(HostForkRootSessionRequest {
+                source_session_id: source_session_id.clone(),
+                at_cursor: None,
+            })
+            .await
+            .map_err(|error| ExtensionError::Internal(format!("fork channel session: {error}")))?;
+        self.sessions.set(
+            &envelope.account_scope,
+            umo,
+            envelope.legacy_chat_key.as_deref(),
+            forked.session_id.clone(),
+        );
+        self.sessions
+            .persist_account(envelope.account_scope.clone())
+            .await?;
+        Ok(format!(
+            "Forked session {source_session_id} -> {}. Subsequent messages in this chat will \
+             continue on the forked session.",
+            forked.session_id
+        ))
+    }
+
+    async fn run_turn_with_typing(
+        &self,
+        sink: &dyn ChannelSink,
+        target: &ReplyTarget,
+        session_id: String,
+        awake_text: String,
+        shutdown: &CancellationToken,
+    ) -> Option<String> {
+        let submit = self
+            .session_control
+            .submit_root_turn(HostRootSubmitTurnRequest::new(session_id, awake_text));
+        tokio::pin!(submit);
+
+        if let Err(error) = sink.send_typing(target).await {
+            tracing::debug!(
+                extension_id = EXTENSION_ID,
+                umo = %target.origin.umo(),
+                error = %error,
+                "initial channel typing indicator failed"
+            );
+        }
+
+        let mut interval = tokio::time::interval(Duration::from_secs(TYPING_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        let result = loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return None,
+                res = &mut submit => break res,
+                _ = interval.tick() => {
+                    if let Err(error) = sink.send_typing(target).await {
+                        tracing::debug!(
+                            extension_id = EXTENSION_ID,
+                            umo = %target.origin.umo(),
+                            error = %error,
+                            "channel typing refresh failed"
+                        );
+                    }
+                },
+            }
+        };
+
+        Some(match result {
+            Ok(HostSubmitTurnOutput::Completed { content }) => content,
+            Ok(HostSubmitTurnOutput::Backgrounded { task_id, .. }) => {
+                format!("AstrCode task started in background: {task_id}")
+            },
+            Err(error) => format!("AstrCode failed to handle the message: {error}"),
+        })
+    }
+
+    async fn session_for_origin(
+        &self,
+        envelope: &InboundEnvelope,
+    ) -> Result<String, ExtensionError> {
+        let umo = envelope.origin.umo();
+        let legacy_key = envelope.legacy_chat_key.as_deref();
+        if let Some(session_id) = self.sessions.get(&envelope.account_scope, &umo, legacy_key) {
+            if self.cached_session_alive(&session_id).await {
+                if let Some(legacy_key) = legacy_key
+                    && self
+                        .sessions
+                        .migrate_legacy_key(&envelope.account_scope, &umo, legacy_key)
+                {
+                    // Persist the one-time upgrade from legacy chat-id key to canonical UMO key.
+                    self.sessions
+                        .persist_account(envelope.account_scope.clone())
+                        .await?;
+                }
+                return Ok(session_id);
+            }
+            self.sessions
+                .remove(&envelope.account_scope, &umo, legacy_key);
+        }
+
+        let handle = self
+            .session_control
+            .create_root(HostCreateRootSessionRequest::default())
+            .await
+            .map_err(|error| {
+                ExtensionError::Internal(format!("create channel session: {error}"))
+            })?;
+        self.sessions.set(
+            &envelope.account_scope,
+            &umo,
+            legacy_key,
+            handle.session_id.clone(),
+        );
+        self.sessions
+            .persist_account(envelope.account_scope.clone())
+            .await?;
+        Ok(handle.session_id)
+    }
+
+    async fn cached_session_alive(&self, session_id: &str) -> bool {
+        matches!(
+            self.session_control
+                .root_state(HostSessionTargetRequest {
+                    target_session_id: session_id.to_owned(),
+                })
+                .await,
+            Ok(status) if status.lifecycle == SessionLifecycleStateDto::Active
+        )
+    }
+}
+
+async fn send_chunked_reply(
+    sink: &dyn ChannelSink,
+    target: &ReplyTarget,
+    text: &str,
+    shutdown: &CancellationToken,
+) -> Result<(), ExtensionError> {
+    let chunks = split_reply(text, sink.max_reply_chars());
+    let total = chunks.len();
+    let chunk_delay = sink.chunk_delay();
+
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        sink.send_reply(target, &chunk, index).await?;
+        if index + 1 < total && !chunk_delay.is_zero() {
+            tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = tokio::time::sleep(chunk_delay) => {},
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelCommand {
+    Help,
+    Sid,
+    New,
+    Status,
+    Fork,
+}
+
+fn parse_channel_command(text: &str) -> Option<ChannelCommand> {
+    let token = text.split_whitespace().next()?;
+    let cmd = token.split('@').next()?;
+    match cmd {
+        "/start" | "/help" => Some(ChannelCommand::Help),
+        "/sid" => Some(ChannelCommand::Sid),
+        "/new" | "/reset" => Some(ChannelCommand::New),
+        "/status" => Some(ChannelCommand::Status),
+        "/fork" => Some(ChannelCommand::Fork),
+        _ => None,
+    }
+}
+
+fn help_message() -> String {
+    "AstrCode is ready. Send a coding request or question, and I will run it in the configured \
+     workspace.\n\nCommands:\n/help - Show usage and commands\n/sid - Show current UMO and bound \
+     session\n/new (/reset) - Reset and start a fresh session\n/status - Show current session \
+     status\n/fork - Fork the current session into a new branch"
+        .to_owned()
+}
+
+fn format_session_status(session_id: &str, status: &HostSessionStateOutput) -> String {
+    let lifecycle = match status.lifecycle {
+        SessionLifecycleStateDto::Active => "active",
+        SessionLifecycleStateDto::Recycled => "recycled",
+    };
+    let phase = match status.phase {
+        SessionPhaseDto::Idle => "idle",
+        SessionPhaseDto::Thinking => "thinking",
+        SessionPhaseDto::Streaming => "streaming",
+        SessionPhaseDto::CallingTool => "calling_tool",
+        SessionPhaseDto::Compacting => "compacting",
+        SessionPhaseDto::Error => "error",
+    };
+    format!(
+        "Session: {session_id}\nLifecycle: {lifecycle}\nPhase: {phase}\nQueued inputs: \
+         {}\nMessages: {}",
+        status.queued_inputs, status.message_count
+    )
+}

@@ -260,7 +260,7 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 | `astrcode-goal` | 启用 | session goal 与自动续跑 |
 | `astrcode-web-tools` | 启用 | `web-search` / `fetch-url` |
 | `astrcode.memory` | **关闭** | 项目记忆 |
-| `astrcode-channels` | **关闭** | Telegram 通道 |
+| `astrcode-channels` | **关闭** | Telegram、QQ (OneBot v11) 与 QQ 官方机器人通道 |
 
 ```toml
 [runtime.extensionStates]
@@ -350,20 +350,157 @@ shellTimeoutSecs = 180
 
 ### 8.4 `astrcode-channels`
 
+`astrcode-channels` 默认关闭，需在 `[runtime.extensionStates]` 中启用 `"astrcode-channels" = true`。当前支持 **Telegram Bot**、**QQ（OneBot v11：NapCat / Lagrange / LLOneBot）** 与 **QQ 官方机器人（官机：`q.qq.com`）**。通道创建的顶层 session 绑定扩展启动时的宿主 workspace，通道配置不能覆盖该路径。
+
+#### Telegram
+
 ```toml
 [extensions.astrcode-channels.telegram]
 enabled = true
 botTokenEnv = "TELEGRAM_BOT_TOKEN"
 allowedChatIds = ["123456789"]
+allowedOrigins = []
 allowAllChats = false
+groupRequireMention = true
+wakePrefixes = []
 registerCommands = false
 streaming = false
+sendTyping = true
 requestTimeoutSecs = 30
 pollTimeoutSecs = 25
 maxReplyChars = 3500
 ```
 
-未设置 `allowAllChats = true` 时应配置 `allowedChatIds` 白名单。`botToken` 可直接写 token，更推荐 `botTokenEnv`。Telegram 创建的顶层 session 绑定扩展启动时的宿主 workspace，通道配置不能覆盖该路径。
+未设置 `allowAllChats = true` 时应配置 `allowedChatIds` 或 `allowedOrigins`（UMO）白名单。`botToken` 可直接写 token（支持 `env:VAR`），更推荐 `botTokenEnv`。
+
+#### QQ（OneBot v11）
+
+支持 **反向 WebSocket（`reverseWs`，推荐默认）** 与 **正向 WebSocket（`forwardWs`）**。
+
+**反向 WebSocket（AstrCode 监听端口，NapCat / Lagrange 主动连入，如 `ws://127.0.0.1:6199/ws`）：**
+
+```toml
+[extensions.astrcode-channels.qq]
+enabled = true
+instanceId = "default"
+mode = "reverseWs"
+listenHost = "127.0.0.1"
+listenPort = 6199
+wsPath = "/ws"
+accessTokenEnv = "QQ_ONEBOT_TOKEN"
+allowedUserIds = ["123456789"]
+allowedGroupIds = []
+allowedOrigins = []
+allowAllPrivate = false
+allowAllGroups = false
+groupRequireMention = true
+wakePrefixes = []
+replyWithQuote = true
+replyWithAtInGroup = true
+actionTimeoutSecs = 30
+reconnectIntervalSecs = 5
+maxReplyChars = 3000
+chunkDelayMs = 600
+```
+
+**正向 WebSocket（AstrCode 主动连接 NapCat / Lagrange WebSocket 服务端）：**
+
+```toml
+[extensions.astrcode-channels.qq]
+enabled = true
+mode = "forwardWs"
+wsUrl = "ws://127.0.0.1:3001"
+accessTokenEnv = "QQ_ONEBOT_TOKEN"
+allowedUserIds = ["123456789"]
+```
+
+主要字段说明：
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `mode` | `"reverseWs"` | `"reverseWs"`（反向 WS 服务端）或 `"forwardWs"`（正向 WS 客户端） |
+| `listenHost` / `listenPort` / `wsPath` | `"127.0.0.1"` / `6199` / `"/ws"` | `reverseWs` 监听地址、端口与路径 |
+| `wsUrl` | — | `forwardWs` 连接目标（`ws://` 或 `wss://`） |
+| `accessToken` / `accessTokenEnv` | — | OneBot WS 鉴权 token（支持 `Authorization: Bearer` 与 `?access_token=`） |
+| `allowedUserIds` / `allowedGroupIds` / `allowedOrigins` | `[]` | 私聊 QQ 号、群号或 UMO（`qq:default:direct:<qq>` / `qq:default:group:<群号>`）白名单 |
+| `allowAllPrivate` / `allowAllGroups` | `false` | 是否放行全部私聊/群聊（未开启时默认 fail-closed） |
+| `groupRequireMention` / `wakePrefixes` | `true` / `[]` | 群聊默认需 `@机器人` 触发；`wakePrefixes` 可配置额外唤醒前缀 |
+| `replyWithQuote` / `replyWithAtInGroup` | `true` / `true` | 首段回复是否引用原消息、群聊首段是否 `@提问者` |
+| `maxReplyChars` / `chunkDelayMs` | `3000` / `600` | 单段最大字符数（自动闭合 Markdown 代码块）与分段间隔毫秒数 |
+
+#### QQ 官方机器人（官机：`qqOfficial`）
+
+对接 QQ 开放平台官方机器人 API，支持 **HTTP Webhook 回调（`webhook`，默认）** 与 **WebSocket Gateway 长连接（`websocket`）**，覆盖 QQ 单聊（C2C）、QQ 群 `@机器人`、QQ 频道（`@机器人`/私域全部消息）与频道私信四个场景。
+
+**Webhook 模式（推荐，配合公网 HTTPS 反代或内网穿透将回调转发到本地监听端口）：**
+
+```toml
+[extensions.astrcode-channels.qqOfficial]
+enabled = true
+instanceId = "default"
+mode = "webhook"
+appId = "102000001"
+clientSecretEnv = "QQ_OFFICIAL_SECRET"
+sandbox = false
+listenHost = "127.0.0.1"
+listenPort = 6196
+webhookPath = "/qq/webhook"
+enableGroupC2c = true
+enablePublicGuild = true
+enablePrivateGuild = false
+enableGuildDm = false
+allowedUserIds = []
+allowedGroupIds = []
+allowedChannelIds = []
+allowedOrigins = []
+allowAllPrivate = false
+allowAllGroups = false
+allowAllGuilds = false
+groupRequireMention = true
+wakePrefixes = []
+requestTimeoutSecs = 30
+reconnectIntervalSecs = 5
+maxReplyChars = 2000
+chunkDelayMs = 600
+```
+
+**WebSocket Gateway 模式（免公网地址，需官机应用具备网关接入能力）：**
+
+```toml
+[extensions.astrcode-channels.qqOfficial]
+enabled = true
+mode = "websocket"
+appId = "102000001"
+clientSecretEnv = "QQ_OFFICIAL_SECRET"
+allowAllPrivate = true
+```
+
+主要字段说明：
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `mode` | `"webhook"` | `"webhook"`（接收 QQ 开放平台 Ed25519 签名回调）或 `"websocket"`（主动连官方 Gateway） |
+| `appId` / `appIdEnv` | — | QQ 开放平台机器人 AppID（或环境变量名） |
+| `clientSecret` / `clientSecretEnv` | — | QQ 开放平台机器人 AppSecret（支持 `env:VAR`；同时用于 OAuth 取 token 与 Webhook Ed25519 签名校验） |
+| `sandbox` | `false` | 是否请求 `sandbox.api.sgroup.qq.com` 沙箱环境 |
+| `listenHost` / `listenPort` / `webhookPath` | `"127.0.0.1"` / `6196` / `"/qq/webhook"` | `webhook` 模式本地 HTTP 监听地址与路径 |
+| `enableGroupC2c` / `enablePublicGuild` / `enablePrivateGuild` / `enableGuildDm` | `true` / `true` / `false` / `false` | 订阅的官方 Intents（仅启用的 Intent 可在 WS 鉴权通过） |
+| `allowedUserIds` / `allowedGroupIds` / `allowedChannelIds` / `allowedOrigins` | `[]` | 单聊 `user_openid`、群 `group_openid`、子频道 `channel_id` 或 UMO（`qq_official:default:direct\|group\|channel\|guild_dm:<id>`）白名单 |
+| `allowAllPrivate` / `allowAllGroups` / `allowAllGuilds` | `false` | 是否放行全部单聊/群聊/频道（默认 fail-closed） |
+| `groupRequireMention` / `wakePrefixes` | `true` / `[]` | 群/频道默认需 `@机器人` 触发；`wakePrefixes` 可配置额外唤醒前缀 |
+| `maxReplyChars` / `chunkDelayMs` | `2000` / `600` | 单段最大字符数与分段间隔毫秒数 |
+
+> **官机平台限制提示**：QQ 官方机器人单聊/群聊采用 OpenID 体系（可先设白名单测试，或从被拒绝日志及 `/sid` 命令中查看实际 `openid` 与 UMO）；被动回复需在 5 分钟内携带原消息 `msg_id` 发出且同一 `msg_id` 的 `msg_seq` 需递增；未向 QQ 开放平台申请 URL/白名单权限的官机若发送纯文本链接可能会被平台拦截。
+
+#### 内置通道命令
+
+- `/help`（或 `/start`）：显示使用说明与可用命令
+- `/sid`：查看当前聊天 UMO（`platform:instance:direct|group:chatId`）、`chatId`、`senderId` 与绑定的 `sessionId`（未授权聊天被拒绝时日志也会输出 UMO，便于配置白名单）
+- `/new`（或 `/reset`）：回收当前绑定会话并开启新会话
+- `/status`：查看当前绑定会话的生命周期、执行阶段、排队数与消息数
+- `/fork`：分叉当前会话并在新分支上继续对话
+
+> **无头通道审批提示**：AstrCode HTTP `server` 模式下 `runtime.approvalMode` 默认为 `"manual"`；当前通道扩展尚未桥接交互式工具审批弹窗，在通道中使用写入/Shell 等工具建议配合 `permissions.allow` 规则或按需调整 `approvalMode`。
 
 ### 8.5 MCP（**不在** `extensions` 内）
 

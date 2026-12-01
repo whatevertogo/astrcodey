@@ -1,141 +1,56 @@
-//! Bundled external channel extension.
+//! Bundled external channel extension (Telegram Bot API, QQ OneBot v11 & QQ Official Bot).
 //!
 //! Channel-specific transport, config, and runtime state live in this crate.
-//! The host grants only the input-delivery and network capabilities needed by the channel.
+//! The host grants only the input-delivery and network capabilities needed by channels.
 
-mod polling;
+mod chunking;
+mod config;
+mod origin;
+mod qq;
+mod qq_official;
+mod router;
+mod session_store;
 mod telegram;
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
-#[cfg(test)]
-use astrcode_extension_sdk::extension::internal::extension_config;
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
         Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionError,
         ExtensionManifest, ExtensionStartContext, ExtensionStopContext, Registrar,
     },
-    host::SessionControlClient,
-    wire::session::{
-        HostCreateRootSessionRequest, HostRootSubmitTurnRequest, HostSessionTargetRequest,
-        HostSubmitTurnOutput, SessionLifecycleStateDto,
-    },
 };
 use parking_lot::Mutex as ParkingMutex;
-use polling::poll_telegram;
-use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::json;
-use sha2::{Digest as _, Sha256};
-use telegram::{HttpTelegramApi, InboundMessage, TelegramApi, TelegramBotCommand};
-#[cfg(test)]
-use telegram::{TelegramError, TelegramUpdate, inbound_message};
+use router::ChannelRouter;
+use session_store::SessionStore;
+use telegram::api::HttpTelegramApi;
 
-const EXTENSION_ID: &str = "astrcode-channels";
-const TELEGRAM_SESSIONS_FILE: &str = "telegram-sessions.json";
+pub(crate) const EXTENSION_ID: &str = "astrcode-channels";
 
 pub fn extension() -> Arc<dyn Extension> {
-    Arc::new(TelegramChannelsExtension::new())
+    Arc::new(ChannelsExtension::new())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ChannelsConfig {
-    #[serde(default)]
-    telegram: TelegramChannelConfig,
+/// Validate a candidate configuration without constructing extension runtime state.
+pub fn validate_config(config: &ExtensionConfig) -> Result<(), ExtensionError> {
+    config::load_and_validate_config(config).map(|_| ())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TelegramChannelConfig {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    bot_token: Option<String>,
-    #[serde(default)]
-    bot_token_env: Option<String>,
-    #[serde(default)]
-    allowed_chat_ids: Vec<String>,
-    #[serde(default)]
-    allow_all_chats: bool,
-    #[serde(default)]
-    register_commands: bool,
-    #[serde(default)]
-    streaming: bool,
-    #[serde(default = "default_request_timeout_secs")]
-    request_timeout_secs: u64,
-    #[serde(default = "default_poll_timeout_secs")]
-    poll_timeout_secs: u64,
-    #[serde(default = "default_max_reply_chars")]
-    max_reply_chars: usize,
+struct ChannelsExtension {
+    runtime: ParkingMutex<Option<Arc<ChannelRouter>>>,
 }
 
-impl Default for TelegramChannelConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bot_token: None,
-            bot_token_env: None,
-            allowed_chat_ids: Vec::new(),
-            allow_all_chats: false,
-            register_commands: false,
-            streaming: false,
-            request_timeout_secs: default_request_timeout_secs(),
-            poll_timeout_secs: default_poll_timeout_secs(),
-            max_reply_chars: default_max_reply_chars(),
-        }
-    }
-}
-
-impl TelegramChannelConfig {
-    fn active_bot_token(&self) -> Result<Option<String>, ExtensionError> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        resolve_bot_token(self).map(|token| (!token.is_empty()).then_some(token))
-    }
-}
-
-const fn default_request_timeout_secs() -> u64 {
-    30
-}
-
-const fn default_poll_timeout_secs() -> u64 {
-    25
-}
-
-const fn default_max_reply_chars() -> usize {
-    3500
-}
-
-struct TelegramChannelsExtension {
-    runtime: ParkingMutex<Option<Arc<TelegramRuntime>>>,
-}
-
-impl TelegramChannelsExtension {
+impl ChannelsExtension {
     fn new() -> Self {
         Self {
             runtime: ParkingMutex::new(None),
         }
     }
-
-    fn load_config(config: &ExtensionConfig) -> Result<ChannelsConfig, ExtensionError> {
-        Ok(config.deserialize_or_default()?)
-    }
-}
-
-/// Validate a candidate configuration without constructing extension runtime state.
-pub fn validate_config(config: &ExtensionConfig) -> Result<(), ExtensionError> {
-    TelegramChannelsExtension::load_config(config).map(|_| ())
 }
 
 #[async_trait::async_trait]
-impl Extension for TelegramChannelsExtension {
+impl Extension for ChannelsExtension {
     fn manifest(&self) -> ExtensionManifest {
         manifest(EXTENSION_ID)
             .version(env!("CARGO_PKG_VERSION"))
@@ -152,34 +67,61 @@ impl Extension for TelegramChannelsExtension {
     }
 
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
-        let config = Self::load_config(ctx.config())?;
+        let config = config::load_and_validate_config(ctx.config())?;
         let session_control = ctx.host().session_control().map_err(|error| {
             ExtensionError::Internal(format!(
-                "telegram channel extension requires the input-delivery host API: {error}"
+                "channels extension requires the input-delivery host API: {error}"
             ))
         })?;
 
-        let api = Arc::new(HttpTelegramApi::new());
-        let sessions_path = ctx
-            .paths()
-            .global_data_dir()
-            .map(|data_dir| data_dir.join(TELEGRAM_SESSIONS_FILE));
-        let sessions = load_telegram_sessions(sessions_path.as_deref())?;
-        let runtime = Arc::new(TelegramRuntime::new(
-            config,
-            session_control,
-            api,
-            sessions_path,
-            sessions,
-        ));
-        ctx.tasks().spawn(
-            "telegram-channel-poll",
-            poll_telegram(Arc::clone(&runtime), ctx.cancellation().clone()),
-        );
-        *self.runtime.lock() = Some(runtime);
+        let sessions = SessionStore::load(ctx.paths().global_data_dir())?;
+        let router = Arc::new(ChannelRouter::new(sessions, session_control));
+
+        if config.telegram.enabled {
+            let api = Arc::new(HttpTelegramApi::new());
+            ctx.tasks().spawn(
+                "telegram-channel-poll",
+                telegram::poll_telegram(
+                    config.telegram.clone(),
+                    api,
+                    Arc::clone(&router),
+                    ctx.tasks().clone(),
+                    ctx.cancellation().clone(),
+                ),
+            );
+        }
+
+        if config.qq.enabled {
+            ctx.tasks().spawn(
+                "qq-onebot-channel",
+                qq::run_qq(
+                    config.qq.clone(),
+                    Arc::clone(&router),
+                    ctx.tasks().clone(),
+                    ctx.cancellation().clone(),
+                ),
+            );
+        }
+
+        if config.qq_official.enabled {
+            ctx.tasks().spawn(
+                "qq-official-channel",
+                qq_official::run_qq_official(
+                    config.qq_official.clone(),
+                    Arc::clone(&router),
+                    ctx.tasks().clone(),
+                    ctx.cancellation().clone(),
+                ),
+            );
+        }
+
+        *self.runtime.lock() = Some(router);
         tracing::info!(
             extension_id = EXTENSION_ID,
-            "telegram channel runtime started"
+            telegram_enabled = config.telegram.enabled,
+            qq_enabled = config.qq.enabled,
+            qq_official_enabled = config.qq_official.enabled,
+            "channels runtime started"
         );
         Ok(())
     }
@@ -190,286 +132,84 @@ impl Extension for TelegramChannelsExtension {
     }
 }
 
-struct TelegramRuntime {
-    config: ParkingMutex<ChannelsConfig>,
-    sessions: ParkingMutex<TelegramSessionsState>,
-    sessions_path: Option<PathBuf>,
-    session_control: SessionControlClient,
-    telegram: Arc<dyn TelegramApi>,
-}
-
-impl TelegramRuntime {
-    fn new(
-        config: ChannelsConfig,
-        session_control: SessionControlClient,
-        telegram: Arc<dyn TelegramApi>,
-        sessions_path: Option<PathBuf>,
-        sessions: TelegramSessionsState,
-    ) -> Self {
-        Self {
-            config: ParkingMutex::new(config),
-            sessions: ParkingMutex::new(sessions),
-            sessions_path,
-            session_control,
-            telegram,
-        }
-    }
-
-    fn current_config(&self) -> ChannelsConfig {
-        self.config.lock().clone()
-    }
-
-    fn is_allowed(cfg: &TelegramChannelConfig, chat_id: &str) -> bool {
-        cfg.allow_all_chats
-            || cfg
-                .allowed_chat_ids
-                .iter()
-                .any(|allowed| allowed == chat_id)
-    }
-
-    async fn handle_inbound(
-        &self,
-        cfg: &TelegramChannelConfig,
-        inbound: InboundMessage,
-    ) -> Result<(), ExtensionError> {
-        if !Self::is_allowed(cfg, &inbound.chat_id) {
-            tracing::warn!(
-                extension_id = EXTENSION_ID,
-                chat_id = %inbound.chat_id,
-                "ignored telegram message from unauthorized chat"
-            );
-            return Ok(());
-        }
-        if let Some(reply) = channel_command_reply(&inbound.text) {
-            return self.send_reply(cfg, &inbound.chat_id, reply).await;
-        }
-
-        let session_id = self.session_for_chat(cfg, &inbound.chat_id).await?;
-        let result = self
-            .session_control
-            .submit_root_turn(HostRootSubmitTurnRequest::new(session_id, inbound.text))
-            .await;
-
-        let reply = match result {
-            Ok(HostSubmitTurnOutput::Completed { content }) => content,
-            Ok(HostSubmitTurnOutput::Backgrounded { task_id, .. }) => {
-                format!("AstrCode task started in background: {task_id}")
-            },
-            Err(error) => format!("AstrCode failed to handle the message: {error}"),
-        };
-        self.send_reply(cfg, &inbound.chat_id, &reply).await
-    }
-
-    async fn session_for_chat(
-        &self,
-        cfg: &TelegramChannelConfig,
-        chat_id: &str,
-    ) -> Result<String, ExtensionError> {
-        let bot_fingerprint = telegram_bot_fingerprint(&resolve_bot_token(cfg)?);
-        let cached_session_id = self
-            .sessions
-            .lock()
-            .by_bot
-            .get(&bot_fingerprint)
-            .and_then(|sessions| sessions.get(chat_id))
-            .cloned();
-        if let Some(session_id) = cached_session_id {
-            if self.cached_session_alive(&session_id).await {
-                return Ok(session_id);
-            }
-            if let Some(sessions) = self.sessions.lock().by_bot.get_mut(&bot_fingerprint) {
-                sessions.remove(chat_id);
-            }
-        }
-        let handle = self
-            .session_control
-            .create_root(HostCreateRootSessionRequest::default())
-            .await
-            .map_err(|e| ExtensionError::Internal(format!("create telegram session: {e}")))?;
-
-        self.sessions
-            .lock()
-            .by_bot
-            .entry(bot_fingerprint.clone())
-            .or_default()
-            .insert(chat_id.to_owned(), handle.session_id.clone());
-        self.persist_sessions(bot_fingerprint).await?;
-        Ok(handle.session_id)
-    }
-
-    async fn persist_sessions(&self, bot_fingerprint: String) -> Result<(), ExtensionError> {
-        let Some(path) = &self.sessions_path else {
-            return Ok(());
-        };
-        let path = path.clone();
-        let sessions = self
-            .sessions
-            .lock()
-            .by_bot
-            .get(&bot_fingerprint)
-            .cloned()
-            .unwrap_or_default();
-        tokio::task::spawn_blocking(move || {
-            astrcode_extension_sdk::hostpaths::update_json_state(
-                &path,
-                |state: Option<TelegramSessionsState>| {
-                    let mut state = state.unwrap_or_default();
-                    state.by_bot.insert(bot_fingerprint, sessions);
-                    Ok((Some(state), ()))
-                },
-            )
-        })
-        .await
-        .map_err(|error| ExtensionError::Internal(format!("persist telegram sessions: {error}")))?
-        .map_err(|error| ExtensionError::Internal(format!("persist telegram sessions: {error}")))
-    }
-
-    async fn cached_session_alive(&self, session_id: &str) -> bool {
-        matches!(
-            self.session_control
-                .root_state(HostSessionTargetRequest {
-                    target_session_id: session_id.to_owned(),
-                })
-                .await,
-            Ok(status) if status.lifecycle == SessionLifecycleStateDto::Active
-        )
-    }
-
-    async fn send_reply(
-        &self,
-        cfg: &TelegramChannelConfig,
-        chat_id: &str,
-        text: &str,
-    ) -> Result<(), ExtensionError> {
-        let bot_token = resolve_bot_token(cfg)?;
-        for chunk in split_reply(text, cfg.max_reply_chars.max(1)) {
-            self.telegram
-                .send_message(&bot_token, chat_id, &chunk, cfg.request_timeout_secs)
-                .await
-                .map_err(|e| ExtensionError::Internal(format!("telegram sendMessage: {e}")))?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TelegramSessionsState {
-    by_bot: HashMap<String, HashMap<String, String>>,
-}
-
-fn load_telegram_sessions(path: Option<&Path>) -> Result<TelegramSessionsState, ExtensionError> {
-    let Some(path) = path else {
-        return Ok(TelegramSessionsState::default());
-    };
-    Ok(astrcode_extension_sdk::hostpaths::read_json_state(path)
-        .map_err(|error| ExtensionError::Internal(format!("load telegram sessions: {error}")))?
-        .unwrap_or_default())
-}
-
-fn telegram_bot_fingerprint(bot_token: &str) -> String {
-    format!("{:x}", Sha256::digest(bot_token.as_bytes()))
-}
-
-fn split_reply(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-    for ch in text.chars() {
-        if current_len >= max_chars {
-            chunks.push(std::mem::take(&mut current));
-            current_len = 0;
-        }
-        current.push(ch);
-        current_len += 1;
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
-}
-
-fn telegram_commands() -> Vec<TelegramBotCommand> {
-    vec![
-        TelegramBotCommand {
-            command: "start",
-            description: "Start using AstrCode in this chat",
-        },
-        TelegramBotCommand {
-            command: "help",
-            description: "Show AstrCode Telegram usage",
-        },
-    ]
-}
-
-fn channel_command_reply(text: &str) -> Option<&'static str> {
-    let command = text.split_whitespace().next()?;
-    if matches!(command, "/start" | "/help")
-        || command.starts_with("/start@")
-        || command.starts_with("/help@")
-    {
-        Some(
-            "AstrCode is ready. Send a coding request or question, and I will run it in the \
-             configured workspace.",
-        )
-    } else {
-        None
-    }
-}
-
-fn resolve_bot_token(cfg: &TelegramChannelConfig) -> Result<String, ExtensionError> {
-    if let Some(token) = astrcode_extension_sdk::config::resolve_secret_value(
-        cfg.bot_token.as_deref(),
-        cfg.bot_token_env.as_deref(),
-    ) {
-        return Ok(token);
-    }
-    if let Some(env_name) = configured_bot_token_env(cfg) {
-        return Err(ExtensionError::Internal(format!(
-            "missing telegram token environment variable: {env_name}"
-        )));
-    }
-    Ok(String::new())
-}
-
-fn configured_bot_token_env(cfg: &TelegramChannelConfig) -> Option<&str> {
-    cfg.bot_token
-        .as_deref()
-        .map(str::trim)
-        .and_then(|value| value.strip_prefix("env:"))
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            cfg.bot_token_env
-                .as_deref()
-                .map(str::trim)
-                .map(|name| name.strip_prefix("env:").map(str::trim).unwrap_or(name))
-                .filter(|name| !name.is_empty())
-        })
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{
+        collections::HashSet,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use astrcode_extension_sdk::{
         WireErrorCode,
+        extension::internal::{extension_config, extension_tasks},
         host::{
             HostError, HostOperation,
             internal::{HostInvoker, HostScope, extension_host},
         },
-        wire::session::{HostSessionStateOutput, SessionPhaseDto},
+        wire::session::{
+            HostForkRootSessionRequest, HostRootSubmitTurnRequest, HostSessionStateOutput,
+            HostSessionTargetRequest, HostSubmitTurnOutput, SessionLifecycleStateDto,
+            SessionPhaseDto,
+        },
     };
-    use serde_json::Value;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        accept_hdr_async, connect_async,
+        tungstenite::{
+            ClientRequestBuilder, Message,
+            handshake::server::{ErrorResponse, Request, Response},
+            http::Uri,
+        },
+    };
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::{
+        config::{
+            QqChannelConfig, QqOfficialChannelConfig, QqOfficialTransportMode, QqTransportMode,
+            TelegramChannelConfig, load_and_validate_config, resolve_bot_token,
+        },
+        origin::{ChannelOrigin, ChannelPlatform, ChatKind, InboundEnvelope, ReplyTarget},
+        qq::{
+            QqSink,
+            protocol::{OneBotFrame, build_send_action, decode_inbound, parse_frame},
+            transport::{
+                OneBotConnectionHub, QqDispatchContext, run_forward_ws_once,
+                run_reverse_ws_with_listener,
+            },
+        },
+        qq_official::{
+            QqOfficialSink,
+            api::{HttpQqOfficialApi, QqOfficialApi},
+            crypto::{sign_validation_challenge, verify_webhook_signature},
+            protocol::{QqOfficialError, build_send_request, decode_dispatch_event},
+            transport::{
+                GatewayResumeState, QqOfficialDispatchContext, run_webhook_with_listener,
+                run_websocket_once,
+            },
+        },
+        router::{AccessPolicy, ChannelSink},
+        telegram::{
+            TelegramSink,
+            api::{
+                TelegramApi, TelegramBotCommand, TelegramError, TelegramUpdate, inbound_message,
+                telegram_bot_fingerprint,
+            },
+            telegram_commands,
+        },
+    };
 
     #[derive(Default)]
     struct FakeTelegram {
         sent: Mutex<Vec<(String, String)>>,
+        typing: Mutex<Vec<String>>,
         commands: Mutex<Vec<TelegramBotCommand>>,
     }
 
@@ -508,12 +248,29 @@ mod tests {
             *self.commands.lock().unwrap() = commands;
             Ok(())
         }
+
+        async fn send_chat_action(
+            &self,
+            _: &str,
+            chat_id: &str,
+            _: &str,
+            _: u64,
+        ) -> Result<(), TelegramError> {
+            self.typing.lock().unwrap().push(chat_id.to_string());
+            Ok(())
+        }
     }
 
     #[derive(Default)]
     struct FakeSessionHost {
         root_creates: Mutex<usize>,
-        submitted_prompts: Mutex<Vec<String>>,
+        root_forks: Mutex<usize>,
+        root_disposes: Mutex<Vec<String>>,
+        disposed_sessions: Mutex<HashSet<String>>,
+        submitted_prompts: Mutex<Vec<(String, String)>>,
+        turn_delay_ms: Mutex<u64>,
+        active_turns: AtomicUsize,
+        max_concurrent_turns: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -528,10 +285,18 @@ mod tests {
                 },
                 HostOperation::SessionRootSubmitTurn => {
                     let request: HostRootSubmitTurnRequest = serde_json::from_value(input).unwrap();
+                    let active = self.active_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_concurrent_turns
+                        .fetch_max(active, Ordering::SeqCst);
+                    let delay_ms = *self.turn_delay_ms.lock().unwrap();
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    self.active_turns.fetch_sub(1, Ordering::SeqCst);
                     self.submitted_prompts
                         .lock()
                         .unwrap()
-                        .push(request.user_prompt.clone());
+                        .push((request.target_session_id, request.user_prompt.clone()));
                     serde_json::to_value(HostSubmitTurnOutput::Completed {
                         content: format!("reply: {}", request.user_prompt),
                     })
@@ -539,16 +304,49 @@ mod tests {
                         HostError::new(WireErrorCode::SerializationFailed, error.to_string())
                     })
                 },
-                HostOperation::SessionRootState => serde_json::to_value(HostSessionStateOutput {
-                    lifecycle: SessionLifecycleStateDto::Active,
-                    phase: SessionPhaseDto::Idle,
-                    active_turn_id: None,
-                    queued_inputs: 0,
-                    message_count: 0,
-                })
-                .map_err(|error| {
-                    HostError::new(WireErrorCode::SerializationFailed, error.to_string())
-                }),
+                HostOperation::SessionRootState => {
+                    let target: HostSessionTargetRequest = serde_json::from_value(input).unwrap();
+                    if self
+                        .disposed_sessions
+                        .lock()
+                        .unwrap()
+                        .contains(&target.target_session_id)
+                    {
+                        return Err(HostError::new(
+                            WireErrorCode::SessionNotFound,
+                            "session is recycled",
+                        ));
+                    }
+                    serde_json::to_value(HostSessionStateOutput {
+                        lifecycle: SessionLifecycleStateDto::Active,
+                        phase: SessionPhaseDto::Idle,
+                        active_turn_id: None,
+                        queued_inputs: 0,
+                        message_count: 2,
+                    })
+                    .map_err(|error| {
+                        HostError::new(WireErrorCode::SerializationFailed, error.to_string())
+                    })
+                },
+                HostOperation::SessionRootDispose => {
+                    let target: HostSessionTargetRequest = serde_json::from_value(input).unwrap();
+                    self.disposed_sessions
+                        .lock()
+                        .unwrap()
+                        .insert(target.target_session_id.clone());
+                    self.root_disposes
+                        .lock()
+                        .unwrap()
+                        .push(target.target_session_id);
+                    Ok(json!({ "ok": true }))
+                },
+                HostOperation::SessionRootFork => {
+                    let req: HostForkRootSessionRequest = serde_json::from_value(input).unwrap();
+                    assert!(!req.source_session_id.is_empty());
+                    let mut forks = self.root_forks.lock().unwrap();
+                    *forks += 1;
+                    Ok(json!({ "session_id": format!("fork-{forks}") }))
+                },
                 operation => Err(HostError::new(
                     WireErrorCode::InternalError,
                     format!("unexpected operation: {}", operation.wire_name()),
@@ -562,20 +360,21 @@ mod tests {
     }
 
     struct TestHarness {
-        runtime: TelegramRuntime,
+        router: Arc<ChannelRouter>,
         session_host: Arc<FakeSessionHost>,
         telegram: Arc<FakeTelegram>,
+        cfg: TelegramChannelConfig,
     }
 
     impl TestHarness {
         fn new(allowed_chat_ids: &[&str], allow_all_chats: bool) -> Self {
-            Self::with_sessions_path(allowed_chat_ids, allow_all_chats, None)
+            Self::with_data_dir(allowed_chat_ids, allow_all_chats, None)
         }
 
-        fn with_sessions_path(
+        fn with_data_dir(
             allowed_chat_ids: &[&str],
             allow_all_chats: bool,
-            sessions_path: Option<PathBuf>,
+            data_dir: Option<PathBuf>,
         ) -> Self {
             let session_host = Arc::new(FakeSessionHost::default());
             let host = extension_host(
@@ -586,6 +385,8 @@ mod tests {
                         HostOperation::SessionRootCreate,
                         HostOperation::SessionRootSubmitTurn,
                         HostOperation::SessionRootState,
+                        HostOperation::SessionRootDispose,
+                        HostOperation::SessionRootFork,
                     ],
                     false,
                     true,
@@ -593,42 +394,50 @@ mod tests {
             );
             let session_control = host.session_control().unwrap();
             let telegram = Arc::new(FakeTelegram::default());
-            let sessions = load_telegram_sessions(sessions_path.as_deref()).unwrap();
-            let runtime = TelegramRuntime::new(
-                ChannelsConfig {
-                    telegram: TelegramChannelConfig {
-                        enabled: true,
-                        bot_token: Some("token".into()),
-                        allowed_chat_ids: allowed_chat_ids
-                            .iter()
-                            .map(|chat_id| (*chat_id).into())
-                            .collect(),
-                        allow_all_chats,
-                        max_reply_chars: 100,
-                        ..Default::default()
-                    },
-                },
-                session_control,
-                telegram.clone(),
-                sessions_path,
-                sessions,
-            );
+            let sessions = SessionStore::load(data_dir.as_deref()).unwrap();
+            let router = Arc::new(ChannelRouter::new(sessions, session_control));
+            let cfg = TelegramChannelConfig {
+                enabled: true,
+                bot_token: Some("token".into()),
+                allowed_chat_ids: allowed_chat_ids
+                    .iter()
+                    .map(|chat_id| (*chat_id).into())
+                    .collect(),
+                allow_all_chats,
+                ..Default::default()
+            };
             Self {
-                runtime,
+                router,
                 session_host,
                 telegram,
+                cfg,
             }
         }
 
         async fn handle(&self, chat_id: &str, text: &str) {
-            let cfg = self.runtime.current_config().telegram;
-            self.runtime
+            let sink = TelegramSink::new(self.telegram.clone(), "token".into(), self.cfg.clone());
+            let policy = AccessPolicy::from_telegram(&self.cfg);
+            let shutdown = CancellationToken::new();
+            self.router
                 .handle_inbound(
-                    &cfg,
-                    InboundMessage {
-                        chat_id: chat_id.into(),
-                        text: text.into(),
+                    &policy,
+                    &sink,
+                    InboundEnvelope {
+                        origin: ChannelOrigin::new(
+                            ChannelPlatform::Telegram,
+                            "default",
+                            ChatKind::Direct,
+                            chat_id,
+                        ),
+                        account_scope: telegram_bot_fingerprint("token"),
+                        legacy_chat_key: Some(chat_id.to_owned()),
+                        sender_id: chat_id.to_owned(),
+                        message_id: None,
+                        self_id: None,
+                        mentioned_bot: false,
+                        text: text.to_owned(),
                     },
+                    &shutdown,
                 )
                 .await
                 .unwrap();
@@ -639,7 +448,13 @@ mod tests {
         }
 
         fn submitted_prompts(&self) -> Vec<String> {
-            self.session_host.submitted_prompts.lock().unwrap().clone()
+            self.session_host
+                .submitted_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, prompt)| prompt.clone())
+                .collect()
         }
 
         fn sent_messages(&self) -> Vec<(String, String)> {
@@ -647,9 +462,14 @@ mod tests {
         }
     }
 
+    fn env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     #[test]
     fn nested_config_deserializes_with_defaults() {
-        let cfg = TelegramChannelsExtension::load_config(&extension_config(
+        let cfg = load_and_validate_config(&extension_config(
             "test",
             json!({
                 "telegram": {
@@ -670,29 +490,126 @@ mod tests {
         assert_eq!(cfg.telegram.allowed_chat_ids, vec!["1"]);
         assert!(cfg.telegram.register_commands);
         assert!(cfg.telegram.streaming);
+        assert!(cfg.telegram.send_typing);
+        assert!(cfg.telegram.group_require_mention);
         assert!(!cfg.telegram.allow_all_chats);
         assert_eq!(cfg.telegram.request_timeout_secs, 30);
         assert_eq!(cfg.telegram.poll_timeout_secs, 25);
+
+        assert!(!cfg.qq.enabled);
+        assert_eq!(cfg.qq.instance_id, "default");
+        assert_eq!(cfg.qq.mode, QqTransportMode::ReverseWs);
+        assert_eq!(cfg.qq.listen_host, "127.0.0.1");
+        assert_eq!(cfg.qq.listen_port, 6199);
+        assert_eq!(cfg.qq.ws_path, "/ws");
+        assert!(cfg.qq.group_require_mention);
+        assert!(cfg.qq.reply_with_quote);
+        assert!(cfg.qq.reply_with_at_in_group);
+    }
+
+    #[test]
+    fn qq_config_deserializes_and_validates_modes() {
+        let reverse = load_and_validate_config(&extension_config(
+            "test",
+            json!({
+                "qq": {
+                    "enabled": true,
+                    "mode": "reverseWs",
+                    "listenHost": "0.0.0.0",
+                    "listenPort": 6199,
+                    "wsPath": "/onebot/v11/ws",
+                    "accessTokenEnv": "QQ_WS_TOKEN",
+                    "allowedUserIds": ["123456"],
+                    "allowedGroupIds": ["888888"],
+                    "wakePrefixes": ["!ai", "bot "]
+                }
+            }),
+        ))
+        .unwrap();
+        assert!(reverse.qq.enabled);
+        assert_eq!(reverse.qq.mode, QqTransportMode::ReverseWs);
+        assert_eq!(reverse.qq.listen_host, "0.0.0.0");
+        assert_eq!(reverse.qq.ws_path, "/onebot/v11/ws");
+        assert_eq!(reverse.qq.allowed_user_ids, vec!["123456"]);
+        assert_eq!(reverse.qq.allowed_group_ids, vec!["888888"]);
+
+        let forward = load_and_validate_config(&extension_config(
+            "test",
+            json!({
+                "qq": {
+                    "enabled": true,
+                    "mode": "forwardWs",
+                    "wsUrl": "ws://127.0.0.1:3001"
+                }
+            }),
+        ))
+        .unwrap();
+        assert_eq!(forward.qq.mode, QqTransportMode::ForwardWs);
+        assert_eq!(forward.qq.ws_url.as_deref(), Some("ws://127.0.0.1:3001"));
+
+        for invalid in [
+            json!({ "qq": { "enabled": true, "mode": "forwardWs" } }),
+            json!({ "qq": { "enabled": true, "mode": "forwardWs", "wsUrl": "http://127.0.0.1:3001" } }),
+            json!({ "qq": { "enabled": true, "mode": "reverseWs", "listenPort": 0 } }),
+            json!({ "qq": { "wsPath": "ws" } }),
+            json!({ "qq": { "instanceId": "bad/id" } }),
+            json!({ "qq": { "maxReplyChars": 0 } }),
+        ] {
+            assert!(
+                load_and_validate_config(&extension_config("test", invalid.clone())).is_err(),
+                "expected invalid qq config to be rejected: {invalid}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn config_reload_reuses_the_persisted_chat_session() {
         let directory = tempfile::tempdir().unwrap();
-        let sessions_path = directory.path().join(TELEGRAM_SESSIONS_FILE);
-        let first = TestHarness::with_sessions_path(&["42"], false, Some(sessions_path.clone()));
+        let data_dir = directory.path().to_path_buf();
+        let first = TestHarness::with_data_dir(&["42"], false, Some(data_dir.clone()));
         first.handle("42", "first").await;
         assert_eq!(first.root_create_count(), 1);
         drop(first);
 
-        let replacement = TestHarness::with_sessions_path(&["42"], false, Some(sessions_path));
+        let replacement = TestHarness::with_data_dir(&["42"], false, Some(data_dir));
         replacement.handle("42", "second").await;
 
         assert_eq!(replacement.root_create_count(), 0);
         assert_eq!(replacement.submitted_prompts(), ["second"]);
     }
 
+    #[tokio::test]
+    async fn legacy_telegram_sessions_file_is_migrated_to_umo() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().to_path_buf();
+        let legacy_path = data_dir.join("telegram-sessions.json");
+        let bot_scope = telegram_bot_fingerprint("token");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_string(&json!({
+                "byBot": {
+                    bot_scope: {
+                        "42": "legacy-session-42"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let harness = TestHarness::with_data_dir(&["42"], false, Some(data_dir.clone()));
+        harness.handle("42", "resume").await;
+
+        assert_eq!(harness.root_create_count(), 0);
+        assert!(data_dir.join("channel-sessions.json").exists());
+        assert_eq!(
+            *harness.session_host.submitted_prompts.lock().unwrap(),
+            vec![("legacy-session-42".to_owned(), "resume".to_owned())]
+        );
+    }
+
     #[test]
-    fn telegram_commands_expose_start_and_help() {
+    fn telegram_commands_expose_supported_commands() {
         assert_eq!(
             telegram_commands(),
             vec![
@@ -703,6 +620,22 @@ mod tests {
                 TelegramBotCommand {
                     command: "help",
                     description: "Show AstrCode Telegram usage",
+                },
+                TelegramBotCommand {
+                    command: "sid",
+                    description: "Show current channel origin and session ID",
+                },
+                TelegramBotCommand {
+                    command: "new",
+                    description: "Reset and start a fresh AstrCode session",
+                },
+                TelegramBotCommand {
+                    command: "status",
+                    description: "Show active AstrCode session status",
+                },
+                TelegramBotCommand {
+                    command: "fork",
+                    description: "Fork the current AstrCode session",
                 },
             ]
         );
@@ -717,14 +650,16 @@ mod tests {
                 "allowedChatIds": ["1"]
             }),
             json!({ "telegram": { "workingDir": "/removed" } }),
+            json!({ "qq": { "workingDir": "/removed" } }),
+            json!({ "qqOfficial": { "workingDir": "/removed" } }),
         ] {
-            let result = TelegramChannelsExtension::load_config(&extension_config("test", config));
+            let result = load_and_validate_config(&extension_config("test", config));
             assert!(result.is_err());
         }
     }
 
     #[test]
-    fn inbound_message_extracts_text_message() {
+    fn inbound_message_extracts_text_message_and_group_mentions() {
         let update: TelegramUpdate = serde_json::from_value(json!({
             "update_id": 12,
             "message": {
@@ -734,21 +669,32 @@ mod tests {
         }))
         .unwrap();
 
-        let inbound = inbound_message(update).unwrap();
-
-        assert_eq!(inbound.chat_id, "42");
+        let inbound = inbound_message(update, None, "scope").unwrap();
+        assert_eq!(inbound.origin.chat_id, "42");
+        assert_eq!(inbound.origin.chat_kind, ChatKind::Direct);
         assert_eq!(inbound.text, "hello");
+
+        let group_update: TelegramUpdate = serde_json::from_value(json!({
+            "update_id": 13,
+            "message": {
+                "message_id": 99,
+                "from": { "id": 777 },
+                "chat": { "id": -1001, "type": "supergroup" },
+                "text": "@AstrBot check cargo.toml"
+            }
+        }))
+        .unwrap();
+        let group_inbound = inbound_message(group_update, Some("astrbot"), "scope").unwrap();
+        assert_eq!(group_inbound.origin.chat_kind, ChatKind::Group);
+        assert_eq!(group_inbound.origin.chat_id, "-1001");
+        assert_eq!(group_inbound.sender_id, "777");
+        assert!(group_inbound.mentioned_bot);
+        assert_eq!(group_inbound.text, "check cargo.toml");
     }
 
     #[test]
-    fn split_reply_respects_character_limit() {
-        assert_eq!(split_reply("abcdef", 2), vec!["ab", "cd", "ef"]);
-        assert_eq!(split_reply("你好世界", 2), vec!["你好", "世界"]);
-    }
-
-    #[test]
-    fn bot_token_supports_env_reference() {
-        let _guard = telegram_env_lock().lock().unwrap();
+    fn bot_token_and_qq_token_support_env_reference() {
+        let _guard = env_lock().lock().unwrap();
         assert_eq!(
             TelegramChannelConfig {
                 enabled: false,
@@ -759,8 +705,11 @@ mod tests {
             .unwrap(),
             None
         );
-        // SAFETY: tests accessing this variable serialize through `telegram_env_lock`.
-        unsafe { std::env::set_var("ASTRCODE_TEST_TELEGRAM_TOKEN", "token-from-env") };
+        // SAFETY: tests accessing these variables serialize through `env_lock`.
+        unsafe {
+            std::env::set_var("ASTRCODE_TEST_TELEGRAM_TOKEN", "token-from-env");
+            std::env::set_var("ASTRCODE_TEST_QQ_TOKEN", "qq-secret");
+        }
         assert_eq!(
             resolve_bot_token(&TelegramChannelConfig {
                 bot_token: Some("env:ASTRCODE_TEST_TELEGRAM_TOKEN".into()),
@@ -786,30 +735,45 @@ mod tests {
             "token-from-env"
         );
         assert_eq!(
-            resolve_bot_token(&TelegramChannelConfig {
-                bot_token_env: Some("env:ASTRCODE_TEST_TELEGRAM_TOKEN".into()),
+            QqChannelConfig {
+                access_token: Some("env:ASTRCODE_TEST_QQ_TOKEN".into()),
                 ..Default::default()
-            })
-            .unwrap(),
-            "token-from-env"
+            }
+            .resolve_access_token()
+            .unwrap()
+            .as_deref(),
+            Some("qq-secret")
         );
-        // SAFETY: tests accessing this variable serialize through `telegram_env_lock`.
-        unsafe { std::env::remove_var("ASTRCODE_TEST_TELEGRAM_TOKEN") };
-        let missing = resolve_bot_token(&TelegramChannelConfig {
+        assert_eq!(
+            QqChannelConfig::default().resolve_access_token().unwrap(),
+            None
+        );
+        // SAFETY: tests accessing these variables serialize through `env_lock`.
+        unsafe {
+            std::env::remove_var("ASTRCODE_TEST_TELEGRAM_TOKEN");
+            std::env::remove_var("ASTRCODE_TEST_QQ_TOKEN");
+        }
+        let missing_tg = resolve_bot_token(&TelegramChannelConfig {
             bot_token: Some("env:ASTRCODE_TEST_TELEGRAM_TOKEN".into()),
             ..Default::default()
         })
         .unwrap_err();
         assert!(
-            missing.to_string().contains(
+            missing_tg.to_string().contains(
                 "missing telegram token environment variable: ASTRCODE_TEST_TELEGRAM_TOKEN"
             )
         );
-    }
-
-    fn telegram_env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        let missing_qq = QqChannelConfig {
+            access_token_env: Some("ASTRCODE_TEST_QQ_TOKEN".into()),
+            ..Default::default()
+        }
+        .resolve_access_token()
+        .unwrap_err();
+        assert!(
+            missing_qq
+                .to_string()
+                .contains("missing qq access token environment variable: ASTRCODE_TEST_QQ_TOKEN")
+        );
     }
 
     #[tokio::test]
@@ -844,6 +808,41 @@ mod tests {
         let sent = test.sent_messages();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].1.contains("AstrCode is ready"));
+        assert!(sent[0].1.contains("/sid"));
+    }
+
+    #[tokio::test]
+    async fn router_commands_handle_sid_status_fork_and_new() {
+        let test = TestHarness::new(&["42"], false);
+
+        test.handle("42", "hello").await;
+        test.handle("42", "/sid").await;
+        test.handle("42", "/status").await;
+        test.handle("42", "/fork").await;
+        test.handle("42", "after fork").await;
+        test.handle("42", "/new").await;
+        test.handle("42", "fresh").await;
+
+        let sent = test.sent_messages();
+        assert!(sent[1].1.contains("telegram:default:direct:42"));
+        assert!(sent[1].1.contains("sessionId: session-1"));
+        assert!(sent[2].1.contains("Lifecycle: active"));
+        assert!(sent[3].1.contains("session-1 -> fork-1"));
+        assert!(sent[5].1.contains("Cleared session fork-1"));
+
+        let prompts = test.session_host.submitted_prompts.lock().unwrap().clone();
+        assert_eq!(
+            prompts,
+            vec![
+                ("session-1".to_owned(), "hello".to_owned()),
+                ("fork-1".to_owned(), "after fork".to_owned()),
+                ("session-2".to_owned(), "fresh".to_owned()),
+            ]
+        );
+        assert_eq!(
+            *test.session_host.root_disposes.lock().unwrap(),
+            vec!["fork-1".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -867,5 +866,1092 @@ mod tests {
             );
             assert_eq!(test.sent_messages().len(), usize::from(allowed), "{name}");
         }
+    }
+
+    #[test]
+    fn qq_access_policy_and_group_mention_wake_rules() {
+        let cfg = QqChannelConfig {
+            allowed_user_ids: vec!["1001".into()],
+            allowed_group_ids: vec!["9001".into()],
+            allowed_origins: vec!["qq:default:group:9002".into()],
+            group_require_mention: true,
+            wake_prefixes: vec!["!ai".into()],
+            ..Default::default()
+        };
+        let policy = AccessPolicy::from_qq(&cfg);
+
+        let allowed_dm = InboundEnvelope {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Direct, "1001"),
+            account_scope: "qq:default:2000".into(),
+            legacy_chat_key: None,
+            sender_id: "1001".into(),
+            message_id: Some("1".into()),
+            self_id: Some("2000".into()),
+            mentioned_bot: false,
+            text: "hi".into(),
+        };
+        assert!(policy.authorize(&allowed_dm));
+        assert_eq!(
+            policy.extract_awake_text(&allowed_dm).as_deref(),
+            Some("hi")
+        );
+
+        let unauthorized_dm = InboundEnvelope {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Direct, "9999"),
+            sender_id: "9999".into(),
+            ..allowed_dm.clone()
+        };
+        assert!(!policy.authorize(&unauthorized_dm));
+
+        let group_unmentioned = InboundEnvelope {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Group, "9001"),
+            mentioned_bot: false,
+            text: "chatting".into(),
+            ..allowed_dm.clone()
+        };
+        assert!(policy.authorize(&group_unmentioned));
+        assert_eq!(policy.extract_awake_text(&group_unmentioned), None);
+
+        let group_prefix = InboundEnvelope {
+            text: "!ai explain rust".into(),
+            ..group_unmentioned.clone()
+        };
+        assert_eq!(
+            policy.extract_awake_text(&group_prefix).as_deref(),
+            Some("explain rust")
+        );
+
+        let group_umo_mentioned = InboundEnvelope {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Group, "9002"),
+            mentioned_bot: true,
+            text: "status please".into(),
+            ..allowed_dm
+        };
+        assert!(policy.authorize(&group_umo_mentioned));
+        assert_eq!(
+            policy.extract_awake_text(&group_umo_mentioned).as_deref(),
+            Some("status please")
+        );
+    }
+
+    struct DelayAwareSink {
+        replies: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelSink for DelayAwareSink {
+        fn max_reply_chars(&self) -> usize {
+            500
+        }
+
+        async fn send_reply(
+            &self,
+            target: &ReplyTarget,
+            text: &str,
+            _chunk_index: usize,
+        ) -> Result<(), ExtensionError> {
+            self.replies
+                .lock()
+                .unwrap()
+                .push((target.origin.umo(), text.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn router_serializes_same_origin_and_runs_distinct_origins_concurrently() {
+        let harness = TestHarness::new(&[], true);
+        *harness.session_host.turn_delay_ms.lock().unwrap() = 80;
+
+        let tasks = extension_tasks("channels-test");
+        let sink = Arc::new(DelayAwareSink {
+            replies: Mutex::new(Vec::new()),
+        });
+        let sink_dyn: Arc<dyn ChannelSink> = sink.clone();
+        let policy = AccessPolicy::from_qq(&QqChannelConfig {
+            allow_all_private: true,
+            ..Default::default()
+        });
+
+        let mk_env = |chat_id: &str, text: &str| InboundEnvelope {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Direct, chat_id),
+            account_scope: "qq:default:2000".into(),
+            legacy_chat_key: None,
+            sender_id: chat_id.to_owned(),
+            message_id: None,
+            self_id: Some("2000".into()),
+            mentioned_bot: false,
+            text: text.to_owned(),
+        };
+
+        harness.router.dispatch_background(
+            &tasks,
+            policy.clone(),
+            Arc::clone(&sink_dyn),
+            mk_env("101", "a1"),
+        );
+        harness.router.dispatch_background(
+            &tasks,
+            policy.clone(),
+            Arc::clone(&sink_dyn),
+            mk_env("101", "a2"),
+        );
+        harness.router.dispatch_background(
+            &tasks,
+            policy,
+            Arc::clone(&sink_dyn),
+            mk_env("202", "b1"),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while sink.replies.lock().unwrap().len() < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background channel tasks"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(
+            harness
+                .session_host
+                .max_concurrent_turns
+                .load(Ordering::SeqCst)
+                >= 2,
+            "distinct origins should run concurrently"
+        );
+        let origin_101_replies: Vec<String> = sink
+            .replies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(umo, _)| umo == "qq:default:direct:101")
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(origin_101_replies, vec!["reply: a1", "reply: a2"]);
+    }
+
+    #[test]
+    fn onebot_decodes_array_cq_mentions_and_filters_self_and_butler() {
+        let array_frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 20000,
+            "group_id": 88888,
+            "user_id": 12345,
+            "message_id": 77,
+            "message": [
+                { "type": "at", "data": { "qq": "20000" } },
+                { "type": "text", "data": { "text": "  hello\nworld" } }
+            ]
+        })
+        .to_string();
+        let OneBotFrame::Message(event) = parse_frame(&array_frame).unwrap() else {
+            panic!("expected message frame");
+        };
+        let inbound = decode_inbound(event, "default").unwrap();
+        assert_eq!(inbound.origin.umo(), "qq:default:group:88888");
+        assert_eq!(inbound.sender_id, "12345");
+        assert_eq!(inbound.message_id.as_deref(), Some("77"));
+        assert!(inbound.mentioned_bot);
+        assert_eq!(inbound.text, "hello\nworld");
+
+        let cq_frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": "20000",
+            "group_id": "88888",
+            "user_id": "12345",
+            "message_id": "78",
+            "message": "[CQ:at,qq=20000] &#91;check&#93; &amp; fix[CQ:image,file=a.png]"
+        })
+        .to_string();
+        let OneBotFrame::Message(cq_event) = parse_frame(&cq_frame).unwrap() else {
+            panic!("expected cq message frame");
+        };
+        let cq_inbound = decode_inbound(cq_event, "default").unwrap();
+        assert!(cq_inbound.mentioned_bot);
+        assert_eq!(cq_inbound.text, "[check] & fix");
+
+        let all_only_frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 20000,
+            "group_id": 88888,
+            "user_id": 12345,
+            "message": [
+                { "type": "at", "data": { "qq": "all" } },
+                { "type": "text", "data": { "text": " notice" } }
+            ]
+        })
+        .to_string();
+        let OneBotFrame::Message(all_event) = parse_frame(&all_only_frame).unwrap() else {
+            panic!("expected all event");
+        };
+        let all_inbound = decode_inbound(all_event, "default").unwrap();
+        assert!(!all_inbound.mentioned_bot);
+
+        for ignored_user in ["20000", "2854196310"] {
+            let ignored = json!({
+                "post_type": "message",
+                "message_type": "private",
+                "self_id": 20000,
+                "user_id": ignored_user,
+                "message": [{ "type": "text", "data": { "text": "hi" } }]
+            })
+            .to_string();
+            let OneBotFrame::Message(ev) = parse_frame(&ignored).unwrap() else {
+                panic!("expected event");
+            };
+            assert!(decode_inbound(ev, "default").is_none());
+        }
+    }
+
+    #[test]
+    fn onebot_builds_private_and_group_outbound_actions() {
+        let cfg = QqChannelConfig::default();
+        let group_target = ReplyTarget {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Group, "88888"),
+            reply_to_message_id: Some("77".into()),
+            sender_id: Some("12345".into()),
+            self_id: Some("20000".into()),
+        };
+        let first_chunk = build_send_action(&group_target, "hello", 0, &cfg, "echo-1").unwrap();
+        assert_eq!(first_chunk["action"], "send_group_msg");
+        assert_eq!(first_chunk["params"]["group_id"], 88888);
+        assert_eq!(first_chunk["params"]["message"][0]["type"], "reply");
+        assert_eq!(first_chunk["params"]["message"][1]["type"], "at");
+        assert_eq!(first_chunk["params"]["message"][3]["data"]["text"], "hello");
+
+        let second_chunk = build_send_action(&group_target, "part2", 1, &cfg, "echo-2").unwrap();
+        assert_eq!(
+            second_chunk["params"]["message"].as_array().unwrap().len(),
+            1
+        );
+
+        let dm_target = ReplyTarget {
+            origin: ChannelOrigin::new(ChannelPlatform::Qq, "default", ChatKind::Direct, "12345"),
+            reply_to_message_id: Some("55".into()),
+            sender_id: Some("12345".into()),
+            self_id: Some("20000".into()),
+        };
+        let dm_action = build_send_action(&dm_target, "hi", 0, &cfg, "echo-3").unwrap();
+        assert_eq!(dm_action["action"], "send_private_msg");
+        assert_eq!(dm_action["params"]["user_id"], 12345);
+        assert_eq!(dm_action["params"]["message"][0]["type"], "reply");
+        assert_eq!(dm_action["params"]["message"][1]["data"]["text"], "hi");
+    }
+
+    #[tokio::test]
+    async fn qq_reverse_ws_enforces_path_and_auth_and_round_trips_group_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let harness = TestHarness::new(&[], true);
+        let cfg = QqChannelConfig {
+            enabled: true,
+            ws_path: "/onebot/ws".into(),
+            access_token: Some("secret-token".into()),
+            allow_all_groups: true,
+            chunk_delay_ms: 0,
+            ..Default::default()
+        };
+        let tasks = extension_tasks("qq-reverse-test");
+        let shutdown = tasks.cancellation();
+        let hub = Arc::new(OneBotConnectionHub::default());
+        let sink: Arc<dyn ChannelSink> =
+            Arc::new(QqSink::new(Arc::clone(&hub), cfg.clone(), shutdown.clone()));
+        let ctx = QqDispatchContext {
+            cfg: cfg.clone(),
+            hub,
+            router: Arc::clone(&harness.router),
+            policy: AccessPolicy::from_qq(&cfg),
+            sink,
+            tasks: tasks.clone(),
+        };
+
+        let server_shutdown = shutdown.clone();
+        tasks.spawn("qq-reverse-server", async move {
+            run_reverse_ws_with_listener(
+                listener,
+                ctx,
+                Some("secret-token".into()),
+                server_shutdown,
+            )
+            .await;
+        });
+
+        let wrong_path_uri: Uri = format!("ws://{addr}/wrong?access_token=secret-token")
+            .parse()
+            .unwrap();
+        assert!(connect_async(wrong_path_uri).await.is_err());
+
+        let bad_token_uri: Uri = format!("ws://{addr}/onebot/ws?access_token=nope")
+            .parse()
+            .unwrap();
+        assert!(connect_async(bad_token_uri).await.is_err());
+
+        let bearer_uri: Uri = format!("ws://{addr}/onebot/ws").parse().unwrap();
+        let bearer_req = ClientRequestBuilder::new(bearer_uri)
+            .with_header("Authorization", "Bearer secret-token");
+        let (mut bearer_ws, _) = connect_async(bearer_req).await.unwrap();
+        let _ = bearer_ws.close(None).await;
+
+        let ok_uri: Uri = format!("ws://{addr}/onebot/ws?access_token=secret-token")
+            .parse()
+            .unwrap();
+        let (mut ws, _) = connect_async(ok_uri).await.unwrap();
+
+        ws.send(Message::text(
+            json!({
+                "post_type": "message",
+                "message_type": "group",
+                "self_id": 20000,
+                "group_id": 88888,
+                "user_id": 12345,
+                "message_id": 77,
+                "message": [
+                    { "type": "at", "data": { "qq": "20000" } },
+                    { "type": "text", "data": { "text": " ping qq" } }
+                ]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let outbound = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(outbound_text) = outbound else {
+            panic!("expected text frame from reverse ws server");
+        };
+        let action: Value = serde_json::from_str(outbound_text.as_str()).unwrap();
+        assert_eq!(action["action"], "send_group_msg");
+        assert_eq!(action["params"]["group_id"], 88888);
+        assert_eq!(
+            action["params"]["message"][3]["data"]["text"],
+            "reply: ping qq"
+        );
+        let echo = action["echo"].as_str().unwrap().to_owned();
+
+        ws.send(Message::text(
+            json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": { "message_id": 500 },
+                "echo": echo
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+        shutdown.cancel();
+        let _ = ws.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn qq_forward_ws_connects_with_bearer_header_and_round_trips_private_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let harness = TestHarness::new(&[], true);
+        let cfg = QqChannelConfig {
+            enabled: true,
+            mode: QqTransportMode::ForwardWs,
+            ws_url: Some(format!("ws://{addr}/")),
+            access_token: Some("fwd-secret".into()),
+            allow_all_private: true,
+            chunk_delay_ms: 0,
+            ..Default::default()
+        };
+        let tasks = extension_tasks("qq-forward-test");
+        let shutdown = tasks.cancellation();
+        let hub = Arc::new(OneBotConnectionHub::default());
+        let sink: Arc<dyn ChannelSink> =
+            Arc::new(QqSink::new(Arc::clone(&hub), cfg.clone(), shutdown.clone()));
+        let ctx = QqDispatchContext {
+            cfg: cfg.clone(),
+            hub,
+            router: Arc::clone(&harness.router),
+            policy: AccessPolicy::from_qq(&cfg),
+            sink,
+            tasks: tasks.clone(),
+        };
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // tungstenite's `Callback` trait mandates unboxed `ErrorResponse` (136 bytes).
+            #[allow(clippy::result_large_err)]
+            let ws_stream = accept_hdr_async(
+                stream,
+                |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
+                    let auth = req
+                        .headers()
+                        .get("Authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(auth, "Bearer fwd-secret");
+                    Ok(res)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut write, mut read) = ws_stream.split();
+
+            write
+                .send(Message::text(
+                    json!({
+                        "post_type": "message",
+                        "message_type": "private",
+                        "self_id": 20000,
+                        "user_id": 54321,
+                        "message_id": 11,
+                        "message": "hello forward"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let msg = tokio::time::timeout(Duration::from_secs(5), read.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = msg else {
+                panic!("expected text frame");
+            };
+            let action: Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(action["action"], "send_private_msg");
+            assert_eq!(action["params"]["user_id"], 54321);
+            assert_eq!(
+                action["params"]["message"][1]["data"]["text"],
+                "reply: hello forward"
+            );
+            let echo = action["echo"].as_str().unwrap().to_owned();
+
+            write
+                .send(Message::text(
+                    json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "echo": echo
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let ws_url = cfg.ws_url.clone().unwrap();
+        let client_shutdown = shutdown.clone();
+        let client_handle = tokio::spawn(async move {
+            let _ = run_forward_ws_once(&ctx, &ws_url, Some("fwd-secret"), &client_shutdown).await;
+        });
+
+        server_task.await.unwrap();
+        shutdown.cancel();
+        let _ = client_handle.await;
+    }
+
+    #[derive(Default)]
+    struct FakeQqOfficialApi {
+        sent: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl QqOfficialApi for FakeQqOfficialApi {
+        async fn access_token(&self) -> Result<String, QqOfficialError> {
+            Ok("tok-official-test".to_owned())
+        }
+
+        async fn invalidate_token(&self) {}
+
+        async fn get_gateway_url(&self) -> Result<String, QqOfficialError> {
+            Ok("wss://example.test/gateway".to_owned())
+        }
+
+        async fn send_message(&self, path: &str, body: &Value) -> Result<(), QqOfficialError> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), body.clone()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn qq_official_config_deserializes_and_validates_modes() {
+        let defaults = load_and_validate_config(&extension_config("test", json!({}))).unwrap();
+        assert!(!defaults.qq_official.enabled);
+        assert_eq!(defaults.qq_official.mode, QqOfficialTransportMode::Webhook);
+        assert_eq!(defaults.qq_official.listen_host, "127.0.0.1");
+        assert_eq!(defaults.qq_official.listen_port, 6196);
+        assert_eq!(defaults.qq_official.webhook_path, "/qq/webhook");
+        assert!(defaults.qq_official.enable_group_c2c);
+        assert!(defaults.qq_official.enable_public_guild);
+        assert!(!defaults.qq_official.enable_private_guild);
+        assert!(!defaults.qq_official.enable_guild_dm);
+        assert_eq!(defaults.qq_official.max_reply_chars, 2000);
+        assert_eq!(
+            defaults.qq_official.intents_bitmask(),
+            (1 << 25) | (1 << 30)
+        );
+
+        let ws_cfg = load_and_validate_config(&extension_config(
+            "test",
+            json!({
+                "qqOfficial": {
+                    "enabled": true,
+                    "mode": "websocket",
+                    "appId": "102000001",
+                    "clientSecretEnv": "QQ_OFFICIAL_SECRET",
+                    "sandbox": true,
+                    "enableGroupC2c": true,
+                    "enablePublicGuild": true,
+                    "enablePrivateGuild": true,
+                    "enableGuildDm": true,
+                    "allowedChannelIds": ["chan-1"]
+                }
+            }),
+        ))
+        .unwrap();
+        assert!(ws_cfg.qq_official.enabled);
+        assert_eq!(ws_cfg.qq_official.mode, QqOfficialTransportMode::Websocket);
+        assert!(ws_cfg.qq_official.sandbox);
+        assert_eq!(
+            ws_cfg.qq_official.intents_bitmask(),
+            (1 << 25) | (1 << 30) | (1 << 9) | (1 << 12)
+        );
+        assert_eq!(ws_cfg.qq_official.allowed_channel_ids, vec!["chan-1"]);
+
+        for invalid in [
+            json!({ "qqOfficial": { "enabled": true, "clientSecret": "sec" } }),
+            json!({ "qqOfficial": { "enabled": true, "appId": "102", "clientSecret": "env:   " } }),
+            json!({ "qqOfficial": { "enabled": true, "appId": "102", "clientSecret": "sec", "mode": "webhook", "listenPort": 0 } }),
+            json!({ "qqOfficial": { "enabled": true, "appId": "102", "clientSecret": "sec", "mode": "websocket", "enableGroupC2c": false, "enablePublicGuild": false } }),
+            json!({ "qqOfficial": { "webhookPath": "qq/webhook" } }),
+            json!({ "qqOfficial": { "maxReplyChars": 0 } }),
+            json!({ "qqOfficial": { "instanceId": "bad/id" } }),
+        ] {
+            assert!(
+                load_and_validate_config(&extension_config("test", invalid.clone())).is_err(),
+                "expected invalid qqOfficial config to be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn qq_official_decodes_c2c_group_guild_and_dm_events() {
+        let c2c = decode_dispatch_event(
+            "C2C_MESSAGE_CREATE",
+            &json!({
+                "id": "msg-c2c-1",
+                "content": " hello c2c ",
+                "author": { "user_openid": "user-open-1" }
+            }),
+            "default",
+            "102001",
+            None,
+        )
+        .unwrap();
+        assert_eq!(c2c.origin.umo(), "qq_official:default:direct:user-open-1");
+        assert_eq!(c2c.sender_id, "user-open-1");
+        assert_eq!(c2c.text, "hello c2c");
+        assert!(!c2c.mentioned_bot);
+
+        let group_at = decode_dispatch_event(
+            "GROUP_AT_MESSAGE_CREATE",
+            &json!({
+                "id": "msg-grp-1",
+                "group_openid": "grp-open-1",
+                "content": "<qqbot-at-user id=\"bot-99\" />  check Cargo.toml",
+                "mentions": [{ "id": "bot-99", "is_you": true }],
+                "author": { "member_openid": "mem-open-1" }
+            }),
+            "default",
+            "102001",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            group_at.origin.umo(),
+            "qq_official:default:group:grp-open-1"
+        );
+        assert_eq!(group_at.sender_id, "mem-open-1");
+        assert!(group_at.mentioned_bot);
+        assert_eq!(group_at.text, "check Cargo.toml");
+
+        let group_plain = decode_dispatch_event(
+            "GROUP_MESSAGE_CREATE",
+            &json!({
+                "id": "msg-grp-2",
+                "group_openid": "grp-open-1",
+                "content": "random chatter",
+                "author": { "member_openid": "mem-open-1" }
+            }),
+            "default",
+            "102001",
+            Some("bot-99"),
+        )
+        .unwrap();
+        assert!(!group_plain.mentioned_bot);
+
+        let guild = decode_dispatch_event(
+            "AT_MESSAGE_CREATE",
+            &json!({
+                "id": "msg-ch-1",
+                "channel_id": "chan-7",
+                "content": "<@!bot-guild> /status",
+                "mentions": [{ "id": "bot-guild", "bot": true }],
+                "author": { "id": "u-7", "bot": false }
+            }),
+            "default",
+            "102001",
+            Some("bot-guild"),
+        )
+        .unwrap();
+        assert_eq!(guild.origin.umo(), "qq_official:default:channel:chan-7");
+        assert!(guild.mentioned_bot);
+        assert_eq!(guild.text, "/status");
+
+        assert!(
+            decode_dispatch_event(
+                "AT_MESSAGE_CREATE",
+                &json!({
+                    "id": "msg-bot-echo",
+                    "channel_id": "chan-7",
+                    "content": "self",
+                    "author": { "id": "bot-guild", "bot": true }
+                }),
+                "default",
+                "102001",
+                Some("bot-guild"),
+            )
+            .is_none()
+        );
+
+        let guild_dm = decode_dispatch_event(
+            "DIRECT_MESSAGE_CREATE",
+            &json!({
+                "id": "msg-dm-1",
+                "guild_id": "dm-guild-3",
+                "content": "dm question",
+                "author": { "id": "u-8", "bot": false }
+            }),
+            "default",
+            "102001",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            guild_dm.origin.umo(),
+            "qq_official:default:guild_dm:dm-guild-3"
+        );
+        assert!(!guild_dm.mentioned_bot);
+
+        let policy = AccessPolicy::from_qq_official(&QqOfficialChannelConfig {
+            allowed_user_ids: vec!["u-8".into()],
+            allowed_channel_ids: vec!["chan-7".into()],
+            ..Default::default()
+        });
+        assert!(!policy.authorize(&c2c));
+        assert!(policy.authorize(&guild));
+        assert!(policy.authorize(&guild_dm));
+    }
+
+    #[test]
+    fn qq_official_builds_outbound_requests_for_all_four_scenes() {
+        let mk_target = |kind: ChatKind, chat_id: &str| ReplyTarget {
+            origin: ChannelOrigin::new(ChannelPlatform::QqOfficial, "default", kind, chat_id),
+            reply_to_message_id: Some("orig-msg-1".into()),
+            sender_id: Some("sender-1".into()),
+            self_id: None,
+        };
+
+        let (dm_path, dm_body) =
+            build_send_request(&mk_target(ChatKind::Direct, "user-open-1"), "hi", 0).unwrap();
+        assert_eq!(dm_path, "/v2/users/user-open-1/messages");
+        assert_eq!(dm_body["msg_type"], 0);
+        assert_eq!(dm_body["msg_seq"], 1);
+        assert_eq!(dm_body["msg_id"], "orig-msg-1");
+        assert_eq!(dm_body["content"], "hi");
+
+        let (grp_path, grp_body) =
+            build_send_request(&mk_target(ChatKind::Group, "grp-open-2"), "part3", 2).unwrap();
+        assert_eq!(grp_path, "/v2/groups/grp-open-2/messages");
+        assert_eq!(grp_body["msg_type"], 0);
+        assert_eq!(grp_body["msg_seq"], 3);
+
+        let (chan_path, chan_body) =
+            build_send_request(&mk_target(ChatKind::GuildChannel, "chan-3"), "ch reply", 0)
+                .unwrap();
+        assert_eq!(chan_path, "/channels/chan-3/messages");
+        assert_eq!(chan_body["content"], "ch reply");
+        assert_eq!(chan_body["msg_id"], "orig-msg-1");
+        assert!(chan_body.get("msg_type").is_none());
+
+        let (guild_dm_path, guild_dm_body) =
+            build_send_request(&mk_target(ChatKind::GuildDirect, "dm-4"), "dm reply", 0).unwrap();
+        assert_eq!(guild_dm_path, "/dms/dm-4/messages");
+        assert_eq!(guild_dm_body["content"], "dm reply");
+
+        for bad_id in ["", "../evil", "a/b", "has space"] {
+            assert!(
+                build_send_request(&mk_target(ChatKind::Direct, bad_id), "hi", 0).is_err(),
+                "expected invalid target rejection for `{bad_id}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_official_webhook_end_to_end_validation_signature_dedup_and_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let harness = TestHarness::new(&[], true);
+        let secret = "official-webhook-secret-key";
+        let cfg = QqOfficialChannelConfig {
+            enabled: true,
+            app_id: Some("102000001".into()),
+            client_secret: Some(secret.into()),
+            webhook_path: "/qq/webhook".into(),
+            allow_all_groups: true,
+            chunk_delay_ms: 0,
+            ..Default::default()
+        };
+        let tasks = extension_tasks("qq-official-webhook-test");
+        let shutdown = tasks.cancellation();
+        let fake_api = Arc::new(FakeQqOfficialApi::default());
+        let api_dyn: Arc<dyn QqOfficialApi> = fake_api.clone();
+        let sink: Arc<dyn ChannelSink> =
+            Arc::new(QqOfficialSink::new(api_dyn.clone(), cfg.clone()));
+        let ctx = QqOfficialDispatchContext {
+            cfg: cfg.clone(),
+            app_id: "102000001".into(),
+            client_secret: secret.into(),
+            api: api_dyn,
+            router: Arc::clone(&harness.router),
+            policy: AccessPolicy::from_qq_official(&cfg),
+            sink,
+            tasks: tasks.clone(),
+            bot_id: Arc::new(ParkingMutex::new(None)),
+        };
+
+        let server_shutdown = shutdown.clone();
+        tasks.spawn("qq-official-webhook-server", async move {
+            let _ = run_webhook_with_listener(listener, ctx, server_shutdown).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/qq/webhook");
+
+        let val_resp = client
+            .post(&url)
+            .json(&json!({
+                "op": 13,
+                "d": { "plain_token": "tok-123", "event_ts": "1700000001" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(val_resp.status(), 200);
+        let val_json: Value = val_resp.json().await.unwrap();
+        assert_eq!(val_json["plain_token"], "tok-123");
+        let sig_hex = val_json["signature"].as_str().unwrap();
+        assert!(verify_webhook_signature(
+            secret,
+            Some("1700000001"),
+            Some(sig_hex),
+            b"tok-123"
+        ));
+
+        let bad_sig_resp = client
+            .post(&url)
+            .header("X-Signature-Timestamp", "1700000002")
+            .header("X-Signature-Ed25519", "00".repeat(64))
+            .body(r#"{"op":0,"t":"C2C_MESSAGE_CREATE","id":"bad-1","d":{}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sig_resp.status(), 401);
+
+        let event_body = json!({
+            "op": 0,
+            "id": "evt-dedup-1",
+            "t": "GROUP_AT_MESSAGE_CREATE",
+            "d": {
+                "id": "msg-1",
+                "group_openid": "group-open-1",
+                "content": "<qqbot-at-user id=\"bot-1\" /> ping official",
+                "mentions": [{ "id": "bot-1", "is_you": true }],
+                "author": { "member_openid": "member-1" }
+            }
+        })
+        .to_string();
+        let ts = "1700000003";
+        let sig = sign_validation_challenge(secret, ts, &event_body).unwrap();
+
+        for _ in 0..2 {
+            let resp = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("X-Signature-Timestamp", ts)
+                .header("X-Signature-Ed25519", &sig)
+                .body(event_body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let ack: Value = resp.json().await.unwrap();
+            assert_eq!(ack["opcode"], 12);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fake_api.sent.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for webhook outbound reply"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let sent = fake_api.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "duplicate webhook event must run only once");
+        assert_eq!(sent[0].0, "/v2/groups/group-open-1/messages");
+        assert_eq!(sent[0].1["content"], "reply: ping official");
+        assert_eq!(sent[0].1["msg_id"], "msg-1");
+        assert_eq!(sent[0].1["msg_seq"], 1);
+        assert_eq!(sent[0].1["msg_type"], 0);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn qq_official_websocket_gateway_end_to_end_identify_dispatch_and_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let harness = TestHarness::new(&[], true);
+        let cfg = QqOfficialChannelConfig {
+            enabled: true,
+            mode: QqOfficialTransportMode::Websocket,
+            app_id: Some("102000002".into()),
+            client_secret: Some("ws-secret".into()),
+            allow_all_private: true,
+            chunk_delay_ms: 0,
+            ..Default::default()
+        };
+        let tasks = extension_tasks("qq-official-ws-test");
+        let shutdown = tasks.cancellation();
+        let fake_api = Arc::new(FakeQqOfficialApi::default());
+        let api_dyn: Arc<dyn QqOfficialApi> = fake_api.clone();
+        let sink: Arc<dyn ChannelSink> =
+            Arc::new(QqOfficialSink::new(api_dyn.clone(), cfg.clone()));
+        let ctx = QqOfficialDispatchContext {
+            cfg: cfg.clone(),
+            app_id: "102000002".into(),
+            client_secret: "ws-secret".into(),
+            api: api_dyn,
+            router: Arc::clone(&harness.router),
+            policy: AccessPolicy::from_qq_official(&cfg),
+            sink,
+            tasks: tasks.clone(),
+            bot_id: Arc::new(ParkingMutex::new(None)),
+        };
+
+        let expected_intents = cfg.intents_bitmask();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            ws.send(Message::text(
+                json!({ "op": 10, "d": { "heartbeat_interval": 30000 } }).to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let identify_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(identify_text) = identify_msg else {
+                panic!("expected identify text frame");
+            };
+            let identify: Value = serde_json::from_str(identify_text.as_str()).unwrap();
+            assert_eq!(identify["op"], 2);
+            assert_eq!(identify["d"]["token"], "QQBot tok-official-test");
+            assert_eq!(identify["d"]["intents"], expected_intents);
+
+            ws.send(Message::text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {
+                        "session_id": "sess-ws-1",
+                        "user": { "id": "bot-uid-1" }
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(Message::text(
+                json!({
+                    "op": 0,
+                    "s": 2,
+                    "t": "C2C_MESSAGE_CREATE",
+                    "d": {
+                        "id": "msg-ws-1",
+                        "content": "hello ws",
+                        "author": { "user_openid": "user-open-7" }
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let _ = ws.next().await;
+        });
+
+        let ws_url = format!("ws://{addr}/");
+        let client_ctx = ctx.clone();
+        let client_shutdown = shutdown.clone();
+        let client_task = tokio::spawn(async move {
+            let mut resume = GatewayResumeState::default();
+            let res = run_websocket_once(&client_ctx, &ws_url, &mut resume, &client_shutdown).await;
+            (res, resume)
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fake_api.sent.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for gateway outbound reply"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let sent = fake_api.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "/v2/users/user-open-7/messages");
+        assert_eq!(sent[0].1["content"], "reply: hello ws");
+        assert_eq!(sent[0].1["msg_id"], "msg-ws-1");
+
+        shutdown.cancel();
+        let (ws_result, resume) = client_task.await.unwrap();
+        assert!(ws_result.is_ok(), "unexpected gateway error: {ws_result:?}");
+        assert_eq!(resume.session_id.as_deref(), Some("sess-ws-1"));
+        assert_eq!(resume.last_seq, Some(2));
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn qq_official_http_api_fetches_caches_and_refreshes_token_on_401() {
+        #[derive(Default)]
+        struct MockApiState {
+            token_fetches: AtomicUsize,
+            send_attempts: AtomicUsize,
+        }
+
+        let state = Arc::new(MockApiState::default());
+        let app = axum::Router::new()
+            .route(
+                "/app/getAppAccessToken",
+                axum::routing::post(
+                    |axum::extract::State(st): axum::extract::State<Arc<MockApiState>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        assert_eq!(body["appId"], "app-1");
+                        assert_eq!(body["clientSecret"], "sec-1");
+                        let n = st.token_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({
+                            "access_token": format!("tok-{n}"),
+                            "expires_in": "7200"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/v2/users/u1/messages",
+                axum::routing::post(
+                    |axum::extract::State(st): axum::extract::State<Arc<MockApiState>>,
+                     headers: axum::http::HeaderMap| async move {
+                        let auth = headers
+                            .get("Authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert_eq!(
+                            headers.get("X-Union-Appid").and_then(|v| v.to_str().ok()),
+                            Some("app-1")
+                        );
+                        let attempt = st.send_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            assert_eq!(auth, "QQBot tok-1");
+                            (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(json!({ "code": 401, "message": "expired" })),
+                            )
+                        } else {
+                            assert_eq!(auth, "QQBot tok-2");
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({ "id": "sent-1" })),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/gateway/bot",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("Authorization").and_then(|v| v.to_str().ok()),
+                        Some("QQBot tok-2")
+                    );
+                    axum::Json(json!({ "url": "wss://mock.gateway.test/ws" }))
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(server_shutdown.cancelled_owned())
+                .await;
+        });
+
+        let api = HttpQqOfficialApi::with_endpoints(
+            "app-1".into(),
+            "sec-1".into(),
+            format!("http://{addr}"),
+            format!("http://{addr}/app/getAppAccessToken"),
+            5,
+        );
+
+        api.send_message(
+            "/v2/users/u1/messages",
+            &json!({ "content": "hi", "msg_type": 0, "msg_seq": 1 }),
+        )
+        .await
+        .unwrap();
+        let gw_url = api.get_gateway_url().await.unwrap();
+        assert_eq!(gw_url, "wss://mock.gateway.test/ws");
+        assert_eq!(state.token_fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(state.send_attempts.load(Ordering::SeqCst), 2);
+
+        shutdown.cancel();
+        let _ = server.await;
     }
 }
