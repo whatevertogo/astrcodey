@@ -1,11 +1,9 @@
 //! 不进入 provider context 的稳定展示事实。
 
 use astrcode_core::event::{DurableEventPayload, StoredEvent};
-use serde::{Deserialize, Serialize};
 
 /// 不进入 provider 上下文、但需要稳定展示的 durable 记录。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionArtifactView {
     Error {
         id: String,
@@ -29,7 +27,7 @@ impl SessionArtifactView {
 }
 
 /// 用于会话命名和稳定展示、但不进入 provider context 的状态。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionPresentation {
     pub first_user_message: Option<String>,
     pub artifacts: Vec<SessionArtifactView>,

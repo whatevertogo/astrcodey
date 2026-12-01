@@ -178,9 +178,6 @@ fn event_emit_error(error: ExtensionError) -> ErrorPayload {
         ExtensionError::EventSend(EventSendError::Closed) => {
             ErrorPayload::new(WireErrorCode::BackendUnavailable, error.to_string())
         },
-        ExtensionError::EventSend(EventSendError::PublishFailed(_)) => {
-            ErrorPayload::new(WireErrorCode::EmitFailed, error.to_string())
-        },
         error => ErrorPayload::new(WireErrorCode::EmitFailed, error.to_string()),
     }
 }

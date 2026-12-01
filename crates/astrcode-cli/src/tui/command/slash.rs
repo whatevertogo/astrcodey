@@ -34,7 +34,7 @@ pub enum SlashCommand {
 }
 
 /// 内置斜杠命令规范列表。
-pub fn builtin_commands() -> Vec<SlashCommandSpec> {
+fn builtin_commands() -> Vec<SlashCommandSpec> {
     vec![
         SlashCommandSpec {
             name: "new".into(),

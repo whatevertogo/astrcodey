@@ -519,7 +519,7 @@ impl MemoryStore {
     /// 搜索 contexts/ 目录，返回与 query 相关的内容片段。
     ///
     /// BM25-like 评分：TF-IDF 加权 + 标题行加权 + 代码实体加权。
-    pub(crate) fn search_contexts(
+    fn search_contexts(
         &self,
         query: &str,
         max_results: usize,
@@ -752,16 +752,12 @@ fn sanitize_content(content: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
-    astrcode_extension_sdk::types::utf8_prefix(s, max_bytes)
-}
-
 pub(crate) fn char_prefix(s: &str, max_chars: usize) -> &str {
     let max_bytes = s
         .char_indices()
         .nth(max_chars)
         .map_or(s.len(), |(index, _)| index);
-    truncate_to_char_boundary(s, max_bytes)
+    &s[..max_bytes]
 }
 
 /// 判断关键词是否像代码实体（路径、扩展名、CamelCase）。
@@ -870,10 +866,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{
-        MEMORY_FILE, MemoryStore, MemoryStorePool, MemoryStoreScope, StoreKey,
-        truncate_to_char_boundary,
-    };
+    use super::{MEMORY_FILE, MemoryStore, MemoryStorePool, MemoryStoreScope, StoreKey};
 
     #[test]
     fn scope_normalizes_categories_and_truncation_preserves_utf8() {
@@ -889,7 +882,6 @@ mod tests {
             MemoryStoreScope::Project.normalize_category("decision"),
             "decision"
         );
-        assert_eq!(truncate_to_char_boundary("你好 world", 4), "你");
     }
 
     #[test]

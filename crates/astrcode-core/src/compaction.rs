@@ -18,7 +18,7 @@ pub fn is_compact_summary_message(message: &LlmMessage) -> bool {
 }
 
 /// 检测文本内容是否以 compact summary 标记开头。
-pub fn is_compact_summary_text(content: &str) -> bool {
+fn is_compact_summary_text(content: &str) -> bool {
     content.trim_start().starts_with(COMPACT_SUMMARY_MARKER)
 }
 

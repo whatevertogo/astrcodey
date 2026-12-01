@@ -7,7 +7,6 @@ use std::{collections::HashMap, sync::Arc};
 use astrcode_core::{event::Event, types::SessionId};
 use astrcode_protocol::events::ClientNotification;
 use astrcode_runtime::{RuntimeEventBus, RuntimeNotification, StreamingSnapshot};
-use astrcode_session::SessionEventObserver;
 use astrcode_session_projection::SessionReadModel;
 use tokio::sync::broadcast;
 
@@ -83,22 +82,6 @@ impl ServerEventBus {
         self.runtime.send_session_resumed(state);
     }
 
-    #[cfg(test)]
-    pub(crate) fn send_status_item_update(&self, id: String, text: String) {
-        self.runtime.send_status_item_update(id, text);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn send_extension_command_result(
-        &self,
-        command_name: String,
-        content: String,
-        is_error: bool,
-    ) {
-        self.runtime
-            .send_extension_command_result(command_name, content, is_error);
-    }
-
     pub fn send_notification(&self, notification: ClientNotification) {
         match notification {
             ClientNotification::Event(event) => self.publish_event(Arc::new(event)),
@@ -112,10 +95,6 @@ impl ServerEventBus {
 
     pub fn publish_event(&self, event: Arc<Event>) {
         self.runtime.publish_event(event);
-    }
-
-    pub fn detach(&self, session_id: &SessionId) {
-        self.runtime.detach(session_id);
     }
 
     pub(crate) fn streaming_snapshot(&self, session_id: &SessionId) -> Option<StreamingSnapshot> {
@@ -173,12 +152,6 @@ fn send_to_channels(
     }
 }
 
-impl SessionEventObserver for ServerEventBus {
-    fn publish(&self, event: Arc<Event>) {
-        self.publish_event(event);
-    }
-}
-
 impl Default for ServerEventBus {
     fn default() -> Self {
         Self::new()
@@ -189,12 +162,12 @@ impl Default for ServerEventBus {
 mod tests {
     use astrcode_core::{
         event::{
-            AssistantDelta, CustomEventAudience, DurableEvent, DurableEventPayload, EventPayload,
-            LiveEvent, LiveEventPayload, PersistedSystemPrompt, SessionStarted, StoredEvent,
-            SystemPromptSource,
+            AssistantDelta, CustomEventAudience, CustomEventData, DurableEvent,
+            DurableEventPayload, LiveEvent, LiveEventPayload, PersistedSystemPrompt,
+            SessionStarted, StoredEvent, SystemPromptSource,
         },
         tool::SessionToolSelection,
-        types::{SessionId, ToolCallId},
+        types::SessionId,
     };
     use astrcode_session_projection::replay;
     use tokio::sync::broadcast::error::TryRecvError;
@@ -260,9 +233,6 @@ mod tests {
         assert_eq!(snapshot.message_id, "message-1");
         assert_eq!(snapshot.text, "answer");
         assert_eq!(snapshot.reasoning_content.as_deref(), Some("thought"));
-
-        bus.detach(&session_id);
-        assert!(bus.streaming_snapshot(&session_id).is_none());
     }
 
     #[test]
@@ -291,8 +261,10 @@ mod tests {
         let mut rx = bus.subscribe_global_notifications();
 
         bus.send_session_resumed(&session_read_model("session-1"));
-        bus.send_status_item_update("mode".into(), "plan".into());
-        bus.send_extension_command_result("review".into(), "done".into(), false);
+        bus.runtime_bus()
+            .send_status_item_update("mode".into(), "plan".into());
+        bus.runtime_bus()
+            .send_extension_command_result("review".into(), "done".into(), false);
 
         let resumed = serde_json::to_value(rx.try_recv().expect("session resumed")).unwrap();
         assert_eq!(resumed["event"], "session_resumed");
@@ -326,81 +298,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn conversation_routes_filter_agent_noise_and_forward_progress() {
-        let bus = ServerEventBus::new();
-        let parent = SessionId::new("parent");
-        let child = SessionId::new("child");
-        let mut parent_rx = bus.subscribe_conversation_events(&parent);
-
-        bus.publish_event(durable(
-            parent.clone(),
-            DurableEventPayload::AgentSessionSpawned {
-                child_session_id: child.clone(),
-                agent_name: "explore".into(),
-                task: "inspect".into(),
-                tool_selection: None,
-                tool_call_id: Some(ToolCallId::new("agent-call")),
-            },
-        ));
-        assert!(matches!(
-            parent_rx.recv().await,
-            Ok(event) if event.session_id == parent
-        ));
-
-        for _ in 0..=ServerEventBus::EVENT_CHANNEL_CAPACITY {
-            bus.publish_event(live(
-                child.clone(),
-                LiveEventPayload::AssistantMessageDelta {
-                    message_id: "message-1".into(),
-                    delta: AssistantDelta::Text("token".into()),
-                },
-            ));
-        }
-        assert!(matches!(parent_rx.try_recv(), Err(TryRecvError::Empty)));
-
-        bus.publish_event(live(
-            child.clone(),
-            LiveEventPayload::ToolCallPreviewStarted {
-                message_id: "message".into(),
-                call_id: "tool-1".into(),
-                tool_name: "read".into(),
-            },
-        ));
-        assert!(matches!(
-            parent_rx.recv().await,
-            Ok(event) if event.session_id == child
-        ));
-    }
-
-    #[tokio::test]
-    async fn custom_event_audience_routes_session_and_global_delivery() {
-        use astrcode_core::event::CustomEventData;
-
+    #[test]
+    fn global_custom_event_forwards_to_global_notifications() {
         let bus = ServerEventBus::new();
         let session_id = SessionId::new("session-1");
-        let mut conversation_rx = bus.subscribe_conversation_events(&session_id);
         let mut global_rx = bus.subscribe_global_notifications();
-
-        bus.publish_event(durable(
-            session_id.clone(),
-            DurableEventPayload::CustomEvent(CustomEventData {
-                extension_id: "audit".into(),
-                event_type: "audit.recorded".into(),
-                schema_version: 1,
-                audience: CustomEventAudience::Session,
-                causation_id: None,
-                cascade_depth: 0,
-                payload: serde_json::json!({}),
-            }),
-        ));
-        assert!(matches!(
-            conversation_rx.recv().await,
-            Ok(event) if matches!(&event.payload, EventPayload::Durable(
-                DurableEventPayload::CustomEvent(_)
-            ))
-        ));
-        assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
 
         bus.publish_event(live(
             session_id.clone(),
@@ -413,12 +315,6 @@ mod tests {
                 cascade_depth: 0,
                 payload: serde_json::json!({}),
             }),
-        ));
-        assert!(matches!(
-            conversation_rx.recv().await,
-            Ok(event) if matches!(&event.payload, EventPayload::Live(
-                LiveEventPayload::CustomEvent(_)
-            ))
         ));
         assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
 
@@ -434,9 +330,8 @@ mod tests {
                 payload: serde_json::json!({ "callId": "call-1" }),
             }),
         ));
-        assert!(conversation_rx.recv().await.is_ok());
         assert!(matches!(
-            global_rx.recv().await,
+            global_rx.try_recv(),
             Ok(ClientNotification::GlobalCustomEvent {
                 session_id: broadcast_session,
                 extension_id,

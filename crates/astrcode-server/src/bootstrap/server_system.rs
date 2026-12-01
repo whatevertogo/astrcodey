@@ -36,10 +36,6 @@ impl ServerApp {
         })
     }
 
-    pub fn runtime_app(&self) -> &Arc<RuntimeApp> {
-        &self.runtime_app
-    }
-
     pub fn runtime(&self) -> &Arc<ServerRuntime> {
         self.runtime_app.runtime()
     }

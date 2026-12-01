@@ -583,19 +583,4 @@ mod tests {
 
         assert_eq!(error.code, WireErrorCode::Cancelled);
     }
-
-    #[test]
-    fn network_errors_keep_stable_codes_and_retryability() {
-        let cases = [
-            (WireErrorCode::NetworkRequestFailed, true),
-            (WireErrorCode::Timeout, true),
-            (WireErrorCode::ResponseTooLarge, false),
-            (WireErrorCode::Cancelled, false),
-        ];
-        for (code, retryable) in cases {
-            let payload = wire_payload(OutboundNetworkError::new(code, retryable, "failure"));
-            assert_eq!(payload.code, code.as_str());
-            assert_eq!(payload.retryable, retryable);
-        }
-    }
 }

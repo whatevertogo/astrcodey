@@ -203,7 +203,7 @@ fn write_history_line<W: Write>(writer: &mut W, line: &Line, wrap_width: usize) 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetScrollRegion(pub std::ops::Range<u16>);
+struct SetScrollRegion(std::ops::Range<u16>);
 
 impl Command for SetScrollRegion {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
@@ -222,7 +222,7 @@ impl Command for SetScrollRegion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResetScrollRegion;
+struct ResetScrollRegion;
 
 impl Command for ResetScrollRegion {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {

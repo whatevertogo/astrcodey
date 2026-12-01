@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
-use astrcode_core::llm::{
-    LlmError, LlmMessage, SharedTranscriptMessage, TranscriptMessage, TranscriptMessageOrigin,
-    provider_transcript_messages, provider_transcript_shared_messages,
-    provider_visible_shared_messages,
+use astrcode_core::{
+    event::ContextTokenAnchor,
+    llm::{
+        LlmError, LlmMessage, SharedTranscriptMessage, TranscriptMessage, TranscriptMessageOrigin,
+        provider_transcript_messages, provider_transcript_shared_messages,
+        provider_visible_shared_messages,
+    },
 };
 
 use crate::{
-    prompt_engine::system_messages_from_prompt, token_estimate::estimate_provider_message_tokens,
+    prompt_engine::system_messages_from_prompt,
+    token_estimate::{estimate_provider_message_tokens, estimate_text_tokens},
 };
 
 /// 同一 durable revision 下的完整 provider context。
@@ -24,14 +28,7 @@ pub struct ContextSnapshot {
     pub system_prompt: String,
     pub messages: Vec<Arc<LlmMessage>>,
     origins: Vec<Option<TranscriptMessageOrigin>>,
-    input_token_anchor: Option<InputTokenAnchor>,
-}
-
-#[derive(Debug, Clone)]
-struct InputTokenAnchor {
-    context_tokens: usize,
-    model_context_window: usize,
-    covered_message_count: usize,
+    input_token_anchor: Option<ContextTokenAnchor>,
 }
 
 impl ContextSnapshot {
@@ -114,7 +111,7 @@ impl ContextSnapshot {
         covered_message_count: usize,
     ) -> Self {
         if covered_message_count <= self.messages.len() {
-            self.input_token_anchor = Some(InputTokenAnchor {
+            self.input_token_anchor = Some(ContextTokenAnchor {
                 context_tokens,
                 model_context_window,
                 covered_message_count,
@@ -246,8 +243,7 @@ impl CompactRetainedContext {
             Self::File { path, content } => (path, content),
             Self::Note { title, body } => (title, body),
         };
-        crate::token_budget::estimate_text_tokens(label)
-            .saturating_add(crate::token_budget::estimate_text_tokens(content))
+        estimate_text_tokens(label).saturating_add(estimate_text_tokens(content))
     }
 }
 
@@ -337,16 +333,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::token_estimate::{
-        estimate_provider_request_tokens, estimate_tool_definition_tokens,
-    };
+    use crate::token_estimate::estimate_tool_definition_tokens;
 
     #[test]
     fn input_estimate_reuses_only_matching_provider_usage_prefix() {
         let shared = |messages: Vec<LlmMessage>| messages.into_iter().map(Arc::new).collect();
-        let owned = |messages: &[Arc<LlmMessage>]| {
-            messages.iter().map(|m| (**m).clone()).collect::<Vec<_>>()
-        };
         let covered_messages = vec![LlmMessage::user("first"), LlmMessage::assistant("response")];
         let snapshot = ContextSnapshot::new(2, "system".into(), covered_messages)
             .with_input_token_anchor(655_859, 1_000_000, 2);
@@ -365,7 +356,8 @@ mod tests {
         let tools_tokens = estimate_tool_definition_tokens(&tools);
 
         let anchored = snapshot.estimate_input_tokens(&request_messages, tools_tokens, 1_000_000);
-        let local = estimate_provider_request_tokens(&owned(&request_messages), &tools);
+        let local = estimate_provider_message_tokens(request_messages.iter().map(Arc::as_ref))
+            .saturating_add(tools_tokens);
         assert!(anchored > 655_859);
         assert!(anchored > local);
         assert_eq!(
@@ -376,7 +368,8 @@ mod tests {
         let changed_prefix = snapshot.request_messages(shared(vec![LlmMessage::user("changed")]));
         assert_eq!(
             snapshot.estimate_input_tokens(&changed_prefix, tools_tokens, 1_000_000),
-            estimate_provider_request_tokens(&owned(&changed_prefix), &tools)
+            estimate_provider_message_tokens(changed_prefix.iter().map(Arc::as_ref))
+                .saturating_add(tools_tokens)
         );
     }
 }

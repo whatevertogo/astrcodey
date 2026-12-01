@@ -43,32 +43,6 @@ impl TurnRegistry {
         }
     }
 
-    /// 注册活跃 turn。若 session_id 已有活跃 turn 则返回 false。
-    #[cfg(test)]
-    fn register(
-        &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        shutdown_handle: TurnShutdownHandle,
-        session: Arc<Session>,
-    ) -> bool {
-        let mut entries = self.entries.lock();
-        if entries.contains_key(&session_id) {
-            return false;
-        }
-        entries.insert(
-            session_id,
-            TurnEntry {
-                turn_id,
-                state: TurnEntryState::Running {
-                    shutdown_handle,
-                    session,
-                },
-            },
-        );
-        true
-    }
-
     /// 在任何 session I/O 前预留 turn ownership。
     pub(crate) fn reserve(
         self: &Arc<Self>,
@@ -107,26 +81,6 @@ impl TurnRegistry {
         }
     }
 
-    /// 仅当活跃 turn 的底层 task 已结束时移除，返回其 turn_id。
-    #[cfg(test)]
-    fn remove_if_finished(&self, session_id: &SessionId) -> Option<TurnId> {
-        let mut entries = self.entries.lock();
-        if !entries.get(session_id).is_some_and(|entry| {
-            matches!(
-                &entry.state,
-                TurnEntryState::Running {
-                    shutdown_handle,
-                    ..
-                } if shutdown_handle.is_finished()
-            )
-        }) {
-            return None;
-        }
-        let entry = entries.remove(session_id)?;
-        drop(entries);
-        Some(entry.turn_id)
-    }
-
     /// 请求活跃 turn 协作式 shutdown，不移除 registry。
     pub fn request_shutdown(&self, session_id: &SessionId) -> Option<TurnId> {
         let (turn_id, shutdown_handle) = {
@@ -142,33 +96,6 @@ impl TurnRegistry {
         };
         shutdown_handle.request_shutdown();
         Some(turn_id)
-    }
-
-    /// 强制 kill 并移除活跃 turn，返回 turn_id 和 session 用于兜底写终态事件。
-    #[cfg(test)]
-    fn force_kill_and_remove(
-        &self,
-        session_id: &SessionId,
-        expected_turn_id: &TurnId,
-    ) -> Option<(TurnId, Arc<Session>)> {
-        let mut entries = self.entries.lock();
-        if !entries.get(session_id).is_some_and(|entry| {
-            &entry.turn_id == expected_turn_id
-                && matches!(entry.state, TurnEntryState::Running { .. })
-        }) {
-            return None;
-        }
-        let entry = entries.remove(session_id)?;
-        let TurnEntryState::Running {
-            shutdown_handle,
-            session,
-        } = entry.state
-        else {
-            return None;
-        };
-        drop(entries);
-        shutdown_handle.force_kill();
-        Some((entry.turn_id, session))
     }
 
     /// 强制终止匹配的运行中 turn，但保留 registry ownership，直到 durable 收尾成功。
@@ -215,13 +142,6 @@ impl TurnRegistry {
                     shutdown_handle, ..
                 } => shutdown_handle.finalization(),
             })
-    }
-
-    /// 测试和强制清理用：强制 kill 当前活跃 turn，不校验 turn_id。
-    #[cfg(test)]
-    fn force_kill_current(&self, session_id: &SessionId) -> Option<(TurnId, Arc<Session>)> {
-        let turn_id = self.active_turn_id(session_id)?;
-        self.force_kill_and_remove(session_id, &turn_id)
     }
 
     pub fn has_active(&self, session_id: &SessionId) -> bool {
@@ -431,35 +351,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_prevents_duplicate() {
-        let registry = TurnRegistry::new();
-        let sid = SessionId::from("session-1");
-        let turn_id = TurnId::from("turn-1");
-        let session = make_session("session-1").await;
-
-        assert!(registry.register(sid.clone(), turn_id, test_shutdown_handle(), session));
-        let session2 = make_session("session-1b").await;
-        assert!(!registry.register(
-            sid.clone(),
-            TurnId::from("turn-2"),
-            test_shutdown_handle(),
-            session2
-        ));
-    }
-
-    #[tokio::test]
     async fn remove_if_matches_only_removes_matching_turn() {
-        let registry = TurnRegistry::new();
+        let registry = Arc::new(TurnRegistry::new());
         let sid = SessionId::from("session-1");
         let turn_id = TurnId::from("turn-1");
         let session = make_session("session-1").await;
 
-        registry.register(
-            sid.clone(),
-            turn_id.clone(),
-            test_shutdown_handle(),
-            session,
-        );
+        let reservation = registry.reserve(sid.clone(), turn_id.clone()).unwrap();
+        assert!(reservation.activate(test_shutdown_handle(), session));
         assert!(registry.has_active(&sid));
 
         assert!(
@@ -470,50 +369,6 @@ mod tests {
         assert!(registry.has_active(&sid));
 
         assert!(registry.remove_if_matches(&sid, &turn_id).is_some());
-        assert!(!registry.has_active(&sid));
-    }
-
-    #[tokio::test]
-    async fn remove_if_finished_only_removes_completed_turn() {
-        let registry = TurnRegistry::new();
-        let sid = SessionId::from("session-1");
-        let turn_id = TurnId::from("turn-1");
-        let session = make_session("session-1").await;
-        let finished = tokio::spawn(async {}).abort_handle();
-
-        registry.register(
-            sid.clone(),
-            turn_id.clone(),
-            TurnShutdownHandle::new(CancellationToken::new(), finished),
-            session,
-        );
-
-        for _ in 0..50 {
-            if registry.active_is_finished(&sid) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        let removed_turn_id = registry.remove_if_finished(&sid).unwrap();
-        assert_eq!(removed_turn_id, turn_id);
-        assert!(!registry.has_active(&sid));
-    }
-
-    #[tokio::test]
-    async fn force_kill_current_returns_turn_id() {
-        let registry = TurnRegistry::new();
-        let sid = SessionId::from("session-1");
-        let turn_id = TurnId::from("turn-1");
-        let session = make_session("session-1").await;
-
-        registry.register(
-            sid.clone(),
-            turn_id.clone(),
-            test_shutdown_handle(),
-            session,
-        );
-        let (removed_turn_id, _) = registry.force_kill_current(&sid).unwrap();
-        assert_eq!(removed_turn_id, turn_id);
         assert!(!registry.has_active(&sid));
     }
 }

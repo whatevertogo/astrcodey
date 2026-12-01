@@ -31,10 +31,7 @@ impl EventBroker {
         }
     }
 
-    pub(crate) fn poll_crossterm_event(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<io::Result<Event>>> {
+    fn poll_crossterm_event(&self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Event>>> {
         let mut state = self.state.lock();
         if matches!(*state, BrokerState::Start) {
             *state = BrokerState::Running(CrosstermEventStream::new());

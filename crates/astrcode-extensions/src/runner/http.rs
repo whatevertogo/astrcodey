@@ -51,7 +51,7 @@ impl ExtensionView {
         dispatcher
     }
 
-    pub async fn dispatch_public_http_route(
+    pub(crate) async fn dispatch_public_http_route(
         &self,
         request: ExtensionHttpRequest,
         body: &[u8],
@@ -60,7 +60,7 @@ impl ExtensionView {
             .await
     }
 
-    pub async fn dispatch_authenticated_http_route(
+    pub(crate) async fn dispatch_authenticated_http_route(
         &self,
         extension_id: &str,
         request: ExtensionHttpRequest,
@@ -76,7 +76,7 @@ impl ExtensionView {
         .await
     }
 
-    pub async fn dispatch_public_http_route_from(
+    async fn dispatch_public_http_route_from(
         &self,
         caller_extension_id: &str,
         request: ExtensionHttpRequest,

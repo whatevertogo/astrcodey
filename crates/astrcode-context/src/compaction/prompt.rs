@@ -1,7 +1,7 @@
 //! Compact prompt 渲染。
 //!
-//! 模板文件定义九段 summary contract；本模块只负责把模式、修复反馈、
-//! hook/custom 指令和运行时 system prompt 填入模板。
+//! 模板文件定义九段 summary contract；本模块只负责把模式、修复反馈和
+//! hook/custom 指令填入模板。
 
 use super::plan::CompactPromptMode;
 use crate::ContextSettings;
@@ -11,7 +11,6 @@ const INCREMENTAL_COMPACT_PROMPT_TEMPLATE: &str =
     include_str!("../templates/compact/incremental.md");
 
 pub(crate) fn render_compact_contract(
-    system_prompt: Option<&str>,
     mode: &CompactPromptMode,
     settings: &ContextSettings,
     contract_repair_feedback: Option<&str>,
@@ -22,10 +21,6 @@ pub(crate) fn render_compact_contract(
         CompactPromptMode::Incremental { previous_summary } => INCREMENTAL_COMPACT_PROMPT_TEMPLATE
             .replace("{{PREVIOUS_SUMMARY}}", previous_summary.trim()),
     };
-    let runtime_context = system_prompt
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| format!("\nCurrent runtime system prompt for context:\n{value}"))
-        .unwrap_or_default();
     let contract_repair_block = contract_repair_feedback
         .filter(|value| !value.trim().is_empty())
         .map(|value| {
@@ -47,7 +42,6 @@ pub(crate) fn render_compact_contract(
             "{{COMPACT_OUTPUT_TOKEN_CAP}}",
             &settings.compact_max_output_tokens.max(1).to_string(),
         )
-        .replace("{{RUNTIME_CONTEXT}}", runtime_context.trim_end())
 }
 
 /// 为 forked compact 渲染追加在对话尾部的 user request。
@@ -61,7 +55,6 @@ pub(crate) fn render_compact_request(
     custom_instructions: &[String],
 ) -> String {
     let compact_contract = render_compact_contract(
-        None,
         mode,
         settings,
         contract_repair_feedback,

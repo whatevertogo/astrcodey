@@ -175,11 +175,6 @@ impl ToolCallDeduplicator {
 
         Some(reminder)
     }
-
-    #[cfg(test)]
-    pub(crate) fn consecutive_count(&self) -> u32 {
-        self.consecutive_count
-    }
 }
 
 fn deduplication_error(reason: &str) -> ToolExecutionOutcome {
@@ -262,13 +257,13 @@ mod tests {
         dedup.check_same_step("c1", "Grep", &args);
         dedup.finalize_outcome("c1", &completed("ok"));
         dedup.end_step();
-        assert_eq!(dedup.consecutive_count(), 1);
+        assert_eq!(dedup.consecutive_count, 1);
 
         dedup.begin_step();
         dedup.check_same_step("c2", "Grep", &args);
         dedup.finalize_outcome("c2", &completed("ok"));
         dedup.end_step();
-        assert_eq!(dedup.consecutive_count(), 2);
+        assert_eq!(dedup.consecutive_count, 2);
     }
 
     #[test]
@@ -287,7 +282,7 @@ mod tests {
         dedup.finalize_outcome("c2", &completed("ok"));
         dedup.end_step();
 
-        assert_eq!(dedup.consecutive_count(), 1);
+        assert_eq!(dedup.consecutive_count, 1);
     }
 
     #[test]

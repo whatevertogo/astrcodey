@@ -26,7 +26,7 @@ const REENTER_HOLD: Duration = Duration::from_millis(500);
 const SEVERE_QUEUE_DEPTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChunkingMode {
+enum ChunkingMode {
     Smooth,
     CatchUp,
 }
@@ -55,7 +55,7 @@ impl AdaptiveChunkingPolicy {
     }
 
     #[cfg(test)]
-    pub fn mode(&self) -> ChunkingMode {
+    fn mode(&self) -> ChunkingMode {
         self.mode
     }
 

@@ -1,17 +1,18 @@
-//! Token 估算模块。
+//! Compact 阈值与请求输出预算计算。
 //!
-//! 提供基于文本长度的粗略 token 估算，并据此判断上下文是否达到压缩阈值。
+//! 基于 `token_estimate` 的估算结果，负责 compact 触发判定、预测性增长估算与单次请求
+//! 输出 token 上限裁剪。
 
 use std::borrow::Borrow;
 
 use astrcode_core::llm::{LlmMessage, ModelLimits};
 
-pub use crate::token_estimate::{
-    estimate_message_tokens, estimate_request_tokens, estimate_text_tokens,
-};
 use crate::{
     prompt_engine::system_messages_from_prompt,
-    token_estimate::{apply_request_padding, estimate_char_budget, estimate_raw_message_tokens},
+    token_estimate::{
+        apply_request_padding, estimate_char_budget, estimate_message_tokens,
+        estimate_raw_message_tokens, estimate_text_tokens,
+    },
 };
 
 /// 一次 provider 请求的 token 快照。
@@ -29,8 +30,8 @@ pub struct PromptTokenSnapshot {
 
 /// 构建 compact gate 使用的 token 快照。
 ///
-/// `limits` 必须来自当前请求使用的模型，不能由 context manager 缓存。
-pub fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
+/// `limits` 必须来自当前请求使用的模型，不能由 assembler 缓存。
+pub(crate) fn build_prompt_snapshot<M: Borrow<LlmMessage>>(
     messages: &[M],
     system_prompt: Option<&str>,
     limits: ModelLimits,
@@ -75,7 +76,7 @@ pub fn compact_threshold_tokens(effective_window: usize, threshold_percent: f32)
 pub const PROVIDER_COUNT_GATE_RATIO: f64 = 0.9;
 
 /// 判断当前请求是否已经达到 compact 阈值。
-pub fn should_compact(snapshot: PromptTokenSnapshot) -> bool {
+pub(crate) fn should_compact(snapshot: PromptTokenSnapshot) -> bool {
     snapshot.context_tokens >= snapshot.threshold_tokens
 }
 
@@ -106,7 +107,7 @@ pub fn request_max_output_tokens(
 }
 
 /// 估算下一轮 token 增长（EMA + 最近一轮取最大值，下限为 baseline）。
-pub fn estimate_turn_growth<'a>(
+pub(crate) fn estimate_turn_growth<'a>(
     messages: impl IntoIterator<Item = &'a LlmMessage>,
     baseline: usize,
 ) -> usize {
@@ -128,7 +129,7 @@ pub fn estimate_turn_growth<'a>(
 /// 预测性判断：
 /// effective_budget = min(threshold, max_input - safety_margin)
 /// trigger_if: current_tokens + growth >= effective_budget
-pub fn should_compact_predictive(
+pub(crate) fn should_compact_predictive(
     snapshot: PromptTokenSnapshot,
     growth_estimate: usize,
     model_limits: ModelLimits,
@@ -141,7 +142,7 @@ pub fn should_compact_predictive(
 }
 
 /// 按同一套粗略 token 估算裁剪文本，并追加调用方指定的截断标记。
-pub fn truncate_text_to_tokens(content: &str, max_tokens: usize, marker: &str) -> String {
+pub(crate) fn truncate_text_to_tokens(content: &str, max_tokens: usize, marker: &str) -> String {
     if estimate_text_tokens(content) <= max_tokens {
         return content.to_string();
     }

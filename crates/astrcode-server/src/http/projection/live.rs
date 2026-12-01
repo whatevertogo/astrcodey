@@ -400,15 +400,16 @@ mod tests {
     fn tool_request_upserts_durable_block_with_concise_arguments() {
         let event = event(
             EventPayload::Durable(DurableEventPayload::ToolCallRequested {
-provider_call_id: "tool-1".to_owned(),
-call_id: "tool-1".into(),
-tool_name: "agent".into(),
-arguments: (serde_json::json!({
+                provider_call_id: "tool-1".to_owned(),
+                call_id: "tool-1".into(),
+                tool_name: "agent".into(),
+                arguments: serde_json::json!({
                     "description": "Explore crate architecture",
                     "prompt": "Read every module and provide a very long report that should not appear in the collapsed summary line.",
                     "subagent_type": "explorer",
-                })).to_string(),
-}),
+                })
+                .to_string(),
+            }),
             None,
         );
 

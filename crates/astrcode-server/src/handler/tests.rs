@@ -1,11 +1,11 @@
 use std::{
     fs, future,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use astrcode_context::is_compact_summary_message;
@@ -906,16 +906,6 @@ fn test_scheduler(runtime: &Arc<ServerRuntime>) -> Arc<astrcode_runtime::TurnSch
         Arc::new(astrcode_runtime::TurnRegistry::new()),
         child_sessions,
     ))
-}
-
-fn unique_workspace(name: &str) -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("astrcode-{name}-{timestamp}"));
-    fs::create_dir_all(&path).unwrap();
-    path
 }
 
 fn write_project_skill(workspace: &Path, id: &str, content: &str) {
@@ -2081,8 +2071,8 @@ async fn stream_error_still_dispatches_turn_end() {
 
 #[tokio::test]
 async fn read_before_edit_guard_survives_across_turns() {
-    let workspace = unique_workspace("read-before-edit-cross-turn");
-    let path = workspace.join("note.txt");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("note.txt");
     fs::write(&path, "alpha").unwrap();
     let runtime = test_runtime_with_extensions(
         Arc::new(read_then_edit_across_turns_llm()),
@@ -2093,7 +2083,7 @@ async fn read_before_edit_guard_survives_across_turns() {
     let mut event_rx = event_tx.subscribe();
     let handler = spawn_test_actor(Arc::clone(&runtime), event_tx);
     let sid = handler
-        .create_session(workspace.to_string_lossy().into_owned())
+        .create_session(workspace.path().to_string_lossy().into_owned())
         .await
         .unwrap();
 
@@ -2476,9 +2466,9 @@ async fn invoke_command_normalizes_name_at_session_boundary() {
 
 #[tokio::test]
 async fn skill_slash_command_uses_skill_content_as_user_message() {
-    let workspace = unique_workspace("skill-slash-command");
+    let workspace = tempfile::tempdir().unwrap();
     write_project_skill(
-        &workspace,
+        workspace.path(),
         "reviewnow",
         "---\ndescription: Review code.\n---\nUse this skill to review code.",
     );
@@ -2493,7 +2483,7 @@ async fn skill_slash_command_uses_skill_content_as_user_message() {
     let mut event_rx = event_tx.subscribe();
     let handler = spawn_test_actor(Arc::clone(&runtime), event_tx);
     let sid = handler
-        .create_session(workspace.to_string_lossy().into_owned())
+        .create_session(workspace.path().to_string_lossy().into_owned())
         .await
         .unwrap();
 
@@ -2543,19 +2533,18 @@ async fn skill_slash_command_uses_skill_content_as_user_message() {
                 .contains("<skill-name>reviewnow</skill-name>")),
         "transcript should contain resolved skill content"
     );
-    let _ = fs::remove_dir_all(workspace);
 }
 
 #[tokio::test]
 async fn session_commands_share_extension_resolution_and_transport_admission() {
-    let workspace = unique_workspace("slash-command-priority");
+    let workspace = tempfile::tempdir().unwrap();
     write_project_skill(
-        &workspace,
+        workspace.path(),
         "compact",
         "---\ndescription: Skill named compact.\n---\nShould not override an extension.",
     );
     write_project_skill(
-        &workspace,
+        workspace.path(),
         "reviewnow",
         "---\ndescription: Skill named reviewnow.\n---\nShould not override extension.",
     );
@@ -2580,7 +2569,7 @@ async fn session_commands_share_extension_resolution_and_transport_admission() {
     let event_tx = event_channel(1024);
     let handler = spawn_test_actor(Arc::clone(&runtime), event_tx);
     let sid = handler
-        .create_session(workspace.to_string_lossy().into_owned())
+        .create_session(workspace.path().to_string_lossy().into_owned())
         .await
         .unwrap();
 
@@ -2672,7 +2661,6 @@ async fn session_commands_share_extension_resolution_and_transport_admission() {
             break;
         }
     }
-    let _ = fs::remove_dir_all(workspace);
 }
 
 #[tokio::test]
@@ -3154,9 +3142,13 @@ fn streaming_tool_call_llm() -> ScriptedLlm {
 /// 参数完成通知只结束预览；持久意图先于实际执行，执行后再提交结果。
 #[tokio::test]
 async fn tool_arguments_completion_preserves_execution_event_order() {
-    let workspace = unique_workspace("streaming-tool-call");
-    fs::write(workspace.join("Cargo.toml"), "[package]\nname = \"test\"\n").unwrap();
-    fs::write(workspace.join("README.md"), "# test\n").unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"test\"\n",
+    )
+    .unwrap();
+    fs::write(workspace.path().join("README.md"), "# test\n").unwrap();
 
     let llm = Arc::new(streaming_tool_call_llm());
     let runtime = test_runtime_with_extensions(llm, vec![coding_extension()]).await;
@@ -3166,7 +3158,7 @@ async fn tool_arguments_completion_preserves_execution_event_order() {
     let handler = spawn_test_actor(runtime.clone(), event_tx);
 
     let sid = handler
-        .create_session(workspace.to_string_lossy().into_owned())
+        .create_session(workspace.path().to_string_lossy().into_owned())
         .await
         .unwrap();
 

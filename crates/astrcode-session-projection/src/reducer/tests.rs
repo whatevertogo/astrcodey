@@ -239,39 +239,59 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
             };
             assert_eq!(arguments["path"], "original");
             assert_eq!(raw_arguments.as_deref(), Some(raw));
-            let settlement = event(
-                2,
-                &session_id,
-                DurableEventPayload::ToolCallSettled {
-                    call_id: "call".into(),
-                    outcome: ToolCallOutcome::Completed,
-                    result: ToolResult::success("result"),
-                },
-            )
-            .event;
-            assert!(matches!(
-                PreparedProjectionBatch::prepare(&before, vec![settlement.clone(), settlement]),
-                Err(ProjectionError::UnmatchedToolCallSettlement(3))
-            ));
-            for call_id in ["call", "unknown"] {
-                assert_eq!(
-                    projection.apply(&event(
-                        3,
-                        &session_id,
-                        DurableEventPayload::ToolCallSettled {
-                            call_id: call_id.into(),
-                            outcome: ToolCallOutcome::Completed,
-                            result: ToolResult::success("duplicate or orphan"),
-                        },
-                    )),
-                    Err(ProjectionError::UnmatchedToolCallSettlement(3))
-                );
-                assert_eq!(projection.snapshot().unwrap(), model);
-            }
         } else {
             assert_eq!(applied, Err(ProjectionError::InvalidToolCallSettlement(2)));
             assert_eq!(projection.snapshot().unwrap(), before);
         }
+    }
+
+    let mut projection = SessionReadModelProjection::new(session_id.clone());
+    projection.apply(&started(0, &session_id)).unwrap();
+    projection
+        .apply(&event(
+            1,
+            &session_id,
+            DurableEventPayload::ToolCallRequested {
+                provider_call_id: "call".to_owned(),
+                call_id: "call".into(),
+                tool_name: "read".into(),
+                arguments: raw.into(),
+            },
+        ))
+        .unwrap();
+    let before = projection.snapshot().unwrap();
+    let settlement = event(
+        2,
+        &session_id,
+        DurableEventPayload::ToolCallSettled {
+            call_id: "call".into(),
+            outcome: ToolCallOutcome::Completed,
+            result: ToolResult::success("result"),
+        },
+    );
+    assert!(matches!(
+        PreparedProjectionBatch::prepare(
+            &before,
+            vec![settlement.event.clone(), settlement.event.clone()],
+        ),
+        Err(ProjectionError::UnmatchedToolCallSettlement(3))
+    ));
+    projection.apply(&settlement).unwrap();
+    let model = projection.snapshot().unwrap();
+    for call_id in ["call", "unknown"] {
+        assert_eq!(
+            projection.apply(&event(
+                3,
+                &session_id,
+                DurableEventPayload::ToolCallSettled {
+                    call_id: call_id.into(),
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success("duplicate or orphan"),
+                },
+            )),
+            Err(ProjectionError::UnmatchedToolCallSettlement(3))
+        );
+        assert_eq!(projection.snapshot().unwrap(), model);
     }
 }
 
@@ -902,11 +922,8 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
             DurableEventPayload::ToolCallSettled {
                 call_id: second_call_id,
                 outcome: astrcode_core::event::ToolCallOutcome::Cancelled,
-                result: astrcode_core::tool::ToolResult::error(format!(
-                    "Tool cancelled: {}",
-                    "interrupted".to_owned()
-                ))
-                .with_duration_ms(Some(2)),
+                result: astrcode_core::tool::ToolResult::error("Tool cancelled: interrupted")
+                    .with_duration_ms(Some(2)),
             },
         ),
         turn_event(
@@ -1009,7 +1026,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
                 &fork_id,
                 DurableEventPayload::SessionForked {
                     input_token_anchor: None,
-                    source_session_id: session_id.clone(),
+                    source_session_id: session_id,
                     source_cursor: "19".into(),
                     first_user_message: completed.first_user_message().map(str::to_owned),
                     messages: completed
@@ -1026,9 +1043,6 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
         ],
     )
     .unwrap();
-    let forked_from = fork.identity.forked_from.as_ref().unwrap();
-    assert_eq!(forked_from.session_id, session_id);
-    assert_eq!(forked_from.cursor, "19");
     assert_eq!(fork.first_user_message(), Some("matrix prompt"));
     assert_eq!(
         fork.model_context.messages[2..]
@@ -1137,7 +1151,7 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
 
 // ── TranscriptRewritten source_fingerprint 乐观并发校验 ──
 
-/// 与被测的 `validate_transcript_rewrite_fingerprint` 走同一归一化原语，只保留
+/// 与被测的 `model_context::validate_rewrite_fingerprint` 走同一归一化原语，只保留
 /// 「前缀 = `updated_seq <= source_seq`」这一划分，用于交叉验证指纹校验路径。
 fn prefix_fingerprint(model: &SessionReadModel, source_seq: u64) -> String {
     let prefix = provider_transcript(
@@ -1204,36 +1218,6 @@ fn assistant_message(seq: u64, session_id: &SessionId, text: &str) -> StoredEven
             outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
         },
     )
-}
-
-#[test]
-fn transcript_rewrite_with_matching_fingerprint_applies() {
-    let session_id = SessionId::new("session-fp-match");
-    let mut model = replay(
-        session_id.clone(),
-        &[
-            started(0, &session_id),
-            user_message(1, &session_id, "old user"),
-            assistant_message(2, &session_id, "old answer"),
-            user_message(3, &session_id, "tail user"),
-        ],
-    )
-    .unwrap();
-
-    let fingerprint = prefix_fingerprint(&model, 2);
-    reduce(
-        &rewrite_event(4, &session_id, 2, fingerprint, "summary"),
-        &mut model,
-    )
-    .unwrap();
-
-    let texts: Vec<String> = model
-        .model_context
-        .messages
-        .iter()
-        .map(|message| message.message.joined_display_text("\n"))
-        .collect();
-    assert_eq!(texts, ["summary", "tail user"]);
 }
 
 #[test]

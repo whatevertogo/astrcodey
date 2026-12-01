@@ -121,7 +121,7 @@ where
         })
     }
 
-    pub fn get_frame(&mut self) -> Frame<'_> {
+    fn get_frame(&mut self) -> Frame<'_> {
         Frame {
             cursor_position: None,
             cursor_style: SetCursorStyle::DefaultUserShape,
@@ -171,7 +171,7 @@ where
         self.visible_history_rows = self.visible_history_rows.min(area.top());
     }
 
-    pub fn autoresize(&mut self) -> io::Result<()> {
+    fn autoresize(&mut self) -> io::Result<()> {
         let screen_size = self.size()?;
         if screen_size != self.last_known_screen_size {
             self.last_known_screen_size = screen_size;
@@ -214,7 +214,7 @@ where
         Ok(())
     }
 
-    pub fn hide_cursor(&mut self) -> io::Result<()> {
+    fn hide_cursor(&mut self) -> io::Result<()> {
         self.backend.hide_cursor()?;
         self.hidden_cursor = true;
         Ok(())
@@ -226,11 +226,11 @@ where
         Ok(())
     }
 
-    pub fn set_cursor_style(&mut self, style: SetCursorStyle) -> io::Result<()> {
+    fn set_cursor_style(&mut self, style: SetCursorStyle) -> io::Result<()> {
         queue!(self.backend, style)
     }
 
-    pub fn reset_cursor_style(&mut self) -> io::Result<()> {
+    fn reset_cursor_style(&mut self) -> io::Result<()> {
         self.set_cursor_style(SetCursorStyle::DefaultUserShape)
     }
 

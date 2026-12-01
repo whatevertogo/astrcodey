@@ -36,7 +36,7 @@ pub(crate) fn estimate_raw_message_tokens<'a>(
 }
 
 /// 估算一组已经按 provider 线缆形状构造好的消息。
-pub fn estimate_provider_message_tokens<'a>(
+pub(crate) fn estimate_provider_message_tokens<'a>(
     messages: impl IntoIterator<Item = &'a LlmMessage>,
 ) -> usize {
     apply_request_padding(estimate_raw_message_tokens(messages))
@@ -56,15 +56,6 @@ pub fn estimate_tool_definition_tokens(tools: &[ToolDefinition]) -> usize {
     apply_request_padding(raw_total)
 }
 
-/// 估算已经完成 provider 归一化的完整请求（消息 + 工具定义）。
-pub fn estimate_provider_request_tokens(
-    messages: &[LlmMessage],
-    tools: &[ToolDefinition],
-) -> usize {
-    estimate_provider_message_tokens(messages)
-        .saturating_add(estimate_tool_definition_tokens(tools))
-}
-
 pub(crate) fn apply_request_padding(raw_total: usize) -> usize {
     raw_total
         .saturating_mul(REQUEST_PADDING_NUMERATOR)
@@ -72,7 +63,7 @@ pub(crate) fn apply_request_padding(raw_total: usize) -> usize {
 }
 
 /// 估算单条消息的 token，包含固定消息开销。
-pub fn estimate_message_tokens(message: &LlmMessage) -> usize {
+pub(crate) fn estimate_message_tokens(message: &LlmMessage) -> usize {
     MESSAGE_BASE_TOKENS
         + message
             .content
@@ -82,17 +73,17 @@ pub fn estimate_message_tokens(message: &LlmMessage) -> usize {
 }
 
 /// 按四个字符约等于一个 token 的稳定启发式估算文本。
-pub fn estimate_text_tokens(text: &str) -> usize {
+pub(crate) fn estimate_text_tokens(text: &str) -> usize {
     estimate_char_tokens(text.chars().count()).max(1)
 }
 
 /// 按四个字符约等于一个 token 估算字符数量；零个字符返回零。
-pub fn estimate_char_tokens(chars: usize) -> usize {
+fn estimate_char_tokens(chars: usize) -> usize {
     chars.div_ceil(CHARS_PER_TOKEN)
 }
 
 /// 将 token 预算换算为同一启发式下的最大字符预算。
-pub fn estimate_char_budget(tokens: usize) -> usize {
+pub(crate) fn estimate_char_budget(tokens: usize) -> usize {
     tokens.saturating_mul(CHARS_PER_TOKEN)
 }
 
@@ -180,7 +171,6 @@ mod tests {
             origin: ToolOrigin::Bundled,
         }];
         assert!(estimate_tool_definition_tokens(&tools) > 0);
-        assert!(estimate_provider_request_tokens(std::slice::from_ref(&message), &tools) > 26);
     }
 
     #[test]

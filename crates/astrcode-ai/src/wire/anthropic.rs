@@ -5,7 +5,7 @@
 //! connects config/model state to these pieces.
 
 pub(crate) mod body;
-pub(crate) mod parser;
+mod parser;
 pub(crate) mod transport;
 
 pub(crate) use body::{

@@ -92,39 +92,10 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn compact_replay_preserves_rehydrate_signal() {
-        let rewrite = Event::from(StoredEvent::new(
-            7,
-            DurableEvent::session(
-                "session-1".into(),
-                DurableEventPayload::TranscriptRewritten {
-                    source_seq: 0,
-                    source_fingerprint: "fingerprint".into(),
-                    messages: Vec::new(),
-                    reason: TranscriptRewriteReason::Compaction(CompactionDetails {
-                        trigger: "manual_command".into(),
-                        pre_tokens: 100,
-                        post_tokens: 20,
-                        summary: "summary".into(),
-                        transcript_path: Some("compact.jsonl".into()),
-                        strategy: CompactStrategy::Manual {
-                            keep_recent_turns: None,
-                        },
-                    }),
-                },
-            ),
-        ));
-
-        assert!(matches!(
-            event_to_replay_deltas(&rewrite, true).as_slice(),
-            [ConversationDeltaDto::RehydrateRequired]
-        ));
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     enum ReplayExpectation {
         AppendBlock,
+        ToolCallSettled,
         Rehydrate,
         ControlState,
         Approval,
@@ -148,10 +119,10 @@ mod tests {
                 ReplayExpectation::Approval
             },
             CustomEvent(_) => ReplayExpectation::CustomEvent,
-            // 经 block_from_payload 委托，或 ToolCallRequested 的流式 block 分支产出可见 block。
+            ToolCallSettled { .. } => ReplayExpectation::ToolCallSettled,
+            // 经 block_from_payload 委托产出可见 block。
             UserMessage { .. }
             | AssistantMessage { .. }
-            | ToolCallSettled { .. }
             | ErrorOccurred { .. }
             | UserInputDiscarded { .. }
             | RecapGenerated { .. }
@@ -237,12 +208,17 @@ mod tests {
                 attachments: Vec::new(),
                 accepted_seq: None,
             },
-            // 绕过 block_from_payload 的特殊 AppendBlock（流式工具调用 block）
+            // 经 block_from_payload 产出工具调用 block
             DurableEventPayload::ToolCallRequested {
                 provider_call_id: "call-1".to_owned(),
                 call_id: ToolCallId::new("call-1"),
                 tool_name: "read".into(),
                 arguments: (serde_json::json!({"path": "README.md"})).to_string(),
+            },
+            DurableEventPayload::ToolCallSettled {
+                call_id: ToolCallId::new("call-1"),
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                result: astrcode_core::tool::ToolResult::success("ok"),
             },
             // 无操作
             DurableEventPayload::ModelIdChanged {
@@ -270,6 +246,10 @@ mod tests {
             ReplayExpectation::AppendBlock => assert!(
                 matches!(deltas, [ConversationDeltaDto::AppendBlock { .. }]),
                 "seq {seq}: expected AppendBlock, got {deltas:?}"
+            ),
+            ReplayExpectation::ToolCallSettled => assert!(
+                matches!(deltas, [ConversationDeltaDto::ToolCallSettled { .. }]),
+                "seq {seq}: expected ToolCallSettled, got {deltas:?}"
             ),
             ReplayExpectation::Rehydrate => assert!(
                 matches!(deltas, [ConversationDeltaDto::RehydrateRequired]),

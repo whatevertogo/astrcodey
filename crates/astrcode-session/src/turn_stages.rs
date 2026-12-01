@@ -89,7 +89,7 @@ impl TurnTranscript {
 
     /// 每个 agent step 开始时调用，避免上一 step 的响应泄漏到本 step 的
     /// `AfterProviderResponse` 钩子（历史 bug：不可见输出 step 会重复携带旧消息）。
-    pub(crate) fn reset_latest_provider_response(&mut self) {
+    fn reset_latest_provider_response(&mut self) {
         self.latest_provider_response = None;
     }
 

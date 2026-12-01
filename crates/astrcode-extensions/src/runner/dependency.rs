@@ -21,17 +21,17 @@ pub enum ServiceBlockReason {
 }
 #[derive(Clone)]
 pub(super) struct ServiceDeclaration {
-    pub id: String,
-    pub services: Vec<ServiceKey>,
-    pub dependencies: Vec<ServiceDependency>,
+    pub(super) id: String,
+    pub(super) services: Vec<ServiceKey>,
+    pub(super) dependencies: Vec<ServiceDependency>,
 }
 pub(super) struct DependencyPlan {
-    pub order: Vec<String>,
-    pub blocked: BTreeMap<String, Vec<ServiceBlockReason>>,
+    pub(super) order: Vec<String>,
+    pub(super) blocked: BTreeMap<String, Vec<ServiceBlockReason>>,
     dependents: BTreeMap<String, BTreeSet<String>>,
 }
 impl DependencyPlan {
-    pub fn analyze(declarations: &[ServiceDeclaration]) -> Self {
+    pub(super) fn analyze(declarations: &[ServiceDeclaration]) -> Self {
         let mut providers = BTreeMap::<&ServiceKey, Vec<String>>::new();
         let mut parents = BTreeMap::<String, BTreeSet<String>>::new();
         let mut dependents = BTreeMap::<String, BTreeSet<String>>::new();
@@ -132,7 +132,7 @@ impl DependencyPlan {
             dependents,
         }
     }
-    pub fn affected(&self, roots: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    pub(super) fn affected(&self, roots: impl IntoIterator<Item = String>) -> BTreeSet<String> {
         reachable(&self.dependents, roots)
     }
 }

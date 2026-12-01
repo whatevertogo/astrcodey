@@ -7,43 +7,36 @@ use astrcode_core::{
     types::{ToolCallId, TurnId},
     user_input::UserInput,
 };
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingToolApprovalView {
     pub effective_arguments: serde_json::Value,
     pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingInput {
     pub accepted_seq: u64,
     pub input: UserInput,
     /// 接受时归属的 turn(steering inject);排队输入为 `None`,由后续 turn FIFO 启动。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionExecutionState {
     pub phase: Phase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsettled_turn_id: Option<TurnId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_inputs: Vec<PendingInput>,
     pub pending_tool_calls: HashSet<ToolCallId>,
     pub pending_tool_approvals: BTreeMap<ToolCallId, PendingToolApprovalView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_step: Option<ActiveStepView>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveStepView {
     pub step_index: u32,
     pub attempt: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<StepEndReason>,
 }
 

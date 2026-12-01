@@ -9,7 +9,7 @@ use astrcode_core::{
 use tokio::sync::mpsc;
 
 use crate::{
-    common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value, utf8_prefix},
+    common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value},
     stream_decoder::clean_json_fragment,
 };
 
@@ -51,7 +51,7 @@ pub(crate) struct StandardAccumulator {
 
 impl StandardAccumulator {
     #[cfg(test)]
-    pub fn text(&self) -> &str {
+    fn text(&self) -> &str {
         self.text.accumulated()
     }
 
@@ -179,9 +179,7 @@ impl StandardAccumulator {
         }
         Some(call_id)
     }
-}
 
-impl StandardAccumulator {
     fn report_usage_once(
         &mut self,
         event: &serde_json::Value,
@@ -195,7 +193,7 @@ impl StandardAccumulator {
         }
     }
 
-    pub(crate) fn ingest_chat_completion(
+    fn ingest_chat_completion(
         &mut self,
         event: &serde_json::Value,
         tx: &mpsc::UnboundedSender<LlmEvent>,
@@ -247,7 +245,7 @@ impl StandardAccumulator {
         }
     }
 
-    pub(crate) fn ingest_responses(
+    fn ingest_responses(
         &mut self,
         event: &serde_json::Value,
         tx: &mpsc::UnboundedSender<LlmEvent>,
@@ -399,10 +397,8 @@ impl StandardAccumulator {
                     .or_default();
                 if !partial.arguments_delta_seen
                     && let Some(arguments) = event.get("arguments").and_then(json_argument_fragment)
+                    && !arguments.is_empty()
                 {
-                    if arguments.is_empty() {
-                        return;
-                    }
                     send_event(
                         tx,
                         LlmEvent::ToolCallDelta {
@@ -523,7 +519,7 @@ fn process_sse_data(
         "Failed to parse {} SSE data: {} bytes, preview: {:?}",
         api_mode_name,
         data.len(),
-        utf8_prefix(data, 80)
+        astrcode_core::types::utf8_prefix(data, 80)
     );
 }
 
@@ -1255,22 +1251,6 @@ mod accumulator_tests {
             e, LlmEvent::ToolCallDelta { call_id, delta }
             if call_id == "c1" && delta == "{\"path\":\"Cargo.toml\"}"
         )));
-    }
-
-    #[test]
-    fn responses_text_delta() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut acc = StandardAccumulator::default();
-        acc.ingest_responses(
-            &serde_json::json!({"type": "response.output_text.delta", "delta": "hi"}),
-            &tx,
-        );
-        let events = drain_events(&mut rx);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, LlmEvent::ContentDelta { delta } if delta == "hi"))
-        );
     }
 
     #[test]

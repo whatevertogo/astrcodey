@@ -88,5 +88,3 @@ Must return exactly these XML blocks in this order:
 - Preserve exact file paths, function names, error messages, and user corrections.
 - If a value is unknown, write a short best-effort placeholder instead of omitting the section.
 - If a section has no content, write "(none)" rather than omitting it.
-
-{{RUNTIME_CONTEXT}}

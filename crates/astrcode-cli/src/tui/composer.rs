@@ -73,7 +73,7 @@ impl ComposerState {
         true
     }
 
-    pub fn insert_str(&mut self, text: &str) -> bool {
+    fn insert_str(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }

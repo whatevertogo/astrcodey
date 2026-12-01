@@ -7,14 +7,9 @@
 //! ## 扩展动态贡献流程
 //!
 //! 扩展不直接依赖此模块。它们实现 `PromptBuildHandler` 返回
-//! `PromptContributions`（定义在 `astrcode-extension-sdk`）。Session 每轮收集
-//! 最新贡献，由 [`PromptEngine`] 组装完整 prompt。
-//!
-//! ```text
-//! TurnRunner (每轮)
-//!   → ExtensionRunner::collect_prompt_contributions_typed()
-//!   → PromptEngine::assemble(input)
-//! ```
+//! `PromptContributions`（定义在 `astrcode-core`，由 `astrcode-extension-sdk`
+//! re-export）。Session 通过 `PromptContributor::collect_prompt_contributions()` 收集
+//! 最新贡献，映射为 [`ExtensionPromptBlock`] 后由 [`PromptEngine::assemble`] 组装完整 prompt。
 //!
 //! Native session 会在下一轮把 MCP 断连/重连、skill 文件变化等反映到 prompt；
 //! fork 继承的 prompt 则保持创建时文本不变。
@@ -28,7 +23,7 @@ mod provider_messages;
 mod tool_summary;
 
 pub use prompt_files::load_prompt_files;
-pub use provider_messages::system_messages_from_prompt;
+pub(crate) use provider_messages::system_messages_from_prompt;
 
 /// 从宿主环境加载到的 prompt 文件内容。
 #[derive(Debug, Clone, Default)]
@@ -105,20 +100,19 @@ const TASK_GUIDELINES: &str =
      Keep its `in_progress` item aligned with the current phase, and let `activeForm` carry \
      routine status instead of duplicating that status in prose.\n- Delegate to `agent` only for \
      clear, non-trivial subtasks that benefit from isolation or parallel investigation; handle \
-     simple lookups, known-path reads, and small direct edits yourself.\n\n## Background \
-     work\n\n## Verification\n- Verify before claiming completion. If you cannot verify, say so \
-     explicitly — never manufacture passing results.\n- Complete all edits before reporting \
-     success.\n\n## Risk judgment\nConsider the reversibility and blast radius of actions. Freely \
-     take local, reversible actions like editing files or running tests. For actions that are \
-     hard to reverse or affect shared systems (force-pushing, deleting branches, modifying CI \
-     pipelines, sending messages to external services), confirm with the user before proceeding. \
-     The cost of pausing to confirm is low; the cost of an unwanted action can be very \
-     high.\n\n## Git\nCreate new commits. Never amend/force-push, skip hooks, or modify git \
-     config. Fetch before pushing. Never commit secrets or credentials.\n\n## Planning\nFor \
-     multi-file changes, ambiguous scope, or risky modifications, proactively switch to plan mode \
-     to design before implementing. Do not plan for simple, well-understood tasks.\n\n## \
-     Precedence\nUser Rules and Project Rules override the defaults in this section when they \
-     conflict.";
+     simple lookups, known-path reads, and small direct edits yourself.\n\n## Verification\n- \
+     Verify before claiming completion. If you cannot verify, say so explicitly — never \
+     manufacture passing results.\n- Complete all edits before reporting success.\n\n## Risk \
+     judgment\nConsider the reversibility and blast radius of actions. Freely take local, \
+     reversible actions like editing files or running tests. For actions that are hard to reverse \
+     or affect shared systems (force-pushing, deleting branches, modifying CI pipelines, sending \
+     messages to external services), confirm with the user before proceeding. The cost of pausing \
+     to confirm is low; the cost of an unwanted action can be very high.\n\n## Git\nCreate new \
+     commits. Never amend/force-push, skip hooks, or modify git config. Fetch before pushing. \
+     Never commit secrets or credentials.\n\n## Planning\nFor multi-file changes, ambiguous \
+     scope, or risky modifications, proactively switch to plan mode to design before \
+     implementing. Do not plan for simple, well-understood tasks.\n\n## Precedence\nUser Rules \
+     and Project Rules override the defaults in this section when they conflict.";
 
 const COMMUNICATION: &str =
     "Keep the user oriented without narrating routine tool use.\n\nBefore starting non-trivial \

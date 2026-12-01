@@ -74,10 +74,6 @@ pub(super) fn set_uncertain(meta: &SessionMeta, uncertain: UncertainDurability) 
     *meta.uncertain_durability.lock() = Some(uncertain);
 }
 
-fn restore_uncertain(meta: &SessionMeta, uncertain: UncertainDurability) {
-    set_uncertain(meta, uncertain);
-}
-
 pub(super) fn pending_through_seq(meta: &SessionMeta) -> Option<u64> {
     meta.uncertain_durability
         .lock()
@@ -129,7 +125,7 @@ pub(super) fn take_uncertain(
 }
 
 /// The event log must sit exactly at the batch's first seq before an append.
-pub(super) async fn ensure_log_positioned_for(
+pub(super) fn ensure_log_positioned_for(
     meta: &SessionMeta,
     prepared: &PreparedProjectionBatch,
 ) -> Result<(), StorageError> {
@@ -167,7 +163,7 @@ pub(super) async fn apply_confirmed_projection(
     let log_next_seq = meta.log.count();
     let expected_next_seq = through_seq.checked_add(1).ok_or_else(sequence_overflow)?;
     if log_next_seq != expected_next_seq {
-        restore_uncertain(
+        set_uncertain(
             meta,
             UncertainDurability::PendingProjection {
                 batch,
@@ -193,7 +189,7 @@ pub(super) async fn apply_confirmed_projection(
     // projection cannot have advanced past the pending batch.
     if projection_next_seq != batch.first_seq() {
         let first_seq = batch.first_seq();
-        restore_uncertain(
+        set_uncertain(
             meta,
             UncertainDurability::PendingProjection {
                 batch,

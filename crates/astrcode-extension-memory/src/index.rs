@@ -10,8 +10,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) const INDEX_FILE: &str = "memory_index.json";
-pub(crate) const ENTITIES_FILE: &str = "entities_index.json";
+const INDEX_FILE: &str = "memory_index.json";
+const ENTITIES_FILE: &str = "entities_index.json";
 const INDEX_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 // ─── Turn event channel ──────────────────────────────────────────────────
 
 /// Turn 内扩展/工具 → event bridge 的有界入口；背压显式返回，durable 由单 worker 保序。
-pub type TurnEventTx = astrcode_core::event::EventSender;
+pub(crate) type TurnEventTx = astrcode_core::event::EventSender;
 
 /// StepEnd 生命周期钩子：失败只记录 warn，不中断 turn。
 pub(crate) async fn on_step_end_best_effort(
@@ -121,7 +121,7 @@ impl SharedTurnContext {
     }
 
     /// 构造各 tool hook ctx 共用的 `ModelSelection`。
-    pub(crate) fn model_selection(&self) -> ModelSelection {
+    fn model_selection(&self) -> ModelSelection {
         ModelSelection::simple(self.model_id.clone())
     }
 }

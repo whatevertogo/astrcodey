@@ -18,27 +18,6 @@ pub use crate::{
     },
 };
 
-/// Test-only access to runtime components.
-pub trait ServerRuntimeTestExt {
-    fn event_store(&self) -> &Arc<dyn SessionStore>;
-    fn config_manager(&self) -> &Arc<ConfigManager>;
-    fn extension_runner(&self) -> &Arc<ExtensionRunner>;
-}
-
-impl ServerRuntimeTestExt for ServerRuntime {
-    fn event_store(&self) -> &Arc<dyn SessionStore> {
-        ServerRuntime::event_store(self)
-    }
-
-    fn config_manager(&self) -> &Arc<ConfigManager> {
-        ServerRuntime::config_manager(self)
-    }
-
-    fn extension_runner(&self) -> &Arc<ExtensionRunner> {
-        ServerRuntime::extension_runner(self)
-    }
-}
-
 /// Mirrors the production bootstrap host-router wiring so integration tests load
 /// bundled extensions against the same backends instead of re-deriving them.
 pub fn bind_extension_host_router_for_test(
@@ -51,7 +30,6 @@ pub fn bind_extension_host_router_for_test(
 }
 
 /// Builds a runtime from already assembled test components.
-#[allow(clippy::too_many_arguments)] // Mirrors the runtime's owned components.
 pub fn assemble_server_runtime(
     event_store: Arc<dyn SessionStore>,
     config_manager: Arc<ConfigManager>,

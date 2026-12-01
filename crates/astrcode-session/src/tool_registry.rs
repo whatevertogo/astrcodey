@@ -137,10 +137,6 @@ impl ToolRegistry {
             .unwrap_or(ExecutionMode::Sequential)
     }
 
-    pub fn find_definition(&self, name: &str) -> Option<ToolDefinition> {
-        self.tools.get(name).map(|entry| entry.definition.clone())
-    }
-
     pub(crate) fn find_prompt_metadata(&self, name: &str) -> Option<ToolPromptMetadata> {
         self.tools
             .get(name)
@@ -516,14 +512,16 @@ mod tests {
         let without_shell = registry.filtered(&SessionToolSelection::All {
             except: vec!["shell".into()],
         });
-        assert!(without_shell.find_definition("shell").is_none());
-        assert!(without_shell.find_definition("read").is_some());
+        let without_shell_defs = without_shell.list_definitions();
+        assert!(!without_shell_defs.iter().any(|d| d.name == "shell"));
+        assert!(without_shell_defs.iter().any(|d| d.name == "read"));
 
         let only_shell = registry.filtered(&SessionToolSelection::Only {
             names: vec!["missing".into(), "shell".into(), "shell".into()],
         });
-        assert!(only_shell.find_definition("read").is_none());
-        assert!(only_shell.find_definition("shell").is_some());
+        let only_shell_defs = only_shell.list_definitions();
+        assert!(!only_shell_defs.iter().any(|d| d.name == "read"));
+        assert!(only_shell_defs.iter().any(|d| d.name == "shell"));
     }
 
     #[test]

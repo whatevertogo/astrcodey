@@ -183,7 +183,7 @@ pub fn scrollback_entry_to_lines(
 ///
 /// Dispatches through `MessageRendererRegistry` for extension messages,
 /// then applies role-specific header/body/separator rendering.
-pub fn render_message(
+fn render_message(
     msg: &Message,
     width: u16,
     theme: &Theme,

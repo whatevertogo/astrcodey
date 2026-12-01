@@ -43,7 +43,7 @@ impl ModeState {
         });
     }
 
-    pub(crate) fn acknowledge_transition(&mut self, contribution_id: &str) -> bool {
+    fn acknowledge_transition(&mut self, contribution_id: &str) -> bool {
         let matches = self
             .pending_transition
             .as_ref()
@@ -76,7 +76,7 @@ pub(crate) async fn load_mode_state(root: &Path) -> Result<ModeState, String> {
 }
 
 #[cfg(test)]
-pub(crate) async fn save_mode_state(root: &Path, state: &ModeState) -> Result<(), String> {
+async fn save_mode_state(root: &Path, state: &ModeState) -> Result<(), String> {
     hostpaths::write_json_state_async(root.join(MODE_STATE_FILE), state)
         .await
         .map_err(|e| format!("save mode state: {e}"))
@@ -123,7 +123,7 @@ pub(crate) async fn acknowledge_mode_transition(
     .map_err(|error| format!("ack mode transition: {error}"))
 }
 
-pub(crate) fn plan_file_path(plan_dir: &Path) -> PathBuf {
+fn plan_file_path(plan_dir: &Path) -> PathBuf {
     plan_dir.join(PLAN_FILE)
 }
 
@@ -147,14 +147,6 @@ pub(crate) fn save_plan(plan_dir: &Path, content: &str) -> Result<String, String
 mod tests {
     use super::*;
 
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .join("astrcode-mode-store-tests")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&root);
-        root
-    }
-
     #[test]
     fn initial_state_is_code_mode() {
         let state = ModeState::initial();
@@ -164,7 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trip_mode_state() {
-        let root = test_root("round-trip");
+        let dir = tempfile::tempdir().unwrap();
         let state = ModeState {
             current_mode: "plan".into(),
             previous_mode: Some("code".into()),
@@ -174,20 +166,21 @@ mod tests {
             }),
             user_initiated: false,
         };
-        save_mode_state(&root, &state).await.unwrap();
-        let loaded = load_mode_state(&root).await.unwrap();
+        save_mode_state(dir.path(), &state).await.unwrap();
+        let loaded = load_mode_state(dir.path()).await.unwrap();
         assert_eq!(loaded, state);
     }
 
     #[tokio::test]
     async fn transition_is_retryable_and_old_ack_cannot_clear_a_newer_transition() {
-        let root = test_root("exact-transition-ack");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let mut state = ModeState::initial();
         state.replace_pending_transition(Some("enter plan".into()));
         let first_id = state.pending_transition.as_ref().unwrap().id.clone();
-        save_mode_state(&root, &state).await.unwrap();
+        save_mode_state(root, &state).await.unwrap();
 
-        let prepared_again = load_mode_state(&root).await.unwrap();
+        let prepared_again = load_mode_state(root).await.unwrap();
         assert_eq!(
             prepared_again.pending_transition.as_ref().unwrap().id,
             first_id,
@@ -196,19 +189,19 @@ mod tests {
 
         state.replace_pending_transition(Some("return to code".into()));
         let newer = state.pending_transition.clone().unwrap();
-        save_mode_state(&root, &state).await.unwrap();
-        acknowledge_mode_transition(&root, &first_id).await.unwrap();
+        save_mode_state(root, &state).await.unwrap();
+        acknowledge_mode_transition(root, &first_id).await.unwrap();
         assert_eq!(
-            load_mode_state(&root)
+            load_mode_state(root)
                 .await
                 .unwrap()
                 .pending_transition
                 .as_ref(),
             Some(&newer)
         );
-        acknowledge_mode_transition(&root, &newer.id).await.unwrap();
+        acknowledge_mode_transition(root, &newer.id).await.unwrap();
         assert!(
-            load_mode_state(&root)
+            load_mode_state(root)
                 .await
                 .unwrap()
                 .pending_transition
@@ -218,18 +211,18 @@ mod tests {
 
     #[test]
     fn save_and_load_plan_artifact() {
-        let dir = test_root("plan-artifact");
+        let dir = tempfile::tempdir().unwrap();
         let content = "# Plan: test\n\n## Goal\n\nDo something.\n";
-        let path = save_plan(&dir, content).unwrap();
+        let path = save_plan(dir.path(), content).unwrap();
         assert!(path.ends_with("plan.md"));
 
-        let loaded = load_plan(&dir).unwrap();
+        let loaded = load_plan(dir.path()).unwrap();
         assert_eq!(loaded.unwrap(), content);
     }
 
     #[test]
     fn load_plan_returns_none_when_missing() {
-        let dir = test_root("no-plan");
-        assert!(load_plan(&dir).unwrap().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_plan(dir.path()).unwrap().is_none());
     }
 }

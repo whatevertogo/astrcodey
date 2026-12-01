@@ -18,8 +18,8 @@ use super::{
 use crate::host_router::InvokeContext;
 
 pub(super) struct ServiceEntry {
-    pub handler: Arc<dyn ServiceHandler>,
-    pub generation: Arc<ExtensionGenerationEntry>,
+    pub(super) handler: Arc<dyn ServiceHandler>,
+    pub(super) generation: Arc<ExtensionGenerationEntry>,
 }
 pub(crate) struct ServiceDispatcher {
     index: parking_lot::RwLock<Weak<HandlerIndex>>,

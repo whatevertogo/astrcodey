@@ -14,7 +14,7 @@ use crate::{
     wire::anthropic as anthropic_wire,
 };
 
-pub struct AnthropicProvider {
+pub(crate) struct AnthropicProvider {
     config: LlmClientConfig,
     model_id: String,
     model_limits_val: ModelLimits,
@@ -22,7 +22,7 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    pub fn new(
+    pub(crate) fn new(
         config: LlmClientConfig,
         model_id: String,
         max_tokens: u32,

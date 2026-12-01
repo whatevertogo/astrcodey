@@ -5,7 +5,7 @@
 
 /// 标识符验证错误类型。
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum IdError {
+pub(super) enum IdError {
     /// ID 中包含无效字符。
     #[error("Invalid characters in ID: {0}")]
     InvalidCharacters(String),
@@ -18,7 +18,7 @@ pub enum IdError {
 ///
 /// 仅允许 ASCII 字母数字、连字符和下划线。
 /// 拒绝 `.` 和 `:` 以防止路径遍历攻击。
-pub fn validate_session_id(id: &str) -> Result<(), IdError> {
+pub(super) fn validate_session_id(id: &str) -> Result<(), IdError> {
     if id.is_empty() {
         return Err(IdError::InvalidCharacters("empty ID".into()));
     }

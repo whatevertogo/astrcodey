@@ -29,8 +29,8 @@ use plan::{PreparedCompactInput, visible_message_text};
 pub use post_compact::append_compact_retained_context;
 
 use crate::{
-    COMPACT_SUMMARY_MARKER, CompactError, CompactResult, CompactSkipReason,
-    CompactSummaryRenderOptions, is_prompt_too_long_message, is_synthetic_context_message,
+    CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions,
+    is_prompt_too_long_message, is_synthetic_context_message,
 };
 
 pub struct CompactExecution {
@@ -57,16 +57,6 @@ impl From<CompactParseError> for CompactError {
     fn from(value: CompactParseError) -> Self {
         Self::Parse(value.to_string())
     }
-}
-
-/// 不调用 LLM 的 compact fallback，并使用指定的 summary 渲染选项。
-#[cfg(test)]
-fn compact_messages_with_render_options(
-    messages: &[LlmMessage],
-    system_prompt: Option<&str>,
-    render_options: &CompactSummaryRenderOptions,
-) -> Result<CompactResult, CompactSkipReason> {
-    compact_messages_with_render_options_and_keep(messages, system_prompt, render_options, None)
 }
 
 fn compact_messages_with_render_options_and_keep(
@@ -574,13 +564,15 @@ scratchpad that should not survive
         let message = assemble::compact_summary_message_text(
             "1. Primary Request and Intent:\n   keep user intent",
             &CompactSummaryRenderOptions {
-                transcript_path: Some("C:\\Users\\18794\\.astrcode\\compact.jsonl".into()),
+                transcript_path: Some(r"C:\workspace\.astrcode\compact.jsonl".into()),
                 custom_instructions: Vec::new(),
             },
         );
         assert!(message.starts_with("<compact_summary>\nThis session is being continued"));
         assert!(message.contains("Resume directly: do not acknowledge this summary"));
-        assert!(message.contains("read the full transcript at C:\\Users\\18794"));
+        assert!(
+            message.contains(r"read the full transcript at C:\workspace\.astrcode\compact.jsonl")
+        );
         assert_eq!(
             assemble::parse_compact_summary_message(&message)
                 .unwrap()
@@ -591,7 +583,7 @@ scratchpad that should not survive
         let with_instructions = assemble::compact_summary_message_text(
             "1. Primary Request and Intent:\n   keep user intent",
             &CompactSummaryRenderOptions {
-                transcript_path: Some("C:\\Users\\18794\\.astrcode\\compact.jsonl".into()),
+                transcript_path: Some(r"C:\workspace\.astrcode\compact.jsonl".into()),
                 custom_instructions: vec![
                     "keep plan checklist".into(),
                     "keep active agent handles".into(),
@@ -610,13 +602,8 @@ scratchpad that should not survive
     #[test]
     fn compact_prompts_keep_the_required_analysis_and_summary_contract() {
         let settings = ContextSettings::default();
-        let prompt = prompt::render_compact_contract(
-            Some("system prompt"),
-            &plan::CompactPromptMode::Fresh,
-            &settings,
-            None,
-            &[],
-        );
+        let prompt =
+            prompt::render_compact_contract(&plan::CompactPromptMode::Fresh, &settings, None, &[]);
         for section in parse::REQUIRED_SUMMARY_SECTIONS {
             assert!(prompt.contains(section), "missing {section}");
         }
@@ -626,7 +613,6 @@ scratchpad that should not survive
         assert!(!prompt.contains("<recent_user_context_digest>"));
 
         let repair = prompt::render_compact_contract(
-            None,
             &plan::CompactPromptMode::Fresh,
             &settings,
             Some("missing section"),
@@ -647,8 +633,13 @@ scratchpad that should not survive
             LlmMessage::assistant("answer"),
             LlmMessage::user("recent"),
         ];
-        let result =
-            compact_messages_with_render_options(&messages, None, &Default::default()).unwrap();
+        let result = compact_messages_with_render_options_and_keep(
+            &messages,
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(result.messages_removed, 4);
         assert_eq!(result.retained_messages.len(), 1);
@@ -670,8 +661,13 @@ scratchpad that should not survive
             LlmMessage::assistant("answer"),
             LlmMessage::user("recent real"),
         ];
-        let result =
-            compact_messages_with_render_options(&messages, None, &Default::default()).unwrap();
+        let result = compact_messages_with_render_options_and_keep(
+            &messages,
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(result.retained_messages.len(), 1);
         assert_eq!(
@@ -701,14 +697,31 @@ scratchpad that should not survive
     fn split_compact_start_skips_unsafe_user_turn_boundary() {
         let messages = vec![
             LlmMessage::user("old"),
+            LlmMessage::assistant("old answer"),
+            LlmMessage::user("mid"),
             assistant_tool_call("c1", "read", json!({"path": "a"})),
-            LlmMessage::tool("read", "c1", "done", false),
             LlmMessage::user("recent"),
             LlmMessage::assistant("done"),
         ];
+        assert!(!can_split_after(&messages, 3));
         let keep_start = split_compact_start(&messages, Some(1)).unwrap();
-        assert_eq!(keep_start, 3);
-        assert_eq!(visible_message_text(&messages[keep_start]), "recent");
+        assert_eq!(keep_start, 2);
+        assert_eq!(visible_message_text(&messages[keep_start]), "mid");
+
+        let with_tool_result = vec![
+            LlmMessage::user("old"),
+            LlmMessage::assistant("old answer"),
+            LlmMessage::user("mid"),
+            assistant_tool_call("c1", "read", json!({"path": "a"})),
+            LlmMessage::tool("read", "c1", "done", false),
+            LlmMessage::user("recent"),
+        ];
+        let turn_starts = user_turn_starts(&with_tool_result);
+        assert!(!can_split_after(&with_tool_result, 3));
+        assert_eq!(
+            adjust_keep_start_to_safe_boundary(&with_tool_result, &turn_starts, 4),
+            Some(2)
+        );
     }
 
     #[test]

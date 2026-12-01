@@ -875,10 +875,10 @@ impl ExtensionRunner {
             .lock()
             .insert(session_id.clone());
         let lanes = self.take_custom_event_session_lanes(session_id);
-        for (_, lane) in &lanes {
+        for lane in &lanes {
             lane.consumer.cancellation.cancel();
         }
-        for (_, lane) in lanes {
+        for lane in lanes {
             lane.stopped.cancelled().await;
         }
     }
@@ -890,7 +890,7 @@ impl ExtensionRunner {
     }
 
     pub fn forget_custom_event_session(&self, session_id: &SessionId) {
-        for (_, lane) in self.take_custom_event_session_lanes(session_id) {
+        for lane in self.take_custom_event_session_lanes(session_id) {
             lane.consumer.cancellation.cancel();
         }
         self.custom_event_quiescing.lock().remove(session_id);
@@ -899,16 +899,13 @@ impl ExtensionRunner {
             .retain(|key, _| key.session_id != *session_id);
     }
 
-    fn take_custom_event_session_lanes(
-        &self,
-        session_id: &SessionId,
-    ) -> Vec<(CustomEventLaneId, Arc<CustomEventLane>)> {
+    fn take_custom_event_session_lanes(&self, session_id: &SessionId) -> Vec<Arc<CustomEventLane>> {
         let mut lanes = self.custom_event_lanes.lock();
         let mut removed = Vec::new();
         lanes.retain(|lane_id, lane| {
             if lane_id.session_id == *session_id {
                 if let Some(lane) = lane.upgrade() {
-                    removed.push((lane_id.clone(), lane));
+                    removed.push(lane);
                 }
                 false
             } else {

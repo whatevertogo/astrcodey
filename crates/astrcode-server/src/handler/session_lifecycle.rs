@@ -1,6 +1,6 @@
 //! 会话创建、恢复与 fork。
 
-use astrcode_core::{tool::SessionToolSelection, types::SessionId};
+use astrcode_core::types::SessionId;
 use astrcode_protocol::events::{ClientNotification, SessionListItemDto};
 
 use super::{CommandHandler, HandlerError};
@@ -44,18 +44,9 @@ impl CommandHandler {
         &mut self,
         working_dir: String,
     ) -> Result<SessionId, HandlerError> {
-        self.create_session_with_tool_selection(working_dir, None)
-            .await
-    }
-
-    pub(crate) async fn create_session_with_tool_selection(
-        &mut self,
-        working_dir: String,
-        tool_selection: Option<SessionToolSelection>,
-    ) -> Result<SessionId, HandlerError> {
         match self
             .session_commands
-            .create_session(working_dir, tool_selection)
+            .create_session(working_dir, None)
             .await
         {
             Ok(session_id) => {

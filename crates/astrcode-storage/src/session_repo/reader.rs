@@ -188,13 +188,7 @@ impl SessionReader for FileSystemSessionRepository {
         &self,
         session_id: &SessionId,
     ) -> Result<Arc<SessionReadModel>, StorageError> {
-        validate_storage_session_id(session_id)?;
-        let recycled_dir = self
-            .find_recycled_session_dir(session_id)
-            .await
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let events =
-            EventLog::replay_read_only(Self::event_log_path(&recycled_dir, session_id)).await?;
+        let events = self.recycled_events(session_id).await?;
         let model = replay(session_id.clone(), &events).map_err(corrupt_projection)?;
         Ok(Arc::new(model))
     }

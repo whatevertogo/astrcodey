@@ -131,7 +131,7 @@ fn validate_openai_schema(
         }
     }
 
-    let object_depth = if is_object_schema(schema) {
+    let object_depth = if is_object_schema_object(object) {
         let object_depth = parent_object_depth + 1;
         if object_depth > OPENAI_MAX_NESTING_DEPTH {
             return Err(schema_error(
@@ -441,7 +441,7 @@ fn validate_anthropic_schema(
         }
     }
 
-    if is_object_schema(schema) {
+    if is_object_schema_object(object) {
         if object.get("additionalProperties") != Some(&Value::Bool(false)) {
             return Err(schema_error(
                 tool,
@@ -602,20 +602,16 @@ fn validate_local_refs(
                 &format!("{provider_name} strict `$ref` must be a string"),
             )
         })?;
-        if reference != "#" && !reference.starts_with("#/") {
+        let Some(pointer) = reference
+            .strip_prefix('#')
+            .filter(|pointer| pointer.is_empty() || pointer.starts_with('/'))
+        else {
             return Err(schema_error(
                 tool,
                 &child_path(path, "$ref"),
                 &format!("{provider_name} strict schemas do not support external `$ref` values"),
             ));
-        }
-        let pointer = reference.strip_prefix('#').ok_or_else(|| {
-            schema_error(
-                tool,
-                &child_path(path, "$ref"),
-                &format!("{provider_name} strict schemas require local `$ref` values"),
-            )
-        })?;
+        };
         let target = root.pointer(pointer).ok_or_else(|| {
             schema_error(
                 tool,
@@ -735,10 +731,6 @@ fn required_property_names<'a>(
 fn empty_object() -> &'static Map<String, Value> {
     static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(Map::new)
-}
-
-fn is_object_schema(schema: &Value) -> bool {
-    schema.as_object().is_some_and(is_object_schema_object)
 }
 
 fn is_tool_parameters_object(schema: &Value) -> bool {

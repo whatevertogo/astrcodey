@@ -242,7 +242,7 @@ impl SessionEventSink {
     }
 
     /// Append and fsync one event in the same ordered lane before publishing it.
-    pub async fn append_and_sync(
+    pub(crate) async fn append_and_sync(
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,
@@ -259,7 +259,7 @@ impl SessionEventSink {
     /// 的保证,保留的语义是:同一线程按序产生的事件按序到达(durable 发送方
     /// 在发后续 live 前都会 await durable 提交)。需要与 durable 严格同序的
     /// live 事件走 [`Self::publish_live_required`]。
-    pub fn publish_live(&self, event: LiveEvent) -> Result<(), SessionEventPublishError> {
+    pub(crate) fn publish_live(&self, event: LiveEvent) -> Result<(), SessionEventPublishError> {
         {
             let state = self.state.lock();
             if state.closed || state.inactive_sessions.contains(&event.session_id) {
@@ -272,7 +272,7 @@ impl SessionEventSink {
         Ok(())
     }
 
-    pub async fn publish_live_required(
+    pub(crate) async fn publish_live_required(
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: LiveEvent,

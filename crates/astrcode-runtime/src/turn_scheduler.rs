@@ -32,11 +32,10 @@ mod delivery;
 mod lifecycle;
 mod queue;
 
-use std::{future::Future, panic::AssertUnwindSafe, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use astrcode_core::{event::Phase, types::*, user_input::UserInput};
 use astrcode_session::{SessionError, TurnFinalization, TurnHandle};
-use futures_util::FutureExt;
 use thiserror::Error;
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -258,36 +257,21 @@ impl TurnScheduler {
             .map_err(|_| TurnScheduleError::BackgroundTasksClosed)
     }
 
-    pub(crate) fn spawn_owned<F>(
-        &self,
-        task: F,
-    ) -> Result<tokio::task::JoinHandle<F::Output>, TurnScheduleError>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        self.owned_tasks
-            .spawn(task)
-            .map_err(|_| TurnScheduleError::BackgroundTasksClosed)
-    }
-
     pub(crate) fn spawn_owned_named(
         &self,
         name: &'static str,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Result<tokio::task::JoinHandle<()>, TurnScheduleError> {
-        self.spawn_owned(async move {
-            if AssertUnwindSafe(task).catch_unwind().await.is_err() {
-                tracing::error!(task = name, "owned background task panicked");
-            }
-        })
+        self.owned_tasks
+            .spawn_named(name, task)
+            .map_err(|_| TurnScheduleError::BackgroundTasksClosed)
     }
 
-    pub(crate) fn stop_task_admission(&self) {
+    fn stop_task_admission(&self) {
         self.owned_tasks.stop_accepting();
     }
 
-    pub(crate) async fn wait_for_task_admissions(&self) {
+    async fn wait_for_task_admissions(&self) {
         self.owned_tasks.wait_for_admissions().await;
     }
 

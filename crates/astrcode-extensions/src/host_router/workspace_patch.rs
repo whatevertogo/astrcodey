@@ -227,7 +227,7 @@ fn apply_file_patch(
         }
     } else {
         match resolve_write_target(root, label, capability, true) {
-            Ok((parent, file_name, _)) => parent.join(file_name),
+            Ok((parent, file_name)) => parent.join(file_name),
             Err(error) => return failed(kind, label, &error.message),
         }
     };

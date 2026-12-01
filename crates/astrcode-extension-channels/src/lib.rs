@@ -45,34 +45,34 @@ pub fn extension() -> Arc<dyn Extension> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ChannelsConfig {
+struct ChannelsConfig {
     #[serde(default)]
-    pub telegram: TelegramChannelConfig,
+    telegram: TelegramChannelConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct TelegramChannelConfig {
+struct TelegramChannelConfig {
     #[serde(default)]
-    pub enabled: bool,
+    enabled: bool,
     #[serde(default)]
-    pub bot_token: Option<String>,
+    bot_token: Option<String>,
     #[serde(default)]
-    pub bot_token_env: Option<String>,
+    bot_token_env: Option<String>,
     #[serde(default)]
-    pub allowed_chat_ids: Vec<String>,
+    allowed_chat_ids: Vec<String>,
     #[serde(default)]
-    pub allow_all_chats: bool,
+    allow_all_chats: bool,
     #[serde(default)]
-    pub register_commands: bool,
+    register_commands: bool,
     #[serde(default)]
-    pub streaming: bool,
+    streaming: bool,
     #[serde(default = "default_request_timeout_secs")]
-    pub request_timeout_secs: u64,
+    request_timeout_secs: u64,
     #[serde(default = "default_poll_timeout_secs")]
-    pub poll_timeout_secs: u64,
+    poll_timeout_secs: u64,
     #[serde(default = "default_max_reply_chars")]
-    pub max_reply_chars: usize,
+    max_reply_chars: usize,
 }
 
 impl Default for TelegramChannelConfig {

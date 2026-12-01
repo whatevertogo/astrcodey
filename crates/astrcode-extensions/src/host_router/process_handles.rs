@@ -223,20 +223,11 @@ fn process_state(output: &ProcessOutputState) -> HostProcessState {
     }
 }
 
+#[derive(Default)]
 pub(super) struct ProcessHandleStore {
     entries: Mutex<HashMap<String, Arc<ProcessEntry>>>,
     session_process_permits: Mutex<HashMap<String, Arc<Semaphore>>>,
     session_handle_permits: Mutex<HashMap<String, Arc<Semaphore>>>,
-}
-
-impl Default for ProcessHandleStore {
-    fn default() -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-            session_process_permits: Mutex::new(HashMap::new()),
-            session_handle_permits: Mutex::new(HashMap::new()),
-        }
-    }
 }
 
 impl ProcessHandleStore {

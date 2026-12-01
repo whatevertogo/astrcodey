@@ -29,7 +29,7 @@ pub(crate) enum GoalStatus {
 }
 
 impl GoalStatus {
-    pub(crate) fn allows_create_replacement(self) -> bool {
+    fn allows_create_replacement(self) -> bool {
         self == Self::Complete
     }
 
@@ -139,7 +139,7 @@ impl GoalState {
         self.goal_id == other.goal_id && self.revision == other.revision
     }
 
-    pub(crate) fn same_lifecycle_state(&self, other: &Self) -> bool {
+    fn same_lifecycle_state(&self, other: &Self) -> bool {
         self.goal_id == other.goal_id
             && self.status == other.status
             && self.token_budget == other.token_budget

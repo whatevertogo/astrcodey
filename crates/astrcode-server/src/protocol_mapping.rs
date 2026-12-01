@@ -100,7 +100,7 @@ pub(crate) fn agent_session_link_to_dto(link: &AgentSessionLinkView) -> AgentSes
     }
 }
 
-pub(crate) fn session_snapshot(state: &SessionReadModel) -> SessionSnapshot {
+fn session_snapshot(state: &SessionReadModel) -> SessionSnapshot {
     SessionSnapshot {
         session_id: state.identity.session_id.to_string(),
         cursor: state.cursor(),
@@ -272,16 +272,14 @@ pub(crate) fn command_info_to_dto(command: CommandInfo) -> SlashCommandInfoDto {
     }
 }
 
-pub(crate) fn command_availability_to_dto(
-    availability: CommandAvailability,
-) -> CommandAvailabilityDto {
+fn command_availability_to_dto(availability: CommandAvailability) -> CommandAvailabilityDto {
     match availability {
         CommandAvailability::AllTransports => CommandAvailabilityDto::AllTransports,
         CommandAvailability::InteractiveOnly => CommandAvailabilityDto::InteractiveOnly,
     }
 }
 
-pub(crate) fn command_execution_to_dto(execution: CommandExecution) -> CommandExecutionDto {
+fn command_execution_to_dto(execution: CommandExecution) -> CommandExecutionDto {
     match execution {
         CommandExecution::Extension => CommandExecutionDto::Extension,
         CommandExecution::Host(command) => CommandExecutionDto::Host(match command {

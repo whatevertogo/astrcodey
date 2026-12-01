@@ -17,8 +17,7 @@ use astrcode_core::{
     types::{Cursor, SessionId},
 };
 use astrcode_session_projection::{
-    AgentSessionLinkView, PreparedProjectionBatch, SessionReadModel, SessionReadModelProjection,
-    SessionSummary,
+    PreparedProjectionBatch, SessionReadModel, SessionReadModelProjection, SessionSummary,
 };
 use tokio::sync::Mutex;
 
@@ -156,23 +155,6 @@ impl SessionReader for InMemoryEventStore {
         let map = self.sessions.lock().await;
         map.get(session_id)
             .map(|session| Arc::new(session.projection.clone()))
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))
-    }
-
-    async fn session_has_messages(&self, session_id: &SessionId) -> Result<bool, StorageError> {
-        let map = self.sessions.lock().await;
-        map.get(session_id)
-            .map(|session| session.projection.has_messages())
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))
-    }
-
-    async fn session_agent_sessions(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<AgentSessionLinkView>, StorageError> {
-        let map = self.sessions.lock().await;
-        map.get(session_id)
-            .map(|session| session.projection.agent_sessions.clone())
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))
     }
 
@@ -382,7 +364,6 @@ impl SessionStore for InMemoryEventStore {
         error: &str,
         quarantine_after: u32,
     ) -> Result<EventConsumerFailureOutcome, StorageError> {
-        validate_event_consumer_id(consumer_id)?;
         validate_quarantine_after(quarantine_after)?;
         self.edit_consumer_state(
             session_id,

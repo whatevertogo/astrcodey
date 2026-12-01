@@ -6,15 +6,14 @@
 use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
-    event::{CustomEventAudience, DurableEvent, DurableEventPayload, StoredEvent},
+    event::{CustomEventAudience, DurableEvent, DurableEventPayload, SessionStarted, StoredEvent},
     time::format_rfc3339,
     types::SessionId,
 };
 
 use crate::{
-    ForkSourceRef, PendingInput, ProjectionError, SessionExecutionState, SessionReadModel,
-    SessionSummary, agents, execution, model_context, model_context::ModelContextValidationState,
-    presentation,
+    PendingInput, ProjectionError, SessionExecutionState, SessionReadModel, SessionSummary, agents,
+    execution, model_context, model_context::ModelContextValidationState, presentation,
 };
 
 #[derive(Clone)]
@@ -187,10 +186,7 @@ impl SessionReadModelProjection {
         match self.model.as_mut() {
             Some(model) => reduce(event, model),
             None => {
-                validate_first_event(event)?;
-                let DurableEventPayload::SessionStarted(started) = &event.payload else {
-                    return Err(ProjectionError::InvalidFirstEvent);
-                };
+                let started = validate_first_event(event)?;
                 self.model = Some(SessionReadModel::from_started(
                     self.session_id.clone(),
                     started,
@@ -227,10 +223,7 @@ impl SessionSummaryProjection {
         }
 
         let Some(summary) = self.summary.as_mut() else {
-            validate_first_event(event)?;
-            let DurableEventPayload::SessionStarted(started) = &event.payload else {
-                return Err(ProjectionError::InvalidFirstEvent);
-            };
+            let started = validate_first_event(event)?;
             let model =
                 SessionReadModel::from_started(self.session_id.clone(), started, event.timestamp);
             self.summary = Some(model.to_summary());
@@ -302,16 +295,6 @@ fn apply_validated_event(event: &StoredEvent, model: &mut SessionReadModel) {
         },
         DurableEventPayload::SessionToolsConfigured { selection } => {
             model.identity.tool_selection = selection.clone();
-        },
-        DurableEventPayload::SessionForked {
-            source_session_id,
-            source_cursor,
-            ..
-        } => {
-            model.identity.forked_from = Some(ForkSourceRef {
-                session_id: source_session_id.clone(),
-                cursor: source_cursor.clone(),
-            });
         },
         _ => {},
     }
@@ -417,17 +400,17 @@ fn validate_next_event_details(
     Ok(())
 }
 
-fn validate_first_event(event: &StoredEvent) -> Result<(), ProjectionError> {
+fn validate_first_event(event: &StoredEvent) -> Result<&SessionStarted, ProjectionError> {
     if event.seq != 0 {
         return Err(ProjectionError::InvalidFirstSequence(event.seq));
     }
     if event.turn_id.is_some() {
         return Err(ProjectionError::SessionStartedHasTurn);
     }
-    if !matches!(event.payload, DurableEventPayload::SessionStarted(_)) {
+    let DurableEventPayload::SessionStarted(started) = &event.payload else {
         return Err(ProjectionError::InvalidFirstEvent);
-    }
-    Ok(())
+    };
+    Ok(started)
 }
 
 #[cfg(test)]

@@ -1,3 +1,6 @@
+// Each integration-test binary imports this shared module independently.
+#![allow(dead_code)]
+
 use std::sync::Arc;
 
 use astrcode_context::{
@@ -18,12 +21,10 @@ use astrcode_session::{
 };
 use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub fn test_runtime_services(llm: Arc<dyn LlmProvider>) -> Arc<SessionRuntimeServices> {
     test_runtime_services_with_context(llm, ContextSettings::default())
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub fn test_runtime_services_with_context(
     llm: Arc<dyn LlmProvider>,
     context: ContextSettings,
@@ -36,7 +37,6 @@ pub fn test_runtime_services_with_context(
     )
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub fn test_runtime_services_with_extensions(
     llm: Arc<dyn LlmProvider>,
     extension_ports: SessionExtensionPorts,
@@ -49,7 +49,6 @@ pub fn test_runtime_services_with_extensions(
     )
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub fn test_runtime_services_with_tool_catalog(
     llm: Arc<dyn LlmProvider>,
     tool_catalog: Arc<dyn ToolCatalogProvider>,
@@ -62,14 +61,12 @@ pub fn test_runtime_services_with_tool_catalog(
     )
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub async fn spawn_session(llm: Arc<dyn LlmProvider>) -> Session {
     spawn_session_with_context_and_services(llm, ContextSettings::default())
         .await
         .0
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub async fn spawn_session_with_store(
     llm: Arc<dyn LlmProvider>,
 ) -> (Session, Arc<dyn SessionStore>, SessionId) {
@@ -78,7 +75,6 @@ pub async fn spawn_session_with_store(
     (session, store, sid)
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub async fn spawn_session_with_services(
     llm: Arc<dyn LlmProvider>,
 ) -> (
@@ -92,7 +88,6 @@ pub async fn spawn_session_with_services(
 
 /// 与 [`spawn_session_with_context_and_services`] 相同,但使用真实的
 /// [`LlmContextAssembler`](按 token 阈值判定),而非测试用的恒真判定。
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub async fn spawn_session_with_llm_assembler(
     llm: Arc<dyn LlmProvider>,
     context: ContextSettings,
@@ -127,7 +122,6 @@ pub async fn spawn_session_with_llm_assembler(
     (session, store, sid)
 }
 
-#[allow(dead_code)] // Each integration-test binary imports this shared module independently.
 pub async fn spawn_session_with_context_and_services(
     llm: Arc<dyn LlmProvider>,
     context: ContextSettings,

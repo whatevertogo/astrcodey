@@ -546,7 +546,7 @@ impl<P> HookInput<P> {
         &self.payload
     }
 
-    pub fn map_payload(mut self, map: impl FnOnce(P) -> P) -> Self {
+    fn map_payload(mut self, map: impl FnOnce(P) -> P) -> Self {
         self.payload = map(self.payload);
         self
     }
@@ -626,11 +626,11 @@ impl UserMessageEnvelopePayload {
         &self.attachments
     }
 
-    pub fn replace_text(&mut self, text: String) {
+    fn replace_text(&mut self, text: String) {
         self.text = Arc::from(text);
     }
 
-    pub fn append_text(&mut self, text: &str) {
+    fn append_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -693,7 +693,7 @@ impl PreToolUsePayload {
         &self.available_tools
     }
 
-    pub fn replace_tool_input(&mut self, tool_input: serde_json::Value) {
+    fn replace_tool_input(&mut self, tool_input: serde_json::Value) {
         self.tool_input = tool_input;
     }
 }
@@ -741,7 +741,7 @@ impl PostToolUsePayload {
         &self.tool_result
     }
 
-    pub fn replace_result_content(&mut self, content: String) {
+    fn replace_result_content(&mut self, content: String) {
         self.tool_result.error = self.tool_result.is_error.then(|| content.clone());
         self.tool_result.content = content;
     }
@@ -773,7 +773,7 @@ impl ProviderPayload {
         &self.messages
     }
 
-    pub fn replace_messages(&mut self, messages: Vec<LlmMessage>) {
+    fn replace_messages(&mut self, messages: Vec<LlmMessage>) {
         self.messages = messages.into_iter().map(Arc::new).collect();
     }
 

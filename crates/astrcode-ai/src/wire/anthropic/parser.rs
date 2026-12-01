@@ -10,9 +10,7 @@ use std::collections::{HashMap, HashSet};
 use astrcode_core::llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource};
 use tokio::sync::mpsc;
 
-use crate::common::{
-    DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value, utf8_prefix,
-};
+use crate::common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value};
 
 #[derive(Debug, Default)]
 pub(crate) struct AnthropicStreamState {
@@ -139,19 +137,13 @@ fn handle_anthropic_event(
                         let Some(index) = block_index(event, "content_block_start thinking") else {
                             return true;
                         };
-                        state
+                        let block_state = state
                             .block_stream_state
-                            .insert(index, BlockStreamState::default());
+                            .entry(index)
+                            .insert_entry(BlockStreamState::default())
+                            .into_mut();
                         if let Some(thinking) = block.get("thinking").and_then(|v| v.as_str()) {
-                            if thinking.is_empty() {
-                                true
-                            } else if let Some(block_state) =
-                                state.block_stream_state.get_mut(&index)
-                            {
-                                emit_block_stream_delta(block_state, tx, thinking, true)
-                            } else {
-                                true
-                            }
+                            emit_block_stream_delta(block_state, tx, thinking, true)
                         } else {
                             true
                         }
@@ -160,19 +152,13 @@ fn handle_anthropic_event(
                         let Some(index) = block_index(event, "content_block_start text") else {
                             return true;
                         };
-                        state
+                        let block_state = state
                             .block_stream_state
-                            .insert(index, BlockStreamState::default());
+                            .entry(index)
+                            .insert_entry(BlockStreamState::default())
+                            .into_mut();
                         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                            if text.is_empty() {
-                                true
-                            } else if let Some(block_state) =
-                                state.block_stream_state.get_mut(&index)
-                            {
-                                emit_block_stream_delta(block_state, tx, text, false)
-                            } else {
-                                true
-                            }
+                            emit_block_stream_delta(block_state, tx, text, false)
                         } else {
                             true
                         }
@@ -387,7 +373,7 @@ pub(crate) fn process_sse_line(
                  {error}",
                 current_event_type,
                 data.len(),
-                utf8_prefix(data, 80)
+                astrcode_core::types::utf8_prefix(data, 80)
             );
         },
     }

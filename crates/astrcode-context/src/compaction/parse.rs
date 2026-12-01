@@ -89,7 +89,7 @@ pub(super) fn extract_summary_for_context(content: &str) -> String {
 /// 这里只实现 compact contract 所需的轻量解析：大小写不敏感，允许 opening tag
 /// 带空白/属性，但不尝试成为通用 XML parser。
 fn extract_xml_block(content: &str, tag: &str) -> Result<Option<String>, CompactParseError> {
-    let Some((open_start, open_end)) = find_opening_tag(content, tag) else {
+    let Some((_, open_end)) = find_opening_tag(content, tag) else {
         return Ok(None);
     };
     let Some((close_start, _close_end)) = find_closing_tag(&content[open_end..], tag) else {
@@ -98,9 +98,6 @@ fn extract_xml_block(content: &str, tag: &str) -> Result<Option<String>, Compact
         )));
     };
     let close_start = open_end + close_start;
-    if close_start < open_start {
-        return Ok(None);
-    }
     Ok(Some(content[open_end..close_start].trim().to_string()))
 }
 
@@ -156,15 +153,7 @@ fn strip_markdown_code_fence(content: &str) -> String {
         return trimmed.to_string();
     }
 
-    let mut lines = trimmed.lines();
-    let Some(first_line) = lines.next() else {
-        return trimmed.to_string();
-    };
-    if !first_line.trim_start().starts_with("```") {
-        return trimmed.to_string();
-    }
-
-    let body = lines.collect::<Vec<_>>().join("\n");
+    let body = trimmed.lines().skip(1).collect::<Vec<_>>().join("\n");
     let body = body.trim_end();
     body.strip_suffix("```").unwrap_or(body).trim().to_string()
 }

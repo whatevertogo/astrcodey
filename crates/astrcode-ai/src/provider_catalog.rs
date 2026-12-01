@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::ProviderWireFormat,
+    config::{OpenAiApiMode, ProviderWireFormat},
     llm::{LlmClientConfig, LlmError, LlmProvider},
 };
 
@@ -35,23 +35,20 @@ pub(crate) fn build_provider(
             max_tokens,
             context_limit,
         )?),
-        ProviderWireFormat::OpenAiChatCompletions | ProviderWireFormat::OpenAiResponses => {
-            let api_mode = wire_format
-                .openai_api_mode()
-                .ok_or_else(|| LlmError::Unsupported {
-                    message: format!(
-                        "provider '{}' does not use an OpenAI wire format",
-                        provider_kind
-                    ),
-                })?;
-            Arc::new(OpenAiStandardProvider::new(
-                config,
-                api_mode,
-                model_id,
-                max_tokens,
-                context_limit,
-            )?)
-        },
+        ProviderWireFormat::OpenAiChatCompletions => Arc::new(OpenAiStandardProvider::new(
+            config,
+            OpenAiApiMode::ChatCompletions,
+            model_id,
+            max_tokens,
+            context_limit,
+        )?),
+        ProviderWireFormat::OpenAiResponses => Arc::new(OpenAiStandardProvider::new(
+            config,
+            OpenAiApiMode::Responses,
+            model_id,
+            max_tokens,
+            context_limit,
+        )?),
     };
     Ok(provider)
 }

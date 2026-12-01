@@ -50,7 +50,7 @@ pub fn prepare_strict_tools(
 }
 
 #[cfg(test)]
-pub(crate) fn tool(name: &str, parameters: serde_json::Value) -> ToolDefinition {
+fn tool(name: &str, parameters: serde_json::Value) -> ToolDefinition {
     ToolDefinition {
         name: name.into(),
         description: String::new(),

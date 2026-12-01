@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub(crate) const ASK_USER_TOOL_NAME: &str = "askUser";
-pub(crate) const ASK_USER_HEADER_MAX_LEN: usize = 12;
-pub(crate) const ASK_USER_MAX_QUESTIONS: usize = 4;
-pub(crate) const ASK_USER_MIN_OPTIONS: usize = 2;
-pub(crate) const ASK_USER_MAX_OPTIONS: usize = 4;
+const ASK_USER_HEADER_MAX_LEN: usize = 12;
+const ASK_USER_MAX_QUESTIONS: usize = 4;
+const ASK_USER_MIN_OPTIONS: usize = 2;
+const ASK_USER_MAX_OPTIONS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

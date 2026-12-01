@@ -248,7 +248,7 @@ impl FileSystemSessionRepository {
 
     /// 列出根会话的 id → 目录映射,合并内存缓存与磁盘扫描,不打开任何文件。
     ///
-    /// 子 agent 会话存放在 `subagents/<id>/`，由 `find_session_dir` 按需解析，
+    /// 子 agent 会话存放在 `subagents/<extension>/<child>/`，由 `find_session_dir` 按需解析，
     /// 不出现在根会话列表中。磁盘扫描容错:不可读的项目目录被跳过。
     pub(super) async fn list_root_session_locations(&self) -> BTreeMap<SessionId, PathBuf> {
         let mut locations: BTreeMap<SessionId, PathBuf> = self

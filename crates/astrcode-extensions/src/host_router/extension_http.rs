@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use astrcode_extension_sdk::{
-    self,
     extension::{ExtensionError, ExtensionHttpDispatchRequest, ExtensionHttpRequest},
     host::{HostOperation, internal::HostOperationGroup},
     wire::{ErrorPayload, WireErrorCode},

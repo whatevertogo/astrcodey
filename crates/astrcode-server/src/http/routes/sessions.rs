@@ -286,7 +286,6 @@ pub(in crate::http) async fn resolve_tool_approval(
     Path(session_id): Path<String>,
     Json(request): Json<ToolApprovalRequest>,
 ) -> Response {
-    let session_id_str = session_id.clone();
     let Some(ops) = state.app.runtime().runtime_services().session_ops() else {
         return internal_error_response(
             "session_ops_unavailable",
@@ -294,7 +293,7 @@ pub(in crate::http) async fn resolve_tool_approval(
         );
     };
     match ops
-        .resolve_tool_approval(&session_id_str, &request.call_id, request.decision.into())
+        .resolve_tool_approval(&session_id, &request.call_id, request.decision.into())
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -395,9 +394,6 @@ pub(in crate::http) async fn invoke_command(
             turn_id: turn_id.into_string(),
         })
         .into_response(),
-        Err(HandlerError::UnknownCommand(cmd)) => {
-            handler_error_response(HandlerError::UnknownCommand(cmd), "command_execute_failed")
-        },
         Err(error) => handler_error_response(error, "command_execute_failed"),
     }
 }

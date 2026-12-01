@@ -17,7 +17,7 @@ use crate::tui::store::transcript::{MessageRole, ScrollbackEntry};
 ///
 /// 选 5 是经验值：足以表达 "Read → Read → Bash → ..." 的探索路径，
 /// 又不至于让单个 agent 占据屏幕过多空间。
-pub const MAX_VISIBLE_TOOLS: usize = 5;
+const MAX_VISIBLE_TOOLS: usize = 5;
 
 #[derive(Debug, Clone, Default)]
 pub struct ChildAgentTracker {

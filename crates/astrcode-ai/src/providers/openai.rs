@@ -16,7 +16,7 @@ use crate::{
 // ─── StandardProvider ───────────────────────────────────────────────────
 
 /// 标准 OpenAI 兼容 provider。厂商 stream accumulator 固定在 wire 层内部。
-pub struct StandardProvider {
+pub(crate) struct StandardProvider {
     config: LlmClientConfig,
     api_mode: OpenAiApiMode,
     model_id: String,
@@ -25,7 +25,7 @@ pub struct StandardProvider {
 }
 
 impl StandardProvider {
-    pub fn new(
+    pub(crate) fn new(
         config: LlmClientConfig,
         api_mode: OpenAiApiMode,
         model_id: String,

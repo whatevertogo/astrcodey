@@ -495,17 +495,12 @@ async fn s5r_ask_llm_via_host_invoke() {
 
 #[tokio::test]
 async fn s5r_workspace_read_via_host_invoke() {
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let wd = std::env::temp_dir().join(format!("astrcode-s5r-ws-{suffix}"));
-    fs::create_dir_all(&wd).unwrap();
-    fs::write(wd.join("probe.txt"), "workspace-ok").unwrap();
-    let wd_str = wd.to_string_lossy();
+    let wd = tempfile::tempdir().unwrap();
+    fs::write(wd.path().join("probe.txt"), "workspace-ok").unwrap();
+    let wd_str = wd.path().to_string_lossy();
 
     let guest = ensure_guest_built();
-    let ext_dir = wd.join("ext");
+    let ext_dir = wd.path().join("ext");
     fs::create_dir_all(&ext_dir).unwrap();
     let manifest: ExtensionPackageManifest = serde_json::from_value(serde_json::json!({
         "extension_id": "s5r-guest-demo",
@@ -536,18 +531,14 @@ async fn s5r_workspace_read_via_host_invoke() {
         "got: {}",
         result.content
     );
-    let _ = fs::remove_dir_all(&wd);
+    assert!(runner.shutdown().await.is_empty());
 }
 
 #[tokio::test]
 async fn s5r_parallel_tools_keep_request_scoped_workspace_contexts() {
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("astrcode-s5r-parallel-{suffix}"));
-    let workspace_a = root.join("a");
-    let workspace_b = root.join("b");
+    let root = tempfile::tempdir().unwrap();
+    let workspace_a = root.path().join("a");
+    let workspace_b = root.path().join("b");
     fs::create_dir_all(&workspace_a).unwrap();
     fs::create_dir_all(&workspace_b).unwrap();
     fs::write(workspace_a.join("probe.txt"), "workspace-a").unwrap();
@@ -572,7 +563,6 @@ async fn s5r_parallel_tools_keep_request_scoped_workspace_contexts() {
     assert_eq!(result_b.content, "content=workspace-b peak=2");
 
     assert!(runner.shutdown().await.is_empty());
-    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -792,7 +782,11 @@ async fn s5r_load_rejects_package_and_handshake_id_mismatch() {
 
 #[tokio::test]
 async fn s5r_stop_shuts_down_process() {
-    let ext = load_s5r(minimal_router()).await;
+    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(5)));
+    let ext = register_s5r(&runner, minimal_router()).await;
+    ext.health()
+        .await
+        .expect("active process should be healthy");
     ext.stop(extension_stop_context(StopReason::Disabled))
         .await
         .expect("stop");

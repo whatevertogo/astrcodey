@@ -16,7 +16,7 @@ use std::{
 
 use astrcode_core::{
     event::{DurableEvent, DurableEventPayload, EVENT_FORMAT_VERSION, EventEnvelope, StoredEvent},
-    types::{SessionId, ToolCallId},
+    types::{SessionId, ToolCallId, utf8_prefix},
 };
 use astrcode_session_projection::{
     PreparedProjectionBatch, SessionSummary, SessionSummaryProjection,
@@ -24,19 +24,7 @@ use astrcode_session_projection::{
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::StorageError;
-
-async fn run_blocking_io<F, T>(f: F) -> Result<T, StorageError>
-where
-    F: FnOnce() -> Result<T, StorageError> + Send + 'static,
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(f).await.map_err(|e| {
-        StorageError::Io(std::io::Error::other(format!(
-            "event log blocking task failed: {e}"
-        )))
-    })?
-}
+use crate::{StorageError, durable_write::spawn_blocking_storage};
 
 fn validate_event(
     event: &StoredEvent,
@@ -183,7 +171,7 @@ fn parse_event_line(
             return error;
         }
         let preview = if trimmed.len() > 100 {
-            format!("{}...", crate::traits::truncate_utf8(trimmed, 100))
+            format!("{}...", utf8_prefix(trimmed, 100))
         } else {
             trimmed.to_string()
         };
@@ -986,37 +974,23 @@ fn recover_incomplete_tail(path: &Path) -> Result<(), StorageError> {
         return Ok(());
     }
 
-    const SCAN_CHUNK_SIZE: u64 = 8 * 1024;
-    let mut end = file_len;
-    let mut chunk = vec![0u8; SCAN_CHUNK_SIZE as usize];
-    while end > 0 {
-        let start = end.saturating_sub(SCAN_CHUNK_SIZE);
-        let len = (end - start) as usize;
-        file.seek(std::io::SeekFrom::Start(start))
-            .map_err(StorageError::Io)?;
-        file.read_exact(&mut chunk[..len])
-            .map_err(StorageError::Io)?;
-        if let Some(index) = chunk[..len].iter().rposition(|byte| *byte == b'\n') {
-            let committed_len = start + index as u64 + 1;
-            file.set_len(committed_len).map_err(StorageError::Io)?;
-            file.sync_all().map_err(StorageError::Io)?;
-            tracing::warn!(
-                path = %path.display(),
-                discarded_bytes = file_len - committed_len,
-                "discarded incomplete trailing event log record"
-            );
-            return Ok(());
-        }
-        end = start;
-    }
-
-    Err(StorageError::Io(std::io::Error::new(
-        ErrorKind::InvalidData,
-        format!(
-            "event log '{}' has no committed newline-terminated record",
-            path.display()
-        ),
-    )))
+    let Some(committed_len) = previous_line_end(&mut file, 0, file_len)? else {
+        return Err(StorageError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "event log '{}' has no committed newline-terminated record",
+                path.display()
+            ),
+        )));
+    };
+    file.set_len(committed_len).map_err(StorageError::Io)?;
+    file.sync_all().map_err(StorageError::Io)?;
+    tracing::warn!(
+        path = %path.display(),
+        discarded_bytes = file_len - committed_len,
+        "discarded incomplete trailing event log record"
+    );
+    Ok(())
 }
 
 /// An append-only JSONL event log backed by an asynchronous writer actor.
@@ -1054,7 +1028,8 @@ impl EventLog {
         initial_event: DurableEvent,
     ) -> Result<(Self, StoredEvent), StorageError> {
         let (state, stored_event) =
-            run_blocking_io(move || create_at_path(path, initial_event)).await?;
+            spawn_blocking_storage("event log", move || create_at_path(path, initial_event))
+                .await?;
         Ok((Self::from_writer_state(state), stored_event))
     }
 
@@ -1062,12 +1037,13 @@ impl EventLog {
     ///
     /// 调用方(冷打开的 projection 恢复)直接使用这批事件,不再二次读盘。
     pub(crate) async fn open(path: PathBuf) -> Result<(Self, Vec<StoredEvent>), StorageError> {
-        let (state, events) = run_blocking_io(move || open_at_path(path)).await?;
+        let (state, events) =
+            spawn_blocking_storage("event log", move || open_at_path(path)).await?;
         Ok((Self::from_writer_state(state), events))
     }
 
     pub(crate) async fn replay_read_only(path: PathBuf) -> Result<Vec<StoredEvent>, StorageError> {
-        run_blocking_io(move || {
+        spawn_blocking_storage("event log", move || {
             let confirmed_len = sync_existing_log(&path)?;
             replay_events_at_path(&path, Some(confirmed_len), None, None)
         })
@@ -1129,7 +1105,10 @@ impl EventLog {
     /// Replay all events from the beginning.
     pub(crate) async fn replay_all(&self) -> Result<Vec<StoredEvent>, StorageError> {
         let path = self.path.clone();
-        run_blocking_io(move || replay_events_at_path(&path, None, None, None)).await
+        spawn_blocking_storage("event log", move || {
+            replay_events_at_path(&path, None, None, None)
+        })
+        .await
     }
 
     /// Replay at most `max_events` events from the beginning of the log.
@@ -1138,7 +1117,10 @@ impl EventLog {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let path = self.path.clone();
-        run_blocking_io(move || replay_events_at_path(&path, None, None, Some(max_events))).await
+        spawn_blocking_storage("event log", move || {
+            replay_events_at_path(&path, None, None, Some(max_events))
+        })
+        .await
     }
 
     /// Replay the newest events before an optional exclusive sequence cursor.
@@ -1155,7 +1137,7 @@ impl EventLog {
         let seek_session = before_seq
             .is_some_and(|before| latest_seq.saturating_sub(before) > max_events.max(512) as u64)
             .then(|| session_id.clone());
-        run_blocking_io(move || {
+        spawn_blocking_storage("event log", move || {
             replay_events_before_at_path(&path, before_seq, max_events, seek_session.as_ref())
         })
         .await
@@ -1167,7 +1149,7 @@ impl EventLog {
         mut call_ids: HashSet<ToolCallId>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let path = self.path.clone();
-        run_blocking_io(move || {
+        spawn_blocking_storage("event log", move || {
             let mut settlements = Vec::new();
             let (mut file, committed_end) = open_reverse_scan(&path)?;
             scan_events_reverse(&mut file, &path, committed_end, |event| {
@@ -1187,12 +1169,12 @@ impl EventLog {
     }
 
     /// Replay events whose assigned seq is greater than `seq`.
-    ///
-    /// This is used when recovering from a snapshot: only the events that
-    /// occurred after the snapshot point need to be replayed, not the whole log.
     pub(crate) async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
         let path = self.path.clone();
-        run_blocking_io(move || replay_events_at_path(&path, None, Some(seq), None)).await
+        spawn_blocking_storage("event log", move || {
+            replay_events_at_path(&path, None, Some(seq), None)
+        })
+        .await
     }
 
     /// Replay at most `max_events` events after `seq`.
@@ -1211,7 +1193,7 @@ impl EventLog {
         let path = self.path.clone();
         let session_id = session_id.clone();
         let latest_seq = self.count().checked_sub(1);
-        run_blocking_io(move || {
+        spawn_blocking_storage("event log", move || {
             // A complete suffix is sufficient after create/open validated the prefix.
             if let Some(latest_seq) = latest_seq
                 && let Some(events) =

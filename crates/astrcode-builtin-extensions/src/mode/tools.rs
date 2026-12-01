@@ -1,8 +1,6 @@
 //! Tool definitions and handlers for switchMode and upsertSessionPlan.
 
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use astrcode_extension_sdk::tool::{ToolDefinition, ToolOrigin, ToolResult, tool_metadata};
 use serde::Deserialize;
@@ -302,23 +300,15 @@ mod tests {
     use super::*;
     use crate::mode::catalog::builtin_catalog;
 
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .join("astrcode-mode-tools-tests")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&root);
-        root
-    }
-
     #[tokio::test]
     async fn switch_to_plan_persists_state() {
-        let root = test_root("switch-plan");
-        let plan_dir = root.join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         let result = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "plan" })).unwrap(),
-            &root.join("mode"),
+            &dir.path().join("mode"),
             &plan_dir,
             &catalog,
         )
@@ -331,13 +321,13 @@ mod tests {
 
     #[tokio::test]
     async fn switch_idempotent_returns_message() {
-        let root = test_root("switch-idempotent");
-        let plan_dir = root.join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         let result = handle_switch_mode(
             serde_json::from_value(json!({ "mode": "code" })).unwrap(),
-            &root.join("mode"),
+            &dir.path().join("mode"),
             &plan_dir,
             &catalog,
         )
@@ -349,8 +339,9 @@ mod tests {
 
     #[tokio::test]
     async fn exit_requires_plan_artifact() {
-        let mode_root = test_root("gate-no-plan").join("mode");
-        let plan_dir = test_root("gate-no-plan").join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let mode_root = dir.path().join("mode");
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         handle_switch_mode(
@@ -376,8 +367,9 @@ mod tests {
 
     #[tokio::test]
     async fn exit_switches_directly_when_plan_exists() {
-        let mode_root = test_root("direct-exit").join("mode");
-        let plan_dir = test_root("direct-exit").join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let mode_root = dir.path().join("mode");
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         handle_switch_mode(
@@ -406,8 +398,9 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_plan_creates_artifact_in_plan_mode() {
-        let mode_root = test_root("upsert-create").join("mode");
-        let plan_dir = test_root("upsert-create").join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let mode_root = dir.path().join("mode");
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         handle_switch_mode(
@@ -435,8 +428,9 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_plan_rejects_in_code_mode() {
-        let mode_root = test_root("upsert-code-mode").join("mode");
-        let plan_dir = test_root("upsert-code-mode").join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let mode_root = dir.path().join("mode");
+        let plan_dir = dir.path().join("plan");
 
         let result = handle_upsert_plan(
             serde_json::from_value(json!({ "content": "## Goal\nTest" })).unwrap(),
@@ -452,8 +446,9 @@ mod tests {
 
     #[tokio::test]
     async fn full_round_trip() {
-        let mode_root = test_root("full-round-trip").join("mode");
-        let plan_dir = test_root("full-round-trip").join("plan");
+        let dir = tempfile::tempdir().unwrap();
+        let mode_root = dir.path().join("mode");
+        let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
         handle_switch_mode(

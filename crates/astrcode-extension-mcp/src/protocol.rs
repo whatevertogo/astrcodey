@@ -25,9 +25,9 @@ pub(crate) struct InitializeResult {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ListToolsResult {
+struct ListToolsResult {
     #[serde(default)]
-    pub(crate) tools: Vec<McpTool>,
+    tools: Vec<McpTool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

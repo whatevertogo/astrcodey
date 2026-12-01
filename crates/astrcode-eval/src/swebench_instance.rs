@@ -298,7 +298,6 @@ fn record_streaming_harness_failure(case_audit_dir: &Path, error: &EvalError) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_case_in_image(
     case: &EvalCase,
     config: &SweBenchInstanceConfig,

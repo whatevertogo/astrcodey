@@ -354,18 +354,7 @@ impl S5rV3Session {
         event: Value,
         invoke_context: &InvokeContext,
     ) -> Result<HandlerResult, ExtensionError> {
-        self.invoke_handler_in_lane(handler_id, event, invoke_context, ExecutionMode::Sequential)
-            .await
-    }
-
-    async fn invoke_handler_in_lane(
-        &self,
-        handler_id: &HandlerId,
-        event: Value,
-        invoke_context: &InvokeContext,
-        execution_mode: ExecutionMode,
-    ) -> Result<HandlerResult, ExtensionError> {
-        let permits = invocation_permit_count(execution_mode);
+        let permits = invocation_permit_count(ExecutionMode::Sequential);
         let _permit = Arc::clone(&self.admission)
             .acquire_many_owned(permits)
             .await
