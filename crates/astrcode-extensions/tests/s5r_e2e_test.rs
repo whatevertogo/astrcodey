@@ -784,7 +784,9 @@ async fn s5r_load_rejects_package_and_handshake_id_mismatch() {
 async fn s5r_stop_shuts_down_process() {
     let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(5)));
     let ext = register_s5r(&runner, minimal_router()).await;
-    ext.health().await.expect("active process should be healthy");
+    ext.health()
+        .await
+        .expect("active process should be healthy");
     ext.stop(extension_stop_context(StopReason::Disabled))
         .await
         .expect("stop");

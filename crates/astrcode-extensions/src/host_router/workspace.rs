@@ -767,8 +767,7 @@ fn grep_with_access(
             continue;
         };
         let relative = relative_path_string(&canonical_root, &path);
-        let file_entries =
-            grep_file_entries(&relative, &content, &regex, &request, max_line_chars);
+        let file_entries = grep_file_entries(&relative, &content, &regex, &request, max_line_chars);
         for entry in file_entries {
             if logical_entries < offset {
                 logical_entries += 1;

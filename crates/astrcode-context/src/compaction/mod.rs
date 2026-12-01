@@ -602,12 +602,8 @@ scratchpad that should not survive
     #[test]
     fn compact_prompts_keep_the_required_analysis_and_summary_contract() {
         let settings = ContextSettings::default();
-        let prompt = prompt::render_compact_contract(
-            &plan::CompactPromptMode::Fresh,
-            &settings,
-            None,
-            &[],
-        );
+        let prompt =
+            prompt::render_compact_contract(&plan::CompactPromptMode::Fresh, &settings, None, &[]);
         for section in parse::REQUIRED_SUMMARY_SECTIONS {
             assert!(prompt.contains(section), "missing {section}");
         }

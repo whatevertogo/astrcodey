@@ -44,7 +44,11 @@ impl CommandHandler {
         &mut self,
         working_dir: String,
     ) -> Result<SessionId, HandlerError> {
-        match self.session_commands.create_session(working_dir, None).await {
+        match self
+            .session_commands
+            .create_session(working_dir, None)
+            .await
+        {
             Ok(session_id) => {
                 self.focused_session_id = Some(session_id.clone());
                 Ok(session_id)

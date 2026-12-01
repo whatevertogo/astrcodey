@@ -1027,10 +1027,9 @@ impl EventLog {
         path: PathBuf,
         initial_event: DurableEvent,
     ) -> Result<(Self, StoredEvent), StorageError> {
-        let (state, stored_event) = spawn_blocking_storage("event log", move || {
-            create_at_path(path, initial_event)
-        })
-        .await?;
+        let (state, stored_event) =
+            spawn_blocking_storage("event log", move || create_at_path(path, initial_event))
+                .await?;
         Ok((Self::from_writer_state(state), stored_event))
     }
 
