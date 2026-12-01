@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::SessionMeta;
 use crate::{
     EventConsumerState, StorageError,
-    durable_write::replace_durable_file,
+    durable_write::{replace_durable_file, spawn_blocking_storage},
     traits::{ConsumerStateEdit, validate_consumer_seq_bound},
 };
 
@@ -29,7 +29,7 @@ pub(super) fn event_consumer_state_path(
         .join(format!("{digest:x}.state.json")))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedEventConsumerState {
     version: u8,
@@ -41,6 +41,20 @@ struct PersistedEventConsumerState {
     skipped_count: u64,
     quarantined: Vec<crate::EventConsumerQuarantine>,
     skips: Vec<crate::EventConsumerSkip>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedEventConsumerStateRef<'a> {
+    version: u8,
+    cursor: Option<u64>,
+    paused: bool,
+    revision: u64,
+    consecutive_failures: u32,
+    quarantined_count: u64,
+    skipped_count: u64,
+    quarantined: &'a [crate::EventConsumerQuarantine],
+    skips: &'a [crate::EventConsumerSkip],
 }
 
 impl TryFrom<PersistedEventConsumerState> for EventConsumerState {
@@ -62,26 +76,8 @@ impl TryFrom<PersistedEventConsumerState> for EventConsumerState {
     }
 }
 
-impl From<&EventConsumerState> for PersistedEventConsumerState {
-    fn from(state: &EventConsumerState) -> Self {
-        Self {
-            version: EVENT_CONSUMER_STATE_VERSION,
-            cursor: state.checkpoint,
-            paused: state.paused,
-            revision: state.revision,
-            consecutive_failures: state.consecutive_failures,
-            quarantined_count: state.quarantined_count,
-            skipped_count: state.skipped_count,
-            quarantined: state.quarantined.clone(),
-            skips: state.skips.clone(),
-        }
-    }
-}
-
-pub(super) async fn read_event_consumer_state(
-    path: &Path,
-) -> Result<EventConsumerState, StorageError> {
-    let bytes = match tokio::fs::read(path).await {
+fn read_event_consumer_state_blocking(path: &Path) -> Result<EventConsumerState, StorageError> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(EventConsumerState::default());
@@ -104,15 +100,30 @@ pub(super) async fn read_event_consumer_state(
     state.try_into()
 }
 
-pub(super) async fn write_event_consumer_state(
+fn write_event_consumer_state_blocking(
     path: &Path,
     state: &EventConsumerState,
 ) -> Result<(), StorageError> {
     state.validate_audit_bounds()?;
-    let bytes = serde_json::to_vec(&PersistedEventConsumerState::from(state))?;
-    let path = path.to_owned();
-    crate::durable_write::spawn_blocking_storage("event consumer state writer", move || {
-        replace_durable_file(&path, &bytes).map_err(StorageError::Io)
+    let bytes = serde_json::to_vec(&PersistedEventConsumerStateRef {
+        version: EVENT_CONSUMER_STATE_VERSION,
+        cursor: state.checkpoint,
+        paused: state.paused,
+        revision: state.revision,
+        consecutive_failures: state.consecutive_failures,
+        quarantined_count: state.quarantined_count,
+        skipped_count: state.skipped_count,
+        quarantined: &state.quarantined,
+        skips: &state.skips,
+    })?;
+    replace_durable_file(path, &bytes).map_err(StorageError::Io)
+}
+
+pub(super) async fn read_event_consumer_state(
+    path: PathBuf,
+) -> Result<EventConsumerState, StorageError> {
+    spawn_blocking_storage("event consumer state reader", move || {
+        read_event_consumer_state_blocking(&path)
     })
     .await
 }
@@ -128,24 +139,34 @@ impl SessionMeta {
         session_id: &SessionId,
         consumer_id: &str,
         seq_bound: Option<(&'static str, u64)>,
-        edit: impl FnOnce(&mut EventConsumerState, u64) -> Result<ConsumerStateEdit<T>, StorageError>,
-    ) -> Result<T, StorageError> {
-        let _commit_permit = self.acquire_confirmed_commit_lane(session_id).await?;
+        edit: impl FnOnce(&mut EventConsumerState, u64) -> Result<ConsumerStateEdit<T>, StorageError>
+        + Send
+        + 'static,
+    ) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+    {
         let _consumer_permit = self.consumer_state_lane.acquire().await.map_err(|_| {
             StorageError::Io(std::io::Error::other("event consumer state lane closed"))
         })?;
-        let event_count = self.log.count();
+        let event_count = {
+            let _commit_guard = self.acquire_confirmed_read_lane(session_id).await?;
+            self.log.count()
+        };
         if let Some((noun, seq)) = seq_bound {
             validate_consumer_seq_bound(noun, seq, event_count)?;
         }
         let path = event_consumer_state_path(&self.dir, consumer_id)?;
-        let mut state = read_event_consumer_state(&path).await?;
-        match edit(&mut state, event_count)? {
-            ConsumerStateEdit::Changed(value) => {
-                write_event_consumer_state(&path, &state).await?;
-                Ok(value)
-            },
-            ConsumerStateEdit::Unchanged(value) => Ok(value),
-        }
+        spawn_blocking_storage("event consumer state", move || {
+            let mut state = read_event_consumer_state_blocking(&path)?;
+            match edit(&mut state, event_count)? {
+                ConsumerStateEdit::Changed(value) => {
+                    write_event_consumer_state_blocking(&path, &state)?;
+                    Ok(value)
+                },
+                ConsumerStateEdit::Unchanged(value) => Ok(value),
+            }
+        })
+        .await
     }
 }

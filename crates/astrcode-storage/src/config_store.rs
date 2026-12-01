@@ -112,14 +112,12 @@ impl ConfigStore for FileConfigStore {
         &self,
         working_dir: &str,
     ) -> Result<Option<ConfigOverlay>, ConfigStoreError> {
+        let base_path = self.path.clone();
         let overlay_path = PathBuf::from(working_dir)
             .join(".astrcode")
             .join("config.toml");
-        if is_same_config_path(&self.path, &overlay_path) {
-            return Ok(None);
-        }
         run_blocking_io(move || {
-            if !overlay_path.exists() {
+            if is_same_config_path(&base_path, &overlay_path) || !overlay_path.exists() {
                 return Ok(None);
             }
             read_config_value(&overlay_path).map(Some)

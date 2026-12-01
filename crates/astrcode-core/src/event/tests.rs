@@ -1,5 +1,8 @@
 use super::*;
-use crate::{tool::SessionToolSelection, types::SessionId};
+use crate::{
+    tool::SessionToolSelection,
+    types::{SessionId, TurnId, new_message_id},
+};
 
 fn initial_prompt() -> PersistedSystemPrompt {
     PersistedSystemPrompt {
@@ -189,4 +192,124 @@ fn agent_session_spawned_accepts_missing_tool_call_id() {
             ..
         }
     ));
+}
+
+#[test]
+fn stored_event_flat_codec_preserves_wire_keys_and_round_trips() {
+    let session_id = SessionId::from("session-wire");
+    let started = StoredEvent::new(
+        0,
+        DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::SessionStarted(SessionStarted {
+                working_dir: ".".into(),
+                model_id: "model".into(),
+                parent: None,
+                tool_selection: SessionToolSelection::default(),
+                source_extension: None,
+                initial_system_prompt: initial_prompt(),
+            }),
+        ),
+    );
+    let user_session = StoredEvent::new(
+        1,
+        DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: "session".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        ),
+    );
+    let user_turn = StoredEvent::new(
+        2,
+        DurableEvent::turn(
+            session_id.clone(),
+            TurnId::from("turn-1"),
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: "turn".into(),
+                attachments: Vec::new(),
+                accepted_seq: Some(1),
+            },
+        ),
+    );
+    let forked = StoredEvent::new(
+        3,
+        DurableEvent::session(
+            session_id,
+            DurableEventPayload::SessionForked {
+                source_session_id: SessionId::from("parent"),
+                source_cursor: "9".into(),
+                first_user_message: Some("hi".into()),
+                messages: Vec::new(),
+                input_token_anchor: Some(ContextTokenAnchor {
+                    context_tokens: 100,
+                    model_context_window: 200,
+                    covered_message_count: 0,
+                }),
+            },
+        ),
+    );
+
+    for (stored, expected_keys) in [
+        (
+            &started,
+            vec![
+                "format_version",
+                "seq",
+                "id",
+                "session_id",
+                "timestamp",
+                "payload",
+            ],
+        ),
+        (
+            &user_session,
+            vec![
+                "format_version",
+                "seq",
+                "id",
+                "session_id",
+                "timestamp",
+                "payload",
+            ],
+        ),
+        (
+            &user_turn,
+            vec![
+                "format_version",
+                "seq",
+                "id",
+                "session_id",
+                "turn_id",
+                "timestamp",
+                "payload",
+            ],
+        ),
+        (
+            &forked,
+            vec![
+                "format_version",
+                "seq",
+                "id",
+                "session_id",
+                "timestamp",
+                "payload",
+                "input_token_anchor",
+            ],
+        ),
+    ] {
+        let json = serde_json::to_string(stored).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let object = value.as_object().unwrap();
+        let mut actual_keys = object.keys().map(String::as_str).collect::<Vec<_>>();
+        actual_keys.sort_unstable();
+        let mut expected_sorted = expected_keys;
+        expected_sorted.sort_unstable();
+        assert_eq!(actual_keys, expected_sorted);
+        assert_eq!(serde_json::from_str::<StoredEvent>(&json).unwrap(), *stored);
+    }
 }

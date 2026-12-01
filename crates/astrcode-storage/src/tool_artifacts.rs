@@ -72,8 +72,7 @@ pub(crate) fn write_tool_result_file(
         let file_name = tool_result_artifact_id(&input.tool_name, &input.call_id, suffix);
         let path = dir.join(&file_name);
         match temporary.persist_noclobber(&path) {
-            Ok(file) => {
-                file.sync_all()?;
+            Ok(_file) => {
                 sync_artifact_directories(dir)?;
                 return Ok(ToolResultArtifactRef {
                     bytes: input.content.len(),
@@ -82,8 +81,13 @@ pub(crate) fn write_tool_result_file(
             },
             Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
                 temporary = error.file;
-                if fs::read(&path)? == input.content.as_bytes() {
-                    File::open(&path)?.sync_all()?;
+                if fs::metadata(&path)?.len() == input.content.len() as u64
+                    && fs::read(&path)? == input.content.as_bytes()
+                {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .sync_all()?;
                     sync_artifact_directories(dir)?;
                     return Ok(ToolResultArtifactRef {
                         bytes: input.content.len(),
@@ -144,11 +148,14 @@ pub(crate) fn read_tool_result_file(
         std::io::Error::new(ErrorKind::InvalidData, "tool result artifact is too large")
     })?;
     validate_slice_request(bytes, true, byte_offset, max_bytes)?;
-    if byte_offset > 0 && byte_offset < bytes {
-        file.seek(SeekFrom::Start(byte_offset as u64))?;
-        let mut first = [0_u8; 1];
-        file.read_exact(&mut first)?;
-        if first[0] & 0b1100_0000 == 0b1000_0000 {
+    let read_limit = max_bytes.min(bytes - byte_offset);
+    let mut buffer = vec![0; read_limit];
+    if read_limit > 0 {
+        if byte_offset > 0 {
+            file.seek(SeekFrom::Start(byte_offset as u64))?;
+        }
+        file.read_exact(&mut buffer)?;
+        if byte_offset > 0 && buffer[0] & 0b1100_0000 == 0b1000_0000 {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidInput,
                 "byte_offset is not on a UTF-8 boundary",
@@ -156,27 +163,30 @@ pub(crate) fn read_tool_result_file(
         }
     }
 
-    file.seek(SeekFrom::Start(byte_offset as u64))?;
-    let read_limit = max_bytes.min(bytes - byte_offset);
-    let mut buffer = vec![0; read_limit];
-    file.read_exact(&mut buffer)?;
-    let valid_bytes = match std::str::from_utf8(&buffer) {
-        Ok(_) => buffer.len(),
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+    let content = match String::from_utf8(buffer) {
+        Ok(content) => content,
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            let valid_up_to = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).map_err(|utf8_error| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid UTF-8 artifact: {utf8_error}"),
+                )
+            })?
+        },
         Err(error) => {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
-                format!("tool result artifact contains invalid UTF-8: {error}"),
+                format!(
+                    "tool result artifact contains invalid UTF-8: {}",
+                    error.utf8_error()
+                ),
             ));
         },
     };
-    buffer.truncate(valid_bytes);
-    let content = String::from_utf8(buffer).map_err(|error| {
-        std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!("invalid UTF-8 artifact: {error}"),
-        )
-    })?;
+    let valid_bytes = content.len();
     let next_byte_offset = byte_offset + valid_bytes;
     Ok(ToolResultArtifactSlice {
         artifact_id: artifact_id.to_owned(),

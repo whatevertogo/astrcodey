@@ -16,7 +16,10 @@ use astrcode_core::{
     types::{SessionId, ToolCallId, TurnId, new_message_id},
 };
 
-use super::{PreparedProjectionBatch, ProjectionError, SessionReadModelProjection, reduce, replay};
+use super::{
+    PreparedProjectionBatch, ProjectionError, SessionReadModelProjection, SessionSummaryProjection,
+    reduce, replay,
+};
 use crate::{AgentSessionStatus, SessionArtifactView, SessionReadModel};
 
 #[test]
@@ -1308,4 +1311,75 @@ fn consecutive_rewrites_validate_against_updated_prefix() {
         ),
         Err(ProjectionError::TranscriptRewriteSourceFingerprintMismatch { source_seq: 4, .. })
     ));
+}
+
+#[test]
+fn summary_projection_matches_read_model_and_repair_checks_match_interruption_list() {
+    let session_id = SessionId::new("summary-parity");
+    let turn_id = TurnId::from("turn-1");
+    let events = vec![
+        started(0, &session_id),
+        turn_event(1, &session_id, &turn_id, DurableEventPayload::TurnStarted),
+        user_message(2, &session_id, "first prompt"),
+        event(
+            3,
+            &session_id,
+            DurableEventPayload::ModelIdChanged {
+                model_id: "model-b".into(),
+            },
+        ),
+        turn_event(
+            4,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::ToolCallRequested {
+                provider_call_id: "call-1".into(),
+                call_id: "call-1".into(),
+                tool_name: "read".into(),
+                arguments: "{}".into(),
+            },
+        ),
+    ];
+
+    let mut summary_proj = SessionSummaryProjection::new(session_id.clone());
+    for ev in &events {
+        summary_proj.apply(ev).unwrap();
+    }
+    let model = replay(session_id.clone(), &events).unwrap();
+    assert_eq!(summary_proj.snapshot().unwrap(), model.to_summary());
+    assert_eq!(summary_proj.into_summary().unwrap(), model.to_summary());
+    assert!(model.needs_startup_repair());
+
+    // After settling the tool call and ending the turn cleanly, startup repair is no longer needed.
+    let mut idle_model = model;
+    reduce(
+        &turn_event(
+            5,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::ToolCallSettled {
+                call_id: "call-1".into(),
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                result: ToolResult::success("ok"),
+            },
+        ),
+        &mut idle_model,
+    )
+    .unwrap();
+    reduce(
+        &turn_event(
+            6,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::TurnEnded {
+                reason: astrcode_core::event::TurnEndReason::Completed {
+                    finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
+                },
+            },
+        ),
+        &mut idle_model,
+    )
+    .unwrap();
+    assert!(idle_model.tool_calls_needing_interruption().is_empty());
+    assert!(!idle_model.needs_startup_repair());
 }

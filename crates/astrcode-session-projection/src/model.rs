@@ -117,7 +117,10 @@ impl SessionReadModel {
     pub fn needs_startup_repair(&self) -> bool {
         !matches!(self.execution.phase, Phase::Idle | Phase::Error)
             || self.execution.active_step.is_some()
-            || !self.tool_calls_needing_interruption().is_empty()
+            || self
+                .model_context
+                .has_requested_tool_calls(&self.execution.pending_tool_calls)
+            || self.model_context.has_tail_unanswered_tool_calls()
             || self
                 .agent_sessions
                 .iter()

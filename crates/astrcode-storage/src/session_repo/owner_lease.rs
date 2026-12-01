@@ -23,7 +23,7 @@ fn session_owner_leases() -> &'static Mutex<HashMap<PathBuf, Weak<SessionOwnerLe
 }
 
 pub(super) struct SessionOwnerLease {
-    _inner: Arc<SessionOwnerLeaseInner>,
+    inner: Arc<SessionOwnerLeaseInner>,
 }
 
 struct SessionOwnerLeaseInner {
@@ -33,6 +33,10 @@ struct SessionOwnerLeaseInner {
 }
 
 impl SessionOwnerLease {
+    pub(super) fn canonical_dir(&self) -> &Path {
+        &self.inner.path
+    }
+
     pub(super) async fn acquire(session_dir: &Path, owner: &Arc<()>) -> Result<Self, StorageError> {
         let session_dir = session_dir.to_path_buf();
         let owner = Arc::clone(owner);
@@ -50,7 +54,7 @@ impl SessionOwnerLease {
             // The upgraded reference can become the last one, and Drop locks the registry.
             drop(leases);
             if Arc::ptr_eq(&inner.owner, owner) {
-                return Ok(Self { _inner: inner });
+                return Ok(Self { inner });
             }
             return Err(StorageError::LockError(format!(
                 "session directory {} is already owned by another AstrCode repository",
@@ -85,7 +89,7 @@ impl SessionOwnerLease {
             file,
         });
         leases.insert(key, Arc::downgrade(&inner));
-        Ok(Self { _inner: inner })
+        Ok(Self { inner })
     }
 }
 
@@ -115,7 +119,7 @@ mod tests {
     fn releasing_owner_drops_lock_even_with_a_duplicate_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let lease = SessionOwnerLease::acquire_blocking(dir.path(), &Arc::new(())).unwrap();
-        let duplicate = lease._inner.file.try_clone().unwrap();
+        let duplicate = lease.inner.file.try_clone().unwrap();
         drop(lease);
 
         let _next_lease = SessionOwnerLease::acquire_blocking(dir.path(), &Arc::new(())).unwrap();

@@ -20,7 +20,7 @@ mod owner_lease;
 mod projection;
 mod reader;
 mod session_id;
-mod settled_session;
+pub(crate) mod settled_session;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -32,9 +32,9 @@ use std::{
 };
 
 use astrcode_core::{config::defaults::astrcode_dir, event::DurableEvent, types::SessionId};
-use astrcode_session_projection::{ProjectionError, SessionReadModel, replay};
-use parking_lot::Mutex;
-use tokio::sync::{RwLock, Semaphore};
+use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSummary};
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::Semaphore;
 
 use self::{
     durability::UncertainDurability, owner_lease::SessionOwnerLease, projection::SessionProjection,
@@ -71,6 +71,9 @@ pub struct FileSystemSessionRepository {
     owner: Arc<()>,
     /// 已打开的会话元数据缓存，按会话 ID 索引
     sessions: RwLock<HashMap<SessionId, Arc<SessionMeta>>>,
+    /// 冷会话摘要缓存:按会话 ID 缓存目录、日志印记与摘要,避免列表重复扫描。
+    cold_summaries:
+        RwLock<HashMap<SessionId, (PathBuf, settled_session::LogStamp, SessionSummary)>>,
     /// 冷打开按会话串行:磁盘打开与 projection 恢复太贵,并发准入时不得重复执行。
     /// 条目按本会话数有界,不主动回收。
     open_lanes: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
@@ -84,65 +87,75 @@ struct SessionMeta {
     ///
     /// 当前文件系统仓库刻意采用单 repository owner 模型：同一 repository 可复用
     /// 已持有的 owner lease，其他 repository 或进程会收到明确错误。
-    _owner_lease: SessionOwnerLease,
+    owner_lease: SessionOwnerLease,
     /// 事件日志实例，负责追加式写入和重放
     log: EventLog,
     /// 当前会话所在目录。
     dir: PathBuf,
-    /// `dir` 的 canonical 形式。会话目录在 meta 存活期内不移动,打开时解析一次,
-    /// 供 tool result artifact 读路径的前缀校验复用。
-    canonical_dir: PathBuf,
     /// 从事件日志同步维护的 projection 实例（本进程内由 `append_events` 增量更新）。
     ///
     /// reducer 规则归 `astrcode-session-projection`；storage 只拥有这个可重建缓存的实例。
     projection: SessionProjection,
-    /// 串行化 journal commit 与 projection 更新。
+    /// 串行化 journal commit 与 projection 更新；读路径可并发持读锁与写路径互斥。
     ///
     /// 这是进程内 storage 一致性边界；OS owner lease 只处理跨进程目录所有权。
-    commit_lane: Semaphore,
+    commit_lane: tokio::sync::RwLock<()>,
     /// 一次 fsync 返回模糊失败后的 sticky 状态。
     ///
     /// `PendingProjection` 持有已写入 EventLog 但尚未对读模型可见的精确批次；
     /// `Published` 表示普通 buffered append 早已可见，但后续 fsync 的结果不确定。
-    uncertain_durability: Mutex<Option<UncertainDurability>>,
+    uncertain_durability: Arc<Mutex<Option<UncertainDurability>>>,
+    /// 最近已落盘的 `settled-session.json` 对应 seq,避免重复覆盖同一摘要。
+    last_settled_seq: Mutex<Option<u64>>,
     /// 串行化 durable consumer 状态，避免慢订阅者阻塞事件日志提交。
     consumer_state_lane: Semaphore,
 }
 
 impl SessionMeta {
-    async fn new(
+    fn new(
         dir: PathBuf,
         owner_lease: SessionOwnerLease,
         log: EventLog,
         projection: SessionReadModel,
-    ) -> Result<Self, StorageError> {
-        let canonical_dir = tokio::fs::canonicalize(&dir).await?;
-        Ok(Self {
-            _owner_lease: owner_lease,
+        settled_recorded: bool,
+    ) -> Self {
+        let last_settled_seq = settled_recorded.then_some(projection.stats.last_seq);
+        Self {
+            owner_lease,
             log,
             dir,
-            canonical_dir,
             projection: SessionProjection::new(projection),
-            commit_lane: Semaphore::new(1),
-            uncertain_durability: Mutex::new(None),
+            commit_lane: tokio::sync::RwLock::new(()),
+            uncertain_durability: Arc::new(Mutex::new(None)),
+            last_settled_seq: Mutex::new(last_settled_seq),
             consumer_state_lane: Semaphore::new(1),
-        })
+        }
     }
 
-    async fn acquire_commit_lane(&self) -> Result<tokio::sync::SemaphorePermit<'_>, StorageError> {
-        self.commit_lane
-            .acquire()
-            .await
-            .map_err(|_| StorageError::Io(std::io::Error::other("session commit lane closed")))
+    pub(super) fn canonical_dir(&self) -> &Path {
+        self.owner_lease.canonical_dir()
     }
 
-    async fn acquire_confirmed_commit_lane(
+    pub(super) async fn acquire_write_commit_lane(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.commit_lane.write().await
+    }
+
+    pub(super) async fn acquire_confirmed_write_lane(
         &self,
         session_id: &SessionId,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>, StorageError> {
-        let permit = self.acquire_commit_lane().await?;
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, StorageError> {
+        let guard = self.acquire_write_commit_lane().await;
         self.ensure_no_uncertain_durability(session_id)?;
-        Ok(permit)
+        Ok(guard)
+    }
+
+    pub(super) async fn acquire_confirmed_read_lane(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, StorageError> {
+        let guard = self.commit_lane.read().await;
+        self.ensure_no_uncertain_durability(session_id)?;
+        Ok(guard)
     }
 
     fn ensure_no_uncertain_durability(&self, session_id: &SessionId) -> Result<(), StorageError> {
@@ -152,17 +165,33 @@ impl SessionMeta {
         }
     }
 
-    pub(super) async fn record_settled_if_clean(&self) {
-        let projection = self.projection.snapshot().await;
+    pub(super) async fn record_settled_if_clean(
+        &self,
+        known_stamp: Option<settled_session::LogStamp>,
+    ) {
+        let projection = self.projection.snapshot();
         if projection.needs_startup_repair() {
             return;
         }
-        if projection.stats.last_seq.checked_add(1) != Some(self.log.count()) {
+        let settled_seq = projection.stats.last_seq;
+        if settled_seq.checked_add(1) != Some(self.log.count()) {
+            return;
+        }
+        if *self.last_settled_seq.lock() == Some(settled_seq) {
             return;
         }
         let log_path =
             FileSystemSessionRepository::event_log_path(&self.dir, &projection.identity.session_id);
-        settled_session::record_current(&self.dir, log_path, projection.to_summary()).await;
+        if settled_session::record_current(
+            &self.dir,
+            log_path,
+            projection.to_summary(),
+            known_stamp,
+        )
+        .await
+        {
+            *self.last_settled_seq.lock() = Some(settled_seq);
+        }
     }
 }
 
@@ -190,6 +219,7 @@ impl FileSystemSessionRepository {
         Self {
             owner: Arc::new(()),
             sessions: RwLock::new(HashMap::new()),
+            cold_summaries: RwLock::new(HashMap::new()),
             open_lanes: Mutex::new(HashMap::new()),
             projects_base,
         }
@@ -222,7 +252,7 @@ impl FileSystemSessionRepository {
     ) -> Result<Arc<SessionMeta>, StorageError> {
         validate_storage_session_id(session_id)?;
 
-        if let Some(meta) = self.sessions.read().await.get(session_id).cloned() {
+        if let Some(meta) = self.sessions.read().get(session_id).cloned() {
             return Ok(meta);
         }
 
@@ -235,7 +265,7 @@ impl FileSystemSessionRepository {
         let _permit = lane.lock().await;
 
         // 拿到 lane 后再查一次:前一个 opener 可能已经完成了插入。
-        if let Some(meta) = self.sessions.read().await.get(session_id).cloned() {
+        if let Some(meta) = self.sessions.read().get(session_id).cloned() {
             return Ok(meta);
         }
 
@@ -245,22 +275,26 @@ impl FileSystemSessionRepository {
         let dir = self.existing_session_dir(session_id).await?;
         let owner_lease = SessionOwnerLease::acquire(&dir, &self.owner).await?;
         let log_path = Self::event_log_path(&dir, session_id);
-        let stamp = settled_session::capture_log_stamp(&log_path).await;
-        let (log, events) = EventLog::open(log_path.clone()).await?;
-        let projection = replay(session_id.clone(), &events).map_err(corrupt_projection)?;
-        if let Some(stamp) = stamp
-            && !projection.needs_startup_repair()
-        {
-            settled_session::record(&dir, log_path, stamp, projection.to_summary()).await;
-        }
-        let opened = Arc::new(SessionMeta::new(dir, owner_lease, log, projection).await?);
+        let (log, projection, settled_recorded) =
+            EventLog::open_with_projection(dir.clone(), log_path, session_id.clone()).await?;
+        let opened = Arc::new(SessionMeta::new(
+            dir,
+            owner_lease,
+            log,
+            projection,
+            settled_recorded,
+        ));
 
-        let mut sessions = self.sessions.write().await;
-        Ok(if let Some(meta) = sessions.get(session_id) {
-            Arc::clone(meta)
-        } else {
-            sessions.insert(session_id.clone(), Arc::clone(&opened));
-            opened
-        })
+        let result = {
+            let mut sessions = self.sessions.write();
+            if let Some(meta) = sessions.get(session_id) {
+                Arc::clone(meta)
+            } else {
+                sessions.insert(session_id.clone(), Arc::clone(&opened));
+                opened
+            }
+        };
+        self.cold_summaries.write().remove(session_id);
+        Ok(result)
     }
 }

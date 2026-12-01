@@ -1,9 +1,10 @@
 //! Repository 门面实现:[`SessionStore`](consumer 状态、checkpoint、生命周期、compact 快照)。
 
-use std::{path::Path, sync::Arc};
+use std::{io::Write as _, path::Path, sync::Arc};
 
 use astrcode_core::{time::format_rfc3339, types::SessionId};
 use jiff::Timestamp;
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
@@ -14,15 +15,36 @@ use super::{
 use crate::{
     CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
     EventConsumerFailureOutcome, EventConsumerState, SessionEventJournal, SessionStore,
-    StorageError, traits::validate_quarantine_after,
+    StorageError, durable_write::spawn_blocking_storage, traits::validate_quarantine_after,
 };
+
+#[derive(Serialize)]
+struct CompactSnapshotMetadataLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session_id: &'a SessionId,
+    trigger: &'a str,
+    created_at: &'a str,
+    model_id: &'a str,
+    working_dir: &'a str,
+    system_prompt: Option<&'a str>,
+    message_count: usize,
+}
+
+#[derive(Serialize)]
+struct CompactSnapshotMessageLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    message: &'a astrcode_core::llm::LlmMessage,
+}
 
 impl FileSystemSessionRepository {
     /// 从内存缓存摘除位于 `dir` 子树下的所有会话元数据(含子 agent 会话),
     /// 并在锁外关闭其事件日志句柄。
     async fn evict_cached_sessions_under(&self, dir: &Path) {
         let evicted = {
-            let mut sessions = self.sessions.write().await;
+            let mut sessions = self.sessions.write();
             let mut evicted = Vec::new();
             sessions.retain(|_, meta| {
                 if meta.dir.starts_with(dir) {
@@ -34,6 +56,9 @@ impl FileSystemSessionRepository {
             });
             evicted
         };
+        self.cold_summaries
+            .write()
+            .retain(|_, (session_dir, _, _)| !session_dir.starts_with(dir));
         for meta in evicted {
             meta.log.close().await;
         }
@@ -49,7 +74,7 @@ impl SessionStore for FileSystemSessionRepository {
     ) -> Result<EventConsumerState, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
         let path = event_consumer_state_path(&meta.dir, consumer_id)?;
-        read_event_consumer_state(&path).await
+        read_event_consumer_state(path).await
     }
 
     async fn checkpoint_event_consumer(
@@ -64,7 +89,7 @@ impl SessionStore for FileSystemSessionRepository {
             session_id,
             consumer_id,
             Some(("checkpoint", seq)),
-            |state, _| state.checkpoint(expected_revision, seq),
+            move |state, _| state.checkpoint(expected_revision, seq),
         )
         .await
     }
@@ -80,11 +105,12 @@ impl SessionStore for FileSystemSessionRepository {
     ) -> Result<EventConsumerFailureOutcome, StorageError> {
         validate_quarantine_after(quarantine_after)?;
         let meta = self.get_or_open_meta(session_id).await?;
+        let error = error.to_owned();
         meta.edit_consumer_state(
             session_id,
             consumer_id,
             Some(("failure seq", seq)),
-            |state, _| state.record_failure(expected_revision, seq, error, quarantine_after),
+            move |state, _| state.record_failure(expected_revision, seq, &error, quarantine_after),
         )
         .await
     }
@@ -96,7 +122,7 @@ impl SessionStore for FileSystemSessionRepository {
         paused: bool,
     ) -> Result<EventConsumerState, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        meta.edit_consumer_state(session_id, consumer_id, None, |state, _| {
+        meta.edit_consumer_state(session_id, consumer_id, None, move |state, _| {
             Ok(state.set_paused(paused))
         })
         .await
@@ -109,7 +135,7 @@ impl SessionStore for FileSystemSessionRepository {
         reset: EventConsumerCheckpointReset,
     ) -> Result<EventConsumerState, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        meta.edit_consumer_state(session_id, consumer_id, None, |state, event_count| {
+        meta.edit_consumer_state(session_id, consumer_id, None, move |state, event_count| {
             state.reset_checkpoint(reset, event_count)
         })
         .await
@@ -126,7 +152,8 @@ impl SessionStore for FileSystemSessionRepository {
             self.evict_cached_sessions_under(&dir).await;
             tokio::fs::remove_dir_all(&dir).await?;
         } else {
-            let removed = self.sessions.write().await.remove(session_id);
+            let removed = self.sessions.write().remove(session_id);
+            self.cold_summaries.write().remove(session_id);
             if let Some(meta) = removed {
                 meta.log.close().await;
             }
@@ -210,47 +237,50 @@ impl SessionStore for FileSystemSessionRepository {
         snapshot: CompactSnapshotInput,
     ) -> Result<Option<String>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _permit = meta.acquire_confirmed_commit_lane(session_id).await?;
-
-        let dir = meta.dir.join("compact-snapshots");
-        tokio::fs::create_dir_all(&dir).await?;
-
-        let created_at = Timestamp::now();
-        let path = dir.join(format!(
-            "compact-{}-{}.jsonl",
-            created_at.as_millisecond(),
-            Uuid::new_v4()
-        ));
-
-        let mut lines = Vec::with_capacity(snapshot.provider_messages.len() + 1);
-        lines.push(
-            serde_json::json!({
-                "type": "metadata",
-                "session_id": session_id,
-                "trigger": snapshot.trigger,
-                "created_at": format_rfc3339(created_at),
-                "model_id": snapshot.model_id,
-                "working_dir": snapshot.working_dir,
-                "system_prompt": snapshot.system_prompt,
-                "message_count": snapshot.provider_messages.len(),
-            })
-            .to_string(),
-        );
-        for (index, message) in snapshot.provider_messages.into_iter().enumerate() {
-            lines.push(
-                serde_json::json!({
-                    "type": "message",
-                    "index": index,
-                    "message": message,
-                })
-                .to_string(),
-            );
+        {
+            let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
         }
 
-        let mut content = lines.join("\n");
-        content.push('\n');
-        tokio::fs::write(&path, content).await?;
+        let dir = meta.dir.join("compact-snapshots");
+        let session_id = session_id.clone();
+        spawn_blocking_storage("compact snapshot writer", move || {
+            std::fs::create_dir_all(&dir)?;
 
-        Ok(Some(path.to_string_lossy().to_string()))
+            let created_at = Timestamp::now();
+            let path = dir.join(format!(
+                "compact-{}-{}.jsonl",
+                created_at.as_millisecond(),
+                Uuid::new_v4()
+            ));
+            let created_at_rfc3339 = format_rfc3339(created_at);
+
+            let file = std::fs::File::create(&path)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let metadata = CompactSnapshotMetadataLine {
+                kind: "metadata",
+                session_id: &session_id,
+                trigger: &snapshot.trigger,
+                created_at: &created_at_rfc3339,
+                model_id: &snapshot.model_id,
+                working_dir: &snapshot.working_dir,
+                system_prompt: snapshot.system_prompt.as_deref(),
+                message_count: snapshot.provider_messages.len(),
+            };
+            serde_json::to_writer(&mut writer, &metadata)?;
+            writer.write_all(b"\n")?;
+            for (index, message) in snapshot.provider_messages.iter().enumerate() {
+                let line = CompactSnapshotMessageLine {
+                    kind: "message",
+                    index,
+                    message,
+                };
+                serde_json::to_writer(&mut writer, &line)?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+
+            Ok(Some(path.to_string_lossy().to_string()))
+        })
+        .await
     }
 }

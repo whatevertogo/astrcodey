@@ -11,13 +11,7 @@ use std::{
 use astrcode_core::types::{SessionId, project_key_from_path};
 
 use super::{FileSystemSessionRepository, validate_storage_session_id};
-use crate::{SessionPathResolver, StorageError};
-
-async fn directory_exists(path: &Path) -> bool {
-    tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|metadata| metadata.is_dir())
-}
+use crate::{SessionPathResolver, StorageError, durable_write::spawn_blocking_storage};
 
 /// 判断目录是否位于 subagents 子树下。
 fn is_subagent_dir(dir: &Path) -> bool {
@@ -62,92 +56,25 @@ impl FileSystemSessionRepository {
     }
 
     /// 扫描 projects_base 下所有项目目录，返回其 sessions 子目录列表。
-    pub(super) async fn all_session_roots(&self) -> Vec<PathBuf> {
-        let mut roots = Vec::new();
-        let Ok(mut entries) = tokio::fs::read_dir(&self.projects_base).await else {
-            return roots;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let sessions_dir = entry.path().join("sessions");
-            if directory_exists(&sessions_dir).await {
-                roots.push(sessions_dir);
-            }
-        }
-        roots
-    }
-
-    pub(super) async fn all_session_roots_strict(&self) -> Result<Vec<PathBuf>, StorageError> {
-        let mut entries = match tokio::fs::read_dir(&self.projects_base).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut roots = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            if !entry.file_type().await?.is_dir() {
-                continue;
-            }
-            let sessions_dir = entry.path().join("sessions");
-            match tokio::fs::metadata(&sessions_dir).await {
-                Ok(metadata) if metadata.is_dir() => roots.push(sessions_dir),
-                Ok(_) => {},
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(roots)
-    }
-
     /// 在所有项目目录中查找指定会话的目录。
     ///
     /// 先检查 flat 位置（根 session），再递归搜索 `subagents/` 子目录树。
     pub(super) async fn find_session_dir(&self, id: &SessionId) -> Option<PathBuf> {
-        if let Some(meta) = self.sessions.read().await.get(id).cloned() {
+        if let Some(meta) = self.sessions.read().get(id).cloned() {
             return Some(meta.dir.clone());
         }
 
-        for root in self.all_session_roots().await {
-            let dir = root.join(id.as_str());
-            if directory_exists(&dir).await {
-                return Some(dir);
-            }
-            if let Some(found) = self.search_subagents_tree(&root, id).await {
-                return Some(found);
-            }
+        let projects_base = self.projects_base.clone();
+        let id = id.clone();
+        match tokio::task::spawn_blocking(move || find_session_dir_blocking(&projects_base, &id))
+            .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "session dir scan blocking task failed");
+                None
+            },
         }
-        None
-    }
-
-    /// 递归搜索 `base` 下所有 session 目录的 `subagents/{extension}/` 子树。
-    async fn search_subagents_tree(&self, base: &Path, id: &SessionId) -> Option<PathBuf> {
-        let mut stack = vec![base.to_path_buf()];
-        while let Some(current) = stack.pop() {
-            let Ok(mut entries) = tokio::fs::read_dir(&current).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let subagents = entry.path().join("subagents");
-                if !directory_exists(&subagents).await {
-                    continue;
-                }
-                let Ok(mut extension_entries) = tokio::fs::read_dir(&subagents).await else {
-                    continue;
-                };
-                while let Ok(Some(extension_entry)) = extension_entries.next_entry().await {
-                    let extension_name = extension_entry.file_name();
-                    if extension_name.to_string_lossy() == ".recycled" {
-                        continue;
-                    }
-                    let extension_dir = extension_entry.path();
-                    let candidate = extension_dir.join(id.as_str());
-                    if directory_exists(&candidate).await {
-                        return Some(candidate);
-                    }
-                    stack.push(extension_dir);
-                }
-            }
-        }
-        None
     }
 
     pub(super) async fn existing_session_dir(
@@ -187,96 +114,206 @@ impl FileSystemSessionRepository {
 
     /// 在所有项目的 subagents/.recycled/{extension}/ 目录中搜索指定 session。
     pub(super) async fn find_recycled_session_dir(&self, id: &SessionId) -> Option<PathBuf> {
-        for root in self.all_session_roots().await {
-            if let Some(found) = self.search_recycled_in_root(&root, id).await {
-                return Some(found);
-            }
+        let projects_base = self.projects_base.clone();
+        let id = id.clone();
+        match tokio::task::spawn_blocking(move || {
+            find_recycled_session_dir_blocking(&projects_base, &id)
+        })
+        .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "recycled session dir scan blocking task failed");
+                None
+            },
         }
-        None
-    }
-
-    /// 搜索 sessions_root 下所有 session 的 subagents/.recycled/{extension}/{id}。
-    async fn search_recycled_in_root(
-        &self,
-        sessions_root: &Path,
-        id: &SessionId,
-    ) -> Option<PathBuf> {
-        let mut stack = vec![sessions_root.to_path_buf()];
-        while let Some(current) = stack.pop() {
-            let Ok(mut entries) = tokio::fs::read_dir(&current).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if !entry.file_type().await.is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let name = entry.file_name();
-                if is_session_metadata_dir(&name.to_string_lossy()) {
-                    continue;
-                }
-                let session_dir = entry.path();
-                let recycled_dir = session_dir.join("subagents").join(".recycled");
-                if directory_exists(&recycled_dir).await
-                    && let Ok(mut extension_entries) = tokio::fs::read_dir(&recycled_dir).await
-                {
-                    while let Ok(Some(extension_entry)) = extension_entries.next_entry().await {
-                        let candidate = extension_entry.path().join(id.as_str());
-                        if directory_exists(&candidate).await {
-                            return Some(candidate);
-                        }
-                    }
-                }
-                let subagents = session_dir.join("subagents");
-                if directory_exists(&subagents).await {
-                    let Ok(mut extension_entries) = tokio::fs::read_dir(&subagents).await else {
-                        continue;
-                    };
-                    while let Ok(Some(extension_entry)) = extension_entries.next_entry().await {
-                        let pname = extension_entry.file_name();
-                        if pname.to_string_lossy() == ".recycled" {
-                            continue;
-                        }
-                        if extension_entry.file_type().await.is_ok_and(|t| t.is_dir()) {
-                            stack.push(extension_entry.path());
-                        }
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// 列出根会话的 id → 目录映射,合并内存缓存与磁盘扫描,不打开任何文件。
     ///
     /// 子 agent 会话存放在 `subagents/<extension>/<child>/`，由 `find_session_dir` 按需解析，
     /// 不出现在根会话列表中。磁盘扫描容错:不可读的项目目录被跳过。
-    pub(super) async fn list_root_session_locations(&self) -> BTreeMap<SessionId, PathBuf> {
-        let mut locations: BTreeMap<SessionId, PathBuf> = self
+    pub(super) async fn list_root_session_locations(
+        &self,
+    ) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
+        let locations: BTreeMap<SessionId, PathBuf> = self
             .sessions
             .read()
-            .await
             .iter()
             .filter(|(_, meta)| !is_subagent_dir(&meta.dir))
             .map(|(id, meta)| (id.clone(), meta.dir.clone()))
             .collect();
-        for base_path in self.all_session_roots().await {
-            self.collect_root_session_locations(&base_path, &mut locations)
-                .await;
-        }
-        locations
+        let projects_base = self.projects_base.clone();
+        spawn_blocking_storage("root session scan", move || {
+            Ok(collect_root_session_locations_blocking(
+                &projects_base,
+                locations,
+            ))
+        })
+        .await
     }
 
-    /// 收集 `base` 下一层会话目录（不含 `subagents/` 等元数据目录）。
-    async fn collect_root_session_locations(
+    /// Scans active root and nested subagent session directories without opening logs.
+    pub(super) async fn list_all_session_locations(
         &self,
-        base: &Path,
-        locations: &mut BTreeMap<SessionId, PathBuf>,
-    ) {
-        let Ok(mut entries) = tokio::fs::read_dir(base).await else {
-            return;
+    ) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
+        let locations: BTreeMap<SessionId, PathBuf> = self
+            .sessions
+            .read()
+            .iter()
+            .map(|(id, meta)| (id.clone(), meta.dir.clone()))
+            .collect();
+        let projects_base = self.projects_base.clone();
+        spawn_blocking_storage("all session scan", move || {
+            list_all_session_locations_blocking(&projects_base, locations)
+        })
+        .await
+    }
+}
+
+fn all_session_roots_blocking(projects_base: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Ok(entries) = std::fs::read_dir(projects_base) else {
+        return roots;
+    };
+    for entry in entries.flatten() {
+        let sessions_dir = entry.path().join("sessions");
+        if sessions_dir.is_dir() {
+            roots.push(sessions_dir);
+        }
+    }
+    roots
+}
+
+fn all_session_roots_strict_blocking(projects_base: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let entries = match std::fs::read_dir(projects_base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut roots = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let sessions_dir = entry.path().join("sessions");
+        match std::fs::metadata(&sessions_dir) {
+            Ok(metadata) if metadata.is_dir() => roots.push(sessions_dir),
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(roots)
+}
+
+fn find_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
+    for root in all_session_roots_blocking(projects_base) {
+        let dir = root.join(id.as_str());
+        if dir.is_dir() {
+            return Some(dir);
+        }
+        if let Some(found) = search_subagents_tree_blocking(&root, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn search_subagents_tree_blocking(base: &Path, id: &SessionId) -> Option<PathBuf> {
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            if !entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+        for entry in entries.flatten() {
+            let subagents = entry.path().join("subagents");
+            if !subagents.is_dir() {
+                continue;
+            }
+            let Ok(extension_entries) = std::fs::read_dir(&subagents) else {
+                continue;
+            };
+            for extension_entry in extension_entries.flatten() {
+                if extension_entry.file_name() == ".recycled" {
+                    continue;
+                }
+                let extension_dir = extension_entry.path();
+                let candidate = extension_dir.join(id.as_str());
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+                stack.push(extension_dir);
+            }
+        }
+    }
+    None
+}
+
+fn find_recycled_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
+    for root in all_session_roots_blocking(projects_base) {
+        if let Some(found) = search_recycled_in_root_blocking(&root, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn search_recycled_in_root_blocking(sessions_root: &Path, id: &SessionId) -> Option<PathBuf> {
+    let mut stack = vec![sessions_root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            if is_session_metadata_dir(&name.to_string_lossy()) {
+                continue;
+            }
+            let session_dir = entry.path();
+            let recycled_dir = session_dir.join("subagents").join(".recycled");
+            if recycled_dir.is_dir()
+                && let Ok(extension_entries) = std::fs::read_dir(&recycled_dir)
+            {
+                for extension_entry in extension_entries.flatten() {
+                    let candidate = extension_entry.path().join(id.as_str());
+                    if candidate.is_dir() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            let subagents = session_dir.join("subagents");
+            if subagents.is_dir()
+                && let Ok(extension_entries) = std::fs::read_dir(&subagents)
+            {
+                for extension_entry in extension_entries.flatten() {
+                    if extension_entry.file_name() == ".recycled" {
+                        continue;
+                    }
+                    if extension_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push(extension_entry.path());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_root_session_locations_blocking(
+    projects_base: &Path,
+    mut locations: BTreeMap<SessionId, PathBuf>,
+) -> BTreeMap<SessionId, PathBuf> {
+    for base_path in all_session_roots_blocking(projects_base) {
+        let Ok(entries) = std::fs::read_dir(&base_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             let name = entry.file_name();
@@ -289,65 +326,61 @@ impl FileSystemSessionRepository {
                 .or_insert_with(|| entry.path());
         }
     }
+    locations
+}
 
-    /// Scans active root and nested subagent session directories without opening logs.
-    pub(super) async fn list_all_session_locations(
-        &self,
-    ) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
-        let mut locations: BTreeMap<SessionId, PathBuf> = self
-            .sessions
-            .read()
-            .await
-            .iter()
-            .map(|(id, meta)| (id.clone(), meta.dir.clone()))
-            .collect();
-        for sessions_root in self.all_session_roots_strict().await? {
-            let mut containers = vec![sessions_root];
-            while let Some(container) = containers.pop() {
-                let mut entries = match tokio::fs::read_dir(container).await {
+fn list_all_session_locations_blocking(
+    projects_base: &Path,
+    mut locations: BTreeMap<SessionId, PathBuf>,
+) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
+    for sessions_root in all_session_roots_strict_blocking(projects_base)? {
+        let mut containers = vec![sessions_root];
+        while let Some(container) = containers.pop() {
+            let entries = match std::fs::read_dir(&container) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if is_session_metadata_dir(&name) {
+                    continue;
+                }
+                let session_id = SessionId::from(name.into_owned());
+                let session_dir = entry.path();
+                match std::fs::metadata(FileSystemSessionRepository::event_log_path(
+                    &session_dir,
+                    &session_id,
+                )) {
+                    Ok(metadata) if metadata.is_file() => {},
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                locations
+                    .entry(session_id)
+                    .or_insert_with(|| session_dir.clone());
+                let subagents = session_dir.join("subagents");
+                let extensions = match std::fs::read_dir(&subagents) {
                     Ok(entries) => entries,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(error.into()),
                 };
-                while let Some(entry) = entries.next_entry().await? {
-                    if !entry.file_type().await?.is_dir() {
-                        continue;
-                    }
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if is_session_metadata_dir(&name) {
-                        continue;
-                    }
-                    let session_id = SessionId::from(name.into_owned());
-                    let session_dir = entry.path();
-                    match tokio::fs::metadata(Self::event_log_path(&session_dir, &session_id)).await
-                    {
-                        Ok(metadata) if metadata.is_file() => {},
-                        Ok(_) => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error.into()),
-                    }
-                    locations
-                        .entry(session_id)
-                        .or_insert_with(|| session_dir.clone());
-                    let subagents = session_dir.join("subagents");
-                    let mut extensions = match tokio::fs::read_dir(subagents).await {
-                        Ok(entries) => entries,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error.into()),
-                    };
-                    while let Some(extension) = extensions.next_entry().await? {
-                        if extension.file_name().to_string_lossy() != ".recycled"
-                            && extension.file_type().await?.is_dir()
-                        {
-                            containers.push(extension.path());
-                        }
+                for extension in extensions {
+                    let extension = extension?;
+                    if extension.file_name() != ".recycled" && extension.file_type()?.is_dir() {
+                        containers.push(extension.path());
                     }
                 }
             }
         }
-        Ok(locations)
     }
+    Ok(locations)
 }
 
 #[async_trait::async_trait]

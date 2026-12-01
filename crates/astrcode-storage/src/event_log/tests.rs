@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use astrcode_core::{
     event::{
         DurableEvent, DurableEventPayload, EVENT_FORMAT_VERSION, StoredEvent, ToolCallOutcome,
@@ -9,13 +11,46 @@ use tempfile::tempdir;
 use tokio::time::{Duration, timeout};
 
 use super::{
-    EventLog, find_event_end, open_reverse_scan, parse_event_line, read_summary_at_path,
-    replay_events_at_path, replay_suffix_at_path, sync_existing_log,
+    EventLog, find_event_end, open_and_sync_existing_log, open_reverse_scan, parse_event_line,
+    read_summary_from_file, record_offsets, replay_events_at_path,
 };
 use crate::{
     StorageError,
     test_support::{started_event, user_event},
 };
+
+async fn append_batch(
+    log: &EventLog,
+    events: Vec<DurableEvent>,
+) -> Result<Vec<StoredEvent>, StorageError> {
+    if events.is_empty() {
+        return Err(StorageError::InvalidEvent(
+            "event log batch cannot be empty".into(),
+        ));
+    }
+    log.with_writer_state(move |writer, next_seq, offsets| {
+        let mut stored_events = Vec::with_capacity(events.len());
+        let mut seq = writer.next_seq;
+        for event in events {
+            stored_events.push(StoredEvent::new(seq, event));
+            seq = seq.checked_add(1).ok_or_else(|| {
+                StorageError::CorruptLog("session event sequence overflow".into())
+            })?;
+        }
+        let pending_offsets = writer.append_stored_batch(&stored_events)?;
+        next_seq.store(writer.next_seq, Ordering::Release);
+        record_offsets(offsets, &pending_offsets);
+        Ok(stored_events)
+    })
+    .await
+}
+
+async fn append_one(log: &EventLog, event: DurableEvent) -> Result<StoredEvent, StorageError> {
+    append_batch(log, vec![event])
+        .await?
+        .pop()
+        .ok_or_else(crate::error::short_batch_result)
+}
 
 #[tokio::test]
 async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contract() {
@@ -23,19 +58,26 @@ async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contra
     let path = dir.path().join("events.jsonl");
     let session_id = SessionId::new("session-1");
 
-    let (log, started) = EventLog::create(path.clone(), started_event(&session_id))
+    let (log, started, _) = EventLog::create(path.clone(), started_event(&session_id))
         .await
         .unwrap();
-    let user = log.append(user_event(&session_id, "hello")).await.unwrap();
+    let user = append_one(&log, user_event(&session_id, "hello"))
+        .await
+        .unwrap();
     log.force_sync().await.unwrap();
     assert_eq!((started.seq, user.seq), (0, 1));
     assert_eq!(log.replay_all().await.unwrap().len(), 2);
     drop(log);
 
-    let (log, events) = EventLog::open(path.clone()).await.unwrap();
-    assert_eq!(events.len(), 2);
-    let assistant = log
-        .append(astrcode_core::event::DurableEvent::session(
+    let (log, model, _) =
+        EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id.clone())
+            .await
+            .unwrap();
+    assert_eq!(model.stats.event_count, 2);
+    assert_eq!(log.replay_all().await.unwrap().len(), 2);
+    let assistant = append_one(
+        &log,
+        astrcode_core::event::DurableEvent::session(
             session_id.clone(),
             DurableEventPayload::AssistantMessage {
                 message_id: "message-1".into(),
@@ -43,17 +85,19 @@ async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contra
                 reasoning_content: None,
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
-        ))
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(assistant.seq, 2);
 
-    let wrong_session = log
-        .append(user_event(&SessionId::new("session-2"), "wrong"))
+    let wrong_session = append_one(&log, user_event(&SessionId::new("session-2"), "wrong"))
         .await
         .unwrap_err();
     assert!(matches!(wrong_session, StorageError::InvalidEvent(_)));
-    let duplicate_start = log.append(started_event(&session_id)).await.unwrap_err();
+    let duplicate_start = append_one(&log, started_event(&session_id))
+        .await
+        .unwrap_err();
     assert!(matches!(duplicate_start, StorageError::InvalidEvent(_)));
     assert_eq!(log.count(), 3);
 }
@@ -62,7 +106,7 @@ async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contra
 async fn event_log_replays_bounded_pages_before_exclusive_cursor() {
     let dir = tempdir().unwrap();
     let session_id = SessionId::new("paged-session");
-    let (log, _) = EventLog::create(dir.path().join("events.jsonl"), started_event(&session_id))
+    let (log, _, _) = EventLog::create(dir.path().join("events.jsonl"), started_event(&session_id))
         .await
         .unwrap();
     for text in [
@@ -71,22 +115,15 @@ async fn event_log_replays_bounded_pages_before_exclusive_cursor() {
         "three".to_owned(),
         "four".to_owned(),
     ] {
-        log.append(user_event(&session_id, &text)).await.unwrap();
+        append_one(&log, user_event(&session_id, &text))
+            .await
+            .unwrap();
     }
     log.force_sync().await.unwrap();
 
-    let latest = log
-        .replay_before_limited(&session_id, None, 2)
-        .await
-        .unwrap();
-    let older = log
-        .replay_before_limited(&session_id, Some(3), 2)
-        .await
-        .unwrap();
-    let empty = log
-        .replay_before_limited(&session_id, Some(1), 0)
-        .await
-        .unwrap();
+    let latest = log.replay_before_limited(None, 2).await.unwrap();
+    let older = log.replay_before_limited(Some(3), 2).await.unwrap();
+    let empty = log.replay_before_limited(Some(1), 0).await.unwrap();
 
     assert_eq!(
         latest.iter().map(|event| event.seq).collect::<Vec<_>>(),
@@ -106,12 +143,13 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("deep-history.jsonl");
     let session_id = SessionId::new("deep-history");
-    let (log, started) = EventLog::create(path.clone(), started_event(&session_id))
+    let (log, started, _) = EventLog::create(path.clone(), started_event(&session_id))
         .await
         .unwrap();
     let mut records = vec![started];
     records.extend(
-        log.append_batch(
+        append_batch(
+            &log,
             (1..=1600)
                 .map(|seq| {
                     let text = if seq == 650 {
@@ -159,9 +197,7 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
         (Some(42), 0, &[]),
     ] {
         assert_eq!(
-            log.replay_before_limited(&session_id, cursor, limit)
-                .await
-                .unwrap(),
+            log.replay_before_limited(cursor, limit).await.unwrap(),
             expected,
             "cursor {cursor:?}, limit {limit}"
         );
@@ -185,9 +221,7 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
     );
     drop(file);
     assert_eq!(
-        log.replay_before_limited(&session_id, Some(900), 7)
-            .await
-            .unwrap(),
+        log.replay_before_limited(Some(900), 7).await.unwrap(),
         records[893..900]
     );
 
@@ -196,7 +230,7 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
     records[649] = StoredEvent::new(649, user_event(&SessionId::new("other-session"), "wrong"));
     write_records(&records);
     assert!(matches!(
-        log.replay_before_limited(&session_id, Some(650), 1).await,
+        log.replay_before_limited(Some(650), 1).await,
         Err(StorageError::CorruptLog(_))
     ));
 }
@@ -208,23 +242,23 @@ async fn event_log_replays_recent_and_older_cursors_in_forward_order() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("events.jsonl");
     let session_id = SessionId::new("resume-session");
-    let (log, started) = EventLog::create(path.clone(), started_event(&session_id))
+    let (log, started, _) = EventLog::create(path.clone(), started_event(&session_id))
         .await
         .unwrap();
-    let events = log
-        .append_batch(
-            [
-                "one".to_owned(),
-                "🌟".repeat(64 * 1024),
-                "three".into(),
-                "four".into(),
-            ]
-            .iter()
-            .map(|text| user_event(&session_id, text))
-            .collect(),
-        )
-        .await
-        .unwrap();
+    let events = append_batch(
+        &log,
+        [
+            "one".to_owned(),
+            "🌟".repeat(64 * 1024),
+            "three".into(),
+            "four".into(),
+        ]
+        .iter()
+        .map(|text| user_event(&session_id, text))
+        .collect(),
+    )
+    .await
+    .unwrap();
 
     // Buffered events are readable, while an incomplete trailing record is ignored.
     std::fs::OpenOptions::new()
@@ -233,10 +267,6 @@ async fn event_log_replays_recent_and_older_cursors_in_forward_order() {
         .unwrap()
         .write_all(b"{")
         .unwrap();
-    assert_eq!(
-        replay_suffix_at_path(&path, &session_id, log.count() - 1, 1, 3).as_deref(),
-        Some(&events[1..])
-    );
     for (cursor, limit, expected) in [
         (1, 3, &events[1..]),
         (0, 2, &events[..2]),
@@ -245,9 +275,7 @@ async fn event_log_replays_recent_and_older_cursors_in_forward_order() {
         (1, 0, &[]),
     ] {
         assert_eq!(
-            log.replay_after_limited(&session_id, cursor, limit)
-                .await
-                .unwrap(),
+            log.replay_after_limited(cursor, limit).await.unwrap(),
             expected,
             "cursor {cursor}, limit {limit}"
         );
@@ -265,7 +293,7 @@ async fn event_log_replays_recent_and_older_cursors_in_forward_order() {
     }
     std::fs::write(&path, bytes).unwrap();
     assert!(matches!(
-        log.replay_after_limited(&session_id, 3, 1).await,
+        log.replay_after_limited(3, 1).await,
         Err(StorageError::CorruptLog(_))
     ));
 }
@@ -274,7 +302,7 @@ async fn event_log_replays_recent_and_older_cursors_in_forward_order() {
 async fn event_log_finds_requested_tool_settlements_after_cursor_across_chunks() {
     let dir = tempdir().unwrap();
     let session_id = SessionId::new("settlement-history");
-    let (log, _) = EventLog::create(dir.path().join("events.jsonl"), started_event(&session_id))
+    let (log, _, _) = EventLog::create(dir.path().join("events.jsonl"), started_event(&session_id))
         .await
         .unwrap();
     let settlement = |id: &str| {
@@ -287,13 +315,16 @@ async fn event_log_finds_requested_tool_settlements_after_cursor_across_chunks()
             },
         )
     };
-    log.append_batch(vec![
-        settlement("at-cursor"),
-        settlement("first"),
-        user_event(&session_id, &"x".repeat(70 * 1024)),
-        settlement("unrequested"),
-        settlement("last"),
-    ])
+    append_batch(
+        &log,
+        vec![
+            settlement("at-cursor"),
+            settlement("first"),
+            user_event(&session_id, &"x".repeat(70 * 1024)),
+            settlement("unrequested"),
+            settlement("last"),
+        ],
+    )
     .await
     .unwrap();
     log.force_sync().await.unwrap();
@@ -319,28 +350,32 @@ async fn event_log_batch_is_atomic_and_assigns_consecutive_sequences() {
     let path = dir.path().join("events.jsonl");
     let session_id = SessionId::new("session-1");
     let other_session_id = SessionId::new("session-2");
-    let (log, _) = EventLog::create(path, started_event(&session_id))
+    let (log, _, _) = EventLog::create(path, started_event(&session_id))
         .await
         .unwrap();
 
-    let error = log
-        .append_batch(vec![
+    let error = append_batch(
+        &log,
+        vec![
             user_event(&session_id, "valid"),
             user_event(&other_session_id, "wrong session"),
-        ])
-        .await
-        .unwrap_err();
+        ],
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, StorageError::InvalidEvent(_)));
     assert_eq!(log.count(), 1);
     assert_eq!(log.replay_all().await.unwrap().len(), 1);
 
-    let stored = log
-        .append_batch(vec![
+    let stored = append_batch(
+        &log,
+        vec![
             user_event(&session_id, "first"),
             user_event(&session_id, "second"),
-        ])
-        .await
-        .unwrap();
+        ],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         stored.iter().map(|event| event.seq).collect::<Vec<_>>(),
         vec![1, 2]
@@ -363,14 +398,16 @@ fn idle_event_logs_do_not_occupy_the_blocking_pool() {
             for index in 0..16 {
                 let session_id = SessionId::new(format!("session-{index}"));
                 let path = dir.path().join(format!("events-{index}.jsonl"));
-                let (log, _) = EventLog::create(path, started_event(&session_id))
+                let (log, _, _) = EventLog::create(path, started_event(&session_id))
                     .await
                     .unwrap();
                 logs.push((session_id, log));
             }
 
             for (session_id, log) in &logs {
-                log.append(user_event(session_id, "message")).await.unwrap();
+                append_one(log, user_event(session_id, "message"))
+                    .await
+                    .unwrap();
                 log.force_sync().await.unwrap();
             }
         })
@@ -436,7 +473,8 @@ fn cold_reads_stop_at_the_length_confirmed_before_a_concurrent_append() {
     )
     .unwrap();
 
-    let confirmed_len = sync_existing_log(&path).unwrap();
+    let (file, confirmed_len) = open_and_sync_existing_log(&path).unwrap();
+    drop(file);
     let late = StoredEvent::new(1, user_event(&session_id, "late unconfirmed event"));
     let mut writer = std::fs::OpenOptions::new()
         .append(true)
@@ -446,9 +484,9 @@ fn cold_reads_stop_at_the_length_confirmed_before_a_concurrent_append() {
     writer.flush().unwrap();
 
     let replay = replay_events_at_path(&path, Some(confirmed_len), None, None).unwrap();
-    let summary = read_summary_at_path(&path, session_id, Some(confirmed_len))
-        .unwrap()
-        .unwrap();
+    let mut summary_file = std::fs::File::open(&path).unwrap();
+    let summary =
+        read_summary_from_file(&mut summary_file, &path, session_id, Some(confirmed_len)).unwrap();
     assert_eq!(replay.len(), 1);
     assert_eq!(summary.latest_cursor.to_string(), "0");
     assert!(summary.first_user_message.is_none());
@@ -507,7 +545,7 @@ async fn incompatible_logs_are_classified_before_tail_recovery() {
         std::fs::write(&path, &bytes).unwrap();
 
         assert!(matches!(
-            EventLog::open(path.clone()).await,
+            EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id.clone()).await,
             Err(StorageError::UnsupportedEventFormat { found, line: 1, .. }) if found == version
         ));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -533,7 +571,93 @@ async fn incompatible_logs_are_classified_before_tail_recovery() {
     let mut bytes = committed.as_bytes().to_vec();
     bytes.extend_from_slice(incomplete_tail);
     std::fs::write(&path, &bytes).unwrap();
-    let (_log, events) = EventLog::open(path.clone()).await.unwrap();
-    assert_eq!(events.len(), 1);
+    let (log, model, _) =
+        EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id)
+            .await
+            .unwrap();
+    assert_eq!(model.stats.event_count, 1);
+    assert_eq!(log.replay_all().await.unwrap().len(), 1);
     assert_eq!(std::fs::read(&path).unwrap(), committed.as_bytes());
+}
+
+#[tokio::test]
+async fn sparse_index_accelerates_forward_replays_and_falls_back_on_rewritten_log() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sparse-index.jsonl");
+    let session_id = SessionId::new("sparse-index");
+    let (log, started, _) = EventLog::create(path.clone(), started_event(&session_id))
+        .await
+        .unwrap();
+    let mut records = vec![started];
+    let mut batch: Vec<DurableEvent> = (1..=129)
+        .map(|seq| user_event(&session_id, &format!("msg-{seq}")))
+        .collect();
+    batch.push(DurableEvent::session(
+        session_id.clone(),
+        DurableEventPayload::ToolCallRequested {
+            provider_call_id: "call-idx".into(),
+            call_id: "call-idx".into(),
+            tool_name: "read".into(),
+            arguments: "{}".into(),
+        },
+    ));
+    batch.push(DurableEvent::session(
+        session_id.clone(),
+        DurableEventPayload::ToolCallSettled {
+            call_id: "call-idx".into(),
+            outcome: ToolCallOutcome::Completed,
+            result: ToolResult::success("ok"),
+        },
+    ));
+    batch.push(user_event(&session_id, "tail"));
+    records.extend(append_batch(&log, batch).await.unwrap());
+    log.force_sync().await.unwrap();
+
+    assert_eq!(log.replay_after(64).await.unwrap(), records[65..]);
+    assert_eq!(log.replay_after(128).await.unwrap(), records[129..]);
+    assert_eq!(
+        log.replay_after_limited(65, 5).await.unwrap(),
+        records[66..71]
+    );
+    assert_eq!(
+        log.tool_settlements_after(120, ["call-idx".into()].into_iter().collect())
+            .await
+            .unwrap(),
+        vec![records[131].clone()]
+    );
+
+    let write_records = |records: &[StoredEvent]| {
+        let mut bytes = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut bytes, record).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(&path, bytes).unwrap();
+    };
+
+    // Shift byte offsets before seq 128 so cached offsets miss and must fall back cleanly.
+    let original_10 = std::mem::replace(
+        &mut records[10],
+        StoredEvent::new(10, user_event(&session_id, "much-longer-shifted-payload")),
+    );
+    write_records(&records);
+    assert_eq!(log.replay_after(128).await.unwrap(), records[129..]);
+    assert_eq!(
+        log.tool_settlements_after(120, ["call-idx".into()].into_iter().collect())
+            .await
+            .unwrap(),
+        vec![records[131].clone()]
+    );
+
+    // Restore prior byte offsets and tamper after anchor 128 so indexed validation catches it.
+    records[10] = original_10;
+    records[129] = StoredEvent::new(
+        129,
+        user_event(&SessionId::new("other-session"), "tampered"),
+    );
+    write_records(&records);
+    assert!(matches!(
+        log.replay_after(128).await,
+        Err(StorageError::CorruptLog(_))
+    ));
 }

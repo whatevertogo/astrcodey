@@ -374,6 +374,55 @@ fn apply_tool_terminal(
 }
 
 impl SessionModelContext {
+    pub(crate) fn has_requested_tool_calls(&self, call_ids: &HashSet<ToolCallId>) -> bool {
+        if call_ids.is_empty() {
+            return false;
+        }
+        self.messages.iter().any(|message| {
+            message.message.role == LlmRole::Assistant
+                && message.message.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        LlmContent::ToolCall { call_id, .. } if call_ids.contains(call_id.as_str())
+                    )
+                })
+        })
+    }
+
+    pub(crate) fn has_tail_unanswered_tool_calls(&self) -> bool {
+        let Some(last_assistant_index) = self.messages.iter().rposition(|message| {
+            message.message.role == LlmRole::Assistant
+                && message
+                    .message
+                    .content
+                    .iter()
+                    .any(|content| matches!(content, LlmContent::ToolCall { .. }))
+        }) else {
+            return false;
+        };
+        let tail = &self.messages[last_assistant_index + 1..];
+        if tail
+            .iter()
+            .any(|message| message.message.role != LlmRole::Tool)
+        {
+            return false;
+        }
+        let assistant = &self.messages[last_assistant_index].message;
+        assistant.content.iter().any(|content| {
+            let LlmContent::ToolCall { call_id, .. } = content else {
+                return false;
+            };
+            !tail.iter().any(|message| {
+                message.message.content.iter().any(|tool_content| {
+                    matches!(
+                        tool_content,
+                        LlmContent::ToolResult { tool_call_id, .. } if tool_call_id == call_id
+                    )
+                })
+            })
+        })
+    }
+
     pub(crate) fn requested_tool_calls(
         &self,
         call_ids: &HashSet<ToolCallId>,

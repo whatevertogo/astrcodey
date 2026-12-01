@@ -37,10 +37,46 @@ pub(crate) fn replace_durable_file(path: &Path, bytes: &[u8]) -> std::io::Result
         .prefix(".astrcode-durable-")
         .tempfile_in(parent)?;
     temporary.write_all(bytes)?;
-    temporary.flush()?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    persist_durable_temp(temporary, path)?;
     sync_directory(Some(parent))
+}
+
+#[cfg(not(windows))]
+fn persist_durable_temp(temporary: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    temporary
+        .persist(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
+}
+
+#[cfg(windows)]
+fn persist_durable_temp(
+    mut temporary: tempfile::NamedTempFile,
+    path: &Path,
+) -> std::io::Result<()> {
+    // Windows MoveFileExW can report transient ERROR_ACCESS_DENIED (5) or
+    // ERROR_SHARING_VIOLATION (32) under concurrent replacements on the same target path.
+    const MAX_ATTEMPTS: usize = 20;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        match temporary.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if attempt + 1 < MAX_ATTEMPTS
+                    && (error.error.kind() == std::io::ErrorKind::PermissionDenied
+                        || error.error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) =>
+            {
+                temporary = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(
+                    (attempt as u64 + 1).min(10),
+                ));
+            },
+            Err(error) => return Err(error.error),
+        }
+    }
+    unreachable!("loop always returns on the final attempt")
 }
 
 #[cfg(unix)]
