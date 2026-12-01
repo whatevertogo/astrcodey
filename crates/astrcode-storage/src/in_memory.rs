@@ -19,7 +19,7 @@ use astrcode_core::{
 use astrcode_session_projection::{
     PreparedProjectionBatch, SessionReadModel, SessionReadModelProjection, SessionSummary,
 };
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 use crate::{
     EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventConsumerFailureOutcome,
@@ -76,7 +76,7 @@ impl InMemoryEventStore {
         F: FnOnce(&mut EventConsumerState, u64) -> Result<ConsumerStateEdit<T>, StorageError>,
     {
         validate_event_consumer_id(consumer_id)?;
-        let mut sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock();
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
@@ -100,14 +100,14 @@ impl EventReader for InMemoryEventStore {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let map = self.sessions.lock().await;
+        let map = self.sessions.lock();
         map.get(session_id)
             .map(|session| session.events.clone())
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))
     }
 
     async fn latest_cursor(&self, session_id: &SessionId) -> Result<Option<Cursor>, StorageError> {
-        let map = self.sessions.lock().await;
+        let map = self.sessions.lock();
         map.get(session_id)
             .map(|session| Some(session.projection.cursor()))
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))
@@ -118,9 +118,14 @@ impl EventReader for InMemoryEventStore {
         session_id: &SessionId,
         cursor: &Cursor,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let events = self.replay_events(session_id).await?;
+        let map = self.sessions.lock();
+        let events = &map
+            .get(session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?
+            .events;
         let seq = parse_cursor(cursor)?;
-        Ok(events.into_iter().filter(|event| event.seq > seq).collect())
+        let start = events.partition_point(|event| event.seq <= seq);
+        Ok(events[start..].to_vec())
     }
 
     async fn replay_before_limited(
@@ -130,7 +135,7 @@ impl EventReader for InMemoryEventStore {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let before_seq = before.map(parse_cursor).transpose()?;
-        let map = self.sessions.lock().await;
+        let map = self.sessions.lock();
         let events = &map
             .get(session_id)
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))?
@@ -142,7 +147,7 @@ impl EventReader for InMemoryEventStore {
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError> {
-        Ok(self.sessions.lock().await.keys().cloned().collect())
+        Ok(self.sessions.lock().keys().cloned().collect())
     }
 }
 
@@ -152,7 +157,7 @@ impl SessionReader for InMemoryEventStore {
         &self,
         session_id: &SessionId,
     ) -> Result<Arc<SessionReadModel>, StorageError> {
-        let map = self.sessions.lock().await;
+        let map = self.sessions.lock();
         map.get(session_id)
             .map(|session| Arc::new(session.projection.clone()))
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))
@@ -162,7 +167,6 @@ impl SessionReader for InMemoryEventStore {
         let mut summaries = self
             .sessions
             .lock()
-            .await
             .values()
             .map(|session| session.projection.to_summary())
             .collect::<Vec<_>>();
@@ -182,7 +186,7 @@ impl ToolResultArtifactStore for InMemoryEventStore {
     ) -> Result<ToolResultArtifactSlice, StorageError> {
         crate::tool_artifacts::validate_tool_result_artifact_id(artifact_id)
             .map_err(|message| StorageError::InvalidId(message.into()))?;
-        let sessions = self.sessions.lock().await;
+        let sessions = self.sessions.lock();
         let session = sessions
             .get(session_id)
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
@@ -199,7 +203,7 @@ impl ToolResultArtifactStore for InMemoryEventStore {
         session_id: &SessionId,
         artifact: ToolResultArtifactInput,
     ) -> Result<ToolResultArtifactRef, StorageError> {
-        let mut sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock();
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
@@ -269,9 +273,9 @@ impl SessionEventJournal for InMemoryEventStore {
             .apply(&stored)
             .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
         let projection = projection
-            .snapshot()
+            .into_model()
             .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
-        let mut sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock();
         if sessions.contains_key(&session_id) {
             return Err(StorageError::AlreadyExists(session_id));
         }
@@ -295,7 +299,7 @@ impl SessionEventJournal for InMemoryEventStore {
             .first()
             .map(|event| event.session_id.clone())
             .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))?;
-        let mut map = self.sessions.lock().await;
+        let mut map = self.sessions.lock();
         let session = map
             .get_mut(&session_id)
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
@@ -307,7 +311,7 @@ impl SessionEventJournal for InMemoryEventStore {
     }
 
     async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        if !self.sessions.lock().await.contains_key(session_id) {
+        if !self.sessions.lock().contains_key(session_id) {
             return Err(StorageError::NotFound(session_id.clone()));
         }
         self.sync_count.fetch_add(1, Ordering::AcqRel);
@@ -328,7 +332,7 @@ impl SessionStore for InMemoryEventStore {
         consumer_id: &str,
     ) -> Result<EventConsumerState, StorageError> {
         validate_event_consumer_id(consumer_id)?;
-        let sessions = self.sessions.lock().await;
+        let sessions = self.sessions.lock();
         let session = sessions
             .get(session_id)
             .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
@@ -399,7 +403,7 @@ impl SessionStore for InMemoryEventStore {
     }
 
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        self.sessions.lock().await.remove(session_id);
+        self.sessions.lock().remove(session_id);
         Ok(())
     }
 }

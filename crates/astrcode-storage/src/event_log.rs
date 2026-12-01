@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs::File,
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -19,12 +19,79 @@ use astrcode_core::{
     types::{SessionId, ToolCallId, utf8_prefix},
 };
 use astrcode_session_projection::{
-    PreparedProjectionBatch, SessionSummary, SessionSummaryProjection,
+    PreparedProjectionBatch, SessionReadModel, SessionReadModelProjection, SessionSummary,
+    SessionSummaryProjection,
 };
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot};
 
-use crate::{StorageError, durable_write::spawn_blocking_storage};
+use crate::{
+    StorageError,
+    durable_write::spawn_blocking_storage,
+    session_repo::settled_session::{self, LogStamp},
+};
+
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_RETAINED_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+const OFFSET_INDEX_STRIDE: u64 = 64;
+const SESSION_STARTED_TYPE: &str = "session_started";
+const TOOL_CALL_SETTLED_TYPE: &str = "tool_call_settled";
+
+#[derive(Deserialize)]
+struct RecordHeader<'a> {
+    format_version: u32,
+    seq: u64,
+    session_id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct EventKindHeader<'a> {
+    format_version: u32,
+    seq: u64,
+    session_id: &'a str,
+    #[serde(borrow)]
+    payload: PayloadKind<'a>,
+}
+
+#[derive(Deserialize)]
+struct PayloadKind<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+struct SparseOffsetIndex {
+    offsets: Vec<u64>,
+}
+
+impl SparseOffsetIndex {
+    fn new() -> Self {
+        Self {
+            offsets: Vec::new(),
+        }
+    }
+
+    fn with_initial_zero() -> Self {
+        Self { offsets: vec![0] }
+    }
+
+    fn record(&mut self, seq: u64, offset: u64) {
+        if seq.is_multiple_of(OFFSET_INDEX_STRIDE)
+            && (self.offsets.len() as u64) == seq / OFFSET_INDEX_STRIDE
+        {
+            self.offsets.push(offset);
+        }
+    }
+
+    fn floor_offset(&self, target_seq: u64) -> Option<(u64, u64)> {
+        if self.offsets.is_empty() {
+            return None;
+        }
+        let bucket = usize::try_from(target_seq / OFFSET_INDEX_STRIDE)
+            .unwrap_or(usize::MAX)
+            .min(self.offsets.len() - 1);
+        Some(((bucket as u64) * OFFSET_INDEX_STRIDE, self.offsets[bucket]))
+    }
+}
 
 fn validate_event(
     event: &StoredEvent,
@@ -46,7 +113,7 @@ fn validate_event(
 
 #[derive(Default)]
 struct EventStreamValidator {
-    session_id: Option<astrcode_core::types::SessionId>,
+    session_id: Option<SessionId>,
     next_seq: u64,
 }
 
@@ -108,14 +175,9 @@ impl EventStreamValidator {
         Ok(())
     }
 
-    fn finish(&self, path: &Path) -> Result<(), StorageError> {
-        if self.session_id.is_none() {
-            return Err(StorageError::CorruptLog(format!(
-                "{} is empty",
-                path.display()
-            )));
-        }
-        Ok(())
+    fn finish(self, path: &Path) -> Result<SessionId, StorageError> {
+        self.session_id
+            .ok_or_else(|| StorageError::CorruptLog(format!("{} is empty", path.display())))
     }
 }
 
@@ -126,6 +188,34 @@ fn corrupt_log(path: &Path, line_number: usize, message: impl Into<String>) -> S
         line_number,
         message.into()
     ))
+}
+
+fn corrupt_indexed_event(
+    path: &Path,
+    expected_seq: u64,
+    expected_session: &SessionId,
+    event: &StoredEvent,
+) -> StorageError {
+    if event.seq != expected_seq {
+        corrupt_log(
+            path,
+            0,
+            format!("expected seq {expected_seq}, got {}", event.seq),
+        )
+    } else if &event.session_id != expected_session {
+        corrupt_log(
+            path,
+            0,
+            format!(
+                "event belongs to session {}, expected {expected_session}",
+                event.session_id
+            ),
+        )
+    } else if matches!(event.payload, DurableEventPayload::SessionStarted(_)) {
+        corrupt_log(path, 0, "SessionStarted may only appear at seq 0")
+    } else {
+        corrupt_log(path, 0, "invalid event record")
+    }
 }
 
 fn unsupported_event_format(path: &Path, line: usize, input: &str) -> Option<StorageError> {
@@ -187,20 +277,35 @@ fn parse_event_line(
     Ok(event)
 }
 
-fn scan_events_at_path(
+struct ScanResult {
+    session_id: SessionId,
+    next_seq: u64,
+    committed_end: u64,
+    saw_incomplete_tail: bool,
+    offsets: SparseOffsetIndex,
+}
+
+fn scan_events_from_file(
+    file: &mut File,
     path: &Path,
     max_bytes: Option<u64>,
     mut visit: impl FnMut(StoredEvent) -> Result<bool, StorageError>,
-) -> Result<(), StorageError> {
-    let file = File::open(path).map_err(|e| {
-        StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(path, e)))
-    })?;
-    let mut reader = BufReader::new(file.take(max_bytes.unwrap_or(u64::MAX)));
+) -> Result<ScanResult, StorageError> {
+    file.seek(SeekFrom::Start(0)).map_err(StorageError::Io)?;
+    let mut reader = BufReader::with_capacity(
+        READ_BUFFER_BYTES,
+        (&*file).take(max_bytes.unwrap_or(u64::MAX)),
+    );
     let mut validator = EventStreamValidator::default();
+    let mut offsets = SparseOffsetIndex::new();
     let mut line_number = 0usize;
+    let mut byte_offset = 0u64;
+    let mut committed_end = 0u64;
+    let mut saw_incomplete_tail = false;
     let mut line = Vec::new();
     loop {
         line.clear();
+        let record_start = byte_offset;
         let bytes_read = reader.read_until(b'\n', &mut line).map_err(|e| {
             StorageError::Io(std::io::Error::new(e.kind(), enhance_read_error(path, e)))
         })?;
@@ -213,22 +318,61 @@ fn scan_events_at_path(
                 discarded_bytes = bytes_read,
                 "ignored incomplete trailing event log record while scanning"
             );
+            saw_incomplete_tail = true;
             break;
         }
-        let line = std::str::from_utf8(&line)
+        byte_offset = byte_offset.saturating_add(bytes_read as u64);
+        committed_end = byte_offset;
+        let line_str = std::str::from_utf8(&line)
             .map_err(|error| corrupt_log(path, line_number + 1, error.to_string()))?;
-        if line.trim().is_empty() {
+        if line_str.trim().is_empty() {
             continue;
         }
         line_number += 1;
-        let event = parse_event_line(path, line_number, line)?;
+        let event = parse_event_line(path, line_number, line_str)?;
         validator.observe(&event, line_number, path)?;
+        offsets.record(event.seq, record_start);
         if !visit(event)? {
-            return Ok(());
+            let next_seq = validator.next_seq;
+            let session_id = validator.finish(path)?;
+            return Ok(ScanResult {
+                session_id,
+                next_seq,
+                committed_end,
+                saw_incomplete_tail,
+                offsets,
+            });
         }
     }
-    validator.finish(path)?;
-    Ok(())
+    let next_seq = validator.next_seq;
+    let session_id = validator.finish(path)?;
+    Ok(ScanResult {
+        session_id,
+        next_seq,
+        committed_end,
+        saw_incomplete_tail,
+        offsets,
+    })
+}
+
+fn replay_events_from_file(
+    file: &mut File,
+    path: &Path,
+    max_bytes: Option<u64>,
+    after_seq: Option<u64>,
+    max_events: Option<usize>,
+) -> Result<Vec<StoredEvent>, StorageError> {
+    if max_events == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    scan_events_from_file(file, path, max_bytes, |event| {
+        if after_seq.is_none_or(|seq| event.seq > seq) {
+            events.push(event);
+        }
+        Ok(!max_events.is_some_and(|limit| events.len() >= limit))
+    })?;
+    Ok(events)
 }
 
 fn replay_events_at_path(
@@ -240,14 +384,211 @@ fn replay_events_at_path(
     if max_events == Some(0) {
         return Ok(Vec::new());
     }
-    let mut events = Vec::new();
-    scan_events_at_path(path, max_bytes, |event| {
-        if after_seq.is_none_or(|seq| event.seq > seq) {
-            events.push(event);
-        }
-        Ok(!max_events.is_some_and(|limit| events.len() >= limit))
+    let mut file = File::open(path).map_err(|e| {
+        StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(path, e)))
     })?;
-    Ok(events)
+    replay_events_from_file(&mut file, path, max_bytes, after_seq, max_events)
+}
+
+fn replay_range_via_index(
+    path: &Path,
+    session_id: &SessionId,
+    anchor_seq: u64,
+    anchor_offset: u64,
+    after_seq: u64,
+    max_events: Option<usize>,
+) -> Result<Option<Vec<StoredEvent>>, StorageError> {
+    if max_events == Some(0) {
+        return Ok(Some(Vec::new()));
+    }
+    let file = File::open(path).map_err(|error| {
+        StorageError::Io(std::io::Error::new(
+            error.kind(),
+            enhance_open_error(path, error),
+        ))
+    })?;
+    let file_len = file.metadata().map_err(StorageError::Io)?.len();
+    if anchor_offset >= file_len {
+        return Ok(None);
+    }
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+    reader
+        .seek(SeekFrom::Start(anchor_offset))
+        .map_err(StorageError::Io)?;
+
+    let mut line = Vec::new();
+    let mut expected_seq = anchor_seq;
+    let mut is_anchor = true;
+    let mut events = Vec::new();
+
+    loop {
+        line.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line).map_err(|error| {
+            StorageError::Io(std::io::Error::new(
+                error.kind(),
+                enhance_read_error(path, error),
+            ))
+        })?;
+        if bytes_read == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            if is_anchor {
+                return Ok(None);
+            }
+            tracing::warn!(
+                path = %path.display(),
+                discarded_bytes = bytes_read,
+                "ignored incomplete trailing event log record while scanning"
+            );
+            break;
+        }
+        let line_str = match std::str::from_utf8(&line) {
+            Ok(line) => line,
+            Err(error) => {
+                if is_anchor {
+                    return Ok(None);
+                }
+                return Err(corrupt_log(path, 0, error.to_string()));
+            },
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if expected_seq > after_seq {
+            let event = match parse_event_line(path, 0, trimmed) {
+                Ok(event) => event,
+                Err(_) if is_anchor => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if event.seq != expected_seq
+                || &event.session_id != session_id
+                || matches!(event.payload, DurableEventPayload::SessionStarted(_))
+            {
+                if is_anchor {
+                    return Ok(None);
+                }
+                return Err(corrupt_indexed_event(
+                    path,
+                    expected_seq,
+                    session_id,
+                    &event,
+                ));
+            }
+            is_anchor = false;
+            events.push(event);
+            if max_events.is_some_and(|limit| events.len() >= limit) {
+                break;
+            }
+        } else {
+            let header_valid =
+                serde_json::from_str::<EventKindHeader<'_>>(trimmed).is_ok_and(|header| {
+                    header.format_version == EVENT_FORMAT_VERSION
+                        && header.seq == expected_seq
+                        && header.session_id == session_id.as_str()
+                        && (expected_seq == 0 || header.payload.kind != SESSION_STARTED_TYPE)
+                });
+            if !header_valid {
+                if is_anchor {
+                    return Ok(None);
+                }
+                let event = parse_event_line(path, 0, trimmed)?;
+                return Err(corrupt_indexed_event(
+                    path,
+                    expected_seq,
+                    session_id,
+                    &event,
+                ));
+            }
+            if expected_seq == 0 {
+                let event = match parse_event_line(path, 1, trimmed) {
+                    Ok(event) => event,
+                    Err(_) if is_anchor => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if event.turn_id.is_some()
+                    || !matches!(event.payload, DurableEventPayload::SessionStarted(_))
+                {
+                    if is_anchor {
+                        return Ok(None);
+                    }
+                    return Err(corrupt_log(
+                        path,
+                        1,
+                        "first event must be session-level SessionStarted",
+                    ));
+                }
+            }
+            is_anchor = false;
+        }
+
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptLog("session event sequence overflow".into()))?;
+    }
+
+    if is_anchor {
+        return Ok(None);
+    }
+    Ok(Some(events))
+}
+
+fn find_event_end_via_index(
+    file: &mut File,
+    committed_end: u64,
+    session_id: &SessionId,
+    target_seq: u64,
+    anchor_seq: u64,
+    anchor_offset: u64,
+) -> Result<Option<u64>, StorageError> {
+    if anchor_offset >= committed_end || target_seq < anchor_seq {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(anchor_offset))?;
+    let mut reader = BufReader::with_capacity(
+        READ_BUFFER_BYTES,
+        (&*file).take(committed_end - anchor_offset),
+    );
+    let mut line = Vec::new();
+    let mut pos = anchor_offset;
+    let mut expected_seq = anchor_seq;
+    loop {
+        line.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line)?;
+        if bytes_read == 0 || !line.ends_with(b"\n") {
+            return Ok(None);
+        }
+        let next_pos = pos + bytes_read as u64;
+        let Ok(line_str) = std::str::from_utf8(&line) else {
+            return Ok(None);
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            pos = next_pos;
+            continue;
+        }
+        let Ok(header) = serde_json::from_str::<RecordHeader<'_>>(trimmed) else {
+            return Ok(None);
+        };
+        if header.format_version != EVENT_FORMAT_VERSION
+            || header.seq != expected_seq
+            || header.session_id != session_id.as_str()
+        {
+            return Ok(None);
+        }
+        if header.seq == target_seq {
+            return Ok(Some(next_pos));
+        }
+        if header.seq > target_seq {
+            return Ok(None);
+        }
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptLog("session event sequence overflow".into()))?;
+        pos = next_pos;
+    }
 }
 
 fn replay_events_before_at_path(
@@ -255,27 +596,43 @@ fn replay_events_before_at_path(
     before_seq: Option<u64>,
     max_events: usize,
     seek_session: Option<&SessionId>,
+    indexed_anchor: Option<(u64, u64)>,
 ) -> Result<Vec<StoredEvent>, StorageError> {
     if max_events == 0 {
         return Ok(Vec::new());
     }
     let (mut file, committed_end) = open_reverse_scan(path)?;
 
-    if let Some((before, session_id)) = before_seq.zip(seek_session)
-        && let Some(cursor_end) = find_event_end(&mut file, committed_end, session_id, before)?
-    {
-        // Include the cursor record to verify the sequence and session at the join.
-        let count = max_events.min(usize::try_from(before).unwrap_or(usize::MAX));
-        if let Some(anchored_count) = count.checked_add(1) {
-            let mut events =
-                collect_reverse_page(&mut file, path, cursor_end, None, anchored_count)?;
-            if events.len() == anchored_count
-                && events
-                    .last()
-                    .is_some_and(|event| event.seq == before && &event.session_id == session_id)
-            {
-                events.pop();
-                return Ok(events);
+    if let Some((before, session_id)) = before_seq.zip(seek_session) {
+        let cursor_end = match indexed_anchor {
+            Some((anchor_seq, anchor_offset)) => find_event_end_via_index(
+                &mut file,
+                committed_end,
+                session_id,
+                before,
+                anchor_seq,
+                anchor_offset,
+            )?,
+            None => None,
+        };
+        let cursor_end = match cursor_end {
+            Some(end) => Some(end),
+            None => find_event_end(&mut file, committed_end, session_id, before)?,
+        };
+        if let Some(cursor_end) = cursor_end {
+            // Include the cursor record to verify the sequence and session at the join.
+            let count = max_events.min(usize::try_from(before).unwrap_or(usize::MAX));
+            if let Some(anchored_count) = count.checked_add(1) {
+                let mut events =
+                    collect_reverse_page(&mut file, path, cursor_end, None, anchored_count)?;
+                if events.len() == anchored_count
+                    && events
+                        .last()
+                        .is_some_and(|event| event.seq == before && &event.session_id == session_id)
+                {
+                    events.pop();
+                    return Ok(events);
+                }
             }
         }
     }
@@ -308,12 +665,6 @@ fn find_event_end(
     target_seq: u64,
 ) -> Result<Option<u64>, StorageError> {
     const MAX_PROBE_BYTES: u64 = 256 * 1024;
-    #[derive(Deserialize)]
-    struct RecordHeader {
-        format_version: u32,
-        seq: u64,
-        session_id: SessionId,
-    }
 
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -338,10 +689,11 @@ fn find_event_end(
         if !line.ends_with(b"\n") {
             return Ok(None);
         }
-        let Ok(header) = serde_json::from_slice::<RecordHeader>(&line) else {
+        let Ok(header) = serde_json::from_slice::<RecordHeader<'_>>(&line) else {
             return Ok(None);
         };
-        if header.format_version != EVENT_FORMAT_VERSION || &header.session_id != session_id {
+        if header.format_version != EVENT_FORMAT_VERSION || header.session_id != session_id.as_str()
+        {
             return Ok(None);
         }
 
@@ -354,41 +706,6 @@ fn find_event_end(
     }
 
     Ok(None)
-}
-
-fn replay_suffix_at_path(
-    path: &Path,
-    session_id: &SessionId,
-    latest_seq: u64,
-    after_seq: u64,
-    max_events: usize,
-) -> Option<Vec<StoredEvent>> {
-    let remaining = usize::try_from(latest_seq.saturating_sub(after_seq)).ok()?;
-    if remaining > max_events {
-        return None;
-    }
-
-    // Probe the last event even when the cursor is already caught up.
-    let count = remaining.max(1);
-    let mut events = replay_events_before_at_path(path, None, count, None).ok()?;
-    let last = events.last()?;
-    if events.len() != count || last.seq != latest_seq || &last.session_id != session_id {
-        return None;
-    }
-    if events
-        .iter()
-        .any(|event| match (event.seq, &event.payload) {
-            (0, DurableEventPayload::SessionStarted(_)) => event.turn_id.is_some(),
-            (0, _) | (_, DurableEventPayload::SessionStarted(_)) => true,
-            _ => false,
-        })
-    {
-        return None;
-    }
-    if remaining == 0 {
-        events.clear();
-    }
-    Some(events)
 }
 
 fn open_reverse_scan(path: &Path) -> Result<(File, u64), StorageError> {
@@ -511,158 +828,278 @@ fn previous_line_end(
     Ok(None)
 }
 
-fn read_summary_at_path(
+fn tool_settlements_after_via_index(
     path: &Path,
-    session_id: astrcode_core::types::SessionId,
-    max_bytes: Option<u64>,
-) -> Result<Option<SessionSummary>, StorageError> {
-    if !path.exists() {
+    session_id: &SessionId,
+    anchor_seq: u64,
+    anchor_offset: u64,
+    after_seq: u64,
+    call_ids: &mut HashSet<ToolCallId>,
+) -> Result<Option<Vec<StoredEvent>>, StorageError> {
+    let file = File::open(path).map_err(|error| {
+        StorageError::Io(std::io::Error::new(
+            error.kind(),
+            enhance_open_error(path, error),
+        ))
+    })?;
+    let file_len = file.metadata().map_err(StorageError::Io)?.len();
+    if anchor_offset >= file_len {
         return Ok(None);
     }
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+    reader
+        .seek(SeekFrom::Start(anchor_offset))
+        .map_err(StorageError::Io)?;
+
+    let mut line = Vec::new();
+    let mut expected_seq = anchor_seq;
+    let mut is_anchor = true;
+    let mut settlements = Vec::new();
+
+    loop {
+        line.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line).map_err(|error| {
+            StorageError::Io(std::io::Error::new(
+                error.kind(),
+                enhance_read_error(path, error),
+            ))
+        })?;
+        if bytes_read == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            if is_anchor {
+                return Ok(None);
+            }
+            tracing::warn!(
+                path = %path.display(),
+                discarded_bytes = bytes_read,
+                "ignored incomplete trailing event log record while scanning"
+            );
+            break;
+        }
+        let line_str = match std::str::from_utf8(&line) {
+            Ok(line) => line,
+            Err(error) => {
+                if is_anchor {
+                    return Ok(None);
+                }
+                return Err(corrupt_log(path, 0, error.to_string()));
+            },
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let header = match serde_json::from_str::<EventKindHeader<'_>>(trimmed) {
+            Ok(header) => header,
+            Err(_) if is_anchor => return Ok(None),
+            Err(_) => {
+                let event = parse_event_line(path, 0, trimmed)?;
+                return Err(corrupt_indexed_event(
+                    path,
+                    expected_seq,
+                    session_id,
+                    &event,
+                ));
+            },
+        };
+        if header.format_version != EVENT_FORMAT_VERSION
+            || header.seq != expected_seq
+            || header.session_id != session_id.as_str()
+            || (expected_seq > 0 && header.payload.kind == SESSION_STARTED_TYPE)
+        {
+            if is_anchor {
+                return Ok(None);
+            }
+            let event = parse_event_line(path, 0, trimmed)?;
+            return Err(corrupt_indexed_event(
+                path,
+                expected_seq,
+                session_id,
+                &event,
+            ));
+        }
+
+        if expected_seq == 0 {
+            let event = match parse_event_line(path, 1, trimmed) {
+                Ok(event) => event,
+                Err(_) if is_anchor => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if event.turn_id.is_some()
+                || !matches!(event.payload, DurableEventPayload::SessionStarted(_))
+            {
+                if is_anchor {
+                    return Ok(None);
+                }
+                return Err(corrupt_log(
+                    path,
+                    1,
+                    "first event must be session-level SessionStarted",
+                ));
+            }
+        }
+        is_anchor = false;
+
+        if header.seq > after_seq && header.payload.kind == TOOL_CALL_SETTLED_TYPE {
+            let event = parse_event_line(path, 0, trimmed)?;
+            if let DurableEventPayload::ToolCallSettled { call_id, .. } = &event.payload
+                && call_ids.remove(call_id)
+            {
+                settlements.push(event);
+                if call_ids.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptLog("session event sequence overflow".into()))?;
+    }
+
+    if is_anchor {
+        return Ok(None);
+    }
+    Ok(Some(settlements))
+}
+
+fn read_summary_from_file(
+    file: &mut File,
+    path: &Path,
+    session_id: SessionId,
+    max_bytes: Option<u64>,
+) -> Result<SessionSummary, StorageError> {
     let mut projection = SessionSummaryProjection::new(session_id);
-    scan_events_at_path(path, max_bytes, |event| {
+    scan_events_from_file(file, path, max_bytes, |event| {
         projection
             .apply(&event)
             .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))?;
         Ok(true)
     })?;
     projection
-        .snapshot()
-        .map(Some)
+        .into_summary()
         .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))
 }
 
-// ── Write-side commands ───────────────────────────────────────────────────────
-
-const CHANNEL_CAPACITY: usize = 1024;
+// ── Write-side state ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
 static FAIL_NEXT_OPEN_SYNC_PATHS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 > = std::sync::OnceLock::new();
 
-enum WriteCommand {
-    #[cfg(test)]
-    AppendBatch {
-        events: Vec<DurableEvent>,
-        done: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
-    },
-    AppendPreparedBatch {
-        batch: PreparedProjectionBatch,
-        done: oneshot::Sender<Result<PreparedProjectionBatch, StorageError>>,
-    },
-    FlushSync {
-        done: oneshot::Sender<Result<(), StorageError>>,
-    },
-    #[cfg(any(test, feature = "testing"))]
-    FailNextSync {
-        done: oneshot::Sender<()>,
-    },
-    Shutdown {
-        done: Option<oneshot::Sender<()>>,
-    },
-}
-
 struct WriterState {
     writer: File,
-    session_id: astrcode_core::types::SessionId,
+    session_id: SessionId,
     next_seq: u64,
     committed_len: u64,
     path: PathBuf,
     dirty: bool,
     poisoned: Option<String>,
+    encode_buf: Vec<u8>,
+    #[cfg(windows)]
+    change_time_frozen: bool,
     #[cfg(any(test, feature = "testing"))]
     fail_next_sync: bool,
 }
 
+#[cfg(windows)]
+fn set_file_change_time_mode(file: &File, change_time: i64) -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_BASIC_INFO {
+        ChangeTime: change_time,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a valid initialized `FILE_BASIC_INFO` buffer and `file` owns the handle.
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+    }
+}
+
+/// 抑制 NTFS 在已刷盘句柄关闭时自动刷新 `ChangeTime`,避免刚写入的 `settled-session.json` 印记在
+/// `CloseHandle` 后失效。
+#[cfg(windows)]
+fn freeze_change_time_after_sync(file: &File) -> bool {
+    set_file_change_time_mode(file, -1)
+}
+
+#[cfg(windows)]
+fn unfreeze_change_time_before_write(file: &File) {
+    let _ = set_file_change_time_mode(file, -2);
+}
+
 impl WriterState {
-    fn open_append(
-        path: PathBuf,
-        session_id: astrcode_core::types::SessionId,
-        next_seq: u64,
-    ) -> Result<Self, StorageError> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| {
-                StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(&path, e)))
-            })?;
-        let committed_len = file.metadata().map_err(StorageError::Io)?.len();
-        Ok(Self {
-            writer: file,
-            session_id,
-            next_seq,
-            committed_len,
-            path,
-            dirty: false,
-            poisoned: None,
-            #[cfg(any(test, feature = "testing"))]
-            fail_next_sync: false,
-        })
-    }
-
-    #[cfg(test)]
-    fn append_batch(
+    fn append_stored_batch(
         &mut self,
-        events: Vec<DurableEvent>,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
+        events: &[StoredEvent],
+    ) -> Result<Vec<(u64, u64)>, StorageError> {
         if events.is_empty() {
             return Err(StorageError::InvalidEvent(
                 "event log batch cannot be empty".into(),
             ));
         }
 
-        let mut stored_events = Vec::with_capacity(events.len());
+        let mut encoded = std::mem::take(&mut self.encode_buf);
+        encoded.clear();
+        let mut pending_offsets = Vec::new();
         let mut next_seq = self.next_seq;
-        for event in events {
-            stored_events.push(StoredEvent::new(next_seq, event));
-            next_seq = next_seq.checked_add(1).ok_or_else(|| {
-                StorageError::CorruptLog("session event sequence overflow".into())
-            })?;
-        }
-
-        self.append_stored_batch(&stored_events)?;
-        Ok(stored_events)
-    }
-
-    fn append_stored_batch(&mut self, events: &[StoredEvent]) -> Result<(), StorageError> {
-        if events.is_empty() {
-            return Err(StorageError::InvalidEvent(
-                "event log batch cannot be empty".into(),
-            ));
-        }
-
-        let mut encoded = Vec::new();
-        let mut next_seq = self.next_seq;
-        for event in events {
-            if event.seq != next_seq {
-                return Err(StorageError::InvalidEvent(format!(
-                    "event log expected seq {next_seq}, got {}",
-                    event.seq
-                )));
+        let encode_result = (|| -> Result<(), StorageError> {
+            for event in events {
+                if event.seq != next_seq {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "event log expected seq {next_seq}, got {}",
+                        event.seq
+                    )));
+                }
+                if event.session_id != self.session_id {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "cannot append event for session {} to log for {}",
+                        event.session_id, self.session_id
+                    )));
+                }
+                if matches!(event.payload, DurableEventPayload::SessionStarted(_)) {
+                    return Err(StorageError::InvalidEvent(
+                        "SessionStarted may only be written while creating a log".into(),
+                    ));
+                }
+                if event.seq.is_multiple_of(OFFSET_INDEX_STRIDE) {
+                    pending_offsets.push((
+                        event.seq,
+                        self.committed_len.saturating_add(encoded.len() as u64),
+                    ));
+                }
+                serde_json::to_writer(&mut encoded, event)?;
+                encoded.push(b'\n');
+                next_seq = next_seq.checked_add(1).ok_or_else(|| {
+                    StorageError::CorruptLog("session event sequence overflow".into())
+                })?;
             }
-            if event.session_id != self.session_id {
-                return Err(StorageError::InvalidEvent(format!(
-                    "cannot append event for session {} to log for {}",
-                    event.session_id, self.session_id
-                )));
-            }
-            if matches!(event.payload, DurableEventPayload::SessionStarted(_)) {
-                return Err(StorageError::InvalidEvent(
-                    "SessionStarted may only be written while creating a log".into(),
-                ));
-            }
-            serde_json::to_writer(&mut encoded, event)?;
-            encoded.push(b'\n');
-            next_seq = next_seq.checked_add(1).ok_or_else(|| {
-                StorageError::CorruptLog("session event sequence overflow".into())
-            })?;
+            Ok(())
+        })();
+
+        let result = encode_result.and_then(|()| self.write_committed_record(&encoded));
+        if encoded.capacity() > MAX_RETAINED_WRITE_BUFFER_BYTES {
+            encoded = Vec::new();
         }
-        self.write_committed_record(&encoded)?;
+        self.encode_buf = encoded;
+        result?;
+
         self.next_seq = next_seq;
         self.dirty = true;
-        Ok(())
+        Ok(pending_offsets)
     }
 
     fn write_committed_record(&mut self, encoded: &[u8]) -> Result<(), StorageError> {
@@ -672,12 +1109,14 @@ impl WriterState {
             ))));
         }
 
+        #[cfg(windows)]
+        if self.change_time_frozen {
+            unfreeze_change_time_before_write(&self.writer);
+            self.change_time_frozen = false;
+        }
+
         let committed_len = self.committed_len;
-        if let Err(write_error) = self
-            .writer
-            .write_all(encoded)
-            .and_then(|_| self.writer.flush())
-        {
+        if let Err(write_error) = self.writer.write_all(encoded) {
             if let Err(rollback_error) = self.rollback_partial_write(committed_len) {
                 let reason = format!(
                     "write failed: {write_error}; rollback to {committed_len} bytes failed: \
@@ -703,7 +1142,7 @@ impl WriterState {
 
     fn rollback_partial_write(&mut self, committed_len: u64) -> std::io::Result<()> {
         self.writer.set_len(committed_len)?;
-        self.writer.seek(std::io::SeekFrom::Start(committed_len))?;
+        self.writer.seek(SeekFrom::Start(committed_len))?;
         self.committed_len = committed_len;
         Ok(())
     }
@@ -718,123 +1157,32 @@ impl WriterState {
                 "injected fsync failure",
             )));
         }
-        self.writer.flush().map_err(|e| {
-            StorageError::Io(std::io::Error::new(
-                e.kind(),
-                enhance_flush_error(&self.path, e),
-            ))
-        })?;
         self.writer.sync_all().map_err(|e| {
             StorageError::Io(std::io::Error::new(
                 e.kind(),
                 enhance_sync_error(&self.path, e),
             ))
         })?;
+        #[cfg(windows)]
+        {
+            self.change_time_frozen = freeze_change_time_after_sync(&self.writer);
+        }
         self.dirty = false;
         Ok(())
     }
 }
 
-enum LoopControl {
-    Continue,
-    Shutdown(Option<oneshot::Sender<()>>),
-}
-
-fn apply_write_command(
-    cmd: WriteCommand,
-    state: &mut WriterState,
-    next_seq: &AtomicU64,
-) -> LoopControl {
-    match cmd {
-        #[cfg(test)]
-        WriteCommand::AppendBatch { events, done } => {
-            let result = state.append_batch(events);
-            if result.is_ok() {
-                next_seq.store(state.next_seq, Ordering::Release);
-            }
-            let _ = done.send(result);
-        },
-        WriteCommand::AppendPreparedBatch { batch, done } => {
-            let result = state.append_stored_batch(batch.events()).map(|()| batch);
-            if result.is_ok() {
-                next_seq.store(state.next_seq, Ordering::Release);
-            }
-            let _ = done.send(result);
-        },
-        WriteCommand::FlushSync { done } => {
-            let _ = done.send(state.flush_and_sync());
-        },
-        #[cfg(any(test, feature = "testing"))]
-        WriteCommand::FailNextSync { done } => {
-            state.fail_next_sync = true;
-            let _ = done.send(());
-        },
-        WriteCommand::Shutdown { done } => return LoopControl::Shutdown(done),
-    }
-    LoopControl::Continue
-}
-
-async fn write_loop(
-    mut rx: mpsc::Receiver<WriteCommand>,
-    mut state: WriterState,
-    next_seq: Arc<AtomicU64>,
-) {
-    let mut shutdown_ack = None;
-    while let Some(cmd) = rx.recv().await {
-        let path = state.path.clone();
-        let next_seq = Arc::clone(&next_seq);
-        let operation = tokio::task::spawn_blocking(move || {
-            let control = apply_write_command(cmd, &mut state, &next_seq);
-            (state, control)
-        });
-        match operation.await {
-            Ok((next_state, control)) => {
-                state = next_state;
-                if let LoopControl::Shutdown(done) = control {
-                    shutdown_ack = done;
-                    break;
-                }
-            },
-            Err(error) => {
-                tracing::error!(
-                    path = %path.display(),
-                    %error,
-                    "event log writer task failed; pending writes may be lost"
-                );
-                return;
-            },
-        }
-    }
-
-    let path = state.path.clone();
-    match tokio::task::spawn_blocking(move || state.flush_and_sync()).await {
-        Ok(Ok(())) => {},
-        Ok(Err(error)) => {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "failed to flush event log on writer task shutdown"
-            );
-        },
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "event log shutdown task failed"
-            );
-        },
-    }
-    if let Some(done) = shutdown_ack {
-        let _ = done.send(());
-    }
-}
-
 // ── EventLog ──────────────────────────────────────────────────────────────────
+
+pub(crate) enum AppendAndSyncError {
+    Append(StorageError),
+    Sync(StorageError),
+}
 
 fn create_at_path(
     path: PathBuf,
     initial_event: DurableEvent,
-) -> Result<(WriterState, StoredEvent), StorageError> {
+) -> Result<(WriterState, StoredEvent, Option<LogStamp>), StorageError> {
     if initial_event.turn_id.is_some()
         || !matches!(
             initial_event.payload,
@@ -847,67 +1195,46 @@ fn create_at_path(
     }
     let session_id = initial_event.session_id.clone();
     let stored_event = StoredEvent::new(0, initial_event);
-    let file = std::fs::OpenOptions::new()
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(&path)
         .map_err(|e| {
             StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(&path, e)))
         })?;
-    let mut writer = file;
     let mut encoded = serde_json::to_vec(&stored_event)?;
     encoded.push(b'\n');
     writer.write_all(&encoded)?;
-    writer.flush().map_err(|e| {
-        StorageError::Io(std::io::Error::new(e.kind(), enhance_flush_error(&path, e)))
-    })?;
     writer.sync_all().map_err(|e| {
         StorageError::Io(std::io::Error::new(e.kind(), enhance_sync_error(&path, e)))
     })?;
+    #[cfg(windows)]
+    let change_time_frozen = freeze_change_time_after_sync(&writer);
+    let committed_len = encoded.len() as u64;
+    let stamp = LogStamp::from_file(&writer, Some(committed_len));
     Ok((
         WriterState {
             writer,
             session_id,
             next_seq: 1,
-            committed_len: encoded.len() as u64,
+            committed_len,
             path,
             dirty: false,
             poisoned: None,
+            encode_buf: Vec::new(),
+            #[cfg(windows)]
+            change_time_frozen,
             #[cfg(any(test, feature = "testing"))]
             fail_next_sync: false,
         },
         stored_event,
+        stamp,
     ))
 }
 
-fn open_at_path(path: PathBuf) -> Result<(WriterState, Vec<StoredEvent>), StorageError> {
-    if !path.exists() {
-        return Err(std::io::Error::new(
-            ErrorKind::NotFound,
-            format!("Event log not found: {}", path.display()),
-        )
-        .into());
-    }
-    let confirmed_len = sync_existing_log(&path)?;
-    // 冷打开只扫一遍文件:校验事件流的同时把事件交给调用方做 projection 恢复,
-    // 避免 open 与 replay 各自全量读一次。
-    let events = replay_events_at_path(&path, Some(confirmed_len), None, None)?;
-    let first = events
-        .first()
-        .ok_or_else(|| StorageError::CorruptLog(format!("{} is empty", path.display())))?;
-    let next_seq = events
-        .last()
-        .and_then(|event| event.seq.checked_add(1))
-        .ok_or_else(|| StorageError::CorruptLog("session event sequence overflow".into()))?;
-    // Decode the committed records before allowing tail recovery to modify the file.
-    recover_incomplete_tail(&path)?;
-    let state = WriterState::open_append(path, first.session_id.clone(), next_seq)?;
-    Ok((state, events))
-}
-
-/// A previous process may have observed an ambiguous fsync result. Existing records are not
-/// eligible for replay until the file has been durably confirmed in this process.
-fn sync_existing_log(path: &Path) -> Result<u64, StorageError> {
+/// 进程之前可能经历过结果不确定的 fsync；在本进程确认落盘前不得重放既有记录。
+fn open_and_sync_existing_log(path: &Path) -> Result<(File, u64), StorageError> {
     #[cfg(test)]
     if take_fail_next_open_sync(path) {
         return Err(StorageError::Io(std::io::Error::other(
@@ -931,7 +1258,84 @@ fn sync_existing_log(path: &Path) -> Result<u64, StorageError> {
             enhance_sync_error(path, error),
         ))
     })?;
-    Ok(confirmed_len)
+    Ok((file, confirmed_len))
+}
+
+fn finish_open_writer_state(
+    mut file: File,
+    path: PathBuf,
+    confirmed_len: u64,
+    scan: ScanResult,
+) -> Result<WriterState, StorageError> {
+    #[cfg(windows)]
+    let mut change_time_frozen = false;
+    if scan.saw_incomplete_tail {
+        file.set_len(scan.committed_end).map_err(StorageError::Io)?;
+        file.sync_all().map_err(StorageError::Io)?;
+        #[cfg(windows)]
+        {
+            change_time_frozen = freeze_change_time_after_sync(&file);
+        }
+        tracing::warn!(
+            path = %path.display(),
+            discarded_bytes = confirmed_len.saturating_sub(scan.committed_end),
+            "discarded incomplete trailing event log record"
+        );
+    }
+    file.seek(SeekFrom::Start(scan.committed_end))
+        .map_err(StorageError::Io)?;
+    Ok(WriterState {
+        writer: file,
+        session_id: scan.session_id,
+        next_seq: scan.next_seq,
+        committed_len: scan.committed_end,
+        path,
+        dirty: false,
+        poisoned: None,
+        encode_buf: Vec::new(),
+        #[cfg(windows)]
+        change_time_frozen,
+        #[cfg(any(test, feature = "testing"))]
+        fail_next_sync: false,
+    })
+}
+
+fn open_with_projection_at_path(
+    dir: PathBuf,
+    path: PathBuf,
+    expected_session_id: SessionId,
+) -> Result<(WriterState, SparseOffsetIndex, SessionReadModel, bool), StorageError> {
+    let (mut file, confirmed_len) = open_and_sync_existing_log(&path)?;
+    let stamp_before = LogStamp::from_file(&file, Some(confirmed_len));
+    let mut projection = SessionReadModelProjection::new(expected_session_id);
+    let mut scan = scan_events_from_file(&mut file, &path, Some(confirmed_len), |event| {
+        projection
+            .apply(&event)
+            .map_err(|error| StorageError::CorruptLog(error.to_string()))?;
+        Ok(true)
+    })?;
+    let model = projection
+        .into_model()
+        .map_err(|error| StorageError::CorruptLog(error.to_string()))?;
+    let offsets = std::mem::replace(&mut scan.offsets, SparseOffsetIndex::new());
+    let saw_incomplete_tail = scan.saw_incomplete_tail;
+    let committed_end = scan.committed_end;
+    let state = finish_open_writer_state(file, path, confirmed_len, scan)?;
+
+    let settled_recorded = if !model.needs_startup_repair() {
+        let stamp_after = LogStamp::from_file(&state.writer, Some(committed_end));
+        if let Some(stamp) = stamp_after
+            && (saw_incomplete_tail || stamp_before.as_ref() == Some(&stamp))
+        {
+            settled_session::write_if_stale_blocking(&dir, stamp, model.to_summary())
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    Ok((state, offsets, model, settled_recorded))
 }
 
 #[cfg(test)]
@@ -943,202 +1347,238 @@ fn take_fail_next_open_sync(path: &Path) -> bool {
         .remove(path)
 }
 
-#[cfg(test)]
-fn fail_next_open_sync(path: PathBuf) {
-    FAIL_NEXT_OPEN_SYNC_PATHS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path);
-}
-
-/// Treat the terminating newline as the commit marker for a JSONL record.
-/// A process crash may leave only the final record incomplete; corruption in
-/// any earlier committed line is still rejected by normal replay validation.
-fn recover_incomplete_tail(path: &Path) -> Result<(), StorageError> {
-    let file_len = fs::metadata(path).map_err(StorageError::Io)?.len();
-    if file_len == 0 {
-        return Ok(());
-    }
-
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(StorageError::Io)?;
-    file.seek(std::io::SeekFrom::End(-1))
-        .map_err(StorageError::Io)?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last).map_err(StorageError::Io)?;
-    if last[0] == b'\n' {
-        return Ok(());
-    }
-
-    let Some(committed_len) = previous_line_end(&mut file, 0, file_len)? else {
-        return Err(StorageError::Io(std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "event log '{}' has no committed newline-terminated record",
-                path.display()
-            ),
-        )));
-    };
-    file.set_len(committed_len).map_err(StorageError::Io)?;
-    file.sync_all().map_err(StorageError::Io)?;
-    tracing::warn!(
-        path = %path.display(),
-        discarded_bytes = file_len - committed_len,
-        "discarded incomplete trailing event log record"
-    );
-    Ok(())
-}
-
-/// An append-only JSONL event log backed by an asynchronous writer actor.
-///
-/// Each session has one event log file. Events are written as newline-delimited
-/// JSON objects and never modified. Storage assigns `seq` at append time.
-///
-/// # Architecture
-///
-/// ```text
-/// EventLog
-///   ├── tx (bounded channel, 1024 capacity)
-///   │     └── write_loop (idle without occupying a thread)
-///   │           └── shared blocking pool (one operation at a time)
-///   │                 ├── File (pre-encoded atomic batches)
-///   │                 └── dirty tracking (deferred fsync)
-///   └── next_seq (AtomicU64, lock-free count)
-/// ```
+/// 追加式 JSONL 事件日志，无空闲后台任务，仅在写路径使用阻塞线程池。
 pub(crate) struct EventLog {
-    path: PathBuf,
-    tx: mpsc::Sender<WriteCommand>,
+    path: Arc<PathBuf>,
+    session_id: SessionId,
+    write_lane: tokio::sync::Mutex<()>,
+    state: Arc<Mutex<Option<WriterState>>>,
     next_seq: Arc<AtomicU64>,
+    offsets: Arc<RwLock<SparseOffsetIndex>>,
 }
 
 impl Drop for EventLog {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(WriteCommand::Shutdown { done: None });
+        let taken = {
+            let mut guard = self.state.lock();
+            match guard.as_ref() {
+                None => None,
+                Some(writer) if !writer.dirty => {
+                    drop(guard.take());
+                    None
+                },
+                Some(_) => guard.take(),
+            }
+        };
+        let Some(mut writer) = taken else {
+            return;
+        };
+        let path = Arc::clone(&self.path);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if let Err(error) = writer.flush_and_sync() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "failed to flush event log on drop"
+                    );
+                }
+            });
+        } else if let Err(error) = writer.flush_and_sync() {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to flush event log on drop"
+            );
+        }
     }
 }
 
 impl EventLog {
-    /// Create a new event log file with an initial event.
+    /// 创建新事件日志文件并提交初始 `SessionStarted` 事件。
     pub(crate) async fn create(
         path: PathBuf,
         initial_event: DurableEvent,
-    ) -> Result<(Self, StoredEvent), StorageError> {
-        let (state, stored_event) =
+    ) -> Result<(Self, StoredEvent, Option<LogStamp>), StorageError> {
+        let (state, stored_event, stamp) =
             spawn_blocking_storage("event log", move || create_at_path(path, initial_event))
                 .await?;
-        Ok((Self::from_writer_state(state), stored_event))
+        Ok((
+            Self::from_parts(state, SparseOffsetIndex::with_initial_zero()),
+            stored_event,
+            stamp,
+        ))
     }
 
-    /// Open an existing event log, returning the events validated during the scan.
-    ///
-    /// 调用方(冷打开的 projection 恢复)直接使用这批事件,不再二次读盘。
-    pub(crate) async fn open(path: PathBuf) -> Result<(Self, Vec<StoredEvent>), StorageError> {
-        let (state, events) =
-            spawn_blocking_storage("event log", move || open_at_path(path)).await?;
-        Ok((Self::from_writer_state(state), events))
+    /// 单句柄冷打开现有事件日志并流式构建 `SessionReadModel`。
+    pub(crate) async fn open_with_projection(
+        dir: PathBuf,
+        path: PathBuf,
+        expected_session_id: SessionId,
+    ) -> Result<(Self, SessionReadModel, bool), StorageError> {
+        let (state, offsets, model, settled_recorded) =
+            spawn_blocking_storage("event log", move || {
+                open_with_projection_at_path(dir, path, expected_session_id)
+            })
+            .await?;
+        Ok((Self::from_parts(state, offsets), model, settled_recorded))
     }
 
-    pub(crate) async fn replay_read_only(path: PathBuf) -> Result<Vec<StoredEvent>, StorageError> {
+    pub(crate) async fn replay_read_only_range(
+        path: PathBuf,
+        after_seq: Option<u64>,
+        max_events: Option<usize>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
         spawn_blocking_storage("event log", move || {
-            let confirmed_len = sync_existing_log(&path)?;
-            replay_events_at_path(&path, Some(confirmed_len), None, None)
+            let (mut file, confirmed_len) = open_and_sync_existing_log(&path)?;
+            replay_events_from_file(&mut file, &path, Some(confirmed_len), after_seq, max_events)
         })
         .await
     }
 
-    fn from_writer_state(state: WriterState) -> Self {
-        let path = state.path.clone();
+    fn from_parts(state: WriterState, offsets: SparseOffsetIndex) -> Self {
+        let path = Arc::new(state.path.clone());
+        let session_id = state.session_id.clone();
         let next_seq = Arc::new(AtomicU64::new(state.next_seq));
-        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let next_seq_clone = Arc::clone(&next_seq);
-        tokio::spawn(write_loop(rx, state, next_seq_clone));
-        Self { path, tx, next_seq }
+        Self {
+            path,
+            session_id,
+            write_lane: tokio::sync::Mutex::new(()),
+            state: Arc::new(Mutex::new(Some(state))),
+            next_seq,
+            offsets: Arc::new(RwLock::new(offsets)),
+        }
     }
 
-    /// Append a durable event to the log and return it with its assigned seq.
-    ///
-    /// Sends the event to the per-log writer actor via a bounded channel.
-    /// The actor assigns `seq`, serializes, and writes the line on the shared blocking pool —
-    /// no mutex contention on the write path.
-    /// Writes to the OS page cache immediately; call [`force_sync`] for fsync.
-    #[cfg(test)]
-    async fn append(&self, event: DurableEvent) -> Result<StoredEvent, StorageError> {
-        self.append_batch(vec![event])
-            .await?
-            .pop()
-            .ok_or_else(crate::error::short_batch_result)
-    }
-
-    /// Append a prevalidated batch as one recoverable file write.
-    #[cfg(test)]
-    async fn append_batch(
+    async fn with_writer_state<R>(
         &self,
-        events: Vec<DurableEvent>,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::AppendBatch { events, done })
-            .await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer closed")))?;
-        rx.await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer dropped")))?
+        op: impl FnOnce(
+            &mut WriterState,
+            &AtomicU64,
+            &RwLock<SparseOffsetIndex>,
+        ) -> Result<R, StorageError>
+        + Send
+        + 'static,
+    ) -> Result<R, StorageError>
+    where
+        R: Send + 'static,
+    {
+        let _write_guard = self.write_lane.lock().await;
+        let state = Arc::clone(&self.state);
+        let next_seq = Arc::clone(&self.next_seq);
+        let offsets = Arc::clone(&self.offsets);
+        let path = Arc::clone(&self.path);
+        spawn_blocking_storage("event log", move || {
+            let mut guard = state.lock();
+            let Some(writer) = guard.as_mut() else {
+                return Err(StorageError::Io(std::io::Error::other(format!(
+                    "event log '{}' writer is closed",
+                    path.display()
+                ))));
+            };
+            op(writer, &next_seq, &offsets)
+        })
+        .await
     }
 
-    /// Append a projection-validated batch without rebuilding or cloning its event payloads.
+    /// 追加已通过 projection 校验的事件批次，不重建或克隆载荷。
     pub(crate) async fn append_prepared_batch(
         &self,
         batch: PreparedProjectionBatch,
     ) -> Result<PreparedProjectionBatch, StorageError> {
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::AppendPreparedBatch { batch, done })
-            .await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer closed")))?;
-        rx.await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer dropped")))?
+        self.with_writer_state(move |writer, next_seq, offsets| {
+            let pending_offsets = writer.append_stored_batch(batch.events())?;
+            next_seq.store(writer.next_seq, Ordering::Release);
+            record_offsets(offsets, &pending_offsets);
+            Ok(batch)
+        })
+        .await
     }
 
-    /// Replay all events from the beginning.
+    /// 在单次阻塞任务中完成追加、挂起 marker 登记和 fsync，保持取消安全。
+    pub(crate) async fn append_prepared_batch_and_sync(
+        &self,
+        batch: PreparedProjectionBatch,
+        on_appended: impl FnOnce(PreparedProjectionBatch) + Send + 'static,
+    ) -> Result<(), AppendAndSyncError> {
+        let _write_guard = self.write_lane.lock().await;
+        let state = Arc::clone(&self.state);
+        let next_seq = Arc::clone(&self.next_seq);
+        let offsets = Arc::clone(&self.offsets);
+        let path = Arc::clone(&self.path);
+        spawn_blocking_storage("event log", move || {
+            let mut guard = state.lock();
+            let Some(writer) = guard.as_mut() else {
+                return Ok(Err(AppendAndSyncError::Append(StorageError::Io(
+                    std::io::Error::other(format!(
+                        "event log '{}' writer is closed",
+                        path.display()
+                    )),
+                ))));
+            };
+            let pending_offsets = match writer.append_stored_batch(batch.events()) {
+                Ok(pending_offsets) => pending_offsets,
+                Err(error) => return Ok(Err(AppendAndSyncError::Append(error))),
+            };
+            next_seq.store(writer.next_seq, Ordering::Release);
+            record_offsets(&offsets, &pending_offsets);
+            on_appended(batch);
+            if let Err(error) = writer.flush_and_sync() {
+                return Ok(Err(AppendAndSyncError::Sync(error)));
+            }
+            Ok(Ok(()))
+        })
+        .await
+        .map_err(AppendAndSyncError::Append)?
+    }
+
+    /// 从头重放全部事件。
     pub(crate) async fn replay_all(&self) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = self.path.clone();
+        let path = (*self.path).clone();
         spawn_blocking_storage("event log", move || {
             replay_events_at_path(&path, None, None, None)
         })
         .await
     }
 
-    /// Replay at most `max_events` events from the beginning of the log.
+    /// 从头重放最多 `max_events` 条事件。
     pub(crate) async fn replay_from_start_limited(
         &self,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = self.path.clone();
+        let path = (*self.path).clone();
         spawn_blocking_storage("event log", move || {
             replay_events_at_path(&path, None, None, Some(max_events))
         })
         .await
     }
 
-    /// Replay the newest events before an optional exclusive sequence cursor.
+    /// 重放位于可选排他上界之前的最新事件。
     ///
-    /// The confirmed commit lane stabilizes the log already validated during open.
+    /// 调用方在读锁保护下确保日志自打开校验后不会被并发追加。
     pub(crate) async fn replay_before_limited(
         &self,
-        session_id: &SessionId,
         before_seq: Option<u64>,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = self.path.clone();
+        let path = (*self.path).clone();
         let latest_seq = self.count().saturating_sub(1);
         let seek_session = before_seq
-            .is_some_and(|before| latest_seq.saturating_sub(before) > max_events.max(512) as u64)
-            .then(|| session_id.clone());
+            .is_some_and(|before| latest_seq.saturating_sub(before) > max_events.max(64) as u64)
+            .then(|| self.session_id.clone());
+        let indexed_anchor = if seek_session.is_some() {
+            before_seq.and_then(|before| self.offsets.read().floor_offset(before))
+        } else {
+            None
+        };
         spawn_blocking_storage("event log", move || {
-            replay_events_before_at_path(&path, before_seq, max_events, seek_session.as_ref())
+            replay_events_before_at_path(
+                &path,
+                before_seq,
+                max_events,
+                seek_session.as_ref(),
+                indexed_anchor,
+            )
         })
         .await
     }
@@ -1148,8 +1588,23 @@ impl EventLog {
         after_seq: u64,
         mut call_ids: HashSet<ToolCallId>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = self.path.clone();
+        let path = (*self.path).clone();
+        let session_id = self.session_id.clone();
+        let anchor = self.offsets.read().floor_offset(after_seq);
         spawn_blocking_storage("event log", move || {
+            if let Some((anchor_seq, anchor_offset)) = anchor
+                && let Some(settlements) = tool_settlements_after_via_index(
+                    &path,
+                    &session_id,
+                    anchor_seq,
+                    anchor_offset,
+                    after_seq,
+                    &mut call_ids,
+                )?
+            {
+                return Ok(settlements);
+            }
+
             let mut settlements = Vec::new();
             let (mut file, committed_end) = open_reverse_scan(&path)?;
             scan_events_reverse(&mut file, &path, committed_end, |event| {
@@ -1168,21 +1623,35 @@ impl EventLog {
         .await
     }
 
-    /// Replay events whose assigned seq is greater than `seq`.
+    /// 重放 `seq` 之后的所有事件。
     pub(crate) async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = self.path.clone();
+        let path = (*self.path).clone();
+        let session_id = self.session_id.clone();
+        let anchor = self
+            .count()
+            .checked_sub(1)
+            .and_then(|latest_seq| self.offsets.read().floor_offset(seq.min(latest_seq)));
         spawn_blocking_storage("event log", move || {
+            if let Some((anchor_seq, anchor_offset)) = anchor
+                && let Some(events) = replay_range_via_index(
+                    &path,
+                    &session_id,
+                    anchor_seq,
+                    anchor_offset,
+                    seq,
+                    None,
+                )?
+            {
+                return Ok(events);
+            }
             replay_events_at_path(&path, None, Some(seq), None)
         })
         .await
     }
 
-    /// Replay at most `max_events` events after `seq`.
-    ///
-    /// The repository holds the confirmed commit lane across this call.
+    /// 重放 `seq` 之后最多 `max_events` 条事件。
     pub(crate) async fn replay_after_limited(
         &self,
-        session_id: &SessionId,
         seq: u64,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
@@ -1190,14 +1659,22 @@ impl EventLog {
             return Ok(Vec::new());
         }
 
-        let path = self.path.clone();
-        let session_id = session_id.clone();
-        let latest_seq = self.count().checked_sub(1);
+        let path = (*self.path).clone();
+        let session_id = self.session_id.clone();
+        let anchor = self
+            .count()
+            .checked_sub(1)
+            .and_then(|latest_seq| self.offsets.read().floor_offset(seq.min(latest_seq)));
         spawn_blocking_storage("event log", move || {
-            // A complete suffix is sufficient after create/open validated the prefix.
-            if let Some(latest_seq) = latest_seq
-                && let Some(events) =
-                    replay_suffix_at_path(&path, &session_id, latest_seq, seq, max_events)
+            if let Some((anchor_seq, anchor_offset)) = anchor
+                && let Some(events) = replay_range_via_index(
+                    &path,
+                    &session_id,
+                    anchor_seq,
+                    anchor_offset,
+                    seq,
+                    Some(max_events),
+                )?
             {
                 return Ok(events);
             }
@@ -1207,61 +1684,81 @@ impl EventLog {
         .await
     }
 
-    /// Count total events (lock-free read of the writer thread's seq counter).
+    /// 无锁读取事件总数。
     pub(crate) fn count(&self) -> u64 {
         self.next_seq.load(Ordering::Acquire)
     }
 
-    /// Force-fsync the event log if there are pending writes.
-    ///
-    /// Called at turn boundaries to ensure all events written since the last
-    /// sync are durable (power-loss-safe). No-op if nothing is pending.
+    /// 若存在未同步写入则执行 fsync。
     pub(crate) async fn force_sync(&self) -> Result<(), StorageError> {
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::FlushSync { done })
+        self.with_writer_state(|writer, _, _| writer.flush_and_sync())
             .await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer closed")))?;
-        rx.await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer dropped")))?
     }
 
-    /// Shut down the writer loop, flushing pending writes and closing the file handle.
+    /// 刷盘并同步关闭底层文件句柄。
     pub(crate) async fn close(&self) {
-        let (done, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(WriteCommand::Shutdown { done: Some(done) })
-            .await
-            .is_ok()
+        let _write_guard = self.write_lane.lock().await;
+        let state = Arc::clone(&self.state);
+        let path = Arc::clone(&self.path);
+        if let Err(error) = spawn_blocking_storage("event log close", move || {
+            if let Some(mut writer) = state.lock().take() {
+                let result = writer.flush_and_sync();
+                drop(writer);
+                result?;
+            }
+            Ok(())
+        })
+        .await
         {
-            let _ = rx.await;
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to flush event log on writer close"
+            );
         }
     }
 
     #[cfg(any(test, feature = "testing"))]
     pub(crate) async fn fail_next_sync(&self) -> Result<(), StorageError> {
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::FailNextSync { done })
-            .await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer closed")))?;
-        rx.await
-            .map_err(|_| StorageError::Io(std::io::Error::other("event log writer dropped")))
+        self.with_writer_state(|writer, _, _| {
+            writer.fail_next_sync = true;
+            Ok(())
+        })
+        .await
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_open_sync_for_testing(path: PathBuf) {
-        fail_next_open_sync(path);
+        FAIL_NEXT_OPEN_SYNC_PATHS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path);
     }
 
-    /// Project a session-list summary directly from an event log.
-    pub(crate) fn read_summary(
+    /// 直接从事件日志同步生成会话摘要及其同步后的文件印记。
+    pub(crate) fn read_summary_with_stamp(
         path: &Path,
         session_id: SessionId,
-    ) -> Result<Option<SessionSummary>, StorageError> {
-        let confirmed_len = sync_existing_log(path)?;
-        read_summary_at_path(path, session_id, Some(confirmed_len))
+    ) -> Result<Option<(Option<LogStamp>, SessionSummary)>, StorageError> {
+        let (mut file, confirmed_len) = match open_and_sync_existing_log(path) {
+            Ok(opened) => opened,
+            Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let stamp = LogStamp::from_file(&file, Some(confirmed_len));
+        let summary = read_summary_from_file(&mut file, path, session_id, Some(confirmed_len))?;
+        Ok(Some((stamp, summary)))
+    }
+}
+
+fn record_offsets(offsets: &RwLock<SparseOffsetIndex>, pending_offsets: &[(u64, u64)]) {
+    if pending_offsets.is_empty() {
+        return;
+    }
+    let mut index = offsets.write();
+    for &(seq, offset) in pending_offsets {
+        index.record(seq, offset);
     }
 }
 
@@ -1298,10 +1795,6 @@ fn enhance_read_error(path: &Path, e: std::io::Error) -> String {
             e
         ),
     }
-}
-
-fn enhance_flush_error(path: &Path, e: std::io::Error) -> String {
-    format!("failed to flush event log '{}': {}", path.display(), e)
 }
 
 fn enhance_sync_error(path: &Path, e: std::io::Error) -> String {

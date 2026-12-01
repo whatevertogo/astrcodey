@@ -143,7 +143,7 @@ pub(super) fn ensure_log_positioned_for(
 ///
 /// marker 被整体取出后再校验日志与投影位置,避免克隆批次;校验失败属于
 /// corruption,marker 原样放回以保持 sticky。
-pub(super) async fn apply_confirmed_projection(
+pub(super) fn apply_confirmed_projection(
     meta: &SessionMeta,
     expected_through_seq: u64,
 ) -> Result<Vec<StoredEvent>, StorageError> {
@@ -177,31 +177,18 @@ pub(super) async fn apply_confirmed_projection(
         )));
     }
 
-    let projection_next_seq = meta
-        .projection
-        .snapshot()
-        .await
-        .stats
-        .last_seq
-        .checked_add(1)
-        .ok_or_else(sequence_overflow)?;
-    // The commit lane blocks other appends while the marker is alive, so the
-    // projection cannot have advanced past the pending batch.
-    if projection_next_seq != batch.first_seq() {
-        let first_seq = batch.first_seq();
-        set_uncertain(
-            meta,
-            UncertainDurability::PendingProjection {
-                batch,
-                through_seq,
-                reason,
-            },
-        );
-        return Err(StorageError::CorruptLog(format!(
-            "projection next seq {projection_next_seq} does not match pending batch start \
-             {first_seq}"
-        )));
+    match meta.projection.try_apply_confirmed(batch) {
+        Ok(stored) => Ok(stored),
+        Err((batch, error)) => {
+            set_uncertain(
+                meta,
+                UncertainDurability::PendingProjection {
+                    batch,
+                    through_seq,
+                    reason,
+                },
+            );
+            Err(error)
+        },
     }
-
-    Ok(meta.projection.apply_committed(batch).await)
 }

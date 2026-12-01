@@ -13,8 +13,8 @@ use tempfile::tempdir;
 
 use super::{FileSystemSessionRepository, consumer_state::event_consumer_state_path};
 use crate::{
-    EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventConsumerFailureOutcome,
-    EventReader, SessionEventJournal, SessionPathResolver, SessionReader, SessionStore,
+    CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
+    EventConsumerFailureOutcome, EventReader, SessionEventJournal, SessionReader, SessionStore,
     StorageError, ToolResultArtifactInput, ToolResultArtifactStore,
     event_log::EventLog,
     test_support::{started_event, user_event},
@@ -449,6 +449,8 @@ async fn tool_result_artifacts_stay_inside_the_session_directory() {
     {
         use std::os::unix::fs::symlink;
 
+        use crate::SessionPathResolver;
+
         let artifact_dir = repo
             .session_store_dir(&session_id)
             .await
@@ -805,4 +807,121 @@ async fn delete_session_closes_open_writer_before_removing_tree() {
         repo.session_read_model(&child_id).await,
         Err(StorageError::NotFound(_))
     ));
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn cold_summary_cache_serves_hits_and_invalidates_after_rewrite_or_eviction() {
+    let dir = tempdir().unwrap();
+    let session_id = SessionId::new("cold-cache");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event(&session_id))
+        .await
+        .unwrap();
+    repo.append_events_and_sync(vec![DurableEvent::session(
+        session_id.clone(),
+        DurableEventPayload::ModelIdChanged {
+            model_id: "old-model".into(),
+        },
+    )])
+    .await
+    .unwrap();
+    let session_dir = repo.find_session_dir(&session_id).await.unwrap();
+    let log_path = FileSystemSessionRepository::event_log_path(&session_dir, &session_id);
+    let cache_path = session_dir.join(super::settled_session::FILE_NAME);
+    drop(repo);
+
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let first = reopened.list_session_summaries().await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].model_id, "old-model");
+
+    // Remove the on-disk cache and fail raw log opens: the summary list must still hit the
+    // in-memory stamp cache.
+    std::fs::remove_file(&cache_path).unwrap();
+    EventLog::fail_next_open_sync_for_testing(log_path.clone());
+    assert_eq!(reopened.list_session_summaries().await.unwrap(), first);
+    assert!(matches!(
+        reopened.session_read_model(&session_id).await,
+        Err(StorageError::Io(_))
+    ));
+
+    // Rewriting the log with identical length and mtime must still invalidate cold_summaries via
+    // ChangeTime/ctime.
+    let metadata = std::fs::metadata(&log_path).unwrap();
+    let rewritten = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .replace("old-model", "new-model");
+    assert_eq!(rewritten.len() as u64, metadata.len());
+    std::fs::write(&log_path, rewritten).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&log_path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+
+    let updated = reopened.list_session_summaries().await.unwrap();
+    assert_eq!(updated[0].model_id, "new-model");
+
+    let model = reopened.session_read_model(&session_id).await.unwrap();
+    assert_eq!(model.identity.model_id, "new-model");
+    assert!(reopened.cold_summaries.read().is_empty());
+
+    reopened.delete_session(&session_id).await.unwrap();
+    assert!(reopened.list_session_summaries().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn write_compact_snapshot_streams_valid_metadata_and_message_jsonl() {
+    let dir = tempdir().unwrap();
+    let session_id = SessionId::new("compact-stream");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event(&session_id))
+        .await
+        .unwrap();
+
+    let snapshot_path = repo
+        .write_compact_snapshot(
+            &session_id,
+            CompactSnapshotInput {
+                trigger: "manual".into(),
+                model_id: "model-x".into(),
+                working_dir: "/workspace".into(),
+                system_prompt: Some("sys-prompt".into()),
+                provider_messages: vec![LlmMessage::user("first"), LlmMessage::assistant("second")],
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let content = std::fs::read_to_string(&snapshot_path).unwrap();
+    assert!(content.ends_with('\n'));
+    let lines: Vec<serde_json::Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["type"], "metadata");
+    assert_eq!(lines[0]["session_id"], session_id.as_str());
+    assert_eq!(lines[0]["trigger"], "manual");
+    assert_eq!(lines[0]["model_id"], "model-x");
+    assert_eq!(lines[0]["working_dir"], "/workspace");
+    assert_eq!(lines[0]["system_prompt"], "sys-prompt");
+    assert_eq!(lines[0]["message_count"], 2);
+    assert!(lines[0]["created_at"].is_string());
+
+    assert_eq!(lines[1]["type"], "message");
+    assert_eq!(lines[1]["index"], 0);
+    assert_eq!(
+        lines[1]["message"],
+        serde_json::json!(LlmMessage::user("first"))
+    );
+    assert_eq!(lines[2]["type"], "message");
+    assert_eq!(lines[2]["index"], 1);
+    assert_eq!(
+        lines[2]["message"],
+        serde_json::json!(LlmMessage::assistant("second"))
+    );
 }

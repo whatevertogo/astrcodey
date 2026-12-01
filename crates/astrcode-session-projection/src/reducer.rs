@@ -6,10 +6,13 @@
 use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
-    event::{CustomEventAudience, DurableEvent, DurableEventPayload, SessionStarted, StoredEvent},
+    event::{
+        CustomEventAudience, DurableEvent, DurableEventPayload, Phase, SessionStarted, StoredEvent,
+    },
     time::format_rfc3339,
     types::SessionId,
 };
+use jiff::Timestamp;
 
 use crate::{
     PendingInput, ProjectionError, SessionExecutionState, SessionReadModel, SessionSummary, agents,
@@ -27,6 +30,7 @@ pub struct SessionSummaryProjection {
     session_id: SessionId,
     summary: Option<SessionSummary>,
     execution: SessionExecutionState,
+    updated_at: Option<Timestamp>,
     last_seq: u64,
 }
 
@@ -202,6 +206,11 @@ impl SessionReadModelProjection {
             .clone()
             .ok_or_else(|| ProjectionError::MissingSessionStarted(self.session_id.clone()))
     }
+
+    pub fn into_model(self) -> Result<SessionReadModel, ProjectionError> {
+        self.model
+            .ok_or(ProjectionError::MissingSessionStarted(self.session_id))
+    }
 }
 
 impl SessionSummaryProjection {
@@ -210,6 +219,7 @@ impl SessionSummaryProjection {
             session_id,
             summary: None,
             execution: SessionExecutionState::default(),
+            updated_at: None,
             last_seq: 0,
         }
     }
@@ -224,9 +234,22 @@ impl SessionSummaryProjection {
 
         let Some(summary) = self.summary.as_mut() else {
             let started = validate_first_event(event)?;
-            let model =
-                SessionReadModel::from_started(self.session_id.clone(), started, event.timestamp);
-            self.summary = Some(model.to_summary());
+            self.summary = Some(SessionSummary {
+                session_id: self.session_id.clone(),
+                created_at: format_rfc3339(event.timestamp),
+                updated_at: String::new(),
+                working_dir: started.working_dir.clone(),
+                model_id: started.model_id.clone(),
+                parent_session_id: started
+                    .parent
+                    .as_ref()
+                    .map(|parent| parent.session_id.clone()),
+                phase: self.execution.phase,
+                latest_cursor: String::new(),
+                first_user_message: None,
+                source_extension: started.source_extension.clone(),
+            });
+            self.updated_at = Some(event.timestamp);
             self.last_seq = event.seq;
             return Ok(());
         };
@@ -236,7 +259,7 @@ impl SessionSummaryProjection {
         execution::apply_event(event, &mut self.execution);
         match &event.payload {
             DurableEventPayload::ModelIdChanged { model_id } => {
-                summary.model_id = model_id.clone();
+                summary.model_id.clone_from(model_id);
             },
             DurableEventPayload::UserMessage { text, .. } => {
                 if summary.first_user_message.is_none() {
@@ -245,21 +268,53 @@ impl SessionSummaryProjection {
             },
             DurableEventPayload::SessionForked {
                 first_user_message, ..
-            } => summary.first_user_message = first_user_message.clone(),
+            } => summary.first_user_message.clone_from(first_user_message),
             _ => {},
         }
-        summary.updated_at = format_rfc3339(event.timestamp);
-        summary.latest_cursor = event.seq.to_string();
-        summary.phase = self.execution.phase;
+        self.updated_at = Some(event.timestamp);
         self.last_seq = event.seq;
         Ok(())
     }
 
     pub fn snapshot(&self) -> Result<SessionSummary, ProjectionError> {
-        self.summary
+        let mut summary = self
+            .summary
             .clone()
-            .ok_or_else(|| ProjectionError::MissingSessionStarted(self.session_id.clone()))
+            .ok_or_else(|| ProjectionError::MissingSessionStarted(self.session_id.clone()))?;
+        finalize_summary(
+            &mut summary,
+            self.updated_at,
+            self.last_seq,
+            self.execution.phase,
+        );
+        Ok(summary)
     }
+
+    pub fn into_summary(self) -> Result<SessionSummary, ProjectionError> {
+        let mut summary = self
+            .summary
+            .ok_or(ProjectionError::MissingSessionStarted(self.session_id))?;
+        finalize_summary(
+            &mut summary,
+            self.updated_at,
+            self.last_seq,
+            self.execution.phase,
+        );
+        Ok(summary)
+    }
+}
+
+fn finalize_summary(
+    summary: &mut SessionSummary,
+    updated_at: Option<Timestamp>,
+    last_seq: u64,
+    phase: Phase,
+) {
+    if let Some(updated_at) = updated_at {
+        summary.updated_at = format_rfc3339(updated_at);
+    }
+    summary.latest_cursor = last_seq.to_string();
+    summary.phase = phase;
 }
 
 pub fn replay(
@@ -270,7 +325,7 @@ pub fn replay(
     for event in events {
         projection.apply(event)?;
     }
-    projection.snapshot()
+    projection.into_model()
 }
 
 pub fn reduce(event: &StoredEvent, model: &mut SessionReadModel) -> Result<(), ProjectionError> {

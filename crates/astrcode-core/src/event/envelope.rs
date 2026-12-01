@@ -85,8 +85,12 @@ impl Serialize for StoredEvent {
         struct StoredEventRef<'a> {
             format_version: u32,
             seq: u64,
-            #[serde(flatten)]
-            event: &'a DurableEvent,
+            id: &'a EventId,
+            session_id: &'a SessionId,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            turn_id: Option<&'a TurnId>,
+            timestamp: Timestamp,
+            payload: &'a DurableEventPayload,
             #[serde(skip_serializing_if = "Option::is_none")]
             input_token_anchor: Option<&'a ContextTokenAnchor>,
         }
@@ -99,7 +103,11 @@ impl Serialize for StoredEvent {
         StoredEventRef {
             format_version: EVENT_FORMAT_VERSION,
             seq: self.seq,
-            event: &self.event,
+            id: &self.event.id,
+            session_id: &self.event.session_id,
+            turn_id: self.event.turn_id.as_ref(),
+            timestamp: self.event.timestamp,
+            payload: &self.event.payload,
             input_token_anchor,
         }
         .serialize(serializer)
@@ -112,8 +120,12 @@ impl<'de> Deserialize<'de> for StoredEvent {
         struct StoredEventWire {
             format_version: u32,
             seq: u64,
-            #[serde(flatten)]
-            event: DurableEvent,
+            id: EventId,
+            session_id: SessionId,
+            #[serde(default)]
+            turn_id: Option<TurnId>,
+            timestamp: Timestamp,
+            payload: DurableEventPayload,
             #[serde(default)]
             input_token_anchor: Option<ContextTokenAnchor>,
         }
@@ -124,7 +136,7 @@ impl<'de> Deserialize<'de> for StoredEvent {
                 wire.format_version,
             )));
         }
-        match &mut wire.event.payload {
+        match &mut wire.payload {
             DurableEventPayload::SessionForked {
                 input_token_anchor, ..
             } => {
@@ -139,7 +151,13 @@ impl<'de> Deserialize<'de> for StoredEvent {
         }
         Ok(Self {
             seq: wire.seq,
-            event: wire.event,
+            event: DurableEvent {
+                id: wire.id,
+                session_id: wire.session_id,
+                turn_id: wire.turn_id,
+                timestamp: wire.timestamp,
+                payload: wire.payload,
+            },
         })
     }
 }

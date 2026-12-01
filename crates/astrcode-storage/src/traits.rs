@@ -70,6 +70,7 @@ pub(crate) enum ConsumerStateEdit<T> {
     Unchanged(T),
 }
 
+#[cfg(feature = "testing")]
 impl<T> ConsumerStateEdit<T> {
     pub(crate) fn into_value(self) -> T {
         match self {
