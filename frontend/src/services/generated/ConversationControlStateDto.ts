@@ -7,7 +7,7 @@ import type { PhaseDto } from "./PhaseDto";
  */
 export type ConversationControlStateDto = { phase: PhaseDto, canSubmitPrompt: boolean, canRequestCompact: boolean,
 /**
- * 活跃 turn ID，v1 snapshot 暂无。
+ * 活跃 turn ID；空闲时为空。
  */
 activeTurnId?: string | null,
 /**
