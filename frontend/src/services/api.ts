@@ -11,8 +11,10 @@ import type {
   DeleteProjectResponseDto,
   ExtensionListResponseDto,
   ExtensionReloadResponseDto,
+  FetchProfileModelsResponseDto,
   ForkSessionRequest,
   ModelListResponseDto,
+  ModelTestRequest,
   SetExtensionEnabledResponseDto,
   ToolApprovalRequest,
   UpdateActiveSelectionRequest,
@@ -21,6 +23,8 @@ import type {
   UpdateModelOptionsResponseDto,
   UpdateWebSearchConfigRequest,
   UpdateWebSearchConfigResponseDto,
+  UpsertProfileRequest,
+  UpsertProfileResponseDto,
 } from './generated'
 import type {
   ApplyProviderPresetRequest,
@@ -378,6 +382,27 @@ export async function removeProviderPreset(
   )
 }
 
+export async function upsertProfile(
+  requestBody: UpsertProfileRequest
+): Promise<UpsertProfileResponseDto> {
+  return request<UpsertProfileResponseDto>('/api/config/profiles/upsert', {
+    method: 'POST',
+    body: JSON.stringify(requestBody),
+  })
+}
+
+export async function fetchProfileModels(
+  profileName: string
+): Promise<FetchProfileModelsResponseDto> {
+  return request<FetchProfileModelsResponseDto>(
+    '/api/config/profiles/fetch-models',
+    {
+      method: 'POST',
+      body: JSON.stringify({ profileName }),
+    }
+  )
+}
+
 export async function reloadConfig(): Promise<ConfigReloadResponseDto> {
   return request('/api/config/reload', { method: 'POST' })
 }
@@ -387,13 +412,19 @@ export async function updateActiveSelection(
   activeModel: string,
   activeSmallProfile?: string,
   activeSmallModel?: string,
-  approvalMode: ApprovalMode = 'manual'
+  approvalMode: ApprovalMode = 'manual',
+  clearSmallModel = false
 ): Promise<UpdateActiveSelectionResponseDto> {
   const body: UpdateActiveSelectionRequest = {
     activeProfile,
     activeModel,
-    activeSmallProfile: activeSmallProfile || undefined,
-    activeSmallModel: activeSmallModel || undefined,
+    activeSmallProfile: clearSmallModel
+      ? undefined
+      : activeSmallProfile || undefined,
+    activeSmallModel: clearSmallModel
+      ? undefined
+      : activeSmallModel || undefined,
+    clearSmallModel: clearSmallModel || undefined,
     approvalMode,
   }
   return request('/api/config/active-selection', {
@@ -429,8 +460,18 @@ export async function listModels(): Promise<ModelListResponseDto['models']> {
   return response.models
 }
 
-export async function testModel(): Promise<ModelTestResult> {
-  return request<ModelTestResult>('/api/models/test', { method: 'POST' })
+export async function testModel(
+  target?: ModelTestRequest
+): Promise<ModelTestResult> {
+  return request<ModelTestResult>(
+    '/api/models/test',
+    target
+      ? {
+          method: 'POST',
+          body: JSON.stringify(target),
+        }
+      : { method: 'POST' }
+  )
 }
 
 export async function listExtensions(): Promise<

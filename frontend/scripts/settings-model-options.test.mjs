@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import {
+  deduplicateProfileName,
   deriveModelThinkingForm,
   deriveThinkingFormValue,
-  thinkingFormToRequest,
   effortOptions,
+  formatCompactTokens,
   isToggleOnlyThinking,
+  matchProviderSpecForProfile,
+  profileMonogram,
+  thinkingFormToRequest,
   webSearchFormFromConfig,
   webSearchFormToRequest,
 } from '../../target/frontend-settings-model-options/settingsSupport.js'
@@ -463,6 +467,58 @@ import {
     effort: '',
     budgetTokens: '',
   })
+}
+
+{
+  assert.equal(deduplicateProfileName('openai', ['deepseek']), 'openai')
+  assert.equal(deduplicateProfileName('openai', ['openai']), 'openai-2')
+  assert.equal(
+    deduplicateProfileName('openai', ['openai', 'openai-2']),
+    'openai-3'
+  )
+
+  assert.equal(formatCompactTokens(null), null)
+  assert.equal(formatCompactTokens(0), null)
+  assert.equal(formatCompactTokens(8192), '8K')
+  assert.equal(formatCompactTokens(131072), '131K')
+  assert.equal(formatCompactTokens(1_000_000), '1M')
+  assert.equal(profileMonogram('deepseek', 'ds-work'), 'DE')
+
+  const catalog = [
+    {
+      id: 'zhipu',
+      displayName: 'Zhipu',
+      providerKind: 'zhipu',
+      wireFormat: 'openai_chat_completions',
+      authScheme: 'bearer',
+      defaultModel: 'glm-5.2',
+      apiKeyEnvVars: ['ZHIPU_API_KEY'],
+      endpoints: [
+        {
+          id: 'zai',
+          label: 'Z.ai',
+          baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+          isDefault: true,
+        },
+      ],
+      capabilities: {
+        promptCacheKey: false,
+        streamUsage: false,
+        reasoningEffort: false,
+        strictToolUse: false,
+      },
+    },
+  ]
+  const matched = matchProviderSpecForProfile(
+    {
+      providerKind: 'zhipu',
+      wireFormat: 'openai_chat_completions',
+      authScheme: 'bearer',
+      baseUrl: 'https://api.z.ai/api/coding/paas/v4/',
+    },
+    catalog
+  )
+  assert.equal(matched?.id, 'zhipu')
 }
 
 console.log('settings model options thinking tests passed')

@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use astrcode_core::config::LlmSettings;
 use astrcode_protocol::http::{
-    AvailableModelDto, CurrentModelResponseDto, ModelListResponseDto, ModelTestResponseDto,
+    AvailableModelDto, CurrentModelResponseDto, ModelListResponseDto, ModelTestRequest,
+    ModelTestResponseDto,
 };
 use axum::{
     Json,
+    body::Bytes,
     extract::State,
     response::{IntoResponse, Response},
 };
@@ -63,9 +65,56 @@ async fn run_model_test(
     }
 }
 
-pub(in crate::http) async fn test_model(State(state): State<HttpState>) -> Response {
-    Json(run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await)
-        .into_response()
+pub(in crate::http) async fn test_model(State(state): State<HttpState>, body: Bytes) -> Response {
+    let trimmed = body.as_ref();
+    if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+        return Json(
+            run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await,
+        )
+        .into_response();
+    }
+
+    let request: ModelTestRequest = match serde_json::from_slice(trimmed) {
+        Ok(req) => req,
+        Err(error) => {
+            return Json(ModelTestResponseDto {
+                success: false,
+                message: format!("invalid model test request: {error}"),
+            })
+            .into_response();
+        },
+    };
+
+    match (
+        request
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        request
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ) {
+        (Some(profile_name), Some(model_id)) => {
+            match state
+                .app
+                .runtime()
+                .config_manager()
+                .build_provider_for_model(profile_name, model_id)
+            {
+                Ok(provider) => Json(run_model_test(&provider).await).into_response(),
+                Err(message) => Json(ModelTestResponseDto {
+                    success: false,
+                    message,
+                })
+                .into_response(),
+            }
+        },
+        _ => Json(run_model_test(&state.app.runtime().config_manager().read_llm_provider()).await)
+            .into_response(),
+    }
 }
 
 pub(in crate::http) async fn get_small_current_model(State(state): State<HttpState>) -> Response {

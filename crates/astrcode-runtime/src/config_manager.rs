@@ -15,10 +15,14 @@ use std::{
     },
 };
 
-use astrcode_ai::create_provider;
+use astrcode_ai::{RemoteModelInfo, create_provider, fetch_remote_models};
 use astrcode_core::{
-    config::{Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ResolveError},
-    llm::{LlmClientConfig, LlmProvider},
+    config::{
+        Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ProviderWireFormat,
+        ResolveError, defaults, resolve_llm_settings_for_profile_model,
+        resolve_profile_connection_api_key,
+    },
+    llm::{LlmClientConfig, LlmProvider, ProviderExtras, thinking::ThinkingConfig},
 };
 use astrcode_extension_sdk::transport::TransportProfile;
 use astrcode_extensions::{
@@ -249,6 +253,74 @@ impl ConfigManager {
     /// 读取小模型 provider。
     pub fn read_small_llm_provider(&self) -> Arc<dyn LlmProvider> {
         self.runtime_services.small_llm()
+    }
+
+    /// 为指定 `(profile, model)` 按当前配置构建独立的一次性 LLM provider（供单模型探测测试使用）。
+    pub fn build_provider_for_model(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<Arc<dyn LlmProvider>, String> {
+        let raw = self.raw_config_snapshot();
+        let settings = resolve_llm_settings_for_profile_model(
+            &raw.profiles,
+            profile_name,
+            model_id,
+            &raw.runtime,
+        )
+        .map_err(|error| error.to_string())?;
+        build_provider_from_settings(&settings).map_err(|error| error.to_string())
+    }
+
+    /// 按指定 profile 的 `base_url` 与解析后的鉴权配置向上游拉取可用模型目录。
+    pub async fn fetch_profile_remote_models(
+        &self,
+        profile_name: &str,
+    ) -> Result<(String, ProviderWireFormat, Vec<RemoteModelInfo>), String> {
+        let raw = self.raw_config_snapshot();
+        let profile = raw
+            .profiles
+            .iter()
+            .find(|candidate| candidate.name == profile_name)
+            .ok_or_else(|| format!("Profile {profile_name:?} not found"))?;
+        if profile.base_url.trim().is_empty() {
+            return Err(format!(
+                "Profile {profile_name:?} has no baseUrl configured"
+            ));
+        }
+        let api_key = resolve_profile_connection_api_key(profile, &raw.runtime)
+            .map_err(|error| error.to_string())?;
+        let client_config = LlmClientConfig {
+            base_url: profile.base_url.clone(),
+            api_key,
+            auth_scheme: profile.auth_scheme,
+            connect_timeout_secs: raw
+                .runtime
+                .llm_connect_timeout_secs
+                .unwrap_or(defaults::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+            read_timeout_secs: raw
+                .runtime
+                .llm_read_timeout_secs
+                .unwrap_or(defaults::DEFAULT_LLM_READ_TIMEOUT_SECS),
+            max_retries: 0,
+            retry_base_delay_ms: raw
+                .runtime
+                .llm_retry_base_delay_ms
+                .unwrap_or(defaults::DEFAULT_LLM_RETRY_BASE_DELAY_MS),
+            supports_strict_tool_use: profile
+                .capabilities
+                .supports_strict_tool_use
+                .unwrap_or(false),
+            extras: ProviderExtras::None,
+            extra_headers: std::collections::HashMap::new(),
+            thinking: ThinkingConfig::default(),
+            thinking_capability: None,
+            thinking_configured: false,
+        };
+        let models = fetch_remote_models(profile.wire_format, &client_config)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((profile.provider_kind.clone(), profile.wire_format, models))
     }
 
     pub fn config_store(&self) -> &Arc<dyn ConfigStore> {

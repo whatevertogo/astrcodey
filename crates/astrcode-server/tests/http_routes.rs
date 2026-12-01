@@ -969,6 +969,264 @@ async fn get_config_exposes_thinking_and_capability() {
 }
 
 #[tokio::test]
+async fn profile_upsert_supports_multiple_models_preserves_options_and_renames() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    // 1. 新增包含多个模型和显式限制参数的 profile，并激活其中一个模型
+    let create_body = serde_json::json!({
+        "name": "ds-work",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com/",
+        "apiKey": "sk-plain-secret-value",
+        "capabilities": {
+            "promptCacheKey": false,
+            "streamUsage": true,
+            "strictToolUse": false
+        },
+        "models": [
+            { "id": "deepseek-v4-flash", "maxTokens": 8192, "contextLimit": 64000 },
+            { "id": "deepseek-reasoner", "maxTokens": 16384, "contextLimit": 128000 }
+        ],
+        "activateModelId": "deepseek-v4-flash"
+    })
+    .to_string();
+    let create_resp =
+        post_json_owned(app.clone(), "/api/config/profiles/upsert", create_body).await;
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: astrcode_protocol::http::UpsertProfileResponseDto =
+        serde_json::from_slice(&body_bytes(create_resp).await).unwrap();
+    assert!(created.activated);
+
+    // 2. 开启 thinking 后，再单独更新 maxTokens/contextLimit，应保留已有 thinking 配置
+    let set_thinking = serde_json::json!({
+        "profileName": "ds-work",
+        "modelId": "deepseek-v4-flash",
+        "thinking": { "enabled": true }
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(app.clone(), "/api/config/model-options", set_thinking)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let set_limits = serde_json::json!({
+        "profileName": "ds-work",
+        "modelId": "deepseek-v4-flash",
+        "maxTokens": 12288,
+        "contextLimit": 131072
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(app.clone(), "/api/config/model-options", set_limits)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 3. 设置小模型为 reasoner
+    let set_small = serde_json::json!({
+        "activeProfile": "ds-work",
+        "activeModel": "deepseek-v4-flash",
+        "activeSmallProfile": "ds-work",
+        "activeSmallModel": "deepseek-reasoner",
+        "approvalMode": "manual"
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(app.clone(), "/api/config/active-selection", set_small)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 4. 明文 key 在 GET /api/config 中绝不返回 apiKeyHint；替换为 env: 引用后返回 hint
+    let cfg_before = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
+    let ds_before = cfg_before["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "ds-work")
+        .unwrap();
+    assert!(ds_before["apiKeyHint"].is_null());
+    assert_eq!(ds_before["capabilities"]["streamUsage"], true);
+    assert_eq!(ds_before["models"][0]["maxTokens"], 12288);
+    assert_eq!(ds_before["models"][0]["contextLimit"], 131072);
+    assert_eq!(ds_before["models"][0]["thinking"]["enabled"], true);
+
+    // 5. 重命名当前激活的 profile（省略 apiKey 保留已存密钥），activeProfile/activeSmallProfile
+    //    应同步迁移并保留 thinking
+    let rename_body = serde_json::json!({
+        "originalName": "ds-work",
+        "name": "ds-renamed",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "models": [
+            { "id": "deepseek-v4-flash", "maxTokens": 12288, "contextLimit": 131072 },
+            { "id": "deepseek-reasoner", "maxTokens": 16384, "contextLimit": 128000 }
+        ]
+    })
+    .to_string();
+    let rename_resp =
+        post_json_owned(app.clone(), "/api/config/profiles/upsert", rename_body).await;
+    assert_eq!(rename_resp.status(), StatusCode::OK);
+
+    // 额外创建一个使用 env: 引用（非激活）的 profile 验证 apiKeyHint 展示
+    let env_profile_body = serde_json::json!({
+        "name": "ds-env-hint",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "apiKey": "env:DEEPSEEK_CUSTOM_KEY",
+        "models": [{ "id": "deepseek-v4-flash" }]
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(app.clone(), "/api/config/profiles/upsert", env_profile_body)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let cfg_renamed = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
+    assert_eq!(cfg_renamed["activeProfile"], "ds-renamed");
+    assert_eq!(cfg_renamed["activeSmallProfile"], "ds-renamed");
+    let ds_after = cfg_renamed["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "ds-renamed")
+        .unwrap();
+    assert_eq!(ds_after["models"][0]["thinking"]["enabled"], true);
+    let ds_env = cfg_renamed["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "ds-env-hint")
+        .unwrap();
+    assert_eq!(ds_env["apiKeyHint"], "env:DEEPSEEK_CUSTOM_KEY");
+
+    // 6. clearSmallModel 应清空小模型配置
+    let clear_small = serde_json::json!({
+        "activeProfile": "ds-renamed",
+        "activeModel": "deepseek-v4-flash",
+        "clearSmallModel": true,
+        "approvalMode": "manual"
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(app.clone(), "/api/config/active-selection", clear_small)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let cfg_cleared = get_json::<serde_json::Value>(app, "/api/config").await;
+    assert!(cfg_cleared["activeSmallProfile"].is_null());
+    assert!(cfg_cleared["activeSmallModel"].is_null());
+}
+
+#[tokio::test]
+async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream() {
+    use axum::{
+        Router as AxumRouter,
+        routing::{get, post},
+    };
+
+    let mock_upstream = AxumRouter::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        { "id": "gpt-4.1", "owned_by": "openai" },
+                        { "id": "o3-mini", "owned_by": "openai" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/event-stream; charset=utf-8",
+                    )],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"\
+                     stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, mock_upstream).await.unwrap();
+    });
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    let upsert_body = serde_json::json!({
+        "name": "mock-openai",
+        "providerKind": "openai-compatible",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "none",
+        "baseUrl": format!("http://{addr}/v1"),
+        "models": [{ "id": "gpt-4.1" }]
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(app.clone(), "/api/config/profiles/upsert", upsert_body)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let fetch_resp = post_json_owned(
+        app.clone(),
+        "/api/config/profiles/fetch-models",
+        serde_json::json!({ "profileName": "mock-openai" }).to_string(),
+    )
+    .await;
+    assert_eq!(fetch_resp.status(), StatusCode::OK);
+    let fetched: astrcode_protocol::http::FetchProfileModelsResponseDto =
+        serde_json::from_slice(&body_bytes(fetch_resp).await).unwrap();
+    assert_eq!(fetched.models.len(), 2);
+    assert_eq!(fetched.models[0].id, "gpt-4.1");
+    assert_eq!(fetched.models[1].id, "o3-mini");
+
+    let test_resp = post_json_owned(
+        app,
+        "/api/models/test",
+        serde_json::json!({
+            "profileName": "mock-openai",
+            "modelId": "gpt-4.1"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let test_result: astrcode_protocol::http::ModelTestResponseDto =
+        serde_json::from_slice(&body_bytes(test_resp).await).unwrap();
+    assert!(
+        test_result.success,
+        "unexpected failure: {}",
+        test_result.message
+    );
+    assert!(test_result.message.starts_with("ok ("));
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn web_search_config_route_persists_deepseek_and_preserves_fetch_settings() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let config_path = runtime.config_manager().config_store().path().to_path_buf();

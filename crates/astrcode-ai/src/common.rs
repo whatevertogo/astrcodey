@@ -88,7 +88,7 @@ fn apply_auth_header(
 ///
 /// 各 provider 的流式与 count_tokens 路径共用同一套基础头，各路径再按需追加协议头
 /// （如 `Accept: text/event-stream`、`anthropic-version`）。
-fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
+pub(crate) fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = config
         .extra_headers
         .iter()
@@ -506,7 +506,7 @@ fn send_retrying_event(
 }
 
 /// 读取非 2xx 响应体；传输失败时记录并返回空串（仍附带 HTTP 状态码）。
-async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
+pub(crate) async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
     match response.text().await {
         Ok(text) => text,
         Err(error) => {
@@ -635,7 +635,7 @@ fn consume_decoded_lines(
 /// 4xx/5xx 的细分（鉴权/模型/参数/配额/限流/上下文溢出/内容过滤）依据状态码与
 /// 错误体关键词；`retry_after_ms` 来自 `Retry-After` 响应头（仅 429 限流时携带）。
 /// 该分类与 [`LlmError::is_retryable`] 共同构成重试决策。
-fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> LlmError {
+pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> LlmError {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
     let error_value = parsed
         .as_ref()
@@ -683,7 +683,7 @@ fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> LlmEr
 }
 
 /// 从 `Retry-After` 响应头解析退避毫秒数。仅支持 delta-seconds 形式(常见于 LLM API)。
-fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -692,7 +692,7 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|seconds| seconds.checked_mul(1000))
 }
 
-fn transport_error(stage: &str, endpoint: &str, error: reqwest::Error) -> LlmError {
+pub(crate) fn transport_error(stage: &str, endpoint: &str, error: reqwest::Error) -> LlmError {
     let source_chain = error_source_chain(&error);
     let endpoint = redacted_endpoint(endpoint);
     LlmError::transport(format!(

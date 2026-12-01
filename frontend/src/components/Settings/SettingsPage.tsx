@@ -7,17 +7,11 @@ import {
 } from '../../lib/theme'
 import { cn } from '../../lib/utils'
 import * as api from '../../services/api'
-import type {
-  ConfigView,
-  ProfileView,
-  ProviderSpecView,
-} from '../../services/types'
+import type { ConfigView, ProviderSpecView } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
 import { PageHeader } from '../layout/PageHeader'
 import { Button, Icon, IconButton } from '../ui'
-import { ModelsSettingsSection } from './ModelsSettingsSection'
-import { ProviderDialogs } from './ProviderDialogs'
-import { ProvidersSettingsSection } from './ProvidersSettingsSection'
+import { ProviderWorkbench } from './provider/ProviderWorkbench'
 import {
   AppearanceSettingsSection,
   PermissionsSettingsSection,
@@ -26,25 +20,14 @@ import {
 } from './SettingsPanels'
 import {
   DEFAULT_WEB_SEARCH_FORM,
-  deriveModelThinkingForm,
-  EMPTY_MODEL_SELECTION,
-  modelSelectionFromConfig,
-  thinkingFormToRequest,
   webSearchFormFromConfig,
   webSearchFormToRequest,
-  type ModelSelection,
   type PendingOperation,
-  type ProviderConfigDialogState,
-  type ProviderDialogState,
-  type ProviderRemoveDialogState,
   type SettingsFeedback,
   type SettingsSection,
-  type ThinkingFormValue,
   type WebSearchFormValue,
   SETTINGS_NAV_ITEMS,
 } from './settingsSupport'
-
-const EMPTY_PROFILES: ProfileView[] = []
 
 interface SettingsPageProps {
   isSidebarOpen: boolean
@@ -58,12 +41,9 @@ export default function SettingsPage({
   onOpenPlugins,
 }: SettingsPageProps) {
   const bumpModelRefreshKey = useAppStore((state) => state.bumpModelRefreshKey)
-  const [section, setSection] = useState<SettingsSection>('models')
+  const [section, setSection] = useState<SettingsSection>('providers')
   const [configView, setConfigView] = useState<ConfigView | null>(null)
   const [providerCatalog, setProviderCatalog] = useState<ProviderSpecView[]>([])
-  const [selection, setSelection] = useState<ModelSelection>(
-    EMPTY_MODEL_SELECTION
-  )
   const [webSearchForm, setWebSearchForm] = useState<WebSearchFormValue>(
     DEFAULT_WEB_SEARCH_FORM
   )
@@ -73,12 +53,9 @@ export default function SettingsPage({
   const [loading, setLoading] = useState(true)
   const [operation, setOperation] = useState<PendingOperation | null>(null)
   const [feedback, setFeedback] = useState<SettingsFeedback | null>(null)
-  const [providerDialog, setProviderDialog] =
-    useState<ProviderDialogState | null>(null)
 
   const applyConfig = useCallback((config: ConfigView) => {
     setConfigView(config)
-    setSelection(modelSelectionFromConfig(config, config.profiles))
     setWebSearchForm(webSearchFormFromConfig(config.webSearch))
     setYoloEnabled(config.approvalMode === 'yolo')
   }, [])
@@ -149,49 +126,6 @@ export default function SettingsPage({
     []
   )
 
-  const handleSave = useCallback(() => {
-    if (!selection.profileName || !selection.modelId) return
-    return runOperation({ kind: 'save' }, async () => {
-      try {
-        const profile = configView?.profiles.find(
-          (item) => item.name === selection.profileName
-        )
-        const model = profile?.models.find(
-          (item) => item.id === selection.modelId
-        )
-        await api.updateModelOptions(
-          thinkingFormToRequest(
-            selection.profileName,
-            selection.modelId,
-            selection.thinkingFormValue,
-            model?.thinkingCapability
-          )
-        )
-        await api.updateActiveSelection(
-          selection.profileName,
-          selection.modelId,
-          selection.smallProfileName || undefined,
-          selection.smallModelId || undefined,
-          configView?.approvalMode ?? 'manual'
-        )
-        const nextConfig = await api.getConfig()
-        setConfigView(nextConfig)
-        setSelection(modelSelectionFromConfig(nextConfig, nextConfig.profiles))
-        bumpModelRefreshKey()
-        setFeedback({ kind: 'success', message: '已保存' })
-      } catch (error) {
-        const latestConfig = await api.getConfig().catch(() => null)
-        if (latestConfig) {
-          setConfigView(latestConfig)
-          setSelection(
-            modelSelectionFromConfig(latestConfig, latestConfig.profiles)
-          )
-        }
-        throw error
-      }
-    })
-  }, [bumpModelRefreshKey, configView, runOperation, selection])
-
   const handleSavePermissions = useCallback(() => {
     if (!configView) return
     return runOperation({ kind: 'save-permissions' }, async () => {
@@ -203,17 +137,11 @@ export default function SettingsPage({
         yoloEnabled ? 'yolo' : 'manual'
       )
       const nextConfig = await api.getConfig()
-      setConfigView(nextConfig)
-      setYoloEnabled(nextConfig.approvalMode === 'yolo')
+      applyConfig(nextConfig)
       bumpModelRefreshKey()
       setFeedback({ kind: 'success', message: '已保存权限设置' })
     })
-  }, [bumpModelRefreshKey, configView, runOperation, yoloEnabled])
-
-  const handleThinkingFormChange = useCallback((value: ThinkingFormValue) => {
-    setSelection((current) => ({ ...current, thinkingFormValue: value }))
-    setFeedback(null)
-  }, [])
+  }, [applyConfig, bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
   const handleWebSearchFormChange = useCallback(
     (patch: Partial<WebSearchFormValue>) => {
@@ -229,9 +157,7 @@ export default function SettingsPage({
         const response = await api.updateWebSearchConfig(
           webSearchFormToRequest(webSearchForm)
         )
-        const nextConfig = await api.getConfig()
-        setConfigView(nextConfig)
-        setWebSearchForm(webSearchFormFromConfig(nextConfig.webSearch))
+        await refreshConfig()
         setFeedback({
           kind: 'success',
           message: response.warning
@@ -239,7 +165,7 @@ export default function SettingsPage({
             : '已保存网络搜索设置',
         })
       }),
-    [runOperation, webSearchForm]
+    [refreshConfig, runOperation, webSearchForm]
   )
 
   const handleReload = useCallback(
@@ -247,166 +173,10 @@ export default function SettingsPage({
       runOperation({ kind: 'reload' }, async () => {
         await api.reloadConfig()
         await refreshConfig()
+        bumpModelRefreshKey()
         setFeedback({ kind: 'success', message: '已从磁盘重载' })
       }),
-    [refreshConfig, runOperation]
-  )
-
-  const handleTest = useCallback(
-    () =>
-      runOperation(
-        { kind: 'test' },
-        async () => {
-          setFeedback({ kind: 'test', result: await api.testModel() })
-        },
-        (error) => ({
-          kind: 'test',
-          result: { success: false, message: String(error) },
-        })
-      ),
-    [runOperation]
-  )
-
-  const openProviderConfigDialog = useCallback(
-    (provider: ProviderSpecView, existingProfile?: ProfileView) => {
-      const defaultEndpoint = provider.endpoints.find(
-        (endpoint) => endpoint.isDefault
-      )
-      const modelId =
-        existingProfile?.models.find((model) => model.id === selection.modelId)
-          ?.id ??
-        existingProfile?.models[0]?.id ??
-        provider.defaultModel
-
-      setProviderDialog({
-        kind: 'config',
-        value: {
-          provider,
-          existingProfile,
-          baseUrl: existingProfile?.baseUrl ?? defaultEndpoint?.baseUrl ?? '',
-          apiKey: '',
-          modelId,
-        },
-      })
-      setFeedback(null)
-    },
-    [selection.modelId]
-  )
-
-  const handleApplyProvider = useCallback(
-    async (dialog: ProviderConfigDialogState, activate: boolean) => {
-      const baseUrl = dialog.baseUrl.trim()
-      if (!baseUrl) return
-
-      await runOperation(
-        { kind: 'apply-provider', providerId: dialog.provider.id },
-        async () => {
-          const response = await api.applyProviderPreset({
-            providerId: dialog.provider.id,
-            baseUrl,
-            apiKey: dialog.apiKey.trim() || undefined,
-            modelId: dialog.modelId.trim() || dialog.provider.defaultModel,
-            activate,
-          })
-          await refreshConfig()
-          if (activate) bumpModelRefreshKey()
-          setProviderDialog(null)
-          setFeedback({
-            kind: 'success',
-            message: response.warning
-              ? `已保存 ${response.profileName}；${response.warning}`
-              : response.activated
-                ? `已应用 ${response.profileName}`
-                : `已保存 ${response.profileName}`,
-          })
-        }
-      )
-    },
     [bumpModelRefreshKey, refreshConfig, runOperation]
-  )
-
-  const handleActivateProfile = useCallback(
-    async (profile: ProfileView) => {
-      const modelId = profile.models[0]?.id
-      if (!modelId) return
-
-      await runOperation(
-        { kind: 'activate-profile', profileName: profile.name },
-        async () => {
-          const response = await api.updateActiveSelection(
-            profile.name,
-            modelId,
-            configView?.activeSmallProfile ?? undefined,
-            configView?.activeSmallModel ?? undefined,
-            configView?.approvalMode ?? 'manual'
-          )
-          const nextConfig = await api.getConfig()
-          setConfigView(nextConfig)
-          setSelection(
-            modelSelectionFromConfig(nextConfig, nextConfig.profiles)
-          )
-          bumpModelRefreshKey()
-          setFeedback({
-            kind: 'success',
-            message: response.warning
-              ? `已切换到 ${profile.name}；${response.warning}`
-              : `已切换到 ${profile.name}`,
-          })
-        }
-      )
-    },
-    [bumpModelRefreshKey, configView, runOperation]
-  )
-
-  const handleRemoveProvider = useCallback(
-    async (dialog: ProviderRemoveDialogState) => {
-      await runOperation(
-        { kind: 'remove-profile', profileName: dialog.profile.name },
-        async () => {
-          const response = await api.removeProviderPreset(dialog.profile.name)
-          await refreshConfig()
-          bumpModelRefreshKey()
-          setProviderDialog(null)
-          setFeedback({
-            kind: 'success',
-            message: response.warning
-              ? `已取消 ${response.removedProfileName}；${response.warning}`
-              : `已取消 ${response.removedProfileName}`,
-          })
-        }
-      )
-    },
-    [bumpModelRefreshKey, refreshConfig, runOperation]
-  )
-
-  const handleSelectionChange = useCallback(
-    (patch: Partial<ModelSelection>) => {
-      setSelection((current) => {
-        const next = { ...current, ...patch }
-        if (patch.profileName !== undefined || patch.modelId !== undefined) {
-          next.thinkingFormValue = deriveModelThinkingForm(
-            configView?.profiles ?? EMPTY_PROFILES,
-            next.profileName,
-            next.modelId
-          )
-        }
-        return next
-      })
-      setFeedback(null)
-    },
-    [configView]
-  )
-
-  const handleProviderConfigChange = useCallback(
-    (patch: Partial<ProviderConfigDialogState>) => {
-      setProviderDialog((current) =>
-        current?.kind === 'config'
-          ? { kind: 'config', value: { ...current.value, ...patch } }
-          : current
-      )
-      setFeedback(null)
-    },
-    []
   )
 
   const handleThemeChange = useCallback((preference: ThemePreference) => {
@@ -414,10 +184,10 @@ export default function SettingsPage({
     setTheme(preference)
   }, [])
 
-  const profiles = configView?.profiles ?? EMPTY_PROFILES
   const activeSectionMeta =
     SETTINGS_NAV_ITEMS.find((item) => item.id === section) ??
     SETTINGS_NAV_ITEMS[0]
+
   let sectionContent: ReactNode
   if (loading) {
     sectionContent = (
@@ -426,34 +196,17 @@ export default function SettingsPage({
         加载设置...
       </div>
     )
-  } else if (section === 'models') {
-    sectionContent = (
-      <ModelsSettingsSection
-        profiles={profiles}
-        selection={selection}
-        operation={operation}
-        onSelectionChange={handleSelectionChange}
-        onThinkingFormChange={handleThinkingFormChange}
-        onReload={() => void handleReload()}
-        onTest={() => void handleTest()}
-        onSave={() => void handleSave()}
-      />
-    )
   } else if (section === 'providers') {
     sectionContent = (
-      <ProvidersSettingsSection
-        profiles={profiles}
+      <ProviderWorkbench
+        configView={configView}
         providers={providerCatalog}
-        activeProfileName={selection.profileName}
-        selectedModelId={selection.modelId}
         operation={operation}
-        onReload={() => void handleReload()}
-        onActivate={(profile) => void handleActivateProfile(profile)}
-        onConfigure={openProviderConfigDialog}
-        onRemove={(value) => {
-          setProviderDialog({ kind: 'remove', value })
-          setFeedback(null)
-        }}
+        onSetOperation={setOperation}
+        onSetFeedback={setFeedback}
+        onRefreshConfig={refreshConfig}
+        onReload={handleReload}
+        onBumpModelRefreshKey={bumpModelRefreshKey}
       />
     )
   } else if (section === 'web-search') {
@@ -517,7 +270,12 @@ export default function SettingsPage({
       </PageHeader>
 
       <main className="min-h-0 flex-1 overflow-y-auto px-[var(--layout-page-padding-x)] py-7">
-        <div className="mx-auto grid w-full max-w-[1040px] gap-7 lg:grid-cols-[176px_minmax(0,1fr)]">
+        <div
+          className={cn(
+            'mx-auto grid w-full gap-7 lg:grid-cols-[176px_minmax(0,1fr)]',
+            section === 'providers' ? 'max-w-[1220px]' : 'max-w-[1040px]'
+          )}
+        >
           <SettingsNavigation
             section={section}
             onChange={(nextSection) => {
@@ -551,18 +309,6 @@ export default function SettingsPage({
           </section>
         </div>
       </main>
-
-      <ProviderDialogs
-        dialog={providerDialog}
-        operation={operation}
-        activeProfileName={selection.profileName}
-        onConfigChange={handleProviderConfigChange}
-        onClose={() => setProviderDialog(null)}
-        onApply={(dialog, activate) =>
-          void handleApplyProvider(dialog, activate)
-        }
-        onRemove={(dialog) => void handleRemoveProvider(dialog)}
-      />
     </div>
   )
 }

@@ -5,6 +5,7 @@
 //! 以及将厂商 wire stream 规范化为 [`astrcode_core::llm::LlmEvent`] 的 provider。
 
 mod common;
+mod models_list;
 mod provider_catalog;
 mod providers;
 mod retry;
@@ -19,6 +20,7 @@ use astrcode_core::{
     config::ProviderWireFormat,
     llm::{LlmClientConfig, LlmError, LlmProvider},
 };
+pub use models_list::{RemoteModelInfo, fetch_remote_models, models_endpoint_url};
 pub use strict_tools::{StrictToolProvider, prepare_strict_tools};
 
 /// 根据显式 wire format、连接配置和模型创建 LLM provider。
