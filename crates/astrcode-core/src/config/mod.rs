@@ -57,7 +57,10 @@ pub use raw::{
     OpenAiApiMode, Profile, ProviderAuthScheme, ProviderCapabilities, ProviderWireFormat,
     RuntimeSection,
 };
-pub use resolve::{ResolveError, merge_overlay, profile_has_resolvable_api_key};
+pub use resolve::{
+    ResolveError, merge_overlay, profile_has_resolvable_api_key,
+    resolve_llm_settings_for_profile_model, resolve_profile_connection_api_key,
+};
 
 /// 配置持久化 trait。
 ///

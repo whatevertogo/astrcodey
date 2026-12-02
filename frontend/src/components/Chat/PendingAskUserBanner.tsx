@@ -37,39 +37,41 @@ export function PendingAskUserBanner() {
     sessionId.slice(0, 8)
 
   return (
-    <div className="flex flex-col gap-1.5 border-b border-border bg-surface-soft/60 px-4 py-2">
-      {recoveredCurrentSessionQuestions.map((question) => {
-        const block = recoveredAskUserBlock(question)
-        return (
-          <div
+    <div className="border-b border-border bg-surface-soft/60 px-[var(--layout-page-padding-x)] py-2">
+      <div className="mx-auto flex w-full max-w-[var(--layout-content-max-width)] flex-col gap-1.5">
+        {recoveredCurrentSessionQuestions.map((question) => {
+          const block = recoveredAskUserBlock(question)
+          return (
+            <div
+              key={pendingAskUserKey(question.sessionId, question.callId)}
+              className="rounded-lg border border-accent/30 bg-accent/5 p-3"
+            >
+              <AskUserCard
+                block={block}
+                sessionId={question.sessionId}
+                args={block.argumentsJson ?? {}}
+              />
+            </div>
+          )
+        })}
+        {otherSessionQuestions.map((question) => (
+          <button
             key={pendingAskUserKey(question.sessionId, question.callId)}
-            className="rounded-lg border border-accent/30 bg-accent/5 p-3"
+            type="button"
+            className="flex items-center gap-2 rounded-md border border-accent/30 bg-accent/5 px-3 py-1.5 text-left text-[13px] text-text-primary transition-colors hover:bg-accent/10"
+            onClick={() => void switchSession(question.sessionId)}
           >
-            <AskUserCard
-              block={block}
-              sessionId={question.sessionId}
-              args={block.argumentsJson ?? {}}
-            />
-          </div>
-        )
-      })}
-      {otherSessionQuestions.map((question) => (
-        <button
-          key={pendingAskUserKey(question.sessionId, question.callId)}
-          type="button"
-          className="flex items-center gap-2 rounded-md border border-accent/30 bg-accent/5 px-3 py-1.5 text-left text-[13px] text-text-primary transition-colors hover:bg-accent/10"
-          onClick={() => void switchSession(question.sessionId)}
-        >
-          <Icon name="spark" size={14} className="shrink-0 text-accent" />
-          <span className="min-w-0 flex-1 truncate">
-            会话「{titleFor(question.sessionId)}」有问题待回答：
-            {question.questions[0]?.question}
-          </span>
-          <span className="shrink-0 text-[12px] text-text-muted">
-            切换会话 →
-          </span>
-        </button>
-      ))}
+            <Icon name="spark" size={14} className="shrink-0 text-accent" />
+            <span className="min-w-0 flex-1 truncate">
+              会话「{titleFor(question.sessionId)}」有问题待回答：
+              {question.questions[0]?.question}
+            </span>
+            <span className="shrink-0 text-[12px] text-text-muted">
+              切换会话 →
+            </span>
+          </button>
+        ))}
+      </div>
     </div>
   )
 }

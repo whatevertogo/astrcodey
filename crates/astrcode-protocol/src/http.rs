@@ -1292,6 +1292,19 @@ pub struct SetExtensionEnabledResponseDto {
     pub reload_errors: Vec<String>,
 }
 
+/// Profile 级能力开关 DTO。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileCapabilitiesDto {
+    #[serde(default)]
+    pub prompt_cache_key: bool,
+    #[serde(default)]
+    pub stream_usage: bool,
+    #[serde(default)]
+    pub strict_tool_use: bool,
+}
+
 /// 配置文件中的 Profile 信息。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1303,6 +1316,12 @@ pub struct ProfileDto {
     pub auth_scheme: ProviderAuthSchemeDto,
     pub base_url: String,
     pub has_api_key: bool,
+    /// 仅当原始配置使用环境变量引用（`env:VAR`
+    /// 或全大写环境变量名）时展示安全提示，绝不回传明文密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_hint: Option<String>,
+    #[serde(default)]
+    pub capabilities: ProfileCapabilitiesDto,
     pub models: Vec<ModelDto>,
 }
 
@@ -1461,6 +1480,10 @@ pub struct ModelOptionsDto {
 pub struct ModelDto {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_options: Option<ModelOptionsDto>,
     /// 当前模型的标准化 thinking 配置（归一化后）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1470,6 +1493,85 @@ pub struct ModelDto {
     pub thinking_capability: Option<ThinkingCapabilityDto>,
 }
 
+/// POST /api/config/profiles/upsert 中的模型条目输入。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileModelInputDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
+}
+
+/// POST /api/config/profiles/upsert 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertProfileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    pub name: String,
+    pub provider_kind: String,
+    pub wire_format: ProviderWireFormatDto,
+    pub auth_scheme: ProviderAuthSchemeDto,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ProfileCapabilitiesDto>,
+    #[serde(default)]
+    pub models: Vec<ProfileModelInputDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activate_model_id: Option<String>,
+}
+
+/// POST /api/config/profiles/upsert 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertProfileResponseDto {
+    pub success: bool,
+    pub profile_name: String,
+    pub activated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// POST /api/config/profiles/fetch-models 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProfileModelsRequest {
+    pub profile_name: String,
+}
+
+/// 从上游 `/models` 拉取的单个可用模型。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_capability: Option<ThinkingCapabilityDto>,
+}
+
+/// POST /api/config/profiles/fetch-models 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProfileModelsResponseDto {
+    pub profile_name: String,
+    pub models: Vec<RemoteModelDto>,
+}
+
 /// POST /api/config/model-options 请求。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1477,6 +1579,16 @@ pub struct ModelDto {
 pub struct UpdateModelOptionsRequest {
     pub profile_name: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_max_tokens: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_context_limit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_thinking: bool,
     /// 可为 null 或缺失以恢复默认。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfigDto>,
@@ -1503,6 +1615,8 @@ pub struct UpdateActiveSelectionRequest {
     pub active_small_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_small_model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_small_model: bool,
     pub approval_mode: ApprovalModeDto,
 }
 
@@ -1556,6 +1670,17 @@ pub struct AvailableModelDto {
 #[serde(rename_all = "camelCase")]
 pub struct ModelListResponseDto {
     pub models: Vec<AvailableModelDto>,
+}
+
+/// POST /api/models/test 请求（省略字段时默认测试当前激活主模型）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 /// POST /api/models/test 响应。

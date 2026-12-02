@@ -4,7 +4,7 @@ import type { ThinkingConfigDto } from "./ThinkingConfigDto";
 /**
  * POST /api/config/model-options 请求。
  */
-export type UpdateModelOptionsRequest = { profileName: string, modelId: string,
+export type UpdateModelOptionsRequest = { profileName: string, modelId: string, maxTokens?: number | null, contextLimit?: number | null, clearMaxTokens?: boolean, clearContextLimit?: boolean, clearThinking?: boolean,
 /**
  * 可为 null 或缺失以恢复默认。
  */

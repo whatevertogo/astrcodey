@@ -161,6 +161,48 @@ fn resolve_profile_api_key(
     Err(ResolveError::MissingField("api_key".into()))
 }
 
+fn resolve_profile_api_key_with_auth(
+    profile: &Profile,
+    allow_shell_command: bool,
+    env: EnvLookup<'_>,
+) -> Result<String, ResolveError> {
+    match resolve_profile_api_key(profile, allow_shell_command, env) {
+        Ok(key) => Ok(key),
+        Err(ResolveError::MissingField(_)) if profile.auth_scheme == ProviderAuthScheme::None => {
+            Ok(String::new())
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// 解析指定 profile 的连接 API 密钥（无需模型条目前提，供拉取远端 `/models` 等接口复用）。
+pub fn resolve_profile_connection_api_key(
+    profile: &Profile,
+    runtime: &RuntimeSection,
+) -> Result<String, ResolveError> {
+    resolve_profile_api_key_with_auth(
+        profile,
+        runtime.allow_api_key_shell_command.unwrap_or(false),
+        &process_env_lookup,
+    )
+}
+
+/// 按进程环境变量解析单个 `(profile, model)` 对的完整 [`LlmSettings`]。
+pub fn resolve_llm_settings_for_profile_model(
+    profiles: &[Profile],
+    profile_name: &str,
+    model_name: &str,
+    runtime: &RuntimeSection,
+) -> Result<LlmSettings, ResolveError> {
+    resolve_llm_settings(
+        profiles,
+        profile_name,
+        model_name,
+        runtime,
+        &process_env_lookup,
+    )
+}
+
 /// 解析单个 profile + model 对为 [`LlmSettings`]。
 fn resolve_llm_settings(
     profiles: &[Profile],
@@ -187,7 +229,7 @@ fn resolve_llm_settings(
             model: model_name.into(),
         })?;
 
-    let api_key = resolve_profile_api_key(
+    let api_key = resolve_profile_api_key_with_auth(
         profile,
         runtime.allow_api_key_shell_command.unwrap_or(false),
         env,

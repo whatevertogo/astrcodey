@@ -148,6 +148,14 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             "/api/config/provider-preset/remove",
             post(config::remove_provider_preset),
         )
+        .route(
+            "/api/config/profiles/upsert",
+            post(config::upsert_profile_route),
+        )
+        .route(
+            "/api/config/profiles/fetch-models",
+            post(config::fetch_profile_models),
+        )
         .route("/api/config/reload", post(config::reload_config))
         .route(
             "/api/config/active-selection",

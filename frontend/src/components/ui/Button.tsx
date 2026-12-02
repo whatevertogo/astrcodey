@@ -12,9 +12,9 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 const variantClass: Record<ButtonVariant, string> = {
   primary: btnPrimary,
   secondary: btnSecondary,
-  ghost: ghostIconButton,
+  ghost: `${ghostIconButton} whitespace-nowrap`,
   danger:
-    'rounded-xl border border-danger bg-danger-soft px-4 py-2.5 text-[13px] font-semibold text-danger transition-[filter,opacity,transform] duration-150 ease-out hover:brightness-98 active:scale-[0.98]',
+    'inline-flex items-center justify-center whitespace-nowrap rounded-lg border border-danger bg-danger-soft px-4 py-2 text-[13px] font-semibold text-danger transition-[filter,opacity,transform] duration-150 ease-out hover:brightness-98 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40',
 }
 
 export function Button({
