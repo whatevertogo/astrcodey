@@ -106,7 +106,13 @@ export function AddProviderModal({
                           </div>
                         </div>
                       </div>
-                      <div className="w-full truncate font-mono text-[12px] text-text-secondary">
+                      <div
+                        className={
+                          defaultEndpoint?.baseUrl
+                            ? 'w-full truncate font-mono text-[12px] text-text-secondary'
+                            : 'w-full truncate text-[12px] text-text-muted'
+                        }
+                      >
                         {defaultEndpoint?.baseUrl ?? '自定义 Base URL'}
                       </div>
                       <div className="flex flex-wrap gap-1.5">

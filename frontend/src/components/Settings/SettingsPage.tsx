@@ -270,12 +270,7 @@ export default function SettingsPage({
       </PageHeader>
 
       <main className="min-h-0 flex-1 overflow-y-auto px-[var(--layout-page-padding-x)] py-7">
-        <div
-          className={cn(
-            'mx-auto grid w-full gap-7 lg:grid-cols-[176px_minmax(0,1fr)]',
-            section === 'providers' ? 'max-w-[1220px]' : 'max-w-[1040px]'
-          )}
-        >
+        <div className="mx-auto grid w-full max-w-[1160px] gap-7 lg:grid-cols-[176px_minmax(0,1fr)]">
           <SettingsNavigation
             section={section}
             onChange={(nextSection) => {

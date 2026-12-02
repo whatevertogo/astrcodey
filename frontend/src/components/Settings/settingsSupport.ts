@@ -44,16 +44,16 @@ export const SETTINGS_NAV_ITEMS: {
 ]
 
 export const settingsPanelClass =
-  'overflow-hidden rounded-lg border border-border bg-surface-soft'
+  'overflow-hidden rounded-xl border border-border bg-surface shadow-soft'
 export const settingsRowClass =
   'flex min-w-0 flex-col items-stretch justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center sm:gap-4'
 export const settingsDividerClass = 'divide-y divide-border'
 export const quietButtonClass =
-  'inline-flex h-8 items-center justify-center rounded-md border border-border-strong bg-surface px-3 text-[12px] font-medium text-text-primary transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-40'
+  'inline-flex h-8 items-center justify-center whitespace-nowrap rounded-md border border-border-strong bg-surface px-3 text-[12px] font-medium text-text-primary transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-40'
 export const settingsPrimaryButtonClass =
-  'inline-flex h-8 items-center justify-center rounded-md border border-border-strong bg-btn-primary-bg px-3 text-[12px] font-medium text-btn-primary-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40'
+  'inline-flex h-8 items-center justify-center whitespace-nowrap rounded-md border border-border-strong bg-btn-primary-bg px-3 text-[12px] font-medium text-btn-primary-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40'
 export const settingsDangerButtonClass =
-  'inline-flex h-8 items-center justify-center rounded-md border border-danger/30 bg-danger-soft px-3 text-[12px] font-medium text-danger transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40'
+  'inline-flex h-8 items-center justify-center whitespace-nowrap rounded-md border border-danger/30 bg-danger-soft px-3 text-[12px] font-medium text-danger transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40'
 export const compactPillClass =
   'inline-flex min-h-6 shrink-0 items-center rounded-md border border-border bg-panel-bg px-2 text-[12px] font-medium text-text-secondary'
 

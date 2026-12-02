@@ -153,8 +153,13 @@ export function ProviderDetailPane({
                 <Badge variant="warning">未保存修改</Badge>
               )}
             </div>
-            <p className="mt-0.5 truncate font-mono text-[12px] text-text-muted">
-              {draft.baseUrl.trim() || '尚未填写 Base URL'} ·{' '}
+            <p className="mt-0.5 truncate text-[12px] text-text-muted">
+              {draft.baseUrl.trim() ? (
+                <span className="font-mono">{draft.baseUrl.trim()}</span>
+              ) : (
+                <span>尚未填写 Base URL</span>
+              )}
+              {' · '}
               {providerWireFormatLabel(draft.wireFormat)}
             </p>
           </div>

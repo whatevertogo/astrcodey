@@ -289,9 +289,9 @@ export function ProviderModelsPanel({
                       {testResult && (
                         <span
                           className={cn(
-                            'max-w-full truncate rounded-md px-2 py-0.5 font-mono',
+                            'max-w-full truncate rounded-md px-2 py-0.5',
                             testResult.success
-                              ? 'bg-success-soft text-success'
+                              ? 'bg-success-soft font-mono text-success'
                               : 'bg-danger-soft text-danger'
                           )}
                           title={testResult.message}

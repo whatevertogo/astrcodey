@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
+import { cn } from '../../../lib/utils'
 import * as api from '../../../services/api'
 import type {
   ConfigView,
@@ -658,7 +659,12 @@ export function ProviderWorkbench({
                   setSelectedKey(profileKey(configView.activeProfile))
                 }
               }}
-              className="min-w-0 truncate text-left font-mono text-[13px] font-semibold text-text-primary hover:text-accent"
+              className={cn(
+                'min-w-0 truncate text-left text-[13px]',
+                configView?.activeProfile
+                  ? 'font-mono font-semibold text-text-primary hover:text-accent'
+                  : 'font-medium text-text-muted'
+              )}
               title="点击定位到对应提供商"
             >
               {configView?.activeProfile
@@ -693,7 +699,14 @@ export function ProviderWorkbench({
             </Badge>
           </div>
           <div className="mt-1 flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate font-mono text-[13px] font-semibold text-text-primary">
+            <span
+              className={cn(
+                'min-w-0 truncate text-[13px]',
+                hasExplicitSmall || configView?.activeModel
+                  ? 'font-mono font-semibold text-text-primary'
+                  : 'font-medium text-text-muted'
+              )}
+            >
               {hasExplicitSmall
                 ? `${currentSmallProfile} / ${currentSmallModel}`
                 : configView?.activeModel
@@ -733,7 +746,7 @@ export function ProviderWorkbench({
         <div className="flex justify-end">
           <Button
             variant="secondary"
-            className="h-9 gap-1.5 px-3 text-[12px]"
+            className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap px-3 text-[12px]"
             disabled={busy}
             onClick={() => void onReload()}
           >
