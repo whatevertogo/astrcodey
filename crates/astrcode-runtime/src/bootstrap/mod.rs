@@ -350,6 +350,7 @@ pub fn bind_extension_host_router(
             event_reader: Some(event_reader),
             session_reader: Some(session_reader),
             default_working_dir: Some(working_dir.clone()),
+            global_store_dir: Some(astrcode_core::config::defaults::astrcode_dir()),
             outbound_network: Some(outbound_network),
         },
         runner.public_http_dispatcher(),

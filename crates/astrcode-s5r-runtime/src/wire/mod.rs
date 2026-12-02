@@ -7,8 +7,7 @@ pub mod protocol;
 
 pub use astrcode_extension_sdk::wire::WireErrorCode;
 pub use effects::{
-    CallContinuation, HandlerEffect, HandlerResult, ProviderContributionData,
-    ProviderContributionEffect, ToolOutcome,
+    HandlerEffect, HandlerResult, ProviderContributionData, ProviderContributionEffect, ToolOutcome,
 };
 pub use frame::{FrameTransport, ProcessStdioTransport, StdioFrameTransport};
 pub use manifest::{

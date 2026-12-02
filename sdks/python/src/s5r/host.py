@@ -68,6 +68,10 @@ class HostOperation:
     SESSION_ROOT_SUBMIT_TURN = "astrcode.session.root.submit_turn"
     SESSION_STATE_READ = "astrcode.session.state.read"
     SESSION_STATE_WRITE = "astrcode.session.state.write"
+    STORAGE_GET = "astrcode.storage.get"
+    STORAGE_SET = "astrcode.storage.set"
+    STORAGE_DELETE = "astrcode.storage.delete"
+    STORAGE_LIST = "astrcode.storage.list"
     TOOL_RESULT_READ = "astrcode.tool_result.read"
     WORKSPACE_APPLY_PATCH = "astrcode.workspace.apply_patch"
     WORKSPACE_EDIT = "astrcode.workspace.edit"
@@ -340,6 +344,38 @@ class SessionStateClient:
         await _call_ack(HostOperation.SESSION_STATE_WRITE, request)
 
 
+class StorageClient:
+    """Extension-scoped persistent KV storage client (`astrcode.storage.*`)."""
+
+    def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]] = _call):
+        self._invoke = invoke
+
+    async def get(self, key: str) -> Any:
+        output = await self._invoke(HostOperation.STORAGE_GET, {"key": key})
+        return output.get("value")
+
+    async def set(self, key: str, value: Any) -> None:
+        result = await self._invoke(
+            HostOperation.STORAGE_SET, {"key": key, "value": value}
+        )
+        if not isinstance(result, Mapping) or result.get("ok") is not True:
+            raise S5rError.of(
+                WireErrorCode.INVALID_RESPONSE,
+                f"{HostOperation.STORAGE_SET} returned unexpected acknowledgement {result!r}",
+            )
+
+    async def delete(self, key: str) -> bool:
+        output = await self._invoke(HostOperation.STORAGE_DELETE, {"key": key})
+        return bool(output.get("deleted"))
+
+    async def list(self, prefix: str | None = None) -> list[str]:
+        request: dict[str, Any] = {}
+        if prefix is not None:
+            request["prefix"] = prefix
+        output = await self._invoke(HostOperation.STORAGE_LIST, request)
+        return list(output.get("keys", ()))
+
+
 class SessionInspectClient:
     async def list(self) -> Any:
         return await _call(HostOperation.SESSION_INSPECT_LIST, None)
@@ -463,6 +499,9 @@ class BackgroundHost:
     def services(self) -> ServiceClient:
         return ServiceClient(self._invoke)
 
+    def storage(self) -> StorageClient:
+        return StorageClient(self._invoke)
+
     def root_sessions(self) -> BackgroundRootSessionClient:
         return BackgroundRootSessionClient(self._invoke)
 
@@ -520,12 +559,62 @@ _MODELS = ModelClient()
 _SESSION_CONTROL = SessionControlClient()
 _SESSION_HISTORY = SessionHistoryClient()
 _SESSION_STATE = SessionStateClient()
+_STORAGE = StorageClient()
 _SESSION_INSPECT = SessionInspectClient()
 _WORKSPACE = WorkspaceClient()
 _TOOL_RESULTS = ToolResultClient()
 _PROCESS = ProcessClient()
 _NETWORK = NetworkClient()
 _EXTENSION_HTTP = ExtensionHttpClient()
+
+
+class WorkerHost:
+    """Explicit request-scoped host capability handle (`ctx.host`)."""
+
+    def supports(self, operation: str) -> bool:
+        return _binding().supports(operation)
+
+    def events(self) -> EventClient:
+        return _EVENTS
+
+    def models(self) -> ModelClient:
+        return _MODELS
+
+    def session_control(self) -> SessionControlClient:
+        return _SESSION_CONTROL
+
+    def session_history(self) -> SessionHistoryClient:
+        return _SESSION_HISTORY
+
+    def session_state(self) -> SessionStateClient:
+        return _SESSION_STATE
+
+    def storage(self) -> StorageClient:
+        return _STORAGE
+
+    def session_inspect(self) -> SessionInspectClient:
+        return _SESSION_INSPECT
+
+    def workspace(self) -> WorkspaceClient:
+        return _WORKSPACE
+
+    def tool_results(self) -> ToolResultClient:
+        return _TOOL_RESULTS
+
+    def process(self) -> ProcessClient:
+        return _PROCESS
+
+    def network(self) -> NetworkClient:
+        return _NETWORK
+
+    def services(self) -> ServiceClient:
+        return ServiceClient()
+
+    def extension_http(self) -> ExtensionHttpClient:
+        return _EXTENSION_HTTP
+
+
+_WORKER_HOST = WorkerHost()
 
 
 class HostClient:
@@ -557,6 +646,10 @@ class HostClient:
     @staticmethod
     def session_state() -> SessionStateClient:
         return _SESSION_STATE
+
+    @staticmethod
+    def storage() -> StorageClient:
+        return _STORAGE
 
     @staticmethod
     def session_inspect() -> SessionInspectClient:

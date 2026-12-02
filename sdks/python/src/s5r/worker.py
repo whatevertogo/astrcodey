@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
 
@@ -81,13 +82,13 @@ from .protocol import (
     result_success,
     stream_message,
 )
-from .results import HandlerEffect, HandlerResult, ToolPlan
+from .results import HandlerEffect, HandlerResult, ToolPlan, tool_text
+from .schema import parse_docstring, schema_from_callable
 from .service import DependencyKind, ServiceKey
 
 ToolHandlerFn = Callable[[Any, WorkerInvocationContext], Awaitable[HandlerResult]]
 ToolPlannerFn = Callable[[Any, WorkerToolPlanContext], Awaitable[ToolPlan]]
 HookHandlerFn = Callable[[Any, WorkerInvocationContext], Awaitable[HandlerResult]]
-ContinuationHandlerFn = Callable[[Any, WorkerCallContext], Awaitable[HandlerResult]]
 CommandHandlerFn = Callable[[WorkerCommandContext], Awaitable[HandlerResult]]
 CustomEventHandlerFn = Callable[[Any, WorkerCustomEventContext], Awaitable[HandlerResult]]
 HttpHandlerFn = Callable[[Any, WorkerCallContext], Awaitable[Mapping[str, Any]]]
@@ -133,6 +134,56 @@ async def _resolve(value: Any) -> Any:
     return value
 
 
+def _wrap_auto_tool(fn: Callable[..., Any], *, takes_context: bool) -> ToolHandlerFn:
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())[1 if takes_context else 0 :]
+    expected_names = {param.name for param in params}
+
+    async def _wrapped(arguments: Any, ctx: WorkerInvocationContext) -> HandlerResult:
+        if arguments is None:
+            arg_map: dict[str, Any] = {}
+        elif isinstance(arguments, Mapping):
+            arg_map = dict(arguments)
+        else:
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT, "tool arguments must be a JSON object"
+            )
+        unknown = [key for key in arg_map if key not in expected_names]
+        if unknown:
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT,
+                f"unexpected tool argument(s): {', '.join(unknown)}",
+            )
+
+        positional: list[Any] = [ctx] if takes_context else []
+        keyword: dict[str, Any] = {}
+        for param in params:
+            if param.name in arg_map:
+                value = arg_map[param.name]
+            elif param.default is not inspect.Parameter.empty:
+                value = param.default
+            else:
+                raise S5rError.of(
+                    WireErrorCode.INVALID_INPUT,
+                    f"missing required tool argument: {param.name}",
+                )
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                positional.append(value)
+            else:
+                keyword[param.name] = value
+
+        raw_result = await _resolve(fn(*positional, **keyword))
+        if isinstance(raw_result, HandlerResult):
+            return raw_result
+        if isinstance(raw_result, str):
+            return tool_text(raw_result)
+        if raw_result is None:
+            return tool_text("")
+        return tool_text(json.dumps(raw_result, ensure_ascii=False))
+
+    return _wrapped
+
+
 class Worker:
     """S5R 3.0 worker: registers handlers and serves them over stdio."""
 
@@ -149,7 +200,6 @@ class Worker:
         self._transport_features: list[str] = []
         self._tools: dict[str, tuple[ToolPlannerFn | None, ToolHandlerFn]] = {}
         self._hooks: dict[str, HookHandlerFn] = {}
-        self._continuation_hooks: dict[str, ContinuationHandlerFn] = {}
         self._commands: dict[str, CommandHandlerFn] = {}
         self._custom_events: dict[str, CustomEventHandlerFn] = {}
         self._http_routes: dict[str, HttpHandlerFn] = {}
@@ -219,19 +269,60 @@ class Worker:
 
     def tool(
         self,
-        definition: ToolDefinition,
+        definition: ToolDefinition | Callable[..., Any] | None = None,
         handler: ToolHandlerFn | None = None,
         *,
+        name: str | None = None,
+        description: str | None = None,
+        strict: bool = False,
+        mode: str = ToolMode.SEQUENTIAL,
+        timeout_ms: int | None = None,
         planner: ToolPlannerFn | None = None,
-    ) -> ToolHandlerFn | Callable[[ToolHandlerFn], ToolHandlerFn]:
-        """Register a tool: manifest definition and handlers in one call.
+    ) -> Any:
+        """Register a tool: accepts `ToolDefinition`, `@worker.tool`, or `@worker.tool(...)`."""
+        if isinstance(definition, ToolDefinition):
+            if handler is None:
+                return lambda fn: self.tool(definition, fn, planner=planner)  # type: ignore[return-value]
+            return self._register_tool(definition, handler, planner=planner)
 
-        Usable directly or as a decorator (`@worker.tool(definition)`). The
-        planner defaults to declaring no resources.
-        """
-        if handler is None:
-            return lambda fn: self.tool(definition, fn, planner=planner)  # type: ignore[return-value]
+        if callable(definition) and handler is None:
+            return self._register_auto_tool(
+                definition,
+                name=name,
+                description=description,
+                strict=strict,
+                mode=mode,
+                timeout_ms=timeout_ms,
+                planner=planner,
+            )
+
+        if definition is None and handler is None:
+            return lambda fn: self._register_auto_tool(
+                fn,
+                name=name,
+                description=description,
+                strict=strict,
+                mode=mode,
+                timeout_ms=timeout_ms,
+                planner=planner,
+            )
+
+        raise TypeError(
+            "Worker.tool expects ToolDefinition, @worker.tool, or @worker.tool(...)"
+        )
+
+    def _register_tool(
+        self,
+        definition: ToolDefinition,
+        handler: ToolHandlerFn,
+        *,
+        planner: ToolPlannerFn | None = None,
+    ) -> ToolHandlerFn:
         name = definition.name.strip()
+        if not name:
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT, "tool name must not be empty"
+            )
         if name in self._tools:
             raise S5rError.of(
                 WireErrorCode.DUPLICATE_REGISTRATION, f"duplicate tool registration: {name}"
@@ -248,6 +339,37 @@ class Worker:
         self._tools[name] = (planner, handler)
         self._tool_manifest.append(definition.to_manifest())
         return handler
+
+    def _register_auto_tool(
+        self,
+        fn: Callable[..., Any],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        strict: bool = False,
+        mode: str = ToolMode.SEQUENTIAL,
+        timeout_ms: int | None = None,
+        planner: ToolPlannerFn | None = None,
+    ) -> Callable[..., Any]:
+        schema, takes_context = schema_from_callable(fn)
+        doc_summary, _ = parse_docstring(inspect.getdoc(fn))
+        resolved_name = (name if name is not None else fn.__name__).strip()
+        resolved_description = (
+            description.strip()
+            if description is not None
+            else (doc_summary or resolved_name)
+        )
+        definition = ToolDefinition(
+            name=resolved_name,
+            description=resolved_description,
+            parameters=schema,
+            strict=strict,
+            mode=mode,
+            timeout_ms=timeout_ms,
+        )
+        wrapped = _wrap_auto_tool(fn, takes_context=takes_context)
+        self._register_tool(definition, wrapped, planner=planner)
+        return fn
 
     def hook(
         self,
@@ -360,17 +482,6 @@ class Worker:
         declaration["options"] = {"max_per_turn": max_per_turn}
         self._insert_hook(LifecycleEvent.CONTINUE_AFTER_STOP, handler)
         self._hook_manifest.append(declaration)
-        return handler
-
-    def continuation_hook_handler(
-        self, on: str, handler: ContinuationHandlerFn
-    ) -> ContinuationHandlerFn:
-        """Register a handler only reachable via a hook continuation."""
-        if on in self._hooks or on in self._continuation_hooks:
-            raise S5rError.of(
-                WireErrorCode.DUPLICATE_REGISTRATION, f"duplicate hook registration: {on}"
-            )
-        self._continuation_hooks[on] = handler
         return handler
 
     def command(
@@ -539,7 +650,7 @@ class Worker:
         return handler
 
     def _insert_hook(self, on: str, handler: HookHandlerFn) -> None:
-        if on in self._hooks or on in self._continuation_hooks:
+        if on in self._hooks:
             raise S5rError.of(
                 WireErrorCode.DUPLICATE_REGISTRATION, f"duplicate hook registration: {on}"
             )
@@ -920,12 +1031,6 @@ class Worker:
                 cancel_token=token,
             )
             return _ensure_handler_result(await _resolve(handler(event, context)))
-        continuation = self._continuation_hooks.get(name)
-        if continuation is not None:
-            context = WorkerCallContext(
-                extension_id=self._extension_id, cancel_token=token
-            )
-            return _ensure_handler_result(await _resolve(continuation(event, context)))
         raise S5rError.of(WireErrorCode.UNKNOWN_HANDLER, f"unknown hook: {name}")
 
     async def _dispatch_command(

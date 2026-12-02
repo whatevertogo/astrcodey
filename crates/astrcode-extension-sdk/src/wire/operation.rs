@@ -641,6 +641,46 @@ host_operations! {
         response: crate::wire::host::HostConfigureSessionModelOutput,
         description: "Configure or clear the model override for an owned top-level session",
     }
+    StorageGet {
+        name: "astrcode.storage.get",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDir,
+        request: crate::wire::host::HostStorageGetRequest,
+        response: crate::wire::host::HostStorageGetOutput,
+        description: "Read a JSON value from extension-scoped persistent KV storage",
+    }
+    StorageSet {
+        name: "astrcode.storage.set",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDirAndTasks,
+        request: crate::wire::host::HostStorageSetRequest,
+        response: crate::wire::host::Acknowledgement,
+        description: "Store a JSON value in extension-scoped persistent KV storage",
+    }
+    StorageDelete {
+        name: "astrcode.storage.delete",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDirAndTasks,
+        request: crate::wire::host::HostStorageDeleteRequest,
+        response: crate::wire::host::HostStorageDeleteOutput,
+        description: "Delete a key from extension-scoped persistent KV storage",
+    }
+    StorageList {
+        name: "astrcode.storage.list",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDir,
+        request: crate::wire::host::HostStorageListRequest,
+        response: crate::wire::host::HostStorageListOutput,
+        description: "List keys in extension-scoped persistent KV storage",
+    }
 }
 
 /// Session/workspace context an operation requires the host to resolve before dispatch.
@@ -657,6 +697,7 @@ pub enum HostOperationGroup {
     Llm,
     Session,
     Context,
+    Storage,
     Workspace,
     ToolResult,
     Process,
@@ -676,6 +717,8 @@ pub enum HostBackendRequirement {
     SessionOperationsAndReader,
     SessionStoreDir,
     SessionStoreDirAndTasks,
+    GlobalStoreDir,
+    GlobalStoreDirAndTasks,
     EventSender,
     WorkspaceDir,
     WorkspaceDirAndTasks,

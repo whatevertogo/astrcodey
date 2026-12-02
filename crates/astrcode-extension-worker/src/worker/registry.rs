@@ -60,12 +60,6 @@ pub type HookHandlerFn = Arc<
         + Sync,
 >;
 
-pub type ContinuationHandlerFn = Arc<
-    dyn Fn(Value, WorkerCallContext) -> BoxFuture<Result<HandlerResult, ErrorPayload>>
-        + Send
-        + Sync,
->;
-
 pub type CustomEventHandlerFn = Arc<
     dyn Fn(Value, WorkerCustomEventContext) -> BoxFuture<Result<HandlerResult, ErrorPayload>>
         + Send
@@ -102,6 +96,14 @@ impl WorkerServiceContext {
     pub fn cancel_token(&self) -> &CancelToken {
         self.call.cancel_token()
     }
+
+    pub const fn host(&self) -> crate::worker::WorkerHost {
+        self.call.host()
+    }
+
+    pub const fn storage(&self) -> crate::worker::StorageClient {
+        self.call.storage()
+    }
 }
 pub type HttpHandlerFn = Arc<
     dyn Fn(
@@ -128,6 +130,14 @@ impl WorkerCallContext {
     /// 当前 S5R 调用的取消令牌。
     pub fn cancel_token(&self) -> &CancelToken {
         &self.cancel_token
+    }
+
+    pub const fn host(&self) -> crate::worker::WorkerHost {
+        crate::worker::WorkerHost
+    }
+
+    pub const fn storage(&self) -> crate::worker::StorageClient {
+        crate::worker::HostClient::storage()
     }
 }
 
@@ -217,6 +227,14 @@ impl WorkerInvocationContext {
 
     pub fn cancel_token(&self) -> &CancelToken {
         self.scoped.call.cancel_token()
+    }
+
+    pub const fn host(&self) -> crate::worker::WorkerHost {
+        self.scoped.call.host()
+    }
+
+    pub const fn storage(&self) -> crate::worker::StorageClient {
+        self.scoped.call.storage()
     }
 }
 
@@ -308,6 +326,14 @@ impl WorkerCommandContext {
     pub fn cancel_token(&self) -> &CancelToken {
         self.scoped.call.cancel_token()
     }
+
+    pub const fn host(&self) -> crate::worker::WorkerHost {
+        self.scoped.call.host()
+    }
+
+    pub const fn storage(&self) -> crate::worker::StorageClient {
+        self.scoped.call.storage()
+    }
 }
 
 /// Host-attributed facts guaranteed for a worker custom-event delivery.
@@ -333,6 +359,14 @@ impl WorkerCustomEventContext {
 
     pub fn cancel_token(&self) -> &CancelToken {
         self.call.cancel_token()
+    }
+
+    pub const fn host(&self) -> crate::worker::WorkerHost {
+        self.call.host()
+    }
+
+    pub const fn storage(&self) -> crate::worker::StorageClient {
+        self.call.storage()
     }
 }
 
@@ -491,7 +525,6 @@ pub(crate) struct HandlerRegistry {
     manifest: InitializeManifest,
     tools: HashMap<String, RegisteredTool>,
     hooks: HashMap<String, HookHandlerFn>,
-    continuation_hooks: HashMap<String, ContinuationHandlerFn>,
     custom_events: HashMap<String, CustomEventHandlerFn>,
     commands: HashMap<String, CommandHandlerFn>,
     http_routes: HashMap<String, HttpHandlerFn>,
@@ -510,7 +543,6 @@ impl HandlerRegistry {
             manifest: InitializeManifest::default(),
             tools: HashMap::new(),
             hooks: HashMap::new(),
-            continuation_hooks: HashMap::new(),
             custom_events: HashMap::new(),
             commands: HashMap::new(),
             http_routes: HashMap::new(),
@@ -811,28 +843,6 @@ impl HandlerRegistry {
         Ok(())
     }
 
-    pub(crate) fn register_continuation_hook_handler(
-        &mut self,
-        on: impl Into<String>,
-        handler: ContinuationHandlerFn,
-    ) -> Result<(), ErrorPayload> {
-        let on = on.into();
-        if has_duplicate_registration_name(
-            self.hooks
-                .keys()
-                .chain(self.continuation_hooks.keys())
-                .map(String::as_str),
-            &on,
-        ) {
-            return Err(ErrorPayload::new(
-                WireErrorCode::DuplicateRegistration,
-                format!("duplicate hook registration: {on}"),
-            ));
-        }
-        self.continuation_hooks.insert(on, handler);
-        Ok(())
-    }
-
     pub(crate) fn register_continue_after_stop_hook(
         &mut self,
         options: ContinueAfterStopOptions,
@@ -852,13 +862,7 @@ impl HandlerRegistry {
         on: String,
         handler: HookHandlerFn,
     ) -> Result<(), ErrorPayload> {
-        if has_duplicate_registration_name(
-            self.hooks
-                .keys()
-                .chain(self.continuation_hooks.keys())
-                .map(String::as_str),
-            &on,
-        ) {
+        if has_duplicate_registration_name(self.hooks.keys().map(String::as_str), &on) {
             return Err(ErrorPayload::new(
                 WireErrorCode::DuplicateRegistration,
                 format!("duplicate hook registration: {on}"),
@@ -1028,16 +1032,13 @@ impl HandlerRegistry {
             },
             HandlerKind::Hook => {
                 let facts = facts()?;
-                if let Some(handler) = self.hooks.get(name) {
-                    handler(event, facts.into_invocation("hook")?).await
-                } else if let Some(handler) = self.continuation_hooks.get(name) {
-                    handler(event, facts.call).await
-                } else {
-                    Err(ErrorPayload::new(
+                let handler = self.hooks.get(name).ok_or_else(|| {
+                    ErrorPayload::new(
                         WireErrorCode::UnknownHandler,
                         format!("unknown hook: {name}"),
-                    ))
-                }
+                    )
+                })?;
+                handler(event, facts.into_invocation("hook")?).await
             },
             HandlerKind::Command => {
                 let facts = facts()?;
@@ -1130,48 +1131,6 @@ mod tests {
     use crate::worker_prelude::{
         ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute,
     };
-
-    #[tokio::test]
-    async fn continuation_hook_handler_dispatches_without_manifest_subscription() {
-        let mut registry = HandlerRegistry::new("test-extension");
-        registry
-            .register_continuation_hook_handler(
-                "pipeline_step",
-                crate::worker::continuation_handler(|_| async {
-                    Ok(HandlerResult::effect(HandlerEffect::Ok, json!({"step": 1})))
-                }),
-            )
-            .unwrap();
-
-        assert!(registry.manifest().hooks.is_empty());
-
-        let result = registry
-            .dispatch_invoke(
-                json!({
-                    "handler_id": "test-extension:hook:pipeline_step",
-                    "event": {}
-                }),
-                CancelToken::default(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(result.effect, HandlerEffect::Ok);
-        assert_eq!(result.data.get("step"), Some(&json!(1)));
-
-        let error = registry
-            .dispatch_invoke(
-                json!({
-                    "handler_id": "test-extension:hook:pipeline_step",
-                    "event": {},
-                    "unknown": true
-                }),
-                CancelToken::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code_enum(), Some(WireErrorCode::InvalidInput));
-    }
 
     #[test]
     fn lifecycle_hook_modes_are_validated_and_preserved() {
@@ -1482,5 +1441,62 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(invalid.code_enum(), Some(WireErrorCode::InvalidInput));
+    }
+
+    #[tokio::test]
+    async fn worker_context_exposes_explicit_host_and_storage_handles() {
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+
+        struct KvMockHost;
+        #[async_trait]
+        impl crate::worker::host::HostApi for KvMockHost {
+            fn host_supports(&self, operation: crate::host::HostOperation) -> bool {
+                matches!(
+                    operation,
+                    crate::host::HostOperation::StorageGet | crate::host::HostOperation::StorageSet
+                )
+            }
+
+            async fn call(&self, capability: &str, input: Value) -> Result<Value, ErrorPayload> {
+                match capability {
+                    "astrcode.storage.set" => {
+                        assert_eq!(input["key"], "theme");
+                        Ok(json!({ "ok": true }))
+                    },
+                    "astrcode.storage.get" => Ok(json!({ "value": "dark" })),
+                    other => panic!("unexpected capability: {other}"),
+                }
+            }
+        }
+
+        let ctx = WorkerCallFacts::from_event(
+            "test-extension".into(),
+            CancelToken::default(),
+            &json!({
+                "input": {
+                    "session_id": "session-1",
+                    "working_dir": "/workspace"
+                }
+            }),
+        )
+        .unwrap()
+        .into_invocation("tool")
+        .unwrap();
+
+        crate::worker::host::with_host_api(Arc::new(KvMockHost), async {
+            assert!(
+                ctx.host()
+                    .supports(crate::host::HostOperation::StorageGet)
+                    .unwrap()
+            );
+            ctx.storage().set("theme", json!("dark")).await.unwrap();
+            assert_eq!(
+                ctx.host().storage().get("theme").await.unwrap(),
+                Some(json!("dark"))
+            );
+        })
+        .await;
     }
 }

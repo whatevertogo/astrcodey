@@ -35,7 +35,7 @@ pub(super) struct SessionStateWriteGates {
 }
 
 impl SessionStateWriteGates {
-    async fn lock(&self, path: &Path) -> OwnedMutexGuard<()> {
+    pub(super) async fn lock(&self, path: &Path) -> OwnedMutexGuard<()> {
         self.gate(path).lock_owned().await
     }
 

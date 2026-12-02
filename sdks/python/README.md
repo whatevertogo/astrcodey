@@ -58,7 +58,7 @@ EOF(stdin 关闭)时干净退出。
 | 方法 | 说明 |
 |---|---|
 | `Worker(extension_id, version)` | extension_id 必须与 extension.json 一致 |
-| `tool(definition, handler, planner=None)` | 注册 tool;planner 默认空 `ToolPlan`;可作装饰器 |
+| `tool(definition, handler, planner=None)` / `@worker.tool` | 支持显式 `ToolDefinition`、裸 `@worker.tool` 与关键字 `@worker.tool(name=..., mode=...)` 自动 schema 生成 |
 | `hook(on, mode, handler)` | 模式可选的 lifecycle hook(带 Rust 同规则校验) |
 | `on_pre_tool_use` / `on_tool_input_transform` / `on_prompt_build` / `on_provider_contribution` | 固定 blocking hook |
 | `on_after_provider_response` | 固定 advisory hook |
@@ -66,7 +66,6 @@ EOF(stdin 关闭)时干净退出。
 | `on_continue_after_stop(max_per_turn, handler)` | `-1` 表示无限 |
 | 以上 hook 方法的 keyword-only `priority` | 跨扩展调度优先级(非负整数,缺省 0;宿主降序调度,同级保持注册顺序) |
 | `hook` / `on_tool_input_transform` / `on_pre_tool_use` 的 keyword-only `tools` | 精确工具名过滤(仅 tool hook 可声明,缺省匹配全部工具) |
-| `continuation_hook_handler(on, handler)` | 仅由 hook continuation 调用 |
 | `command(SlashCommand(...), handler)` | slash command(execute + completion) |
 | `custom_event(...)` / `on_custom_event(...)` | custom event 声明与订阅 |
 | `http_route(ExtensionHttpRoute..., handler)` | HTTP route:manifest 声明与 handler 同源(含路径/冲突校验);handler 收 `ExtensionHttpRequest` 字典与 `WorkerCallContext`,返回 `{"status", "body"}` |
@@ -81,10 +80,11 @@ Handler 返回 `HandlerResult`(`HandlerResult.ok()`、`HandlerResult.of(effect, 
 
 ### HostClient(handler 内调用宿主,对标 `HostClient`)
 
-域方法:`events()`、`models()`(unary / `*_events` 流式 / `*_collected`)、
-`session_control()`、`session_history()`、`session_state()`、`session_inspect()`、
+域方法:`events()`、`models()`(unary / `*_events` 流式 / `*_collected` / `list_models`)、
+`session_control()`、`session_history()`、`session_state()`、`storage()`、`session_inspect()`、
 `workspace()`、`tool_results()`、`process()`、`network()`、`extension_http()`,
-以及 `HostClient.host_supports(HostOperation.X)` 本地预检。
+以及 `HostClient.host_supports(HostOperation.X)` / `ctx.host.supports(...)` 本地预检。
+非 planning 的 handler context 还直接提供 `ctx.host` 与 `ctx.storage`(`get`/`set`/`delete`/`list`)。
 
 请求/响应是共享 wire DTO 的 JSON 字典(见 `crates/astrcode-extension-sdk/src/wire/host/`),
 SDK 不重复声明类型。Host API 通过 `contextvars` 绑定到当前入站调用(对标 Rust 的

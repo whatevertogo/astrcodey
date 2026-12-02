@@ -10,6 +10,7 @@ mod process;
 mod process_handles;
 mod session;
 mod session_inspect;
+mod storage;
 mod tool_result;
 mod wire;
 mod workspace;
@@ -334,6 +335,7 @@ pub struct HostBackends {
     pub event_reader: Option<Arc<dyn EventReader>>,
     pub session_reader: Option<Arc<dyn SessionReader>>,
     pub default_working_dir: Option<String>,
+    pub global_store_dir: Option<PathBuf>,
     pub outbound_network: Option<Arc<dyn OutboundNetworkService>>,
 }
 
@@ -350,6 +352,7 @@ pub trait PublicHttpDispatcher: Send + Sync {
 pub struct HostRouter {
     llm: LlmGroup,
     session: SessionGroup,
+    global_store_dir: Option<PathBuf>,
     session_state_writes: context::SessionStateWriteGates,
     workspace: WorkspaceGroup,
     process: ProcessGroup,
@@ -365,11 +368,13 @@ impl HostRouter {
             event_reader,
             session_reader,
             default_working_dir,
+            global_store_dir,
             outbound_network,
         } = backends;
         Self {
             llm: LlmGroup::new(default_llm, model_resolver),
             session: SessionGroup::new(event_reader, session_reader),
+            global_store_dir,
             session_state_writes: context::SessionStateWriteGates::default(),
             workspace: WorkspaceGroup::new(default_working_dir.clone()),
             process: ProcessGroup::new(default_working_dir),
@@ -429,6 +434,16 @@ impl HostRouter {
             HostOperationGroup::Session => self.session.invoke(operation, input, context).await,
             HostOperationGroup::Context => {
                 context::invoke(operation, &input, context, &self.session_state_writes).await
+            },
+            HostOperationGroup::Storage => {
+                storage::invoke(
+                    operation,
+                    &input,
+                    context,
+                    self.global_store_dir.as_deref(),
+                    &self.session_state_writes,
+                )
+                .await
             },
             HostOperationGroup::Workspace => Err(invalid_group_operation(
                 operation,
@@ -699,6 +714,7 @@ fn required_resource_accesses(
                     vec![ResourceAccess::host(HostResource::Event)]
                 },
                 HostOperationGroup::Context => vec![ResourceAccess::host(HostResource::Session)],
+                HostOperationGroup::Storage => Vec::new(),
                 HostOperationGroup::Workspace | HostOperationGroup::Process => {
                     return Err(ErrorPayload::new(
                         WireErrorCode::InvalidCapabilityRegistry,

@@ -3920,7 +3920,6 @@ async fn runtime_with_event_store(
             .unwrap();
     let capabilities = astrcode_server::test_support::assemble_session_runtime_services_for_test(
         llm_provider.clone(),
-        llm_provider.clone(),
         effective.clone(),
         extension_runner.clone(),
     );
@@ -3978,7 +3977,6 @@ async fn runtime_with_event_store(
     .commit_with(move |extension_generation| {
         publish_capabilities.publish_runtime_generation_for_extension(
             effective,
-            llm_provider.clone(),
             llm_provider,
             extension_generation,
         );

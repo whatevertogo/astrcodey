@@ -11,7 +11,7 @@ use crate::{
         HostClientTransport, TypedEventClient, TypedExtensionHttpClient, TypedModelClient,
         TypedNetworkClient, TypedProcessClient, TypedSessionControlClient,
         TypedSessionHistoryClient, TypedSessionInspectClient, TypedSessionStateClient,
-        TypedToolResultClient, TypedWorkspaceClient,
+        TypedStorageClient, TypedToolResultClient, TypedWorkspaceClient,
     },
     model_stream::ModelStream,
     wire::ErrorPayload,
@@ -32,7 +32,9 @@ pub use crate::{
         HostSessionProviderMessagesOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
         HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionSummary,
         HostSessionTokenUsage, HostSessionTokenUsageOutput, HostSessionTranscript,
-        HostSessionTranscriptMessage, HostToolResultReadOutput, HostToolResultReadRequest,
+        HostSessionTranscriptMessage, HostStorageDeleteOutput, HostStorageDeleteRequest,
+        HostStorageGetOutput, HostStorageGetRequest, HostStorageListOutput, HostStorageListRequest,
+        HostStorageSetRequest, HostToolResultReadOutput, HostToolResultReadRequest,
         HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput,
         HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
         HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry, HostWorkspaceGrepMode,
@@ -210,10 +212,40 @@ impl BackgroundServiceClient {
         self.inner.invoke(service, input).await
     }
 }
+
+#[derive(Clone)]
+pub struct BackgroundStorageClient {
+    inner: TypedStorageClient<BoundHostTransport>,
+}
+
+impl BackgroundStorageClient {
+    pub async fn get(&self, key: impl Into<String>) -> Result<Option<Value>, ErrorPayload> {
+        self.inner.get(key).await
+    }
+
+    pub async fn set(&self, key: impl Into<String>, value: Value) -> Result<(), ErrorPayload> {
+        self.inner.set(key, value).await
+    }
+
+    pub async fn delete(&self, key: impl Into<String>) -> Result<bool, ErrorPayload> {
+        self.inner.delete(key).await
+    }
+
+    pub async fn list(&self, prefix: Option<String>) -> Result<Vec<String>, ErrorPayload> {
+        self.inner.list(prefix).await
+    }
+}
+
 impl BackgroundHost {
     pub fn services(&self) -> BackgroundServiceClient {
         BackgroundServiceClient {
             inner: crate::host::internal::TypedServiceClient::new(self.transport.clone()),
+        }
+    }
+
+    pub fn storage(&self) -> BackgroundStorageClient {
+        BackgroundStorageClient {
+            inner: TypedStorageClient::new(self.transport.clone()),
         }
     }
 
@@ -300,12 +332,76 @@ pub type EventClient = TypedEventClient<WorkerHostTransport>;
 pub type SessionControlClient = TypedSessionControlClient<WorkerHostTransport>;
 pub type SessionHistoryClient = TypedSessionHistoryClient<WorkerHostTransport>;
 pub type SessionStateClient = TypedSessionStateClient<WorkerHostTransport>;
+pub type StorageClient = TypedStorageClient<WorkerHostTransport>;
 pub type SessionInspectClient = TypedSessionInspectClient<WorkerHostTransport>;
 pub type ToolResultClient = TypedToolResultClient<WorkerHostTransport>;
 pub type WorkspaceClient = TypedWorkspaceClient<WorkerHostTransport>;
 pub type ProcessClient = TypedProcessClient<WorkerHostTransport>;
 pub type NetworkClient = TypedNetworkClient<WorkerHostTransport>;
 pub type ExtensionHttpClient = TypedExtensionHttpClient<WorkerHostTransport>;
+
+/// Explicit request-scoped host capability handle exposed by worker handler contexts
+/// (`ctx.host()`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkerHost;
+
+impl WorkerHost {
+    pub fn supports(&self, operation: HostOperation) -> Result<bool, ErrorPayload> {
+        HostClient::host_supports(operation)
+    }
+
+    pub const fn events(&self) -> EventClient {
+        HostClient::events()
+    }
+
+    pub const fn models(&self) -> ModelClient {
+        HostClient::models()
+    }
+
+    pub const fn session_control(&self) -> SessionControlClient {
+        HostClient::session_control()
+    }
+
+    pub const fn session_history(&self) -> SessionHistoryClient {
+        HostClient::session_history()
+    }
+
+    pub const fn session_state(&self) -> SessionStateClient {
+        HostClient::session_state()
+    }
+
+    pub const fn storage(&self) -> StorageClient {
+        HostClient::storage()
+    }
+
+    pub const fn session_inspect(&self) -> SessionInspectClient {
+        HostClient::session_inspect()
+    }
+
+    pub const fn workspace(&self) -> WorkspaceClient {
+        HostClient::workspace()
+    }
+
+    pub const fn tool_results(&self) -> ToolResultClient {
+        HostClient::tool_results()
+    }
+
+    pub const fn process(&self) -> ProcessClient {
+        HostClient::process()
+    }
+
+    pub const fn network(&self) -> NetworkClient {
+        HostClient::network()
+    }
+
+    pub const fn services(&self) -> crate::host::internal::TypedServiceClient<WorkerHostTransport> {
+        HostClient::services()
+    }
+
+    pub const fn extension_http(&self) -> ExtensionHttpClient {
+        HostClient::extension_http()
+    }
+}
 
 /// Worker-side entry point for typed host domains.
 pub struct HostClient;
@@ -333,6 +429,10 @@ impl HostClient {
 
     pub const fn session_state() -> SessionStateClient {
         SessionStateClient::new(WorkerHostTransport)
+    }
+
+    pub const fn storage() -> StorageClient {
+        StorageClient::new(WorkerHostTransport)
     }
 
     pub const fn session_inspect() -> SessionInspectClient {
@@ -560,6 +660,9 @@ mod host_tests {
                     "session_id": "child-1"
                 })),
                 "astrcode.session.state.read" => Ok(json!({ "content": "active" })),
+                "astrcode.storage.get" => Ok(json!({ "value": { "theme": "dark" } })),
+                "astrcode.storage.delete" => Ok(json!({ "deleted": true })),
+                "astrcode.storage.list" => Ok(json!({ "keys": ["prefs"] })),
                 capability
                     if matches!(
                         capability,
@@ -577,9 +680,9 @@ mod host_tests {
                     Ok(json!({ "ok": false }))
                 },
                 "astrcode.event.emit" => Ok(json!({ "status": "accepted" })),
-                "astrcode.session.control.dispose" | "astrcode.session.state.write" => {
-                    Ok(json!({ "ok": true }))
-                },
+                "astrcode.session.control.dispose"
+                | "astrcode.session.state.write"
+                | "astrcode.storage.set" => Ok(json!({ "ok": true })),
                 _ => Ok(json!({
                     "capability": capability,
                     "host": self.marker,
@@ -747,6 +850,10 @@ mod host_tests {
             HostOperation::SessionInspectSnapshot,
             HostOperation::SessionInspectReadModel,
             HostOperation::SessionInspectProviderMessages,
+            HostOperation::StorageGet,
+            HostOperation::StorageSet,
+            HostOperation::StorageDelete,
+            HostOperation::StorageList,
         ];
         let covered = expected_operations.iter().copied().collect::<HashSet<_>>();
         let expected = crate::host::internal::HOST_OPERATION_SPECS
@@ -964,6 +1071,10 @@ mod host_tests {
             expect_backend_error(HostClient::session_inspect().read_model("session-1")).await;
             expect_backend_error(HostClient::session_inspect().provider_messages("session-1"))
                 .await;
+            expect_backend_error(WorkerHost.storage().get("prefs")).await;
+            expect_backend_error(WorkerHost.storage().set("prefs", json!({ "ok": true }))).await;
+            expect_backend_error(WorkerHost.storage().delete("prefs")).await;
+            expect_backend_error(WorkerHost.storage().list(None)).await;
         })
         .await;
 
@@ -1069,6 +1180,21 @@ mod host_tests {
                 .await
                 .unwrap();
             assert_eq!(state.content.as_deref(), Some("active"));
+
+            WorkerHost
+                .storage()
+                .set("prefs", json!({ "theme": "dark" }))
+                .await
+                .unwrap();
+            assert_eq!(
+                WorkerHost.storage().get("prefs").await.unwrap(),
+                Some(json!({ "theme": "dark" }))
+            );
+            assert_eq!(
+                WorkerHost.storage().list(None).await.unwrap(),
+                vec!["prefs"]
+            );
+            assert!(WorkerHost.storage().delete("prefs").await.unwrap());
         })
         .await;
 

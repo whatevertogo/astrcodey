@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub use client::{
     ExtensionHttpClient, ModelClient, NetworkClient, ProcessClient, ServiceClient,
     SessionControlClient, SessionHistoryClient, SessionInspectClient, SessionStateClient,
-    ToolResultClient, WorkspaceClient,
+    StorageClient, ToolResultClient, WorkspaceClient,
 };
 use domain_client::HostClientTransport;
 pub use error::HostError;
@@ -138,6 +138,24 @@ impl ExtensionHost {
         Ok(SessionStateClient::new(self.clone()))
     }
 
+    pub fn storage(&self) -> Result<StorageClient, HostError> {
+        let available = [
+            HostOperation::StorageGet,
+            HostOperation::StorageSet,
+            HostOperation::StorageDelete,
+            HostOperation::StorageList,
+        ]
+        .into_iter()
+        .any(|operation| self.inner.scope.is_operation_available(operation));
+        if !available {
+            return Err(HostError::new(
+                WireErrorCode::BackendUnavailable,
+                "storage host domain is unavailable",
+            ));
+        }
+        Ok(StorageClient::new(self.clone()))
+    }
+
     pub fn session_inspect(&self) -> Result<SessionInspectClient, HostError> {
         self.inner
             .scope
@@ -253,7 +271,7 @@ pub mod internal {
             ServiceClient as TypedServiceClient, SessionControlClient as TypedSessionControlClient,
             SessionHistoryClient as TypedSessionHistoryClient,
             SessionInspectClient as TypedSessionInspectClient,
-            SessionStateClient as TypedSessionStateClient,
+            SessionStateClient as TypedSessionStateClient, StorageClient as TypedStorageClient,
             ToolResultClient as TypedToolResultClient, WorkspaceClient as TypedWorkspaceClient,
         },
         llm_mapping::{llm_message_to_wire, llm_messages_from_wire, llm_messages_to_wire},

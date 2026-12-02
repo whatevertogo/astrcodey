@@ -14,16 +14,15 @@ use astrcode_extension_sdk::{extension::ExtensionError, host::HostError, tool::E
 use astrcode_s5r_runtime::{
     HostInitialization, HostInitialized, InboundInvoke, InvocationResponse, InvokeError, Peer,
     PeerHandle, PeerInvokeHandler,
-    s5r::ToolInvocationPhase,
     wire::{
-        CallContinuation, ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerKind,
-        HandlerResult, ModelStreamEvent, PeerInfo, StdioFrameTransport,
+        ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerResult,
+        ModelStreamEvent, PeerInfo, StdioFrameTransport,
         protocol::{CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK},
     },
 };
 use futures_util::Stream;
 use parking_lot::{Mutex, RwLock};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::{process::Command, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -43,65 +42,10 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROCESS_TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const MAX_PARALLEL_INVOKES: u32 = 8;
-const MAX_CONTINUATION_DEPTH: u32 = 16;
 
 struct InvokeContextGuard<'a> {
     id: String,
     contexts: &'a RwLock<HashMap<String, InvokeContext>>,
-}
-
-#[derive(Clone, Default)]
-struct HandlerAttribution {
-    session_id: Option<Value>,
-    turn_id: Option<Value>,
-    tool_call_id: Option<Value>,
-    working_dir: Option<Value>,
-}
-
-impl HandlerAttribution {
-    fn from_event(event: &Value) -> Self {
-        let input = event
-            .get("scope")
-            .and_then(Value::as_object)
-            .or_else(|| event.get("input").and_then(Value::as_object));
-        Self {
-            session_id: input.and_then(|input| input.get("session_id")).cloned(),
-            turn_id: input.and_then(|input| input.get("turn_id")).cloned(),
-            tool_call_id: input.and_then(|input| input.get("tool_call_id")).cloned(),
-            working_dir: input.and_then(|input| input.get("working_dir")).cloned(),
-        }
-    }
-
-    fn apply_to(&self, event: &mut Value) {
-        let attribution_field = if event.get("scope").is_some() {
-            "scope"
-        } else {
-            "input"
-        };
-        let Some(input) = event
-            .get_mut(attribution_field)
-            .and_then(Value::as_object_mut)
-        else {
-            return;
-        };
-        insert_attribution(input, "session_id", &self.session_id);
-        insert_attribution(input, "turn_id", &self.turn_id);
-        insert_attribution(input, "tool_call_id", &self.tool_call_id);
-        insert_attribution(input, "working_dir", &self.working_dir);
-    }
-}
-
-// 缺失的归因字段必须显式移除而非透传：宿主侧归因走 parent_invoke_id→invoke_contexts，
-// 不依赖这些线缆字段，continuation 自带的同名字段不可信。
-fn insert_attribution(input: &mut Map<String, Value>, field: &str, value: &Option<Value>) {
-    match value {
-        Some(value) => {
-            input.insert(field.into(), value.clone());
-        },
-        None => {
-            input.remove(field);
-        },
-    }
 }
 
 impl<'a> InvokeContextGuard<'a> {
@@ -403,46 +347,6 @@ impl S5rV3Session {
             .map_err(|error| ExtensionError::Internal(format!("parse HandlerResult: {error}")))
     }
 
-    pub(crate) async fn invoke_handler_with_continuations(
-        &self,
-        handler_id: &HandlerId,
-        event: Value,
-        invoke_context: &InvokeContext,
-        execution_mode: ExecutionMode,
-        timeout: Option<Duration>,
-    ) -> Result<HandlerResult, ExtensionError> {
-        let attribution = HandlerAttribution::from_event(&event);
-        let mut stack = vec![(handler_id.clone(), event, 0u32)];
-        let mut first = None;
-        let extension_id = self.host_invoke.registration.extension_id.clone();
-        let permits = invocation_permit_count(execution_mode);
-        let _permit = Arc::clone(&self.admission)
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|_| self.draining_error())?;
-        while let Some((handler_id, event, depth)) = stack.pop() {
-            if depth > MAX_CONTINUATION_DEPTH {
-                return Err(ExtensionError::Internal(format!(
-                    "continuation depth exceeded (max {MAX_CONTINUATION_DEPTH})"
-                )));
-            }
-            let mut result = self
-                .invoke_handler_unadmitted(&handler_id, event, invoke_context, timeout)
-                .await?;
-            let continuations = std::mem::take(&mut result.continuations);
-            if first.is_none() {
-                first = Some(result);
-            }
-            for continuation in continuations.iter().rev() {
-                let (next_handler, mut next_event) = continuation_call(continuation, &extension_id)
-                    .map_err(ExtensionError::Internal)?;
-                attribution.apply_to(&mut next_event);
-                stack.push((next_handler, next_event, depth + 1));
-            }
-        }
-        first.ok_or_else(|| ExtensionError::Internal("empty handler chain".into()))
-    }
-
     pub(crate) async fn invoke_handler_once(
         &self,
         handler_id: &HandlerId,
@@ -456,15 +360,8 @@ impl S5rV3Session {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| self.draining_error())?;
-        let result = self
-            .invoke_handler_unadmitted(handler_id, event, invoke_context, timeout)
-            .await?;
-        if !result.continuations.is_empty() {
-            return Err(ExtensionError::Internal(
-                "tool planning cannot return continuations".into(),
-            ));
-        }
-        Ok(result)
+        self.invoke_handler_unadmitted(handler_id, event, invoke_context, timeout)
+            .await
     }
 
     fn draining_error(&self) -> ExtensionError {
@@ -504,26 +401,6 @@ impl S5rV3Session {
         }
         let mut stderr_task = StderrTaskGuard::new(self.stderr_task.lock().take());
         stderr_task.wait().await;
-    }
-}
-
-fn continuation_call(
-    continuation: &CallContinuation,
-    extension_id: &str,
-) -> Result<(HandlerId, Value), String> {
-    match continuation {
-        CallContinuation::Hook { on, input } => Ok((
-            HandlerId::new(extension_id, HandlerKind::Hook, on)?,
-            json!({ "on": on, "input": input }),
-        )),
-        CallContinuation::Tool { name, input } => Ok((
-            HandlerId::new(extension_id, HandlerKind::Tool, name)?,
-            json!({
-                "phase": ToolInvocationPhase::Execute,
-                "arguments": input,
-                "scope": {}
-            }),
-        )),
     }
 }
 
@@ -591,62 +468,9 @@ mod tests {
     use std::time::Duration;
 
     use astrcode_extension_sdk::wire::WireErrorCode;
-    use serde_json::json;
     use tokio::sync::Semaphore;
 
     use super::*;
-
-    #[test]
-    fn continuation_attribution_is_inherited_and_cannot_be_spoofed() {
-        let attribution = HandlerAttribution::from_event(&json!({
-            "scope": {
-                "session_id": "session-1",
-                "turn_id": "turn-1",
-                "tool_call_id": "call-1",
-                "working_dir": "/trusted"
-            }
-        }));
-        let mut continuation = json!({
-            "scope": {
-                "session_id": "spoofed",
-                "working_dir": "/untrusted"
-            }
-        });
-
-        attribution.apply_to(&mut continuation);
-
-        assert_eq!(continuation["scope"]["session_id"], "session-1");
-        assert_eq!(continuation["scope"]["turn_id"], "turn-1");
-        assert_eq!(continuation["scope"]["tool_call_id"], "call-1");
-        assert_eq!(continuation["scope"]["working_dir"], "/trusted");
-    }
-
-    #[test]
-    fn continuation_attribution_strips_fields_absent_from_the_trusted_event() {
-        let attribution = HandlerAttribution::from_event(&json!({
-            "input": { "arguments": {} }
-        }));
-        let mut continuation = json!({
-            "input": {
-                "arguments": {},
-                "session_id": "spoofed",
-                "turn_id": "spoofed",
-                "tool_call_id": "spoofed",
-                "working_dir": "/untrusted"
-            }
-        });
-
-        attribution.apply_to(&mut continuation);
-
-        let input = continuation["input"].as_object().unwrap();
-        assert_eq!(input.get("arguments"), Some(&json!({})));
-        for field in ["session_id", "turn_id", "tool_call_id", "working_dir"] {
-            assert!(
-                !input.contains_key(field),
-                "continuation must not carry spoofed {field}"
-            );
-        }
-    }
 
     #[tokio::test]
     async fn invoke_errors_preserve_structured_protocol_semantics() {

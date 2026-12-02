@@ -24,11 +24,10 @@ use astrcode_extension_sdk::{
         CommandAvailability, CommandExecution, Extension, ExtensionCapability,
         ExtensionCommandResult, ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod,
         ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
-        ExtensionPackageManifest, HttpContext, LifecycleEvent, PreToolUseAdmission, Registrar,
-        StopReason,
+        ExtensionPackageManifest, HttpContext, PreToolUseAdmission, Registrar, StopReason,
         internal::{
             RuntimeHookCallContext, RuntimePreToolUseContext, extension_stop_context,
-            runtime_lifecycle_context, runtime_pre_tool_use_context,
+            runtime_pre_tool_use_context,
         },
     },
 };
@@ -688,40 +687,6 @@ async fn s5r_demo_command() {
     assert_eq!(completions.items[0].label, "demo");
     assert_eq!(completions.items[0].insert_text, "demo-value");
     assert_eq!(completions.items[0].detail.as_deref(), Some("4"));
-}
-
-#[tokio::test]
-async fn s5r_turn_end_continuations_and_pipeline() {
-    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(30)));
-    register_s5r(&runner, mock_router()).await;
-
-    runner
-        .emit_lifecycle(
-            LifecycleEvent::TurnEnd,
-            runtime_lifecycle_context(runtime_hook_call(), None, 0),
-        )
-        .await
-        .unwrap();
-
-    tokio::time::sleep(Duration::from_millis(800)).await;
-
-    let tool = runner
-        .tool_catalog_snapshot_typed("/tmp")
-        .await
-        .tools
-        .into_iter()
-        .find(|t| t.definition().name == "pipeline_status")
-        .expect("pipeline_status");
-
-    let result = tool
-        .execute(serde_json::json!({}), &core_tool_ctx("/tmp"))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        result.content,
-        "step_1_calls=1 step_2_calls=1 tool_calls=1 llm_ok=true"
-    );
 }
 
 #[tokio::test]

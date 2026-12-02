@@ -16,12 +16,14 @@ use crate::{
         HostSessionCancelOutput, HostSessionDeliveryOutput, HostSessionExecutionView,
         HostSessionInputRequest, HostSessionProviderMessagesOutput, HostSessionStateReadOutput,
         HostSessionStateReadRequest, HostSessionStateWriteRequest, HostSessionSummariesOutput,
-        HostSessionTokenUsageOutput, HostSessionTranscript, HostToolResultReadOutput,
-        HostToolResultReadRequest, HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest,
-        HostWorkspaceEditOutput, HostWorkspaceEditRequest, HostWorkspaceGlobOutput,
-        HostWorkspaceGlobRequest, HostWorkspaceGrepOutput, HostWorkspaceGrepRequest,
-        HostWorkspaceListOutput, HostWorkspaceListRequest, HostWorkspaceReadOutput,
-        HostWorkspaceReadRequest, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
+        HostSessionTokenUsageOutput, HostSessionTranscript, HostStorageDeleteRequest,
+        HostStorageGetRequest, HostStorageListRequest, HostStorageSetRequest,
+        HostToolResultReadOutput, HostToolResultReadRequest, HostWorkspaceApplyPatchOutput,
+        HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput, HostWorkspaceEditRequest,
+        HostWorkspaceGlobOutput, HostWorkspaceGlobRequest, HostWorkspaceGrepOutput,
+        HostWorkspaceGrepRequest, HostWorkspaceListOutput, HostWorkspaceListRequest,
+        HostWorkspaceReadOutput, HostWorkspaceReadRequest, HostWorkspaceWriteOutput,
+        HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     model_stream::ModelStream,
@@ -89,6 +91,7 @@ domain_client!(EventClient);
 domain_client!(SessionControlClient);
 domain_client!(SessionHistoryClient);
 domain_client!(SessionStateClient);
+domain_client!(StorageClient);
 domain_client!(SessionInspectClient);
 domain_client!(ToolResultClient);
 domain_client!(WorkspaceClient);
@@ -362,6 +365,43 @@ impl<T: HostClientTransport> SessionStateClient<T> {
 
     pub async fn write(&self, request: HostSessionStateWriteRequest) -> Result<(), T::Error> {
         invoke_ack::<operations::SessionStateWrite, _>(&self.transport, &request).await
+    }
+}
+
+impl<T: HostClientTransport> StorageClient<T> {
+    pub async fn get(&self, key: impl Into<String>) -> Result<Option<Value>, T::Error> {
+        invoke::<operations::StorageGet, _>(
+            &self.transport,
+            &HostStorageGetRequest { key: key.into() },
+        )
+        .await
+        .map(|output| output.value)
+    }
+
+    pub async fn set(&self, key: impl Into<String>, value: Value) -> Result<(), T::Error> {
+        invoke_ack::<operations::StorageSet, _>(
+            &self.transport,
+            &HostStorageSetRequest {
+                key: key.into(),
+                value,
+            },
+        )
+        .await
+    }
+
+    pub async fn delete(&self, key: impl Into<String>) -> Result<bool, T::Error> {
+        invoke::<operations::StorageDelete, _>(
+            &self.transport,
+            &HostStorageDeleteRequest { key: key.into() },
+        )
+        .await
+        .map(|output| output.deleted)
+    }
+
+    pub async fn list(&self, prefix: Option<String>) -> Result<Vec<String>, T::Error> {
+        invoke::<operations::StorageList, _>(&self.transport, &HostStorageListRequest { prefix })
+            .await
+            .map(|output| output.keys)
     }
 }
 

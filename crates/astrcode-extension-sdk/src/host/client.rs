@@ -7,8 +7,8 @@ use super::domain_client::{
     SessionControlClient as TypedSessionControlClient,
     SessionHistoryClient as TypedSessionHistoryClient,
     SessionInspectClient as TypedSessionInspectClient,
-    SessionStateClient as TypedSessionStateClient, ToolResultClient as TypedToolResultClient,
-    WorkspaceClient as TypedWorkspaceClient,
+    SessionStateClient as TypedSessionStateClient, StorageClient as TypedStorageClient,
+    ToolResultClient as TypedToolResultClient, WorkspaceClient as TypedWorkspaceClient,
 };
 use crate::host::{ExtensionHost, HostError, HostOperation};
 #[cfg(test)]
@@ -35,6 +35,7 @@ pub type ModelClient = TypedModelClient<ExtensionHost>;
 pub type SessionControlClient = TypedSessionControlClient<ExtensionHost>;
 pub type SessionHistoryClient = TypedSessionHistoryClient<ExtensionHost>;
 pub type SessionStateClient = TypedSessionStateClient<ExtensionHost>;
+pub type StorageClient = TypedStorageClient<ExtensionHost>;
 pub type SessionInspectClient = TypedSessionInspectClient<ExtensionHost>;
 pub type ToolResultClient = TypedToolResultClient<ExtensionHost>;
 pub type WorkspaceClient = TypedWorkspaceClient<ExtensionHost>;
@@ -185,6 +186,10 @@ mod tests {
             HostOperation::SessionReadEvents,
             HostOperation::SessionStateRead,
             HostOperation::SessionStateWrite,
+            HostOperation::StorageGet,
+            HostOperation::StorageSet,
+            HostOperation::StorageDelete,
+            HostOperation::StorageList,
             HostOperation::WorkspaceApplyPatch,
             HostOperation::ToolResultRead,
             HostOperation::WorkspaceRead,
@@ -390,6 +395,10 @@ mod tests {
                 }),
         )
         .await;
+        expect_backend_error(host.storage().unwrap().get("prefs")).await;
+        expect_backend_error(host.storage().unwrap().set("prefs", json!({ "a": 1 }))).await;
+        expect_backend_error(host.storage().unwrap().delete("prefs")).await;
+        expect_backend_error(host.storage().unwrap().list(None)).await;
         expect_backend_error(host.workspace().unwrap().apply_patch(
             HostWorkspaceApplyPatchRequest {
                 patch: "*** Begin Patch\n*** End Patch".into(),

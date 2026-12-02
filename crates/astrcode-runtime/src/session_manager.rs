@@ -55,7 +55,11 @@ pub enum SessionManagerError {
 impl SessionManagerError {
     /// 底层存储报 `NotFound`（会话不存在）。
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Storage(StorageError::NotFound(_)))
+        matches!(
+            self,
+            Self::Storage(StorageError::NotFound(_))
+                | Self::Session(SessionError::Storage(StorageError::NotFound(_)))
+        )
     }
 }
 
