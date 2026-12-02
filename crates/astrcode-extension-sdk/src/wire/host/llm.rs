@@ -8,8 +8,15 @@ use serde_json::Value;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostLlmChatRequest {
     pub messages: Vec<HostLlmMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<usize>,
+    /// Optional explicit provider profile override; defaults to current session/global model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    /// Optional explicit model identifier (or `"profile/model"` / unique model id when
+    /// `profile_name` is omitted); defaults to current session/global model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 impl HostLlmChatRequest {
@@ -17,6 +24,8 @@ impl HostLlmChatRequest {
         Self {
             messages,
             max_output_tokens: None,
+            profile_name: None,
+            model_id: None,
         }
     }
 
@@ -25,6 +34,38 @@ impl HostLlmChatRequest {
         self.max_output_tokens = Some(max_output_tokens);
         self
     }
+
+    /// Targets an explicit `(profile_name, model_id)` pair for this request.
+    pub fn with_model(
+        mut self,
+        profile_name: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Self {
+        self.profile_name = Some(profile_name.into());
+        self.model_id = Some(model_id.into());
+        self
+    }
+
+    /// Targets a specific model preference (`"profile/model"` or unambiguous `"model_id"`).
+    pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.profile_name = None;
+        self.model_id = Some(model_id.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostAvailableModel {
+    pub profile_name: String,
+    pub model_id: String,
+    pub provider_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostListModelsOutput {
+    pub models: Vec<HostAvailableModel>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

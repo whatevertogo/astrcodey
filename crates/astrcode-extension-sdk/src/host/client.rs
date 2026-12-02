@@ -7,20 +7,21 @@ use super::domain_client::{
     SessionControlClient as TypedSessionControlClient,
     SessionHistoryClient as TypedSessionHistoryClient,
     SessionInspectClient as TypedSessionInspectClient,
-    SessionStateClient as TypedSessionStateClient, ToolResultClient as TypedToolResultClient,
-    WorkspaceClient as TypedWorkspaceClient,
+    SessionStateClient as TypedSessionStateClient, StorageClient as TypedStorageClient,
+    ToolResultClient as TypedToolResultClient, WorkspaceClient as TypedWorkspaceClient,
 };
 use crate::host::{ExtensionHost, HostError, HostOperation};
 #[cfg(test)]
 use crate::{
     extension::ExtensionHttpDispatchRequest,
     host::{
-        HostConfigureSessionToolsRequest, HostNetworkRequest, HostProcessReadRequest,
-        HostProcessRequest, HostProcessStartRequest, HostProcessTargetRequest,
-        HostSessionInputRequest, HostSessionStateReadRequest, HostSessionStateWriteRequest,
-        HostToolResultReadRequest, HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest,
-        HostWorkspaceGlobRequest, HostWorkspaceGrepMode, HostWorkspaceGrepRequest,
-        HostWorkspaceListRequest, HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
+        HostConfigureSessionModelRequest, HostConfigureSessionToolsRequest, HostNetworkRequest,
+        HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
+        HostProcessTargetRequest, HostSessionInputRequest, HostSessionStateReadRequest,
+        HostSessionStateWriteRequest, HostToolResultReadRequest, HostWorkspaceApplyPatchRequest,
+        HostWorkspaceEditRequest, HostWorkspaceGlobRequest, HostWorkspaceGrepMode,
+        HostWorkspaceGrepRequest, HostWorkspaceListRequest, HostWorkspaceReadRequest,
+        HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     wire::session::{
@@ -34,6 +35,7 @@ pub type ModelClient = TypedModelClient<ExtensionHost>;
 pub type SessionControlClient = TypedSessionControlClient<ExtensionHost>;
 pub type SessionHistoryClient = TypedSessionHistoryClient<ExtensionHost>;
 pub type SessionStateClient = TypedSessionStateClient<ExtensionHost>;
+pub type StorageClient = TypedStorageClient<ExtensionHost>;
 pub type SessionInspectClient = TypedSessionInspectClient<ExtensionHost>;
 pub type ToolResultClient = TypedToolResultClient<ExtensionHost>;
 pub type WorkspaceClient = TypedWorkspaceClient<ExtensionHost>;
@@ -43,14 +45,8 @@ pub type ServiceClient = super::domain_client::ServiceClient<ExtensionHost>;
 pub type ExtensionHttpClient = TypedExtensionHttpClient<ExtensionHost>;
 
 impl TypedModelClient<ExtensionHost> {
-    pub fn main_available(&self) -> Result<bool, HostError> {
-        self.transport()
-            .operation_available(HostOperation::LlmMainChat)
-    }
-
-    pub fn small_available(&self) -> Result<bool, HostError> {
-        self.transport()
-            .operation_available(HostOperation::LlmSmallChat)
+    pub fn available(&self) -> Result<bool, HostError> {
+        self.transport().operation_available(HostOperation::LlmChat)
     }
 }
 #[cfg(test)]
@@ -148,10 +144,9 @@ mod tests {
     #[tokio::test]
     async fn domain_clients_route_every_exposed_typed_operation() {
         let expected_operations = [
-            HostOperation::LlmMainChat,
-            HostOperation::LlmSmallChat,
-            HostOperation::LlmMainChat,
-            HostOperation::LlmSmallChat,
+            HostOperation::LlmListModels,
+            HostOperation::LlmChat,
+            HostOperation::LlmChat,
             HostOperation::ProcessSpawn,
             HostOperation::ProcessStart,
             HostOperation::ProcessRead,
@@ -169,6 +164,7 @@ mod tests {
             HostOperation::SessionRootState,
             HostOperation::SessionRootDispose,
             HostOperation::SessionRootFork,
+            HostOperation::SessionRootConfigureModel,
             HostOperation::SessionControlInjectOrStart,
             HostOperation::SessionControlQueueOrStart,
             HostOperation::SessionControlDeferContext,
@@ -180,6 +176,7 @@ mod tests {
             HostOperation::SessionControlCreate,
             HostOperation::SessionControlSubmitTurn,
             HostOperation::SessionControlConfigureTools,
+            HostOperation::SessionControlConfigureModel,
             HostOperation::SessionControlDispose,
             HostOperation::SessionHistoryList,
             HostOperation::SessionHistoryTranscript,
@@ -189,6 +186,10 @@ mod tests {
             HostOperation::SessionReadEvents,
             HostOperation::SessionStateRead,
             HostOperation::SessionStateWrite,
+            HostOperation::StorageGet,
+            HostOperation::StorageSet,
+            HostOperation::StorageDelete,
+            HostOperation::StorageList,
             HostOperation::WorkspaceApplyPatch,
             HostOperation::ToolResultRead,
             HostOperation::WorkspaceRead,
@@ -214,8 +215,7 @@ mod tests {
         });
         let scope = internal::HostScope::new(
             [
-                crate::extension::ExtensionCapability::MainModel,
-                crate::extension::ExtensionCapability::SmallModel,
+                crate::extension::ExtensionCapability::Model,
                 crate::extension::ExtensionCapability::ProcessSpawn,
                 crate::extension::ExtensionCapability::NetworkClient,
                 crate::extension::ExtensionCapability::PublicHttpDispatch,
@@ -232,8 +232,7 @@ mod tests {
             true,
         );
         let host = internal::extension_host(invoker.clone(), scope);
-        assert!(host.models().unwrap().main_available().unwrap());
-        assert!(host.models().unwrap().small_available().unwrap());
+        assert!(host.models().unwrap().available().unwrap());
         let target = || HostSessionTargetRequest {
             target_session_id: "child-1".into(),
         };
@@ -243,13 +242,12 @@ mod tests {
         };
 
         let messages = || vec![LlmMessage::user("hello")];
-        expect_backend_error(host.models().unwrap().main_chat(messages())).await;
-        expect_backend_error(host.models().unwrap().small_chat(messages())).await;
-        expect_backend_error(host.models().unwrap().main_chat_collected_request(
+        expect_backend_error(host.models().unwrap().list_models()).await;
+        expect_backend_error(host.models().unwrap().chat(messages())).await;
+        expect_backend_error(host.models().unwrap().chat_collected_request(
             crate::host::llm_chat_request(messages()).with_max_output_tokens(512),
         ))
         .await;
-        expect_backend_error(host.models().unwrap().small_chat_collected(messages())).await;
         expect_backend_error(
             host.process()
                 .unwrap()
@@ -323,6 +321,10 @@ mod tests {
             },
         ))
         .await;
+        expect_backend_error(host.session_control().unwrap().configure_root_model(
+            HostConfigureSessionModelRequest::for_model("root-1", "deepseek", "deepseek-chat"),
+        ))
+        .await;
         expect_backend_error(host.session_control().unwrap().inject_or_start(input())).await;
         expect_backend_error(host.session_control().unwrap().queue_or_start(input())).await;
         expect_backend_error(host.session_control().unwrap().defer_context(input())).await;
@@ -358,6 +360,12 @@ mod tests {
         expect_backend_error(
             host.session_control()
                 .unwrap()
+                .configure_model(HostConfigureSessionModelRequest::inherit_default("child-1")),
+        )
+        .await;
+        expect_backend_error(
+            host.session_control()
+                .unwrap()
                 .recycle(HostRecycleSessionRequest::new("child-1")),
         )
         .await;
@@ -387,6 +395,10 @@ mod tests {
                 }),
         )
         .await;
+        expect_backend_error(host.storage().unwrap().get("prefs")).await;
+        expect_backend_error(host.storage().unwrap().set("prefs", json!({ "a": 1 }))).await;
+        expect_backend_error(host.storage().unwrap().delete("prefs")).await;
+        expect_backend_error(host.storage().unwrap().list(None)).await;
         expect_backend_error(host.workspace().unwrap().apply_patch(
             HostWorkspaceApplyPatchRequest {
                 patch: "*** Begin Patch\n*** End Patch".into(),
@@ -505,7 +517,7 @@ mod tests {
             invoker.clone(),
             internal::HostScope::new(
                 [],
-                [HostOperation::LlmMainChat, HostOperation::NetworkClient],
+                [HostOperation::LlmChat, HostOperation::NetworkClient],
                 true,
                 true,
             ),

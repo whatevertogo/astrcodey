@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import unittest
 
 from s5r.errors import FrameError
@@ -10,6 +11,7 @@ from s5r.frames import (
     MAX_FRAME_BYTES,
     MAX_FRAME_HEADER_BYTES,
     StdioTransport,
+    _ThreadedBinaryStdioTransport,
     encode_frame,
     parse_frame_header,
 )
@@ -71,6 +73,50 @@ class FrameReadTest(unittest.IsolatedAsyncioTestCase):
         transport = _reader_transport(b"1" * (MAX_FRAME_HEADER_BYTES + 1) + b"\n")
         with self.assertRaises(FrameError):
             await transport.read_frame()
+
+
+class ThreadedBinaryStdioTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_round_trip_read_write_eof_and_aclose(self) -> None:
+        in_buf = io.BytesIO(b"5\nhello2\nhi")
+        out_buf = io.BytesIO()
+        transport = _ThreadedBinaryStdioTransport(in_buf, out_buf)
+        try:
+            self.assertEqual(await transport.read_frame(), b"hello")
+            self.assertEqual(await transport.read_frame(), b"hi")
+            await transport.write_frame(b'{"ok":true}')
+            self.assertEqual(out_buf.getvalue(), b'11\n{"ok":true}')
+            with self.assertRaises(EOFError):
+                await transport.read_frame()
+        finally:
+            await transport.aclose()
+
+        with self.assertRaises(EOFError):
+            await transport.read_frame()
+
+    async def test_eof_mid_payload_and_bad_headers(self) -> None:
+        truncated = _ThreadedBinaryStdioTransport(io.BytesIO(b"5\nhe"), io.BytesIO())
+        try:
+            with self.assertRaises(EOFError):
+                await truncated.read_frame()
+        finally:
+            await truncated.aclose()
+
+        bad_header = _ThreadedBinaryStdioTransport(io.BytesIO(b"+5\nhello"), io.BytesIO())
+        try:
+            with self.assertRaises(FrameError):
+                await bad_header.read_frame()
+        finally:
+            await bad_header.aclose()
+
+        too_long = _ThreadedBinaryStdioTransport(
+            io.BytesIO(b"1" * (MAX_FRAME_HEADER_BYTES + 1) + b"\n"),
+            io.BytesIO(),
+        )
+        try:
+            with self.assertRaises(FrameError):
+                await too_long.read_frame()
+        finally:
+            await too_long.aclose()
 
 
 if __name__ == "__main__":

@@ -103,7 +103,6 @@ class HandlerResult:
 
     effect: str
     data: Any = None
-    continuations: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def ok(cls) -> HandlerResult:
@@ -117,8 +116,6 @@ class HandlerResult:
         value: dict[str, Any] = {"effect": self.effect}
         if self.data is not None:
             value["data"] = self.data
-        if self.continuations:
-            value["continuations"] = self.continuations
         return value
 
 

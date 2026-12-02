@@ -1149,19 +1149,6 @@ fn validate_server_config(path: &Path) -> Result<(), EvalError> {
                 .to_string(),
         ));
     }
-    if config
-        .active_small_profile
-        .as_deref()
-        .is_some_and(|name| name != profile.name)
-        || config
-            .active_small_model
-            .as_deref()
-            .is_some_and(|model| model != "deepseek-v4-flash")
-    {
-        return Err(EvalError::Setup(
-            "solver config small model must use the same audited provider and model".to_string(),
-        ));
-    }
     Ok(())
 }
 

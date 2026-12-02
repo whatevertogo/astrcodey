@@ -81,8 +81,7 @@ mod tests {
     fn test_effective(approval_mode: ApprovalMode) -> EffectiveConfig {
         let llm = test_llm_settings();
         EffectiveConfig {
-            llm: llm.clone(),
-            small_llm: llm,
+            llm,
             context: ContextSettings::default(),
             agent: AgentSettings {
                 max_depth: 2,

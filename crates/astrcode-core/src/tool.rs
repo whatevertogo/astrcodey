@@ -585,6 +585,19 @@ pub trait SessionOperations: Send + Sync {
         ))
     }
 
+    /// 配置目标 session 后续 turn 使用的模型。
+    ///
+    /// 当前活跃 turn 继续使用已固定的模型快照；返回解析后的完整模型选择及是否为会话覆写。
+    async fn configure_session_model(
+        &self,
+        _access: SessionAccess<'_>,
+        _target: crate::config::SessionModelTarget,
+    ) -> Result<(crate::config::ModelSelection, bool), SessionApiError> {
+        Err(SessionApiError::Unsupported(
+            "session model configuration is not supported by this host".into(),
+        ))
+    }
+
     /// 向目标 session 提交一个 turn。
     async fn submit_turn(
         &self,
@@ -920,25 +933,11 @@ impl SessionApiError {
     }
 }
 
-/// 按档位暴露的 LLM model id（与 effective config 对齐）。
-///
-/// 后续可增加 `middle` 等字段；子 agent / 插件应显式选择档位，避免硬编码字段名。
-#[derive(Clone, Debug, Default)]
-pub struct LlmModelIds {
-    /// 父 session 主模型（`activeModel`）。
-    pub main: Option<String>,
-    /// 配置的小模型（`activeSmallModel`）。
-    pub small: Option<String>,
-}
-
-/// 模型档位访问（须在扩展 manifest 声明对应能力后才有值）。
-///
-/// 主/小模型 id 由 [`LlmModelIds`] 统一承载，避免同一模型 id 在两处重复存储、
-/// 需要手动保持同步。
+/// 当前会话模型访问（须在扩展 manifest 声明对应能力后才有值）。
 #[derive(Clone, Debug, Default)]
 pub struct ToolModelAccess {
-    /// 分档模型 id 快照（未声明对应能力时，各档可能为 `None`）。
-    pub tiers: LlmModelIds,
+    /// 当前会话 / turn 绑定的模型 id 快照。
+    pub model_id: Option<String>,
 }
 
 /// 当前 session 的命名空间状态基础路径。
@@ -968,8 +967,8 @@ pub struct ToolFileServices {
 /// 宿主侧服务：turn 模型绑定、artifact 读取与 FFI 工具目录。
 #[derive(Clone, Default)]
 pub struct ToolHostServices {
-    /// 拥有此工具调用的 turn 固定的 provider generation。
-    pub llm_providers: Option<crate::llm::LlmProviderBindings>,
+    /// 拥有此工具调用的 turn 固定的模型 provider。
+    pub llm_provider: Option<Arc<dyn crate::llm::LlmProvider>>,
     /// 当前 session 的工具结果 artifact 读取能力（仅 `read` 工具需要）。
     pub result_reader: Option<Arc<dyn ToolResultArtifactReader>>,
     /// 当前可用的工具定义列表（仅 FFI bridge 需要）。
@@ -1180,7 +1179,10 @@ impl std::fmt::Debug for ToolFileServices {
 impl std::fmt::Debug for ToolHostServices {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolHostServices")
-            .field("llm_providers", &self.llm_providers)
+            .field(
+                "llm_provider",
+                &self.llm_provider.as_ref().map(|_| "<provider>"),
+            )
             .field(
                 "available_tools",
                 &self.available_tools.as_ref().map(|t| t.len()),

@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use astrcode_core::llm::{LlmError, LlmEvent, LlmProvider, LlmProviderBindings, LlmRequest};
+use astrcode_core::llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, ModelProviderResolver};
 use astrcode_extension_sdk::{
     host::{
-        HostLlmChatOutput, HostLlmChatRequest, HostOperation,
+        EmptyRequest, HostAvailableModel, HostListModelsOutput, HostLlmChatOutput,
+        HostLlmChatRequest, HostOperation,
         internal::{HostOperationGroup, llm_messages_from_wire},
     },
     wire::{ErrorPayload, WireErrorCode, protocol::ModelStreamEvent},
@@ -16,41 +17,89 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{HOST_INVOKE_TIMEOUT, invalid_group_operation, serialize_wire_response};
+use super::{
+    HOST_INVOKE_TIMEOUT, backend_unavailable, invalid_group_operation, parse_wire_request,
+    serialize_wire_response,
+};
 
 pub(super) struct LlmGroup {
-    main: Option<Arc<dyn LlmProvider>>,
-    small: Option<Arc<dyn LlmProvider>>,
+    default_llm: Option<Arc<dyn LlmProvider>>,
+    model_resolver: Option<Arc<dyn ModelProviderResolver>>,
 }
 
 impl LlmGroup {
     pub(super) fn new(
-        main: Option<Arc<dyn LlmProvider>>,
-        small: Option<Arc<dyn LlmProvider>>,
+        default_llm: Option<Arc<dyn LlmProvider>>,
+        model_resolver: Option<Arc<dyn ModelProviderResolver>>,
     ) -> Self {
-        Self { main, small }
+        Self {
+            default_llm,
+            model_resolver,
+        }
     }
 
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
         input: Value,
-        bindings: Option<&LlmProviderBindings>,
+        ctx_provider: Option<&Arc<dyn LlmProvider>>,
+        ctx_model_id: Option<&str>,
         cancel_token: Option<&CancellationToken>,
     ) -> Result<Value, ErrorPayload> {
-        let (provider, model_label) = self.provider_for(operation, bindings)?;
-        invoke_llm_chat(&provider, model_label, input, cancel_token).await
+        match operation {
+            HostOperation::LlmListModels => {
+                let _: EmptyRequest = parse_wire_request(&input, operation.wire_name())?;
+                let models = self
+                    .model_resolver
+                    .as_ref()
+                    .map(|resolver| {
+                        resolver
+                            .list_models()
+                            .into_iter()
+                            .map(|entry| HostAvailableModel {
+                                profile_name: entry.profile_name,
+                                model_id: entry.model_id,
+                                provider_kind: entry.provider_kind,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                serialize_wire_response(HostListModelsOutput { models }, operation.wire_name())
+            },
+            HostOperation::LlmChat => {
+                let (provider, model_label, request) =
+                    self.prepare_chat(input, ctx_provider, ctx_model_id)?;
+                super::run_until_deadline(
+                    run_host_llm_chat(&*provider, &model_label, request),
+                    Instant::now() + HOST_INVOKE_TIMEOUT,
+                    cancel_token,
+                    || {
+                        ErrorPayload::new(
+                            WireErrorCode::Timeout,
+                            format!("{model_label}.chat timed out"),
+                        )
+                    },
+                    || ErrorPayload::new(WireErrorCode::Cancelled, "invoke cancelled"),
+                )
+                .await
+            },
+            _ => Err(invalid_group_operation(operation, HostOperationGroup::Llm)),
+        }
     }
 
     pub(super) async fn invoke_event_stream(
         &self,
         operation: HostOperation,
         input: Value,
-        bindings: Option<&LlmProviderBindings>,
+        ctx_provider: Option<&Arc<dyn LlmProvider>>,
+        ctx_model_id: Option<&str>,
         cancel_token: Option<&CancellationToken>,
     ) -> Result<ModelEventStream, ErrorPayload> {
-        let (provider, model_label) = self.provider_for(operation, bindings)?;
-        let request = parse_llm_request(input, model_label)?;
+        if operation != HostOperation::LlmChat {
+            return Err(invalid_group_operation(operation, HostOperationGroup::Llm));
+        }
+        let (provider, model_label, request) =
+            self.prepare_chat(input, ctx_provider, ctx_model_id)?;
         let receiver = super::run_until_deadline(
             async {
                 provider
@@ -69,7 +118,7 @@ impl LlmGroup {
             || ErrorPayload::new(WireErrorCode::Cancelled, "invoke cancelled"),
         )
         .await?;
-        let model = model_label.to_owned();
+        let model = model_label;
         let events = futures_util::stream::unfold(
             (receiver, String::new(), 0u32, false),
             move |(mut receiver, mut content, mut retry_attempt, terminal)| {
@@ -167,96 +216,106 @@ impl LlmGroup {
         ))
     }
 
-    fn provider_for(
+    fn prepare_chat(
         &self,
-        operation: HostOperation,
-        bindings: Option<&LlmProviderBindings>,
-    ) -> Result<(Arc<dyn LlmProvider>, &'static str), ErrorPayload> {
-        let (provider, model_label) = match operation {
-            HostOperation::LlmMainChat => (
-                bindings
-                    .map(LlmProviderBindings::main)
-                    .or(self.main.as_ref()),
-                "main_llm",
-            ),
-            HostOperation::LlmSmallChat => (
-                bindings
-                    .map(LlmProviderBindings::small)
-                    .or(self.small.as_ref()),
-                "small_llm",
-            ),
-            _ => return Err(invalid_group_operation(operation, HostOperationGroup::Llm)),
-        };
-        let provider = provider.ok_or_else(|| {
+        input: Value,
+        ctx_provider: Option<&Arc<dyn LlmProvider>>,
+        ctx_model_id: Option<&str>,
+    ) -> Result<(Arc<dyn LlmProvider>, String, LlmRequest), ErrorPayload> {
+        let request = serde_json::from_value::<HostLlmChatRequest>(input).map_err(|error| {
             ErrorPayload::new(
-                WireErrorCode::BackendUnavailable,
-                format!("{model_label} not configured"),
+                WireErrorCode::InvalidInput,
+                format!("invalid llm.chat request: {error}"),
             )
         })?;
-        Ok((Arc::clone(provider), model_label))
+
+        if request.messages.is_empty() {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                "messages must contain at least one typed LLM message",
+            ));
+        }
+        if request.max_output_tokens == Some(0) {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                "maxOutputTokens must be greater than zero",
+            ));
+        }
+
+        let profile_name = request
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let model_id = request
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+
+        let (provider, model_label) = match (profile_name, model_id) {
+            (Some(profile), Some(model)) => {
+                let resolver = self
+                    .model_resolver
+                    .as_ref()
+                    .ok_or_else(|| backend_unavailable("model resolver not configured"))?;
+                let (provider, selection) = resolver
+                    .resolve(profile, model)
+                    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
+                (provider, selection.model)
+            },
+            (Some(_), None) => {
+                return Err(ErrorPayload::new(
+                    WireErrorCode::InvalidInput,
+                    "profileName requires modelId",
+                ));
+            },
+            (None, Some(preference)) => {
+                let resolver = self
+                    .model_resolver
+                    .as_ref()
+                    .ok_or_else(|| backend_unavailable("model resolver not configured"))?;
+                let override_ref = resolver
+                    .resolve_preference(preference)
+                    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
+                let (provider, selection) = resolver
+                    .resolve(&override_ref.profile_name, &override_ref.model_id)
+                    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
+                (provider, selection.model)
+            },
+            (None, None) => {
+                let provider = ctx_provider
+                    .or(self.default_llm.as_ref())
+                    .map(Arc::clone)
+                    .ok_or_else(|| backend_unavailable("llm not configured"))?;
+                let label = ctx_model_id
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.model_resolver
+                            .as_deref()
+                            .and_then(ModelProviderResolver::default_selection)
+                            .map(|selection| selection.model)
+                    })
+                    .unwrap_or_else(|| "llm".to_owned());
+                (provider, label)
+            },
+        };
+
+        let mut mapped = LlmRequest::new(
+            llm_messages_from_wire(request.messages)
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+            vec![],
+        );
+        mapped.max_output_tokens = request.max_output_tokens;
+        Ok((provider, model_label, mapped))
     }
 
-    pub(super) fn has_main(&self, bindings: Option<&LlmProviderBindings>) -> bool {
-        bindings.is_some() || self.main.is_some()
+    pub(super) fn is_available(&self, ctx_provider: Option<&Arc<dyn LlmProvider>>) -> bool {
+        ctx_provider.is_some() || self.default_llm.is_some() || self.model_resolver.is_some()
     }
-
-    pub(super) fn has_small(&self, bindings: Option<&LlmProviderBindings>) -> bool {
-        bindings.is_some() || self.small.is_some()
-    }
-}
-
-async fn invoke_llm_chat(
-    provider: &Arc<dyn LlmProvider>,
-    model_label: &'static str,
-    input: Value,
-    cancel_token: Option<&CancellationToken>,
-) -> Result<Value, ErrorPayload> {
-    let request = parse_llm_request(input, model_label)?;
-
-    super::run_until_deadline(
-        run_host_llm_chat(&**provider, model_label, request),
-        Instant::now() + HOST_INVOKE_TIMEOUT,
-        cancel_token,
-        || {
-            ErrorPayload::new(
-                WireErrorCode::Timeout,
-                format!("{model_label}.chat timed out"),
-            )
-        },
-        || ErrorPayload::new(WireErrorCode::Cancelled, "invoke cancelled"),
-    )
-    .await
-}
-
-fn parse_llm_request(input: Value, model_label: &'static str) -> Result<LlmRequest, ErrorPayload> {
-    let request = serde_json::from_value::<HostLlmChatRequest>(input).map_err(|error| {
-        ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            format!("invalid {model_label}.chat request: {error}"),
-        )
-    })?;
-
-    if request.messages.is_empty() {
-        return Err(ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            "messages must contain at least one typed LLM message",
-        ));
-    }
-    if request.max_output_tokens == Some(0) {
-        return Err(ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            "maxOutputTokens must be greater than zero",
-        ));
-    }
-    let mut mapped = LlmRequest::new(
-        llm_messages_from_wire(request.messages)
-            .into_iter()
-            .map(std::sync::Arc::new)
-            .collect(),
-        vec![],
-    );
-    mapped.max_output_tokens = request.max_output_tokens;
-    Ok(mapped)
 }
 
 async fn run_host_llm_chat(

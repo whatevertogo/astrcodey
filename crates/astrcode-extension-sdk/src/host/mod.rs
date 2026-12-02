@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub use client::{
     ExtensionHttpClient, ModelClient, NetworkClient, ProcessClient, ServiceClient,
     SessionControlClient, SessionHistoryClient, SessionInspectClient, SessionStateClient,
-    ToolResultClient, WorkspaceClient,
+    StorageClient, ToolResultClient, WorkspaceClient,
 };
 use domain_client::HostClientTransport;
 pub use error::HostError;
@@ -43,18 +43,12 @@ struct ExtensionHostInner {
 }
 
 impl ExtensionHost {
-    /// Access the model domain. One of [`ExtensionCapability::MainModel`] or
-    /// [`ExtensionCapability::SmallModel`] must be granted; per-operation
-    /// availability is reported by [`ModelClient::main_available`] and
-    /// [`ModelClient::small_available`].
+    /// Access the model domain. Requires [`ExtensionCapability::Model`]; per-operation
+    /// availability is reported by [`ModelClient::available`].
     pub fn models(&self) -> Result<ModelClient, HostError> {
-        self.inner.scope.preflight_any_capability(
-            &[
-                ExtensionCapability::MainModel,
-                ExtensionCapability::SmallModel,
-            ],
-            "models",
-        )?;
+        self.inner
+            .scope
+            .preflight_capability(ExtensionCapability::Model)?;
         Ok(ModelClient::new(self.clone()))
     }
 
@@ -142,6 +136,24 @@ impl ExtensionHost {
             ));
         }
         Ok(SessionStateClient::new(self.clone()))
+    }
+
+    pub fn storage(&self) -> Result<StorageClient, HostError> {
+        let available = [
+            HostOperation::StorageGet,
+            HostOperation::StorageSet,
+            HostOperation::StorageDelete,
+            HostOperation::StorageList,
+        ]
+        .into_iter()
+        .any(|operation| self.inner.scope.is_operation_available(operation));
+        if !available {
+            return Err(HostError::new(
+                WireErrorCode::BackendUnavailable,
+                "storage host domain is unavailable",
+            ));
+        }
+        Ok(StorageClient::new(self.clone()))
     }
 
     pub fn session_inspect(&self) -> Result<SessionInspectClient, HostError> {
@@ -259,7 +271,7 @@ pub mod internal {
             ServiceClient as TypedServiceClient, SessionControlClient as TypedSessionControlClient,
             SessionHistoryClient as TypedSessionHistoryClient,
             SessionInspectClient as TypedSessionInspectClient,
-            SessionStateClient as TypedSessionStateClient,
+            SessionStateClient as TypedSessionStateClient, StorageClient as TypedStorageClient,
             ToolResultClient as TypedToolResultClient, WorkspaceClient as TypedWorkspaceClient,
         },
         llm_mapping::{llm_message_to_wire, llm_messages_from_wire, llm_messages_to_wire},

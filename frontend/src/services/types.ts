@@ -7,13 +7,12 @@ import type {
   AgentSessionUpdateDto,
   ApprovalDecisionDto,
   ApprovalModeDto,
-  ApplyProviderPresetRequest,
-  ApplyProviderPresetResponseDto,
   AvailableModelDto,
   CommandCompletionItemDto,
   CommandCompletionResponse as CommandCompletionResponseDto,
   CommandInvokeResponse,
   ConfigViewResponseDto,
+  ConfigureSessionModelRequest,
   ConversationBlockStatusDto,
   ConversationCursorDto,
   ConversationTimelineCursorDto,
@@ -42,9 +41,10 @@ import type {
   ProviderSpecDto,
   ProviderWireFormatDto,
   RemoteModelDto,
-  RemoveProviderPresetResponseDto,
+  RemoveProfileResponseDto,
   SessionListItemDto,
   SessionListResponseDto,
+  SessionModelResponseDto,
   SlashCommandInfoDto,
   SlashCommandListResponseDto,
   ToolCallStatusDto,
@@ -90,8 +90,8 @@ export function toolCallIsTerminal(status: ToolCallStatus): boolean {
 }
 
 export type {
-  ApplyProviderPresetRequest,
   CommandInvokeResponse,
+  ConfigureSessionModelRequest,
   CreateDirectoryRequest,
   FetchProfileModelsResponseDto,
   ModelDto,
@@ -329,13 +329,12 @@ export type ProviderCatalogView = ProviderCatalogResponseDto
 
 export type ProviderSpecView = ProviderSpecDto
 
-export type ApplyProviderPresetResponse = ApplyProviderPresetResponseDto
-
-export type RemoveProviderPresetResponse = RemoveProviderPresetResponseDto
+export type RemoveProfileResponse = RemoveProfileResponseDto
 
 export type ExtensionStateView = ExtensionStateDto
 
 export type CurrentModelInfo = CurrentModelResponseDto
+export type SessionModelInfo = SessionModelResponseDto
 export type AvailableModel = AvailableModelDto
 export type ModelTestResult = ModelTestResponseDto
 

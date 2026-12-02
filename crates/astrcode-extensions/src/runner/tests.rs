@@ -24,6 +24,10 @@ use astrcode_core::{
     },
     types::SessionId,
 };
+#[cfg(unix)]
+use astrcode_extension_sdk::host::{
+    HostProcessHandleOutput, HostProcessListOutput, HostProcessStartRequest,
+};
 use astrcode_extension_sdk::{
     WireErrorCode,
     builder::{ExtensionToolDefinition, command, custom_event, manifest},
@@ -52,10 +56,7 @@ use astrcode_extension_sdk::{
             runtime_provider_context, runtime_user_message_envelope_context, wait_extension_tasks,
         },
     },
-    host::{
-        ExtensionHost, HostProcessHandleOutput, HostProcessListOutput, HostProcessStartRequest,
-        HostSessionStateReadRequest, HostSessionStateWriteRequest,
-    },
+    host::{ExtensionHost, HostSessionStateReadRequest, HostSessionStateWriteRequest},
     tool::{ToolDefinition, ToolExecutionPolicy, ToolOrigin, ToolPlan, ToolResult},
 };
 use astrcode_storage::{
@@ -301,12 +302,12 @@ impl ExtensionHttpHandler for GenerationHttpTargetHandler {
     }
 }
 
-struct SmallModelProbeExtension {
-    small_model_allowed: bool,
+struct ModelProbeExtension {
+    model_allowed: bool,
     session_control_allowed: bool,
 }
 
-struct SmallModelProbeTool;
+struct ModelProbeTool;
 
 struct TargetedPreHookExtension {
     calls: Arc<AtomicUsize>,
@@ -694,36 +695,36 @@ impl CommandHandler for ExecuteOnlyCommandProbe {
 }
 
 #[async_trait::async_trait]
-impl Extension for SmallModelProbeExtension {
+impl Extension for ModelProbeExtension {
     fn manifest(&self) -> ExtensionManifest {
-        let capabilities = match (self.small_model_allowed, self.session_control_allowed) {
+        let capabilities = match (self.model_allowed, self.session_control_allowed) {
             (true, true) => &[
-                ExtensionCapability::SmallModel,
+                ExtensionCapability::Model,
                 ExtensionCapability::SessionControl,
             ][..],
-            (true, false) => &[ExtensionCapability::SmallModel][..],
+            (true, false) => &[ExtensionCapability::Model][..],
             (false, true) => &[ExtensionCapability::SessionControl][..],
             (false, false) => &[],
         };
-        extension_manifest("small-model-probe", capabilities)
+        extension_manifest("model-probe", capabilities)
     }
 
     fn register(&self, reg: &mut Registrar) {
         reg.tool(
             ToolDefinition {
-                name: "smallModelProbe".into(),
+                name: "modelProbe".into(),
                 description: String::new(),
                 parameters: json!({"type": "object"}),
                 strict: false,
                 origin: ToolOrigin::Extension,
             },
-            Arc::new(SmallModelProbeTool),
+            Arc::new(ModelProbeTool),
         );
     }
 }
 
 #[async_trait::async_trait]
-impl ToolHandler for SmallModelProbeTool {
+impl ToolHandler for ModelProbeTool {
     async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
         Ok(ToolPlan::host(HostResource::Model))
     }
@@ -733,7 +734,7 @@ impl ToolHandler for SmallModelProbeTool {
         ctx: ToolContext,
     ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
         Ok(ToolResult::text(
-            ctx.small_model_id().is_some().to_string(),
+            ctx.model_id().is_some().to_string(),
             false,
             Default::default(),
         )
@@ -2299,16 +2300,16 @@ async fn timed_out_discovery_returns_partial_catalog_with_static_tools() {
 }
 
 #[tokio::test]
-async fn extension_tool_receives_small_model_only_when_declared() {
-    for (small_model_allowed, session_control_allowed, expected) in [
+async fn extension_tool_receives_model_only_when_declared() {
+    for (model_allowed, session_control_allowed, expected) in [
         (false, false, "false"),
         (true, false, "true"),
         (false, true, "false"),
     ] {
         let runner = ExtensionRunner::new(Duration::from_secs(1));
         runner
-            .register(Arc::new(SmallModelProbeExtension {
-                small_model_allowed,
+            .register(Arc::new(ModelProbeExtension {
+                model_allowed,
                 session_control_allowed,
             }))
             .await
@@ -2327,10 +2328,7 @@ async fn extension_tool_receives_small_model_only_when_declared() {
             None,
             ToolCapabilities {
                 models: astrcode_core::tool::ToolModelAccess {
-                    tiers: astrcode_core::tool::LlmModelIds {
-                        small: Some("small-model".into()),
-                        ..Default::default()
-                    },
+                    model_id: Some("session-model".into()),
                 },
                 ..Default::default()
             },
@@ -3004,8 +3002,8 @@ async fn cached_command_does_not_block_retirement_and_becomes_unavailable() {
 async fn extension_tools_plan_the_resource_domain_their_handler_uses() {
     let runner = ExtensionRunner::new(Duration::from_secs(1));
     runner
-        .register(Arc::new(SmallModelProbeExtension {
-            small_model_allowed: false,
+        .register(Arc::new(ModelProbeExtension {
+            model_allowed: false,
             session_control_allowed: true,
         }))
         .await
@@ -3454,6 +3452,7 @@ async fn durable_custom_event_reconciles_from_checkpoint_and_retries_in_order() 
             DurableEventPayload::SessionStarted(SessionStarted {
                 working_dir: "/workspace".into(),
                 model_id: "model".into(),
+                model_override: None,
                 parent: None,
                 tool_selection: SessionToolSelection::default(),
                 source_extension: None,
@@ -3858,6 +3857,7 @@ async fn skip_to_stream_head_waits_for_in_flight_delivery_and_suppresses_its_ret
             DurableEventPayload::SessionStarted(SessionStarted {
                 working_dir: "/workspace".into(),
                 model_id: "model".into(),
+                model_override: None,
                 parent: None,
                 tool_selection: SessionToolSelection::default(),
                 source_extension: None,
@@ -3943,6 +3943,7 @@ async fn custom_event_delivery_has_session_state_and_quiescence_blocks_new_admis
             DurableEventPayload::SessionStarted(SessionStarted {
                 working_dir: "/workspace".into(),
                 model_id: "model".into(),
+                model_override: None,
                 parent: None,
                 tool_selection: SessionToolSelection::default(),
                 source_extension: None,

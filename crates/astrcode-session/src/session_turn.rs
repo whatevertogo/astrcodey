@@ -26,7 +26,7 @@ use crate::{
     session_error::SessionError,
     session_runtime_services::RuntimeGenerationView,
     tool_exec::TurnToolContext,
-    turn_context::{TurnError, hook_call_context_for_read_model},
+    turn_context::TurnError,
     turn_handle::{SharedTurnFinalization, TurnHandle},
     turn_runner::{RunTurnResult, TurnFinalization, TurnLoop, run_turn},
 };
@@ -40,12 +40,23 @@ impl Session {
         cancellation: &CancellationToken,
         runtime_generation: &RuntimeGenerationView,
     ) -> RuntimeHookCallContext {
-        hook_call_context_for_read_model(self.id(), state, session_store_dir)
-            .with_turn_id(turn_id.to_string())
-            .with_llm_providers(
-                runtime_generation.llm_bindings_for_model_id(&state.identity.model_id),
-            )
-            .with_cancellation(cancellation.clone())
+        let (main_llm, selection) = runtime_generation
+            .resolve_session_llm(&state.identity)
+            .unwrap_or_else(|_| {
+                (
+                    runtime_generation.llm_for_model_id(&state.identity.model_id),
+                    astrcode_core::config::ModelSelection::simple(state.identity.model_id.clone()),
+                )
+            });
+        astrcode_core::hooks::RuntimeHookCallContext::new(
+            self.id().to_string(),
+            state.identity.working_dir.clone(),
+            selection,
+            session_store_dir,
+        )
+        .with_turn_id(turn_id.to_string())
+        .with_llm_provider(main_llm)
+        .with_cancellation(cancellation.clone())
     }
 
     async fn emit_turn_start_events(
@@ -122,22 +133,19 @@ impl Session {
             .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
 
         let mut pre_state = self.read_model().await?;
-        let model_id = if pre_state.identity.parent.is_some() {
-            pre_state.identity.model_id.clone()
-        } else {
-            runtime_generation.effective().llm.model_id.clone()
-        };
-        if pre_state.identity.model_id != model_id {
+        let (llm, model_selection) = runtime_generation
+            .resolve_session_llm(&pre_state.identity)
+            .map_err(TurnError::ModelResolution)?;
+        if pre_state.identity.model_id != model_selection.model {
             self.emit_durable(
                 None,
                 DurableEventPayload::ModelIdChanged {
-                    model_id: model_id.clone(),
+                    model_id: model_selection.model.clone(),
                 },
             )
             .await?;
             pre_state = self.read_model().await?;
         }
-        let llm = runtime_generation.llm_for_model_id(&model_id);
         let working_dir = pre_state.identity.working_dir.clone();
         let (registry, tool_selection, prompt_changed) = if pre_state.system_prompt.source
             == astrcode_core::event::SystemPromptSource::Inherited
@@ -182,10 +190,16 @@ impl Session {
             self,
             &runtime_generation,
             &session_state,
-            turn_id.clone(),
-            tool_selection.unwrap_or_default(),
-            session_store_dir,
-            cancellation_token,
+            crate::tool_exec::TurnModelBinding {
+                llm: Arc::clone(&llm),
+                selection: model_selection,
+            },
+            crate::tool_exec::TurnToolScope {
+                turn_id: turn_id.clone(),
+                tool_selection: tool_selection.unwrap_or_default(),
+                session_store_dir,
+                cancellation_token,
+            },
         );
         TurnLoop::new_with_llm(
             self.clone(),
@@ -609,16 +623,15 @@ mod tests {
 
         fn record_hook(&self, operation: &str, call: &RuntimeHookCallContext) {
             self.record(operation);
-            match (call.turn_id(), call.llm_providers()) {
-                (Some(_), Some(providers)) => {
+            match (call.turn_id(), call.llm_provider()) {
+                (Some(_), Some(provider)) => {
                     self.state.model_calls.lock().unwrap().push(format!(
-                        "{operation}:{}:{}",
-                        providers.main().model_limits().max_input_tokens,
-                        providers.small().model_limits().max_input_tokens,
+                        "{operation}:{}",
+                        provider.model_limits().max_input_tokens,
                     ));
                 },
                 (None, None) => {},
-                _ => panic!("model providers and turn identity must be scoped together"),
+                _ => panic!("model provider and turn identity must be scoped together"),
             }
             self.state
                 .hook_calls
@@ -675,9 +688,6 @@ mod tests {
                     runtime_services.read_effective().as_ref().clone(),
                     Arc::new(TaggedLlm {
                         max_input_tokens: 3,
-                    }),
-                    Arc::new(TaggedLlm {
-                        max_input_tokens: 4,
                     }),
                     extension_generation,
                 );
@@ -747,12 +757,8 @@ mod tests {
         let main_llm: Arc<dyn astrcode_core::llm::LlmProvider> = Arc::new(TaggedLlm {
             max_input_tokens: 1,
         });
-        let small_llm: Arc<dyn astrcode_core::llm::LlmProvider> = Arc::new(TaggedLlm {
-            max_input_tokens: 2,
-        });
         let runtime_services = Arc::new(SessionRuntimeServices::new_with_context_assembler(
             main_llm,
-            small_llm,
             test_effective_config(astrcode_core::config::ContextSettings::default()),
             SessionExtensionPorts::from_adapter(extension_runtime),
             Arc::new(NoopContextAssembler::new(
@@ -769,6 +775,7 @@ mod tests {
         let session = Session::create_with_params(SessionCreateParams {
             working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             model_id: "mock-model".into(),
+            model_override: None,
             parent_session_id: None,
             tool_selection: None,
             source_extension: None,
@@ -817,7 +824,7 @@ mod tests {
         );
         let model_calls = state.model_calls.lock().unwrap().clone();
         assert!(
-            model_calls.iter().all(|call| call.ends_with(":1:2")),
+            model_calls.iter().all(|call| call.ends_with(":1")),
             "turn mixed core model generations: {model_calls:?}"
         );
 
@@ -863,7 +870,7 @@ mod tests {
         );
         let model_calls = state.model_calls.lock().unwrap().clone();
         assert!(
-            model_calls.iter().all(|call| call.ends_with(":3:4")),
+            model_calls.iter().all(|call| call.ends_with(":3")),
             "new turn did not use the published model generation: {model_calls:?}"
         );
     }

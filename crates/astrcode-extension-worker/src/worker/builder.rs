@@ -22,9 +22,9 @@ use crate::{
         ToolInputTransformResult,
     },
     worker::registry::{
-        CommandHandlerFn, ContinuationHandlerFn, CustomEventHandlerFn, HookHandlerFn,
-        HttpHandlerFn, ToolHandlerFn, ToolPlannerFn, WorkerCallContext, WorkerCommandContext,
-        WorkerCustomEventContext, WorkerInvocationContext, WorkerToolPlanContext,
+        CommandHandlerFn, CustomEventHandlerFn, HookHandlerFn, HttpHandlerFn, ToolHandlerFn,
+        ToolPlannerFn, WorkerCallContext, WorkerCommandContext, WorkerCustomEventContext,
+        WorkerInvocationContext, WorkerToolPlanContext,
     },
 };
 
@@ -122,28 +122,6 @@ where
     Fut: Future<Output = Result<HandlerResult, ErrorPayload>> + Send + 'static,
 {
     Arc::new(move |ctx| Box::pin(f(ctx)))
-}
-
-/// Handler for a continuation emitted by another worker handler.
-pub fn continuation_handler<F, Fut>(f: F) -> ContinuationHandlerFn
-where
-    F: Fn(WorkerCallContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<HandlerResult, ErrorPayload>> + Send + 'static,
-{
-    Arc::new(move |_event, ctx| Box::pin(f(ctx)))
-}
-
-/// Typed-input handler for a continuation emitted by another worker handler.
-pub fn continuation_handler_args<A, F, Fut>(f: F) -> ContinuationHandlerFn
-where
-    A: DeserializeOwned + Send + 'static,
-    F: Fn(A, WorkerCallContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<HandlerResult, ErrorPayload>> + Send + 'static,
-{
-    Arc::new(move |event, ctx| match parse_hook_input::<A>(&event) {
-        Err(error) => Box::pin(async move { Err(error) }),
-        Ok(input) => Box::pin(f(input, ctx)),
-    })
 }
 
 /// Handler for a session-scoped custom-event delivery.

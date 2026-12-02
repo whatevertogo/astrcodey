@@ -12,10 +12,13 @@ use std::{
 
 use astrcode_core::{
     config::{
-        EffectiveConfig, ExtensionSettings, LlmSettings, ProviderAuthScheme, ProviderWireFormat,
+        EffectiveConfig, ExtensionSettings, LlmSettings, ModelSelection, ProviderAuthScheme,
+        ProviderWireFormat, SessionModelOverride, SessionModelTarget,
     },
     event::{DurableEvent, DurableEventPayload, StoredEvent, SystemPromptSource},
-    llm::{LlmError, LlmEvent, LlmProvider, ModelLimits, testing::ScriptedLlm},
+    llm::{
+        LlmError, LlmEvent, LlmProvider, ModelLimits, ModelProviderResolver, testing::ScriptedLlm,
+    },
     tool::{
         CreateRootSessionRequest, CreateSessionRequest, ForkSessionRequest, SessionAccess,
         SessionAccessPair, SessionApiError, SessionDeliveryOutcome, SessionLifecycleState,
@@ -546,12 +549,7 @@ fn build_test_ops_with_llm(
     store: Arc<dyn SessionStore>,
     llm_provider: Arc<dyn LlmProvider>,
 ) -> Arc<ServerSessionOperations> {
-    assemble_test_ops(
-        store,
-        llm_provider.clone(),
-        llm_provider,
-        mock_effective_config(),
-    )
+    assemble_test_ops(store, llm_provider, mock_effective_config(), None)
 }
 
 fn mock_llm_settings(model_id: &str) -> LlmSettings {
@@ -581,7 +579,6 @@ fn mock_llm_settings(model_id: &str) -> LlmSettings {
 fn mock_effective_config() -> EffectiveConfig {
     EffectiveConfig {
         llm: mock_llm_settings("mock"),
-        small_llm: mock_llm_settings("mock"),
         context: Default::default(),
         agent: Default::default(),
         permissions: Default::default(),
@@ -592,16 +589,23 @@ fn mock_effective_config() -> EffectiveConfig {
 fn assemble_test_ops(
     store: Arc<dyn SessionStore>,
     llm_provider: Arc<dyn LlmProvider>,
-    small_llm: Arc<dyn LlmProvider>,
     effective: EffectiveConfig,
+    resolver: Option<Arc<dyn ModelProviderResolver>>,
 ) -> Arc<ServerSessionOperations> {
     let extension_runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
-    let capabilities = astrcode_runtime::test_support::assemble_session_runtime_services_for_test(
-        llm_provider,
-        small_llm,
-        effective,
-        extension_runner,
-    );
+    let capabilities = match resolver {
+        Some(resolver) => Arc::new(astrcode_session::SessionRuntimeServices::new_with_resolver(
+            llm_provider,
+            effective,
+            astrcode_session::SessionExtensionPorts::from_adapter(extension_runner),
+            resolver,
+        )),
+        None => astrcode_runtime::test_support::assemble_session_runtime_services_for_test(
+            llm_provider,
+            effective,
+            extension_runner,
+        ),
+    };
     let session_manager = Arc::new(SessionManager::new(
         Arc::clone(&store),
         capabilities,
@@ -655,21 +659,67 @@ async fn create_root_session_persists_source_extension_attribution() {
     );
 }
 
+struct StaticCustomModelResolver {
+    llm: Arc<dyn LlmProvider>,
+}
+
+impl ModelProviderResolver for StaticCustomModelResolver {
+    fn resolve(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        let profile_name = if profile_name.is_empty() {
+            "alt-profile"
+        } else {
+            profile_name
+        };
+        Ok((
+            Arc::clone(&self.llm),
+            ModelSelection {
+                profile_name: profile_name.to_owned(),
+                model: model_id.to_owned(),
+                provider_kind: "mock".into(),
+            },
+        ))
+    }
+
+    fn resolve_preference(&self, raw_preference: &str) -> Result<SessionModelOverride, String> {
+        match raw_preference.trim() {
+            "mock-custom" | "alt-profile/mock-custom" => Ok(SessionModelOverride {
+                profile_name: "alt-profile".into(),
+                model_id: "mock-custom".into(),
+            }),
+            other => Err(format!("unknown model {other:?}")),
+        }
+    }
+
+    fn default_selection(&self) -> Option<ModelSelection> {
+        Some(ModelSelection {
+            profile_name: "default".into(),
+            model: "mock".into(),
+            provider_kind: "mock".into(),
+        })
+    }
+}
+
 #[tokio::test]
 async fn create_root_session_applies_extension_customization() {
     let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let llm = Arc::new(static_text_llm("unused"));
-    // 独立的小模型 id 才能证明 model_preference 走的是覆盖路径而非默认值巧合。
-    let mut effective = mock_effective_config();
-    effective.small_llm = mock_llm_settings("mock-small");
-    let ops = assemble_test_ops(Arc::clone(&store), llm.clone(), llm, effective);
+    let llm: Arc<dyn LlmProvider> = Arc::new(static_text_llm("unused"));
+    let ops = assemble_test_ops(
+        Arc::clone(&store),
+        Arc::clone(&llm),
+        mock_effective_config(),
+        Some(Arc::new(StaticCustomModelResolver { llm })),
+    );
 
     let created = ops
         .create_root_session(CreateRootSessionRequest {
             working_dir: ".".into(),
             source_extension: Some("channel-a".into()),
             system_prompt: Some("nightly reviewer mode".into()),
-            model_preference: Some("mock-small".into()),
+            model_preference: Some("mock-custom".into()),
             tool_selection: Some(SessionToolSelection::Only {
                 names: vec!["read".into()],
             }),
@@ -677,11 +727,18 @@ async fn create_root_session_applies_extension_customization() {
         .await
         .expect("create customized root session");
     let model = store
-        .session_read_model(&SessionId::new(created.session_id))
+        .session_read_model(&SessionId::new(created.session_id.clone()))
         .await
         .expect("read customized root session");
 
-    assert_eq!(model.identity.model_id, "mock-small");
+    assert_eq!(model.identity.model_id, "mock-custom");
+    assert_eq!(
+        model.identity.model_override,
+        Some(SessionModelOverride {
+            profile_name: "alt-profile".into(),
+            model_id: "mock-custom".into(),
+        })
+    );
     assert_eq!(
         model.system_prompt.extra.as_deref(),
         Some("nightly reviewer mode")
@@ -692,6 +749,22 @@ async fn create_root_session_applies_extension_customization() {
             names: vec!["read".into()]
         }
     );
+
+    // 动态切回全局默认，再切回显式模型。
+    let (reverted, is_override) = ops
+        .configure_session_model(
+            SessionAccess::same(&created.session_id),
+            SessionModelTarget::InheritDefault,
+        )
+        .await
+        .expect("revert session model to global default");
+    assert!(!is_override);
+    assert_eq!(reverted.model, "mock");
+    let updated = store
+        .session_read_model(&SessionId::new(created.session_id))
+        .await
+        .expect("read reverted root session");
+    assert_eq!(updated.identity.model_override, None);
 
     // "inherit" 回退 effective 默认模型(与子会话 spawn_child 语义一致)。
     let inherited = ops
@@ -709,6 +782,7 @@ async fn create_root_session_applies_extension_customization() {
         .await
         .expect("read inherit root session");
     assert_eq!(inherited_model.identity.model_id, "mock");
+    assert_eq!(inherited_model.identity.model_override, None);
     assert_eq!(inherited_model.system_prompt.extra, None);
 }
 

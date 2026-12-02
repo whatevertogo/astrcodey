@@ -30,7 +30,7 @@ export const SETTINGS_NAV_ITEMS: {
   {
     id: 'providers',
     label: '模型与提供商',
-    hint: '管理提供商来源、模型列表与主/小模型路由',
+    hint: '管理提供商来源、模型列表与全局默认模型',
     icon: 'plug',
   },
   {
@@ -215,16 +215,12 @@ export function isToggleOnlyThinking(
 export interface ModelSelection {
   profileName: string
   modelId: string
-  smallProfileName: string
-  smallModelId: string
   thinkingFormValue: ThinkingFormValue
 }
 
 export const EMPTY_MODEL_SELECTION: ModelSelection = {
   profileName: '',
   modelId: '',
-  smallProfileName: '',
-  smallModelId: '',
   thinkingFormValue: DEFAULT_THINKING_FORM,
 }
 
@@ -237,11 +233,9 @@ export function modelSelectionFromConfig(
   return {
     profileName: config.activeProfile,
     modelId: config.activeModel,
-    smallProfileName: config.activeSmallProfile ?? '',
-    smallModelId: config.activeSmallModel ?? '',
     thinkingFormValue: deriveThinkingFormValue(
       model?.thinkingCapability,
-      model?.thinking
+      model?.modelOptions?.thinking
     ),
   }
 }
@@ -253,7 +247,10 @@ export function deriveModelThinkingForm(
 ): ThinkingFormValue {
   const profile = profiles.find((p) => p.name === profileName)
   const model = profile?.models.find((m) => m.id === modelId)
-  return deriveThinkingFormValue(model?.thinkingCapability, model?.thinking)
+  return deriveThinkingFormValue(
+    model?.thinkingCapability,
+    model?.modelOptions?.thinking
+  )
 }
 
 export type PendingOperation =

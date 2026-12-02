@@ -136,29 +136,27 @@ host_operations! {
         response: crate::wire::extension_http::ExtensionHttpResponse,
         description: "Dispatch a request to another extension's public HTTP route",
     }
-    LlmMainChat {
-        name: "astrcode.llm.main_chat",
-        required: Some(ExtensionCapability::MainModel),
+    LlmChat {
+        name: "astrcode.llm.chat",
+        required: Some(ExtensionCapability::Model),
         context: None,
         group: Llm,
-        backend: MainLlm,
+        backend: Llm,
         request: crate::wire::host::HostLlmChatRequest,
         response: crate::wire::host::HostLlmChatOutput,
-        description: "Chat with the host-configured live main LLM provider",
+        description: "Chat with the current session model, global default model, or an explicit model override",
         supports_stream: true,
         cancelable: true,
     }
-    LlmSmallChat {
-        name: "astrcode.llm.small_chat",
-        required: Some(ExtensionCapability::SmallModel),
+    LlmListModels {
+        name: "astrcode.llm.list_models",
+        required: None,
         context: None,
         group: Llm,
-        backend: SmallLlm,
-        request: crate::wire::host::HostLlmChatRequest,
-        response: crate::wire::host::HostLlmChatOutput,
-        description: "Chat with the host-configured small LLM",
-        supports_stream: true,
-        cancelable: true,
+        backend: Llm,
+        request: crate::wire::host::EmptyRequest,
+        response: crate::wire::host::HostListModelsOutput,
+        description: "List available configured provider profiles and models",
     }
     NetworkClient {
         name: "astrcode.network.client",
@@ -272,6 +270,16 @@ host_operations! {
         request: crate::wire::host::HostConfigureSessionToolsRequest,
         response: crate::wire::host::HostConfigureSessionToolsOutput,
         description: "Configure the tool-name boundary used by subsequent session turns",
+    }
+    SessionControlConfigureModel {
+        name: "astrcode.session.control.configure_model",
+        required: Some(ExtensionCapability::SessionControl),
+        context: Session,
+        group: Session,
+        backend: SessionOperations,
+        request: crate::wire::host::HostConfigureSessionModelRequest,
+        response: crate::wire::host::HostConfigureSessionModelOutput,
+        description: "Configure or clear the session-level model override used by subsequent turns",
     }
     SessionControlCreate {
         name: "astrcode.session.control.create",
@@ -623,6 +631,56 @@ host_operations! {
         response: crate::wire::session::HostCreateSessionOutput,
         description: "Fork a session into a new top-level session owned by the calling extension",
     }
+    SessionRootConfigureModel {
+        name: "astrcode.session.root.configure_model",
+        required: Some(ExtensionCapability::InputDelivery),
+        context: None,
+        group: Session,
+        backend: SessionOperationsAndReader,
+        request: crate::wire::host::HostConfigureSessionModelRequest,
+        response: crate::wire::host::HostConfigureSessionModelOutput,
+        description: "Configure or clear the model override for an owned top-level session",
+    }
+    StorageGet {
+        name: "astrcode.storage.get",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDir,
+        request: crate::wire::host::HostStorageGetRequest,
+        response: crate::wire::host::HostStorageGetOutput,
+        description: "Read a JSON value from extension-scoped persistent KV storage",
+    }
+    StorageSet {
+        name: "astrcode.storage.set",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDirAndTasks,
+        request: crate::wire::host::HostStorageSetRequest,
+        response: crate::wire::host::Acknowledgement,
+        description: "Store a JSON value in extension-scoped persistent KV storage",
+    }
+    StorageDelete {
+        name: "astrcode.storage.delete",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDirAndTasks,
+        request: crate::wire::host::HostStorageDeleteRequest,
+        response: crate::wire::host::HostStorageDeleteOutput,
+        description: "Delete a key from extension-scoped persistent KV storage",
+    }
+    StorageList {
+        name: "astrcode.storage.list",
+        required: None,
+        context: None,
+        group: Storage,
+        backend: GlobalStoreDir,
+        request: crate::wire::host::HostStorageListRequest,
+        response: crate::wire::host::HostStorageListOutput,
+        description: "List keys in extension-scoped persistent KV storage",
+    }
 }
 
 /// Session/workspace context an operation requires the host to resolve before dispatch.
@@ -639,6 +697,7 @@ pub enum HostOperationGroup {
     Llm,
     Session,
     Context,
+    Storage,
     Workspace,
     ToolResult,
     Process,
@@ -651,14 +710,15 @@ pub enum HostOperationGroup {
 /// HostRouter checks before dispatching, one variant per injectable backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostBackendRequirement {
-    MainLlm,
-    SmallLlm,
+    Llm,
     SessionEventReader,
     SessionReader,
     SessionOperations,
     SessionOperationsAndReader,
     SessionStoreDir,
     SessionStoreDirAndTasks,
+    GlobalStoreDir,
+    GlobalStoreDirAndTasks,
     EventSender,
     WorkspaceDir,
     WorkspaceDirAndTasks,
@@ -757,10 +817,9 @@ mod tests {
                 !spec.supports_stream || spec.cancelable,
                 "{operation:?} streaming operations must be cancelable"
             );
-            assert_eq!(
-                spec.supports_stream,
-                spec.group == HostOperationGroup::Llm,
-                "{operation:?} only the llm group has a stream handler"
+            assert!(
+                !spec.supports_stream || spec.group == HostOperationGroup::Llm,
+                "{operation:?} streaming is only supported for the llm group"
             );
         }
     }

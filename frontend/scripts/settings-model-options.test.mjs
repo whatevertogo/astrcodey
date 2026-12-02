@@ -452,7 +452,9 @@ import {
             budgetMax: null,
             canDisable: false,
           },
-          thinking: { enabled: true, effort: 'high' },
+          modelOptions: {
+            thinking: { enabled: true, effort: 'high' },
+          },
         },
       ],
     },

@@ -205,6 +205,7 @@ mod tests {
                 DurableEventPayload::SessionStarted(SessionStarted {
                     working_dir: "D:/work/project".into(),
                     model_id: "model".into(),
+                    model_override: None,
                     parent: None,
                     tool_selection: SessionToolSelection::default(),
                     source_extension: None,

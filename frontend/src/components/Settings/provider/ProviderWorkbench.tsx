@@ -379,15 +379,13 @@ export function ProviderWorkbench({
         await api.updateActiveSelection(
           selectedSavedProfile.name,
           modelId,
-          configView.activeSmallProfile ?? undefined,
-          configView.activeSmallModel ?? undefined,
           configView.approvalMode
         )
         await onRefreshConfig()
         onBumpModelRefreshKey()
         onSetFeedback({
           kind: 'success',
-          message: `已将 ${selectedSavedProfile.name} / ${modelId} 设为主模型`,
+          message: `已将 ${selectedSavedProfile.name} / ${modelId} 设为全局默认模型`,
         })
       } catch (err) {
         onSetFeedback({
@@ -407,83 +405,6 @@ export function ProviderWorkbench({
       selectedSavedProfile,
     ]
   )
-
-  const handleActivateSmall = useCallback(
-    async (profileName: string, modelId: string) => {
-      if (!configView) return
-      onSetOperation({
-        kind: 'activate-selection',
-        profileName,
-        modelId,
-      })
-      onSetFeedback(null)
-      try {
-        await api.updateActiveSelection(
-          configView.activeProfile,
-          configView.activeModel,
-          profileName,
-          modelId,
-          configView.approvalMode
-        )
-        await onRefreshConfig()
-        onBumpModelRefreshKey()
-        onSetFeedback({
-          kind: 'success',
-          message: `已将 ${profileName} / ${modelId} 设为小模型`,
-        })
-      } catch (err) {
-        onSetFeedback({
-          kind: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        })
-      } finally {
-        onSetOperation(null)
-      }
-    },
-    [
-      configView,
-      onBumpModelRefreshKey,
-      onRefreshConfig,
-      onSetFeedback,
-      onSetOperation,
-    ]
-  )
-
-  const handleClearSmallModel = useCallback(async () => {
-    if (!configView) return
-    onSetOperation({
-      kind: 'activate-selection',
-      profileName: configView.activeProfile,
-      modelId: configView.activeModel,
-    })
-    onSetFeedback(null)
-    try {
-      await api.updateActiveSelection(
-        configView.activeProfile,
-        configView.activeModel,
-        undefined,
-        undefined,
-        configView.approvalMode,
-        true
-      )
-      await onRefreshConfig()
-      onBumpModelRefreshKey()
-      onSetFeedback({ kind: 'success', message: '小模型已恢复为跟随主模型' })
-    } catch (err) {
-      onSetFeedback({
-        kind: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      })
-    } finally {
-      onSetOperation(null)
-    }
-  }, [
-    configView,
-    onBumpModelRefreshKey,
-    onRefreshConfig,
-    onSetFeedback,
-    onSetOperation,
-  ])
 
   const handleTestSpecificModel = useCallback(
     async (profileName: string, modelId: string) => {
@@ -543,7 +464,7 @@ export function ProviderWorkbench({
     onSetOperation({ kind: 'remove-profile', profileName: targetName })
     onSetFeedback(null)
     try {
-      const res = await api.removeProviderPreset(targetName)
+      const res = await api.removeProfile(targetName)
       await onRefreshConfig()
       onBumpModelRefreshKey()
       setDirtyDrafts((prev) => {
@@ -627,27 +548,21 @@ export function ProviderWorkbench({
     onSetFeedback(null)
   }, [onSetFeedback, profiles])
 
-  const currentSmallProfile = configView?.activeSmallProfile || null
-  const currentSmallModel = configView?.activeSmallModel || null
-  const hasExplicitSmall = Boolean(currentSmallProfile && currentSmallModel)
-  const mainKey = configView
+  const defaultModelKey = configView
     ? `${configView.activeProfile}:${configView.activeModel}`
     : ''
-  const smallKey = hasExplicitSmall
-    ? `${currentSmallProfile}:${currentSmallModel}`
-    : mainKey
 
   return (
     <div className="space-y-4">
-      {/* 顶部当前主/小模型路由摘要条 */}
-      <section className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-surface p-4 shadow-soft md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-center">
+      {/* 顶部全局默认模型摘要条 */}
+      <section className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-surface p-4 shadow-soft md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
         <div className="min-w-0 rounded-lg border border-border bg-surface-soft px-3.5 py-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-text-muted">
-              当前主模型
+              全局默认模型（新会话默认继承，可在对话内按会话单独切换）
             </span>
             <Badge variant="success" dot>
-              主对话
+              全局默认
             </Badge>
           </div>
           <div className="mt-1 flex items-center justify-between gap-2">
@@ -683,63 +598,9 @@ export function ProviderWorkbench({
                   )
                 }
               >
-                {testingModelKey === mainKey ? '测试中...' : '测试'}
+                {testingModelKey === defaultModelKey ? '测试中...' : '测试'}
               </Button>
             )}
-          </div>
-        </div>
-
-        <div className="min-w-0 rounded-lg border border-border bg-surface-soft px-3.5 py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-medium text-text-muted">
-              当前小模型（摘要/辅助）
-            </span>
-            <Badge variant={hasExplicitSmall ? 'accent' : 'neutral'}>
-              {hasExplicitSmall ? '独立指定' : '跟随主模型'}
-            </Badge>
-          </div>
-          <div className="mt-1 flex items-center justify-between gap-2">
-            <span
-              className={cn(
-                'min-w-0 truncate text-[13px]',
-                hasExplicitSmall || configView?.activeModel
-                  ? 'font-mono font-semibold text-text-primary'
-                  : 'font-medium text-text-muted'
-              )}
-            >
-              {hasExplicitSmall
-                ? `${currentSmallProfile} / ${currentSmallModel}`
-                : configView?.activeModel
-                  ? `${configView.activeProfile} / ${configView.activeModel}`
-                  : '尚未配置'}
-            </span>
-            <div className="flex shrink-0 items-center gap-1">
-              {hasExplicitSmall && currentSmallProfile && currentSmallModel && (
-                <>
-                  <Button
-                    variant="ghost"
-                    className="h-7 px-2 text-[12px]"
-                    disabled={busy}
-                    onClick={() =>
-                      void handleTestSpecificModel(
-                        currentSmallProfile,
-                        currentSmallModel
-                      )
-                    }
-                  >
-                    {testingModelKey === smallKey ? '测试中...' : '测试'}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    className="h-7 px-2 text-[12px]"
-                    disabled={busy}
-                    onClick={() => void handleClearSmallModel()}
-                  >
-                    恢复跟随
-                  </Button>
-                </>
-              )}
-            </div>
           </div>
         </div>
 
@@ -770,7 +631,6 @@ export function ProviderWorkbench({
           sources={sources}
           selectedKey={effectiveSelectedKey}
           activeProfile={configView?.activeProfile ?? ''}
-          activeSmallProfile={configView?.activeSmallProfile}
           disabled={busy}
           onSelect={(key) => {
             setSelectedKey(key)
@@ -798,8 +658,6 @@ export function ProviderWorkbench({
           }
           activeProfile={configView?.activeProfile ?? ''}
           activeModel={configView?.activeModel ?? ''}
-          activeSmallProfile={configView?.activeSmallProfile}
-          activeSmallModel={configView?.activeSmallModel}
           isDirty={activeDraftDirty}
           saving={saving}
           busy={busy}
@@ -829,11 +687,6 @@ export function ProviderWorkbench({
           onAddModel={(id) => void handleAddModel(id)}
           onRemoveModel={(id) => void handleRemoveModel(id)}
           onActivateMain={(id) => void handleActivateMain(id)}
-          onActivateSmall={(id) => {
-            if (selectedSavedProfile) {
-              void handleActivateSmall(selectedSavedProfile.name, id)
-            }
-          }}
           onTestModel={(id) => {
             if (selectedSavedProfile) {
               void handleTestSpecificModel(selectedSavedProfile.name, id)

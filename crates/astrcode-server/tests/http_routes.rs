@@ -27,13 +27,14 @@ use astrcode_extensions::{Extension, testing::extension_runner_with_extensions};
 use astrcode_protocol::{
     events::ClientNotification,
     http::{
-        ApplyProviderPresetResponseDto, CommandCompletionResponse, CommandInvokeResponse,
-        CompactSessionResponse, ConfigureSessionToolsResponse, ConversationBlockDto,
-        ConversationErrorEnvelopeDto, ConversationItemsPageResponseDto,
-        ConversationSnapshotResponseDto, ConversationStateResponseDto, CreateDirectoryResponseDto,
-        CreateSessionResponseDto, CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto,
+        CommandCompletionResponse, CommandInvokeResponse, CompactSessionResponse,
+        ConfigureSessionToolsResponse, ConversationBlockDto, ConversationErrorEnvelopeDto,
+        ConversationItemsPageResponseDto, ConversationSnapshotResponseDto,
+        ConversationStateResponseDto, CreateDirectoryResponseDto, CreateSessionResponseDto,
+        CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto,
         ListDirectoriesResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
-        SessionListResponseDto, SlashCommandListResponseDto, ToolSelectionDto,
+        RemoveProfileResponseDto, SessionListResponseDto, SessionModelResponseDto,
+        SlashCommandListResponseDto, ToolSelectionDto, UpsertProfileResponseDto,
     },
     wire::{ProviderAuthSchemeDto, ProviderWireFormatDto},
 };
@@ -512,25 +513,27 @@ async fn provider_catalog_route_returns_endpoint_presets() {
 }
 
 #[tokio::test]
-async fn provider_preset_apply_persists_profile_from_catalog() {
+async fn profile_upsert_and_remove_persist_and_clear_active_profile() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();
     let body = serde_json::json!({
-        "providerId": "qwen",
-        "endpointId": "dashscope-compatible",
-        "profileName": "qwen-test",
-        "activate": false
+        "name": "qwen-test",
+        "providerKind": "qwen",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "apiKey": "env:DASHSCOPE_API_KEY",
+        "models": [{ "id": "qwen3-coder-plus" }]
     })
     .to_string();
 
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    let applied: ApplyProviderPresetResponseDto =
+    let upserted: UpsertProfileResponseDto =
         serde_json::from_slice(&body_bytes(response).await).unwrap();
-    assert_eq!(applied.profile_name, "qwen-test");
-    assert_eq!(applied.model_id, "qwen3-coder-plus");
-    assert!(!applied.activated);
+    assert_eq!(upserted.profile_name, "qwen-test");
+    assert!(!upserted.activated);
 
     let config = runtime.config_manager().raw_config_snapshot();
     let profile = config
@@ -556,24 +559,28 @@ async fn concurrent_config_updates_preserve_both_profiles() {
     let app = router(Arc::clone(&runtime)).unwrap();
     let first = post_json_owned(
         app.clone(),
-        "/api/config/provider-preset/apply",
+        "/api/config/profiles/upsert",
         serde_json::json!({
-            "providerId": "qwen",
-            "endpointId": "dashscope-compatible",
-            "profileName": "concurrent-qwen",
-            "activate": false
+            "name": "concurrent-qwen",
+            "providerKind": "qwen",
+            "wireFormat": "openai_chat_completions",
+            "authScheme": "bearer",
+            "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "apiKey": "env:DASHSCOPE_API_KEY",
+            "models": [{ "id": "qwen3-coder-plus" }]
         })
         .to_string(),
     );
     let second = post_json_owned(
         app,
-        "/api/config/provider-preset/apply",
+        "/api/config/profiles/upsert",
         serde_json::json!({
-            "providerId": "openai-compatible",
+            "name": "concurrent-compatible",
+            "providerKind": "openai-compatible",
+            "wireFormat": "openai_chat_completions",
+            "authScheme": "bearer",
             "baseUrl": "https://concurrent.example.test/v1",
-            "profileName": "concurrent-compatible",
-            "modelId": "test-model",
-            "activate": false
+            "models": [{ "id": "test-model" }]
         })
         .to_string(),
     );
@@ -597,25 +604,27 @@ async fn concurrent_config_updates_preserve_both_profiles() {
 }
 
 #[tokio::test]
-async fn provider_preset_apply_uses_submitted_api_key() {
+async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();
     let body = serde_json::json!({
-        "providerId": "openai-compatible",
+        "name": "openai-compatible",
+        "providerKind": "openai-compatible",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
         "baseUrl": "https://api.example.test/v1",
         "apiKey": "test-key-from-settings",
-        "modelId": "custom-model",
-        "activate": true
+        "models": [{ "id": "custom-model" }],
+        "activateModelId": "custom-model"
     })
     .to_string();
 
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    let applied: ApplyProviderPresetResponseDto =
+    let applied: UpsertProfileResponseDto =
         serde_json::from_slice(&body_bytes(response).await).unwrap();
     assert_eq!(applied.profile_name, "openai-compatible");
-    assert_eq!(applied.model_id, "custom-model");
     assert!(applied.activated);
 
     let config = runtime.config_manager().raw_config_snapshot();
@@ -630,13 +639,17 @@ async fn provider_preset_apply_uses_submitted_api_key() {
     assert_eq!(profile.api_key.as_deref(), Some("test-key-from-settings"));
 
     let body = serde_json::json!({
-        "providerId": "openai-compatible",
+        "originalName": "openai-compatible",
+        "name": "openai-compatible",
+        "providerKind": "openai-compatible",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
         "baseUrl": "https://api.changed.example.test/v1",
-        "modelId": "custom-model",
-        "activate": true
+        "models": [{ "id": "custom-model" }],
+        "activateModelId": "custom-model"
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let config = runtime.config_manager().raw_config_snapshot();
@@ -652,9 +665,13 @@ async fn provider_preset_apply_uses_submitted_api_key() {
         "profileName": "openai-compatible"
     })
     .to_string();
-    let response = post_json_owned(app, "/api/config/provider-preset/remove", body).await;
+    let response = post_json_owned(app, "/api/config/profiles/remove", body).await;
 
     assert_eq!(response.status(), StatusCode::OK);
+    let removed: RemoveProfileResponseDto =
+        serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(removed.removed_profile_name, "openai-compatible");
+    assert!(removed.active_profile.is_empty());
     let config = runtime.config_manager().raw_config_snapshot();
     assert!(config.active_profile.is_empty());
     assert!(config.active_model.is_empty());
@@ -690,15 +707,17 @@ async fn model_options_rejects_unknown_model() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();
 
-    // First create a profile via provider preset
+    // First create a profile
     let body = serde_json::json!({
-        "providerId": "qwen",
-        "endpointId": "dashscope-compatible",
-        "profileName": "test-profile",
-        "activate": false
+        "name": "test-profile",
+        "providerKind": "qwen",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "models": [{ "id": "qwen3-coder-plus" }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     // Now try updating a non-existent model
@@ -723,13 +742,15 @@ async fn model_options_rejects_thinking_without_capability() {
 
     // openai-compatible has no built-in thinking capability
     let body = serde_json::json!({
-        "providerId": "openai-compatible",
-        "profileName": "nocap-profile",
+        "name": "nocap-profile",
+        "providerKind": "openai-compatible",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
         "baseUrl": "https://api.example.com/v1",
-        "activate": false
+        "models": [{ "id": "gpt-4.1" }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     // Try enabling thinking (should fail since no capability exists)
@@ -753,16 +774,18 @@ async fn model_options_persists_thinking() {
     let app = router(Arc::clone(&runtime)).unwrap();
 
     // deepseek has built-in thinking capability (OpenAiChat, toggle-only)
+    let deepseek_default_model = "deepseek-v4-flash";
     let body = serde_json::json!({
-        "providerId": "deepseek",
-        "endpointId": "official",
-        "profileName": "thinking-test",
-        "activate": false
+        "name": "thinking-test",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "models": [{ "id": deepseek_default_model }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let deepseek_default_model = "deepseek-v4-flash";
 
     // Persist thinking config (toggle-only, no effort needed)
     let body = serde_json::json!({
@@ -801,16 +824,18 @@ async fn model_options_can_disable_thinking() {
     let app = router(Arc::clone(&runtime)).unwrap();
 
     // Use deepseek which has a built-in thinking capability
+    let deepseek_default_model = "deepseek-v4-flash";
     let body = serde_json::json!({
-        "providerId": "deepseek",
-        "endpointId": "official",
-        "profileName": "disable-test",
-        "activate": false
+        "name": "disable-test",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "models": [{ "id": deepseek_default_model }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let deepseek_default_model = "deepseek-v4-flash";
 
     // Set enabled first
     let body = serde_json::json!({
@@ -853,14 +878,15 @@ async fn model_options_can_disable_thinking() {
     );
 
     let body = serde_json::json!({
-        "providerId": "openai",
-        "endpointId": "official",
-        "profileName": "cannot-disable-test",
-        "modelId": "o3-mini",
-        "activate": false
+        "name": "cannot-disable-test",
+        "providerKind": "openai",
+        "wireFormat": "openai_responses",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.openai.com/v1",
+        "models": [{ "id": "o3-mini" }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = serde_json::json!({
@@ -881,16 +907,18 @@ async fn model_options_null_thinking_restores_model_default() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();
 
+    let deepseek_default_model = "deepseek-v4-flash";
     let body = serde_json::json!({
-        "providerId": "deepseek",
-        "endpointId": "official",
-        "profileName": "null-test",
-        "activate": false
+        "name": "null-test",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "models": [{ "id": deepseek_default_model }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let deepseek_default_model = "deepseek-v4-flash";
 
     // Send request with thinking: null (explicit null)
     let body = serde_json::json!({
@@ -921,16 +949,18 @@ async fn get_config_exposes_thinking_and_capability() {
     let app = router(Arc::clone(&runtime)).unwrap();
 
     // deepseek has built-in thinking capability (OpenAiChat mapping)
+    let deepseek_default_model = "deepseek-v4-flash";
     let body = serde_json::json!({
-        "providerId": "deepseek",
-        "endpointId": "official",
-        "profileName": "config-test",
-        "activate": false
+        "name": "config-test",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "models": [{ "id": deepseek_default_model }]
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/provider-preset/apply", body).await;
+    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let deepseek_default_model = "deepseek-v4-flash";
 
     // Set thinking
     let body = serde_json::json!({
@@ -951,12 +981,10 @@ async fn get_config_exposes_thinking_and_capability() {
     let model = &test_profile["models"][0];
     assert_eq!(model["id"], deepseek_default_model);
 
-    // model_options should include thinking
+    // model_options should include thinking; top-level duplicate `thinking` should be gone
     let opts = &model["modelOptions"];
     assert_eq!(opts["thinking"]["enabled"], true);
-
-    // top-level thinking should mirror model_options.thinking
-    assert_eq!(model["thinking"]["enabled"], true);
+    assert!(model.get("thinking").is_none());
 
     // thinking_capability should be present (deepseek has built-in capability)
     let cap = &model["thinkingCapability"];
@@ -1028,23 +1056,7 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
         StatusCode::OK
     );
 
-    // 3. 设置小模型为 reasoner
-    let set_small = serde_json::json!({
-        "activeProfile": "ds-work",
-        "activeModel": "deepseek-v4-flash",
-        "activeSmallProfile": "ds-work",
-        "activeSmallModel": "deepseek-reasoner",
-        "approvalMode": "manual"
-    })
-    .to_string();
-    assert_eq!(
-        post_json_owned(app.clone(), "/api/config/active-selection", set_small)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-
-    // 4. 明文 key 在 GET /api/config 中绝不返回 apiKeyHint；替换为 env: 引用后返回 hint
+    // 3. 明文 key 在 GET /api/config 中绝不返回 apiKeyHint；替换为 env: 引用后返回 hint
     let cfg_before = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
     let ds_before = cfg_before["profiles"]
         .as_array()
@@ -1056,10 +1068,13 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
     assert_eq!(ds_before["capabilities"]["streamUsage"], true);
     assert_eq!(ds_before["models"][0]["maxTokens"], 12288);
     assert_eq!(ds_before["models"][0]["contextLimit"], 131072);
-    assert_eq!(ds_before["models"][0]["thinking"]["enabled"], true);
+    assert_eq!(
+        ds_before["models"][0]["modelOptions"]["thinking"]["enabled"],
+        true
+    );
 
-    // 5. 重命名当前激活的 profile（省略 apiKey 保留已存密钥），activeProfile/activeSmallProfile
-    //    应同步迁移并保留 thinking
+    // 4. 重命名当前激活的 profile（省略 apiKey 保留已存密钥），activeProfile 应同步迁移并保留
+    //    thinking
     let rename_body = serde_json::json!({
         "originalName": "ds-work",
         "name": "ds-renamed",
@@ -1097,14 +1112,18 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
 
     let cfg_renamed = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
     assert_eq!(cfg_renamed["activeProfile"], "ds-renamed");
-    assert_eq!(cfg_renamed["activeSmallProfile"], "ds-renamed");
+    assert!(cfg_renamed.get("activeSmallProfile").is_none());
+    assert!(cfg_renamed.get("activeSmallModel").is_none());
     let ds_after = cfg_renamed["profiles"]
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["name"] == "ds-renamed")
         .unwrap();
-    assert_eq!(ds_after["models"][0]["thinking"]["enabled"], true);
+    assert_eq!(
+        ds_after["models"][0]["modelOptions"]["thinking"]["enabled"],
+        true
+    );
     let ds_env = cfg_renamed["profiles"]
         .as_array()
         .unwrap()
@@ -1112,24 +1131,114 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
         .find(|p| p["name"] == "ds-env-hint")
         .unwrap();
     assert_eq!(ds_env["apiKeyHint"], "env:DEEPSEEK_CUSTOM_KEY");
+}
 
-    // 6. clearSmallModel 应清空小模型配置
-    let clear_small = serde_json::json!({
-        "activeProfile": "ds-renamed",
-        "activeModel": "deepseek-v4-flash",
-        "clearSmallModel": true,
-        "approvalMode": "manual"
+#[tokio::test]
+async fn get_and_configure_session_model_roundtrip_and_errors() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    let upsert_body = serde_json::json!({
+        "name": "ds-session",
+        "providerKind": "deepseek",
+        "wireFormat": "openai_chat_completions",
+        "authScheme": "bearer",
+        "baseUrl": "https://api.deepseek.com",
+        "apiKey": "sk-session-test",
+        "models": [
+            { "id": "deepseek-chat" },
+            { "id": "deepseek-reasoner" }
+        ],
+        "activateModelId": "deepseek-chat"
     })
     .to_string();
     assert_eq!(
-        post_json_owned(app.clone(), "/api/config/active-selection", clear_small)
+        post_json_owned(app.clone(), "/api/config/profiles/upsert", upsert_body)
             .await
             .status(),
         StatusCode::OK
     );
-    let cfg_cleared = get_json::<serde_json::Value>(app, "/api/config").await;
-    assert!(cfg_cleared["activeSmallProfile"].is_null());
-    assert!(cfg_cleared["activeSmallModel"].is_null());
+
+    let create_resp = post_json_owned(
+        app.clone(),
+        "/api/sessions",
+        serde_json::json!({ "workingDir": "." }).to_string(),
+    )
+    .await;
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: CreateSessionResponseDto =
+        serde_json::from_slice(&body_bytes(create_resp).await).unwrap();
+
+    // 默认跟随全局默认
+    let initial: SessionModelResponseDto = get_json(
+        app.clone(),
+        &format!("/api/sessions/{}/model", created.session_id),
+    )
+    .await;
+    assert_eq!(initial.profile_name, "ds-session");
+    assert_eq!(initial.model_id, "deepseek-chat");
+    assert!(!initial.is_override);
+
+    // 显式覆盖当前会话模型
+    let set_override = put_json_owned(
+        app.clone(),
+        &format!("/api/sessions/{}/model", created.session_id),
+        serde_json::json!({
+            "profileName": "ds-session",
+            "modelId": "deepseek-reasoner"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(set_override.status(), StatusCode::OK);
+    let updated: SessionModelResponseDto =
+        serde_json::from_slice(&body_bytes(set_override).await).unwrap();
+    assert_eq!(updated.profile_name, "ds-session");
+    assert_eq!(updated.model_id, "deepseek-reasoner");
+    assert!(updated.is_override);
+
+    let fetched: SessionModelResponseDto = get_json(
+        app.clone(),
+        &format!("/api/sessions/{}/model", created.session_id),
+    )
+    .await;
+    assert!(fetched.is_override);
+    assert_eq!(fetched.model_id, "deepseek-reasoner");
+
+    // 恢复跟随全局默认
+    let reset = put_json_owned(
+        app.clone(),
+        &format!("/api/sessions/{}/model", created.session_id),
+        serde_json::json!({ "inheritDefault": true }).to_string(),
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::OK);
+    let reset_dto: SessionModelResponseDto =
+        serde_json::from_slice(&body_bytes(reset).await).unwrap();
+    assert_eq!(reset_dto.model_id, "deepseek-chat");
+    assert!(!reset_dto.is_override);
+
+    // 非法模型返回 400
+    let invalid = put_json_owned(
+        app.clone(),
+        &format!("/api/sessions/{}/model", created.session_id),
+        serde_json::json!({
+            "profileName": "ds-session",
+            "modelId": "missing-model"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    // 不存在的会话返回 404
+    let missing = put_json_owned(
+        app,
+        "/api/sessions/nonexistent-session/model",
+        serde_json::json!({ "inheritDefault": true }).to_string(),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3479,6 +3588,19 @@ async fn post_json_owned(app: Router, uri: &str, body: String) -> axum::response
     .unwrap()
 }
 
+async fn put_json_owned(app: Router, uri: &str, body: String) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn get_json<T: serde::de::DeserializeOwned>(app: Router, uri: &str) -> T {
     let response = app
         .oneshot(
@@ -3771,7 +3893,6 @@ async fn runtime_with_event_store(
 ) -> Arc<ServerRuntime> {
     let effective = EffectiveConfig {
         llm: mock_llm_settings(),
-        small_llm: mock_llm_settings(),
         context: ContextSettings {
             auto_compact_enabled: true,
             predictive_compact_enabled: false,
@@ -3798,7 +3919,6 @@ async fn runtime_with_event_store(
             .await
             .unwrap();
     let capabilities = astrcode_server::test_support::assemble_session_runtime_services_for_test(
-        llm_provider.clone(),
         llm_provider.clone(),
         effective.clone(),
         extension_runner.clone(),
@@ -3857,7 +3977,6 @@ async fn runtime_with_event_store(
     .commit_with(move |extension_generation| {
         publish_capabilities.publish_runtime_generation_for_extension(
             effective,
-            llm_provider.clone(),
             llm_provider,
             extension_generation,
         );

@@ -78,32 +78,9 @@ impl CommandHandler {
     // ─── 模型选择 ───────────────────────────────────────────────────────
 
     /// 将全局模型选择立即写入当前 session；其他顶层 session 在下次 turn 前同步。
-    async fn configure_focused_session_model(&self) -> Result<(), HandlerError> {
-        let Some(session_id) = self.focused_session_id.clone() else {
-            return Ok(());
-        };
-        let model_id = self
-            .runtime
-            .runtime_services()
-            .read_effective()
-            .llm
-            .model_id
-            .clone();
-        let session = self.runtime.session_manager().open(session_id).await?;
-        session
-            .configure_model(model_id)
-            .await
-            .map_err(HandlerError::Session)?;
-        self.runtime
-            .session_manager()
-            .sync_durable_events(session.id())
-            .await;
-        Ok(())
-    }
-
     /// 启动交互式模型选择流程。
-    pub(in crate::handler) fn start_model_selection(&mut self) {
-        let notification = self.model_selection.start();
+    pub(in crate::handler) fn start_model_selection(&mut self, session_id: Option<SessionId>) {
+        let notification = self.model_selection.start(session_id);
         self.event_bus.send_notification(notification);
     }
 
@@ -117,11 +94,6 @@ impl CommandHandler {
             .model_selection
             .handle_response(request_id, value)
             .await?;
-
-        // 交互式选择完成时更新当前 session 的持久化模型。
-        if self.model_selection.is_idle() {
-            self.configure_focused_session_model().await?;
-        }
 
         self.event_bus.send_notification(notification);
         Ok(())

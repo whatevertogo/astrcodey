@@ -2,9 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use astrcode_core::{
     config::ModelSelection,
-    llm::{
-        LlmError, LlmEvent, LlmMessage, LlmProvider, LlmProviderBindings, LlmRequest, ModelLimits,
-    },
+    llm::{LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, ModelLimits},
     tool::{ToolCapabilities, ToolExecutionContext, ToolHostServices, access::ResourceLease},
     types::SessionId,
 };
@@ -99,8 +97,7 @@ impl Extension for ModelBindingProbeExtension {
     fn manifest(&self) -> astrcode_extension_sdk::extension::ExtensionManifest {
         manifest("turn-model-binding-probe")
             .version("test")
-            .capability(ExtensionCapability::MainModel)
-            .capability(ExtensionCapability::SmallModel)
+            .capability(ExtensionCapability::Model)
             .build()
     }
 
@@ -126,22 +123,17 @@ impl Extension for ModelBindingProbeExtension {
     }
 }
 
-async fn invoke_model_pair(call: &impl ExtensionCall) -> Result<String, ExtensionError> {
+async fn invoke_model(call: &impl ExtensionCall) -> Result<String, ExtensionError> {
     let models = call.host().models()?;
-    let main = models
-        .main_chat(vec![LlmMessage::user("main probe")])
-        .await?;
-    let small = models
-        .small_chat(vec![LlmMessage::user("small probe")])
-        .await?;
-    Ok(format!("{}|{}", main.content, small.content))
+    let response = models.chat(vec![LlmMessage::user("probe")]).await?;
+    Ok(response.content)
 }
 
 #[async_trait::async_trait]
 impl LifecycleHandler for ModelBindingProbeHook {
     async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
-        let pair = invoke_model_pair(&ctx).await?;
-        self.calls.lock().unwrap().push(pair);
+        let output = invoke_model(&ctx).await?;
+        self.calls.lock().unwrap().push(output);
         Ok(HookResult::Allow)
     }
 }
@@ -158,22 +150,22 @@ impl ToolHandler for ModelBindingProbeTool {
         &self,
         ctx: ToolContext,
     ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
-        Ok(ToolResult::success(invoke_model_pair(&ctx).await?).into())
+        Ok(ToolResult::success(invoke_model(&ctx).await?).into())
     }
 }
 
-fn runtime_hook_call(bindings: LlmProviderBindings) -> RuntimeHookCallContext {
+fn runtime_hook_call(provider: Arc<dyn LlmProvider>) -> RuntimeHookCallContext {
     RuntimeHookCallContext::new(
         "session",
         "/workspace",
-        ModelSelection::simple("main-model"),
+        ModelSelection::simple("session-model"),
         None,
     )
     .with_turn_id("turn")
-    .with_llm_providers(bindings)
+    .with_llm_provider(provider)
 }
 
-fn tool_context(bindings: LlmProviderBindings) -> ToolExecutionContext {
+fn tool_context(provider: Arc<dyn LlmProvider>) -> ToolExecutionContext {
     ToolExecutionContext::new(
         SessionId::new("session"),
         "/workspace",
@@ -181,7 +173,7 @@ fn tool_context(bindings: LlmProviderBindings) -> ToolExecutionContext {
         None,
         ToolCapabilities {
             host: ToolHostServices {
-                llm_providers: Some(bindings),
+                llm_provider: Some(provider),
                 ..Default::default()
             },
             ..Default::default()
@@ -195,15 +187,11 @@ fn tool_context(bindings: LlmProviderBindings) -> ToolExecutionContext {
 
 #[tokio::test]
 async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
-    let old_main: Arc<dyn LlmProvider> = Arc::new(TaggedProvider("old-main"));
-    let old_small: Arc<dyn LlmProvider> = Arc::new(TaggedProvider("old-small"));
-    let new_main: Arc<dyn LlmProvider> = Arc::new(TaggedProvider("new-main"));
-    let new_small: Arc<dyn LlmProvider> = Arc::new(TaggedProvider("new-small"));
-    let live_main = Arc::new(LiveProvider::new(Arc::clone(&old_main)));
-    let live_small = Arc::new(LiveProvider::new(Arc::clone(&old_small)));
+    let old_provider: Arc<dyn LlmProvider> = Arc::new(TaggedProvider("old-session"));
+    let new_provider: Arc<dyn LlmProvider> = Arc::new(TaggedProvider("new-session"));
+    let live_provider = Arc::new(LiveProvider::new(Arc::clone(&old_provider)));
     let router = Arc::new(HostRouter::from_backends(HostBackends {
-        main_llm: Some(live_main.clone()),
-        small_llm: Some(live_small.clone()),
+        default_llm: Some(live_provider.clone()),
         ..Default::default()
     }));
     let hook_calls = Arc::new(Mutex::new(Vec::new()));
@@ -223,12 +211,10 @@ async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
         .into_iter()
         .find(|tool| tool.definition().name == "turnModelBindingProbe")
         .unwrap();
-    let old_bindings = LlmProviderBindings::new(Arc::clone(&old_main), Arc::clone(&old_small));
-    let old_hook = runtime_lifecycle_context(runtime_hook_call(old_bindings.clone()), None, 0);
-    let old_tool = tool_context(old_bindings);
+    let old_hook = runtime_lifecycle_context(runtime_hook_call(Arc::clone(&old_provider)), None, 0);
+    let old_tool = tool_context(Arc::clone(&old_provider));
 
-    live_main.publish(Arc::clone(&new_main));
-    live_small.publish(Arc::clone(&new_small));
+    live_provider.publish(Arc::clone(&new_provider));
 
     runner
         .emit_lifecycle(LifecycleEvent::TurnStart, old_hook)
@@ -239,23 +225,22 @@ async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
         .await
         .unwrap();
 
-    let new_bindings = LlmProviderBindings::new(new_main, new_small);
     runner
         .emit_lifecycle(
             LifecycleEvent::TurnStart,
-            runtime_lifecycle_context(runtime_hook_call(new_bindings.clone()), None, 0),
+            runtime_lifecycle_context(runtime_hook_call(Arc::clone(&new_provider)), None, 0),
         )
         .await
         .unwrap();
     let new_tool_result = tool
-        .execute(serde_json::json!({}), &tool_context(new_bindings))
+        .execute(serde_json::json!({}), &tool_context(new_provider))
         .await
         .unwrap();
 
     assert_eq!(
         hook_calls.lock().unwrap().as_slice(),
-        ["old-main|old-small", "new-main|new-small"]
+        ["old-session", "new-session"]
     );
-    assert_eq!(old_tool_result.content, "old-main|old-small");
-    assert_eq!(new_tool_result.content, "new-main|new-small");
+    assert_eq!(old_tool_result.content, "old-session");
+    assert_eq!(new_tool_result.content, "new-session");
 }

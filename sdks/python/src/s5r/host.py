@@ -26,8 +26,8 @@ class HostOperation:
 
     EVENT_EMIT = "astrcode.event.emit"
     EXTENSION_HTTP_PUBLIC = "astrcode.extension.http.public"
-    LLM_MAIN_CHAT = "astrcode.llm.main_chat"
-    LLM_SMALL_CHAT = "astrcode.llm.small_chat"
+    LLM_CHAT = "astrcode.llm.chat"
+    LLM_LIST_MODELS = "astrcode.llm.list_models"
     NETWORK_CLIENT = "astrcode.network.client"
     PROCESS_SPAWN = "astrcode.process.spawn"
     PROCESS_START = "astrcode.process.start"
@@ -38,6 +38,7 @@ class HostOperation:
     PROCESS_KILL = "astrcode.process.kill"
     PROCESS_LIST = "astrcode.process.list"
     SESSION_CONTROL_CANCEL_TURN = "astrcode.session.control.cancel_turn"
+    SESSION_CONTROL_CONFIGURE_MODEL = "astrcode.session.control.configure_model"
     SESSION_CONTROL_CONFIGURE_TOOLS = "astrcode.session.control.configure_tools"
     SESSION_CONTROL_CREATE = "astrcode.session.control.create"
     SESSION_CONTROL_DISPOSE = "astrcode.session.control.dispose"
@@ -59,6 +60,7 @@ class HostOperation:
     SESSION_INSPECT_READ_MODEL = "astrcode.session.inspect.read_model"
     SESSION_INSPECT_SNAPSHOT = "astrcode.session.inspect.snapshot"
     SESSION_READ_EVENTS = "astrcode.session.read_events"
+    SESSION_ROOT_CONFIGURE_MODEL = "astrcode.session.root.configure_model"
     SESSION_ROOT_CREATE = "astrcode.session.root.create"
     SESSION_ROOT_DISPOSE = "astrcode.session.root.dispose"
     SESSION_ROOT_FORK = "astrcode.session.root.fork"
@@ -66,6 +68,10 @@ class HostOperation:
     SESSION_ROOT_SUBMIT_TURN = "astrcode.session.root.submit_turn"
     SESSION_STATE_READ = "astrcode.session.state.read"
     SESSION_STATE_WRITE = "astrcode.session.state.write"
+    STORAGE_GET = "astrcode.storage.get"
+    STORAGE_SET = "astrcode.storage.set"
+    STORAGE_DELETE = "astrcode.storage.delete"
+    STORAGE_LIST = "astrcode.storage.list"
     TOOL_RESULT_READ = "astrcode.tool_result.read"
     WORKSPACE_APPLY_PATCH = "astrcode.workspace.apply_patch"
     WORKSPACE_EDIT = "astrcode.workspace.edit"
@@ -178,23 +184,17 @@ class EventClient:
 
 
 class ModelClient:
-    async def main_chat(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.LLM_MAIN_CHAT, request)
+    async def list_models(self) -> Any:
+        return await _call(HostOperation.LLM_LIST_MODELS, None)
 
-    async def small_chat(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.LLM_SMALL_CHAT, request)
+    async def chat(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.LLM_CHAT, request)
 
-    def main_chat_events(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        return _open_stream(HostOperation.LLM_MAIN_CHAT, request)
+    def chat_events(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        return _open_stream(HostOperation.LLM_CHAT, request)
 
-    def small_chat_events(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        return _open_stream(HostOperation.LLM_SMALL_CHAT, request)
-
-    async def main_chat_collected(self, request: Mapping[str, Any]) -> Any:
-        return await _collect(self.main_chat_events(request))
-
-    async def small_chat_collected(self, request: Mapping[str, Any]) -> Any:
-        return await _collect(self.small_chat_events(request))
+    async def chat_collected(self, request: Mapping[str, Any]) -> Any:
+        return await _collect(self.chat_events(request))
 
 
 def _root_create_request(
@@ -217,6 +217,12 @@ def _root_create_request(
 
 
 class SessionControlClient:
+    async def list_models(self) -> Any:
+        return await _call(HostOperation.LLM_LIST_MODELS, None)
+
+    async def configure_root_model(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SESSION_ROOT_CONFIGURE_MODEL, request)
+
     async def create_root(
         self,
         working_dir: str | None = None,
@@ -303,6 +309,9 @@ class SessionControlClient:
     async def configure_tools(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_CONTROL_CONFIGURE_TOOLS, request)
 
+    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SESSION_CONTROL_CONFIGURE_MODEL, request)
+
     async def recycle(self, request: Mapping[str, Any]) -> None:
         await _call_ack(HostOperation.SESSION_CONTROL_DISPOSE, request)
 
@@ -333,6 +342,38 @@ class SessionStateClient:
 
     async def write(self, request: Mapping[str, Any]) -> None:
         await _call_ack(HostOperation.SESSION_STATE_WRITE, request)
+
+
+class StorageClient:
+    """Extension-scoped persistent KV storage client (`astrcode.storage.*`)."""
+
+    def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]] = _call):
+        self._invoke = invoke
+
+    async def get(self, key: str) -> Any:
+        output = await self._invoke(HostOperation.STORAGE_GET, {"key": key})
+        return output.get("value")
+
+    async def set(self, key: str, value: Any) -> None:
+        result = await self._invoke(
+            HostOperation.STORAGE_SET, {"key": key, "value": value}
+        )
+        if not isinstance(result, Mapping) or result.get("ok") is not True:
+            raise S5rError.of(
+                WireErrorCode.INVALID_RESPONSE,
+                f"{HostOperation.STORAGE_SET} returned unexpected acknowledgement {result!r}",
+            )
+
+    async def delete(self, key: str) -> bool:
+        output = await self._invoke(HostOperation.STORAGE_DELETE, {"key": key})
+        return bool(output.get("deleted"))
+
+    async def list(self, prefix: str | None = None) -> list[str]:
+        request: dict[str, Any] = {}
+        if prefix is not None:
+            request["prefix"] = prefix
+        output = await self._invoke(HostOperation.STORAGE_LIST, request)
+        return list(output.get("keys", ()))
 
 
 class SessionInspectClient:
@@ -458,8 +499,14 @@ class BackgroundHost:
     def services(self) -> ServiceClient:
         return ServiceClient(self._invoke)
 
+    def storage(self) -> StorageClient:
+        return StorageClient(self._invoke)
+
     def root_sessions(self) -> BackgroundRootSessionClient:
         return BackgroundRootSessionClient(self._invoke)
+
+    async def list_models(self) -> Any:
+        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
 
 
 class BackgroundRootSessionClient:
@@ -467,6 +514,12 @@ class BackgroundRootSessionClient:
 
     def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]]):
         self._invoke = invoke
+
+    async def list_models(self) -> Any:
+        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
+
+    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+        return await self._invoke(HostOperation.SESSION_ROOT_CONFIGURE_MODEL, dict(request))
 
     async def create_root(
         self,
@@ -506,12 +559,62 @@ _MODELS = ModelClient()
 _SESSION_CONTROL = SessionControlClient()
 _SESSION_HISTORY = SessionHistoryClient()
 _SESSION_STATE = SessionStateClient()
+_STORAGE = StorageClient()
 _SESSION_INSPECT = SessionInspectClient()
 _WORKSPACE = WorkspaceClient()
 _TOOL_RESULTS = ToolResultClient()
 _PROCESS = ProcessClient()
 _NETWORK = NetworkClient()
 _EXTENSION_HTTP = ExtensionHttpClient()
+
+
+class WorkerHost:
+    """Explicit request-scoped host capability handle (`ctx.host`)."""
+
+    def supports(self, operation: str) -> bool:
+        return _binding().supports(operation)
+
+    def events(self) -> EventClient:
+        return _EVENTS
+
+    def models(self) -> ModelClient:
+        return _MODELS
+
+    def session_control(self) -> SessionControlClient:
+        return _SESSION_CONTROL
+
+    def session_history(self) -> SessionHistoryClient:
+        return _SESSION_HISTORY
+
+    def session_state(self) -> SessionStateClient:
+        return _SESSION_STATE
+
+    def storage(self) -> StorageClient:
+        return _STORAGE
+
+    def session_inspect(self) -> SessionInspectClient:
+        return _SESSION_INSPECT
+
+    def workspace(self) -> WorkspaceClient:
+        return _WORKSPACE
+
+    def tool_results(self) -> ToolResultClient:
+        return _TOOL_RESULTS
+
+    def process(self) -> ProcessClient:
+        return _PROCESS
+
+    def network(self) -> NetworkClient:
+        return _NETWORK
+
+    def services(self) -> ServiceClient:
+        return ServiceClient()
+
+    def extension_http(self) -> ExtensionHttpClient:
+        return _EXTENSION_HTTP
+
+
+_WORKER_HOST = WorkerHost()
 
 
 class HostClient:
@@ -543,6 +646,10 @@ class HostClient:
     @staticmethod
     def session_state() -> SessionStateClient:
         return _SESSION_STATE
+
+    @staticmethod
+    def storage() -> StorageClient:
+        return _STORAGE
 
     @staticmethod
     def session_inspect() -> SessionInspectClient:

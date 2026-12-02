@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Instant};
 
 use astrcode_core::{
     tool::{
-        FileObservation, FileObservationStore, LlmModelIds, ToolCapabilities, ToolDefinition,
-        ToolError, ToolExecutionContext, ToolResultArtifactReader, access::ResourceLease,
+        FileObservation, FileObservationStore, ToolCapabilities, ToolDefinition, ToolError,
+        ToolExecutionContext, ToolResultArtifactReader, access::ResourceLease,
     },
     types::TurnId,
 };
@@ -21,6 +21,20 @@ use crate::{ToolRegistry, session_runtime_services::RuntimeGenerationView};
 
 // ─── Runtime context types ──────────────────────────────────────────────
 
+/// Turn 级模型绑定：Pin 住该 turn 使用的 provider 实例与对应选型元数据。
+pub(crate) struct TurnModelBinding {
+    pub llm: Arc<dyn astrcode_core::llm::LlmProvider>,
+    pub selection: astrcode_core::config::ModelSelection,
+}
+
+/// Turn 级执行作用域：身份、工具白名单、存储路径与取消令牌。
+pub(crate) struct TurnToolScope {
+    pub turn_id: TurnId,
+    pub tool_selection: astrcode_core::tool::SessionToolSelection,
+    pub session_store_dir: Option<std::path::PathBuf>,
+    pub cancellation_token: CancellationToken,
+}
+
 /// Turn 级工具上下文：hook 共享字段 + session 基础设施能力。
 #[derive(Clone)]
 pub(crate) struct TurnToolContext {
@@ -33,31 +47,28 @@ impl TurnToolContext {
         session: &Session,
         runtime_generation: &RuntimeGenerationView,
         session_state: &astrcode_session_projection::SessionReadModel,
-        turn_id: TurnId,
-        tool_selection: astrcode_core::tool::SessionToolSelection,
-        session_store_dir: Option<std::path::PathBuf>,
-        cancellation_token: CancellationToken,
+        model: TurnModelBinding,
+        scope: TurnToolScope,
     ) -> Self {
         let effective = runtime_generation.effective();
         let approval_history = session.runtime().approval_history();
         let permission_chain = crate::permission::build_default_chain(effective);
-        let llm_providers =
-            runtime_generation.llm_bindings_for_model_id(&session_state.identity.model_id);
         let shared = crate::turn_context::SharedTurnContext {
             session_id: session.id().clone(),
-            turn_id: Some(turn_id),
+            turn_id: Some(scope.turn_id),
             working_dir: session_state.identity.working_dir.clone(),
-            model_id: session_state.identity.model_id.clone(),
-            llm_providers,
-            session_store_dir,
+            model_id: model.selection.model.clone(),
+            model_selection: model.selection,
+            llm_provider: model.llm,
+            session_store_dir: scope.session_store_dir,
             turn_event_sender: None,
             approval_mode: effective.agent.approval_mode,
-            tool_selection: Some(tool_selection),
+            tool_selection: Some(scope.tool_selection),
             permission_chain,
             approval_history,
-            cancellation_token,
+            cancellation_token: scope.cancellation_token,
         };
-        let capabilities = ToolRuntimeCapabilities::from_session(session, &shared, effective);
+        let capabilities = ToolRuntimeCapabilities::from_session(session, &shared);
         Self {
             shared,
             capabilities,
@@ -72,28 +83,21 @@ pub(crate) struct ToolRuntimeCapabilities {
     pub file_observation_store: Option<Arc<dyn FileObservationStore>>,
     /// 会话原子操作能力，供 agent 工具使用。
     pub session_ops: Option<Arc<dyn astrcode_core::tool::SessionOperations>>,
-    /// 分档模型 id（注入 ToolCapabilities 前由 runner 按能力裁剪）。
-    pub llm_models: LlmModelIds,
+    /// 当前会话 / turn 绑定的模型 id（注入 ToolCapabilities 前由 runner 按能力裁剪）。
+    pub model_id: Option<String>,
     /// session 在存储层的真实目录路径。
     pub session_store_dir: Option<std::path::PathBuf>,
 }
 
 impl ToolRuntimeCapabilities {
-    fn from_session(
-        session: &Session,
-        shared: &crate::turn_context::SharedTurnContext,
-        effective: &astrcode_core::config::EffectiveConfig,
-    ) -> Self {
+    fn from_session(session: &Session, shared: &crate::turn_context::SharedTurnContext) -> Self {
         let runtime = Arc::clone(&session.runtime);
         let runtime_services = session.runtime_services();
         Self {
             file_observation_store: Some(runtime.file_observation_store()),
             session_ops: runtime_services.session_ops(),
             session_store_dir: shared.session_store_dir.clone(),
-            llm_models: LlmModelIds {
-                main: Some(shared.model_id.clone()),
-                small: Some(effective.small_llm.model_id.clone()),
-            },
+            model_id: (!shared.model_id.is_empty()).then(|| shared.model_id.clone()),
         }
     }
 }
@@ -208,7 +212,7 @@ fn tool_capabilities_from_runtime(
     let capabilities = &turn.capabilities;
     ToolCapabilities {
         models: ToolModelAccess {
-            tiers: capabilities.llm_models.clone(),
+            model_id: capabilities.model_id.clone(),
         },
         paths: ToolSessionPaths {
             store_dir: capabilities.session_store_dir.clone(),
@@ -220,7 +224,7 @@ fn tool_capabilities_from_runtime(
             observation_store: capabilities.file_observation_store.clone(),
         },
         host: ToolHostServices {
-            llm_providers: Some(turn.shared.llm_providers.clone()),
+            llm_provider: Some(Arc::clone(&turn.shared.llm_provider)),
             result_reader: tool_result_reader,
             available_tools: Some(tools.as_ref().to_vec()),
         },
@@ -381,7 +385,7 @@ impl FileObservationStore for InMemoryFileObservationStore {
 #[cfg(test)]
 mod tests {
     use astrcode_core::{
-        llm::{LlmProviderBindings, testing::NeverLlm},
+        llm::testing::NeverLlm,
         permission::ApprovalMode,
         tool::{SessionToolSelection, Tool, ToolError, ToolOrigin, ToolResult},
         types::SessionId,
@@ -456,10 +460,8 @@ mod tests {
                     turn_id: Some(TurnId::new("turn-source")),
                     working_dir: "/workspace".into(),
                     model_id: "model".into(),
-                    llm_providers: LlmProviderBindings::new(
-                        Arc::new(NeverLlm::new("test does not call the LLM")),
-                        Arc::new(NeverLlm::new("test does not call the LLM")),
-                    ),
+                    model_selection: astrcode_core::config::ModelSelection::simple("model"),
+                    llm_provider: Arc::new(NeverLlm::new("test does not call the LLM")),
                     session_store_dir: None,
                     turn_event_sender: None,
                     approval_mode: ApprovalMode::default(),
@@ -471,7 +473,7 @@ mod tests {
                 capabilities: ToolRuntimeCapabilities {
                     file_observation_store: None,
                     session_ops: None,
-                    llm_models: LlmModelIds::default(),
+                    model_id: None,
                     session_store_dir: None,
                 },
             },

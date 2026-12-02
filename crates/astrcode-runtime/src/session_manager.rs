@@ -55,7 +55,11 @@ pub enum SessionManagerError {
 impl SessionManagerError {
     /// 底层存储报 `NotFound`（会话不存在）。
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Storage(StorageError::NotFound(_)))
+        matches!(
+            self,
+            Self::Storage(StorageError::NotFound(_))
+                | Self::Session(SessionError::Storage(StorageError::NotFound(_)))
+        )
     }
 }
 
@@ -191,6 +195,10 @@ impl SessionManager {
         &self.owned_tasks
     }
 
+    pub(crate) fn runtime_services(&self) -> &Arc<SessionRuntimeServices> {
+        &self.runtime_services
+    }
+
     pub async fn configure_session_tools(
         &self,
         session: &Session,
@@ -199,6 +207,57 @@ impl SessionManager {
         let effective = session.configure_tools(selection).await?;
         self.sync_durable_events(session.id()).await;
         Ok(effective)
+    }
+
+    /// 配置或清除会话级模型覆写并持久化到 Durable Event Log。
+    pub async fn configure_session_model(
+        &self,
+        session: &Session,
+        target: astrcode_core::config::SessionModelTarget,
+    ) -> Result<(astrcode_core::config::ModelSelection, bool), SessionManagerError> {
+        use astrcode_core::config::{ModelSelection, SessionModelOverride, SessionModelTarget};
+
+        let resolver = self.runtime_services.live_model_resolver();
+        let (override_value, selection, is_override) = match target {
+            SessionModelTarget::InheritDefault => {
+                let selection = resolver.default_selection().unwrap_or_else(|| {
+                    let effective = self.runtime_services.read_effective();
+                    ModelSelection {
+                        profile_name: String::new(),
+                        model: effective.llm.model_id.clone(),
+                        provider_kind: effective.llm.provider_kind.clone(),
+                    }
+                });
+                (None, selection, false)
+            },
+            SessionModelTarget::Explicit(requested) => {
+                let (_, selection) = resolver
+                    .resolve(&requested.profile_name, &requested.model_id)
+                    .map_err(SessionManagerError::InvalidRequest)?;
+                let normalized = SessionModelOverride {
+                    profile_name: selection.profile_name.clone(),
+                    model_id: selection.model.clone(),
+                };
+                (Some(normalized), selection, true)
+            },
+            SessionModelTarget::Preference(raw) => {
+                let override_ref = resolver
+                    .resolve_preference(&raw)
+                    .map_err(SessionManagerError::InvalidRequest)?;
+                let (_, selection) = resolver
+                    .resolve(&override_ref.profile_name, &override_ref.model_id)
+                    .map_err(SessionManagerError::InvalidRequest)?;
+                let normalized = SessionModelOverride {
+                    profile_name: selection.profile_name.clone(),
+                    model_id: selection.model.clone(),
+                };
+                (Some(normalized), selection, true)
+            },
+        };
+
+        session.configure_model_override(override_value).await?;
+        self.sync_durable_events(session.id()).await;
+        Ok((selection, is_override))
     }
 
     pub async fn open(&self, session_id: SessionId) -> Result<Session, SessionManagerError> {
@@ -757,11 +816,9 @@ mod tests {
         llm_settings.model_id = "mock-model".into();
         let noop = Arc::new(NoopRuntimePorts);
         Arc::new(SessionRuntimeServices::new(
-            Arc::clone(&llm),
             llm,
             EffectiveConfig {
-                llm: llm_settings.clone(),
-                small_llm: llm_settings,
+                llm: llm_settings,
                 context: Default::default(),
                 agent: Default::default(),
                 permissions: Default::default(),
@@ -1348,6 +1405,7 @@ mod tests {
         Session::create_with_params(SessionCreateParams {
             working_dir: ".".into(),
             model_id: "mock-model".into(),
+            model_override: None,
             parent_session_id: None,
             tool_selection: None,
             source_extension: None,
@@ -1512,6 +1570,7 @@ mod tests {
             .spawn_child(SpawnChildParams {
                 working_dir: ".".into(),
                 model_id: "mock-model".into(),
+                model_override: None,
                 agent_name: "worker".into(),
                 task: "test compensation".into(),
                 extra_system_prompt: None,
@@ -1542,6 +1601,7 @@ mod tests {
             .spawn_child(SpawnChildParams {
                 working_dir: ".".into(),
                 model_id: "mock-model".into(),
+                model_override: None,
                 agent_name: "worker".into(),
                 task: "test parent link sync compensation".into(),
                 extra_system_prompt: None,
@@ -1593,6 +1653,7 @@ mod tests {
             .spawn_child(SpawnChildParams {
                 working_dir: ".".into(),
                 model_id: "mock-model".into(),
+                model_override: None,
                 agent_name: "worker".into(),
                 task: "test lifecycle compensation".into(),
                 extra_system_prompt: None,
@@ -1825,6 +1886,7 @@ mod tests {
             .spawn_child(SpawnChildParams {
                 working_dir: ".".into(),
                 model_id: "mock-model".into(),
+                model_override: None,
                 agent_name: "worker".into(),
                 task: "replay nested custom events".into(),
                 extra_system_prompt: None,
@@ -2046,6 +2108,7 @@ mod tests {
                     .spawn_child(SpawnChildParams {
                         working_dir: ".".into(),
                         model_id: "mock-model".into(),
+                        model_override: None,
                         agent_name: "worker".into(),
                         task: "panic during lifecycle initialization".into(),
                         extra_system_prompt: None,
@@ -2202,6 +2265,7 @@ mod tests {
                 .spawn_child(SpawnChildParams {
                     working_dir: ".".into(),
                     model_id: "mock-model".into(),
+                    model_override: None,
                     agent_name: "worker".into(),
                     task: "block lifecycle initialization".into(),
                     extra_system_prompt: None,

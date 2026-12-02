@@ -19,7 +19,7 @@ use crate::{
     compaction::CompactTrigger,
     config::ModelSelection,
     event::EventSender,
-    llm::{LlmMessage, LlmProviderBindings},
+    llm::{LlmMessage, LlmProvider},
     message_attachment::MessageAttachment,
     permission::ApprovalMode,
     tool::{ToolDefinition, ToolResult},
@@ -449,7 +449,7 @@ pub struct RuntimeHookCallContext {
     model: ModelSelection,
     session_store_dir: Option<PathBuf>,
     event_tx: Option<EventSender>,
-    llm_providers: Option<LlmProviderBindings>,
+    llm_provider: Option<Arc<dyn LlmProvider>>,
     cancellation: CancellationToken,
 }
 
@@ -467,7 +467,7 @@ impl RuntimeHookCallContext {
             model,
             session_store_dir,
             event_tx: None,
-            llm_providers: None,
+            llm_provider: None,
             cancellation: CancellationToken::new(),
         }
     }
@@ -482,8 +482,8 @@ impl RuntimeHookCallContext {
         self
     }
 
-    pub fn with_llm_providers(mut self, llm_providers: LlmProviderBindings) -> Self {
-        self.llm_providers = Some(llm_providers);
+    pub fn with_llm_provider(mut self, llm_provider: Arc<dyn LlmProvider>) -> Self {
+        self.llm_provider = Some(llm_provider);
         self
     }
 
@@ -516,8 +516,8 @@ impl RuntimeHookCallContext {
         self.event_tx.as_ref()
     }
 
-    pub fn llm_providers(&self) -> Option<&LlmProviderBindings> {
-        self.llm_providers.as_ref()
+    pub fn llm_provider(&self) -> Option<&Arc<dyn LlmProvider>> {
+        self.llm_provider.as_ref()
     }
 
     pub fn cancellation(&self) -> &CancellationToken {

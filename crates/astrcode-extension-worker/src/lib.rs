@@ -41,8 +41,7 @@ pub mod worker_prelude {
             ProviderHookInput, ToolUseHookInput,
         },
         wire::{
-            CallContinuation, HandlerEffect, HandlerResult, ProviderContributionData,
-            ProviderContributionEffect,
+            HandlerEffect, HandlerResult, ProviderContributionData, ProviderContributionEffect,
         },
     };
 

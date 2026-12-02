@@ -67,7 +67,17 @@ where
 
 fn read_config_value<T: DeserializeOwned>(path: &Path) -> Result<T, ConfigStoreError> {
     let data = std::fs::read_to_string(path)?;
-    toml::from_str(&data).map_err(|error| friendly_deser_error(error.to_string(), path))
+    let mut value: toml::Value =
+        toml::from_str(&data).map_err(|error| friendly_deser_error(error.to_string(), path))?;
+    // 兼容已移除的 `activeSmallProfile` / `activeSmallModel` 旧配置键：加载时剥离，
+    // 让老 config.toml / overlay 无需手工编辑即可平滑迁移。
+    if let Some(table) = value.as_table_mut() {
+        table.remove("activeSmallProfile");
+        table.remove("activeSmallModel");
+    }
+    value
+        .try_into()
+        .map_err(|error| friendly_deser_error(error.to_string(), path))
 }
 
 fn serialize_config_value<T: Serialize>(
@@ -338,5 +348,27 @@ activeModel = "{active_model}"
         let loaded = store.load_last_known_good().await.unwrap().unwrap();
         assert_eq!(loaded.active_profile, "snapshot");
         assert_eq!(loaded.active_model, "snapshot-model");
+    }
+
+    #[tokio::test]
+    async fn load_strips_legacy_small_model_keys_and_drops_on_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join(".astrcode").join("config.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let legacy = format!(
+            "activeSmallProfile = \"legacy\"\nactiveSmallModel = \"legacy-small\"\n{}",
+            toml_config("deepseek", "deepseek-chat")
+        );
+        std::fs::write(&config_path, legacy).unwrap();
+        let store = FileConfigStore::new(config_path.clone());
+
+        let loaded = store.load().await.unwrap();
+        assert_eq!(loaded.active_profile, "deepseek");
+        assert_eq!(loaded.active_model, "deepseek-chat");
+
+        store.save(&loaded).await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("activeSmallProfile"));
+        assert!(!saved.contains("activeSmallModel"));
     }
 }

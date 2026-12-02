@@ -1,7 +1,7 @@
 //! s5r 扩展 E2E guest — 使用 Worker SDK（manifest 与 handler 一体注册）。
 
 use std::{
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -16,14 +16,9 @@ use astrcode_extension_sdk::{
     wire::ErrorPayload,
 };
 use astrcode_extension_worker::worker_prelude::*;
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-static PIPELINE_STEP_1_CALLS: AtomicU32 = AtomicU32::new(0);
-static PIPELINE_STEP_2_CALLS: AtomicU32 = AtomicU32::new(0);
-static PIPELINE_TOOL_CALLS: AtomicU32 = AtomicU32::new(0);
-static PIPELINE_LLM_OK: AtomicBool = AtomicBool::new(false);
 static PARALLEL_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static PARALLEL_PEAK: AtomicU32 = AtomicU32::new(0);
 
@@ -71,11 +66,6 @@ struct AddArgs {
 #[derive(Deserialize)]
 struct AskLlmArgs {
     prompt: String,
-}
-
-#[derive(Deserialize)]
-struct PipelineStepInput {
-    step: u64,
 }
 
 #[derive(Deserialize)]
@@ -127,7 +117,7 @@ async fn run() -> Result<(), ErrorPayload> {
 
     let mut worker = Worker::new(EXT_ID, "0.1.0");
     worker
-        .capability(ExtensionCapability::SmallModel)
+        .capability(ExtensionCapability::Model)
         .capability(ExtensionCapability::EmitCustomEvents)
         .capability(ExtensionCapability::WorkspaceRead)
         .capability(ExtensionCapability::SessionInspect)
@@ -264,44 +254,9 @@ async fn run() -> Result<(), ErrorPayload> {
         host_resource(HostResource::Model),
         tool_handler_args(|args: AskLlmArgs, _ctx| async move {
             let output = HostClient::models()
-                .small_chat(vec![LlmMessage::user(args.prompt)])
+                .chat(vec![LlmMessage::user(args.prompt)])
                 .await?;
             Ok(tool_text(output.content, false))
-        }),
-    )?;
-
-    worker.tool(
-        tool("pipeline_tool_step")
-            .description("Pipeline tool continuation probe")
-            .parameters(json!({ "type": "object" }))
-            .build(),
-        no_resources(),
-        tool_handler(|ctx| async move {
-            assert_eq!(ctx.session_id(), "e2e-session");
-            assert_eq!(ctx.working_dir(), std::path::Path::new("/tmp"));
-            PIPELINE_TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
-            Ok(tool_text("pipeline tool complete", false))
-        }),
-    )?;
-
-    worker.tool(
-        tool("pipeline_status")
-            .description("Pipeline status")
-            .parameters(json!({ "type": "object" }))
-            .build(),
-        no_resources(),
-        tool_handler(|_ctx| async move {
-            let step_1_calls = PIPELINE_STEP_1_CALLS.load(Ordering::SeqCst);
-            let step_2_calls = PIPELINE_STEP_2_CALLS.load(Ordering::SeqCst);
-            let tool_calls = PIPELINE_TOOL_CALLS.load(Ordering::SeqCst);
-            let llm_ok = PIPELINE_LLM_OK.load(Ordering::SeqCst);
-            Ok(tool_text(
-                format!(
-                    "step_1_calls={step_1_calls} step_2_calls={step_2_calls} \
-                     tool_calls={tool_calls} llm_ok={llm_ok}"
-                ),
-                false,
-            ))
         }),
     )?;
 
@@ -494,87 +449,6 @@ async fn run() -> Result<(), ErrorPayload> {
             Ok(PreToolUseResult::Allow)
         },
     ))?;
-
-    worker.hook(
-        LifecycleEvent::TurnEnd,
-        HookMode::NonBlocking,
-        hook_handler(|_ctx| async {
-            Ok(HandlerResult {
-                effect: HandlerEffect::Ok,
-                data: Value::Null,
-                continuations: vec![CallContinuation::Hook {
-                    on: "pipeline_step".into(),
-                    input: json!({ "step": 1 }),
-                }],
-            })
-        }),
-    )?;
-
-    worker.continuation_hook_handler(
-        "pipeline_step",
-        continuation_handler_args(|input: PipelineStepInput, _ctx| async move {
-            match input.step {
-                1 => {
-                    PIPELINE_STEP_1_CALLS.fetch_add(1, Ordering::SeqCst);
-                    Ok(HandlerResult {
-                        effect: HandlerEffect::Ok,
-                        data: Value::Null,
-                        continuations: vec![CallContinuation::Hook {
-                            on: "pipeline_step".into(),
-                            input: json!({ "step": 2 }),
-                        }],
-                    })
-                },
-                2 => {
-                    PIPELINE_STEP_2_CALLS.fetch_add(1, Ordering::SeqCst);
-                    let mut stream = HostClient::models()
-                        .small_chat_events(vec![LlmMessage::user("continuation pipeline")])
-                        .await?;
-                    let mut saw_started = false;
-                    let mut content = String::new();
-                    let mut completed = false;
-                    while let Some(event) = stream.next().await {
-                        match event {
-                            ModelStreamEvent::Started => saw_started = true,
-                            ModelStreamEvent::ContentDelta { content: delta } => {
-                                content.push_str(&delta);
-                            },
-                            ModelStreamEvent::Completed { .. } => completed = true,
-                            ModelStreamEvent::Failed { error } => {
-                                return Err(ErrorPayload {
-                                    code: error.code,
-                                    message: error.message,
-                                    hint: error.hint,
-                                    retryable: error.retryable,
-                                    details: error.details,
-                                });
-                            },
-                            _ => {},
-                        }
-                    }
-                    if !saw_started || content != "mock-llm-response" || !completed {
-                        return Err(ErrorPayload::new(
-                            WireErrorCode::InvalidResponse,
-                            "incremental model stream did not preserve event order",
-                        ));
-                    }
-                    PIPELINE_LLM_OK.store(true, Ordering::SeqCst);
-                    Ok(HandlerResult {
-                        effect: HandlerEffect::Ok,
-                        data: Value::Null,
-                        continuations: vec![CallContinuation::Tool {
-                            name: "pipeline_tool_step".into(),
-                            input: json!({}),
-                        }],
-                    })
-                },
-                _ => Err(ErrorPayload::new(
-                    WireErrorCode::InvalidRequest,
-                    format!("unknown pipeline step: {}", input.step),
-                )),
-            }
-        }),
-    )?;
 
     worker.on_shutdown(|| async {
         let Ok(path) = std::env::var("S5R_GUEST_SHUTDOWN_MARKER") else {

@@ -57,8 +57,6 @@ pub struct HandlerResult {
     pub effect: HandlerEffect,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub data: Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub continuations: Vec<CallContinuation>,
 }
 
 impl HandlerResult {
@@ -66,16 +64,11 @@ impl HandlerResult {
         Self {
             effect: HandlerEffect::Ok,
             data: Value::Null,
-            continuations: Vec::new(),
         }
     }
 
     pub fn effect(effect: HandlerEffect, data: Value) -> Self {
-        Self {
-            effect,
-            data,
-            continuations: Vec::new(),
-        }
+        Self { effect, data }
     }
 }
 
@@ -93,21 +86,6 @@ impl From<CustomEventDisposition> for HandlerResult {
             ),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "call", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CallContinuation {
-    Hook {
-        on: String,
-        #[serde(default)]
-        input: Value,
-    },
-    Tool {
-        name: String,
-        #[serde(default)]
-        input: Value,
-    },
 }
 
 #[cfg(test)]

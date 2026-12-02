@@ -3,4 +3,4 @@
 /**
  * POST /api/config/reload 响应。
  */
-export type ConfigReloadResponseDto = { activeProfile: string, activeModel: string, activeSmallProfile?: string | null, activeSmallModel?: string | null, };
+export type ConfigReloadResponseDto = { activeProfile: string, activeModel: string, };

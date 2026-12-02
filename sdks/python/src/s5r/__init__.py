@@ -37,7 +37,14 @@ from .frames import (
     encode_frame,
     parse_frame_header,
 )
-from .host import BackgroundHost, BackgroundRootSessionClient, HostClient, HostOperation
+from .host import (
+    BackgroundHost,
+    BackgroundRootSessionClient,
+    HostClient,
+    HostOperation,
+    StorageClient,
+    WorkerHost,
+)
 from .manifest import (
     CommandAvailability,
     CompactEvent,
@@ -74,6 +81,7 @@ from .results import (
     ToolPlan,
     tool_text,
 )
+from .schema import parse_docstring, schema_from_callable
 from .worker import Worker
 
 __version__ = "0.1.0"
@@ -118,6 +126,7 @@ __all__ = [
     "ServiceKey",
     "SlashCommand",
     "StdioTransport",
+    "StorageClient",
     "ToolDefinition",
     "ToolMode",
     "ToolPlan",
@@ -128,12 +137,15 @@ __all__ = [
     "WorkerCommandContext",
     "WorkerCommandInvocation",
     "WorkerCustomEventContext",
+    "WorkerHost",
     "WorkerInvocationContext",
     "WorkerServiceContext",
     "WorkerToolPlanContext",
     "encode_frame",
+    "parse_docstring",
     "parse_frame_header",
     "parse_hook_input",
     "parse_tool_arguments",
+    "schema_from_callable",
     "tool_text",
 ]

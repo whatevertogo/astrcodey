@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     compaction::CompactStrategy,
+    config::SessionModelOverride,
     llm::{LlmTokenUsage, TranscriptMessage},
     message_attachment::MessageAttachment,
     permission::{ApprovalDecision, ApprovalSource},
@@ -34,6 +35,8 @@ pub struct ParentSessionRef {
 pub struct SessionStarted {
     pub working_dir: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<SessionModelOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentSessionRef>,
     pub tool_selection: SessionToolSelection,
@@ -92,6 +95,10 @@ pub enum DurableEventPayload {
     SessionStarted(SessionStarted),
     ModelIdChanged {
         model_id: String,
+    },
+    SessionModelConfigured {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<SessionModelOverride>,
     },
     SessionToolsConfigured {
         selection: SessionToolSelection,

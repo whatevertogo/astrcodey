@@ -317,6 +317,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
         let session = Session::create_with_params(SessionCreateParams {
             working_dir: working_dir.path().to_string_lossy().into_owned(),
             model_id: "mock-model".into(),
+            model_override: None,
             parent_session_id: None,
             tool_selection: None,
             source_extension: None,

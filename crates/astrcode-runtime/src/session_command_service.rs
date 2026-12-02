@@ -151,6 +151,60 @@ impl SessionCommandService {
             .map_err(HandlerError::Session)
     }
 
+    pub async fn get_session_model(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<crate::config_manager::SessionModelInfo, HandlerError> {
+        let state = self
+            .runtime
+            .session_manager()
+            .read_model(session_id)
+            .await
+            .map_err(|error| match error {
+                error if error.is_not_found() => {
+                    HandlerError::SessionNotFound(session_id.to_string())
+                },
+                error => HandlerError::SessionManager(error),
+            })?;
+        Ok(self.runtime.config_manager().session_model_info(
+            state.identity.model_override.as_ref(),
+            &state.identity.model_id,
+        ))
+    }
+
+    pub async fn configure_session_model(
+        &self,
+        session_id: &SessionId,
+        target: astrcode_core::config::SessionModelTarget,
+    ) -> Result<crate::config_manager::SessionModelInfo, HandlerError> {
+        let session = self
+            .runtime
+            .session_manager()
+            .open(session_id.clone())
+            .await
+            .map_err(|error| match error {
+                error if error.is_not_found() => {
+                    HandlerError::SessionNotFound(session_id.to_string())
+                },
+                error => HandlerError::SessionManager(error),
+            })?;
+        self.runtime
+            .session_manager()
+            .configure_session_model(&session, target)
+            .await
+            .map_err(|error| match error {
+                crate::session_manager::SessionManagerError::InvalidRequest(message) => {
+                    HandlerError::InvalidRequest(message)
+                },
+                error => HandlerError::SessionManager(error),
+            })?;
+        let state = session.read_model().await.map_err(HandlerError::Session)?;
+        Ok(self.runtime.config_manager().session_model_info(
+            state.identity.model_override.as_ref(),
+            &state.identity.model_id,
+        ))
+    }
+
     pub async fn submit_input_with_completion(
         &self,
         session_id: SessionId,

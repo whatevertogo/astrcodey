@@ -253,6 +253,7 @@ async fn spawn_session(
     Session::create_with_params(SessionCreateParams {
         working_dir: working_dir.to_string_lossy().into_owned(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,

@@ -132,13 +132,6 @@
   --layout-assistant-indent: calc(
     var(--layout-avatar-size) + var(--layout-avatar-gap)
   );
-  /* Legacy aliases (kept for gradual migration) */
-  --chat-content-max-width: var(--layout-content-max-width);
-  --chat-composer-max-width: var(--layout-content-max-width);
-  --chat-content-horizontal-padding: var(--layout-page-padding-x);
-  --chat-assistant-content-offset: var(--layout-assistant-indent);
-  --chat-assistant-center-shift: 0px;
-  --chat-composer-shell-padding-x: 16px;
 }
 
 @media (max-width: 640px) {

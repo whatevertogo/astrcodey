@@ -241,8 +241,7 @@ pub fn tool_context(
     tool_name: impl Into<String>,
     call_id: Option<String>,
     arguments: serde_json::Value,
-    main_model_id: Option<String>,
-    small_model_id: Option<String>,
+    model_id: Option<String>,
     available_tools: Vec<ToolDefinition>,
 ) -> ToolContext {
     ToolContext::from_runtime(
@@ -251,8 +250,7 @@ pub fn tool_context(
         tool_name,
         call_id,
         arguments,
-        main_model_id,
-        small_model_id,
+        model_id,
         available_tools,
     )
 }

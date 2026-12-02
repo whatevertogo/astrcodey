@@ -100,3 +100,65 @@ pub struct HostConfigureSessionToolsRequest {
 pub struct HostConfigureSessionToolsOutput {
     pub selection: SessionToolSelectionDto,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostConfigureSessionModelRequest {
+    pub target_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_preference: Option<String>,
+    #[serde(default)]
+    pub inherit_default: bool,
+}
+
+impl HostConfigureSessionModelRequest {
+    pub fn for_model(
+        target_session_id: impl Into<String>,
+        profile_name: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            target_session_id: target_session_id.into(),
+            profile_name: Some(profile_name.into()),
+            model_id: Some(model_id.into()),
+            model_preference: None,
+            inherit_default: false,
+        }
+    }
+
+    pub fn for_preference(
+        target_session_id: impl Into<String>,
+        model_preference: impl Into<String>,
+    ) -> Self {
+        Self {
+            target_session_id: target_session_id.into(),
+            profile_name: None,
+            model_id: None,
+            model_preference: Some(model_preference.into()),
+            inherit_default: false,
+        }
+    }
+
+    pub fn inherit_default(target_session_id: impl Into<String>) -> Self {
+        Self {
+            target_session_id: target_session_id.into(),
+            profile_name: None,
+            model_id: None,
+            model_preference: None,
+            inherit_default: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostConfigureSessionModelOutput {
+    pub profile_name: String,
+    pub model_id: String,
+    pub provider_kind: String,
+    pub is_override: bool,
+}

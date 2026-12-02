@@ -38,8 +38,7 @@ fn backend_available(
 ) -> bool {
     match backend {
         HostBackendRequirement::ServiceDispatcher => ctx.service_dispatcher.is_some(),
-        HostBackendRequirement::MainLlm => router.llm.has_main(ctx.llm_providers.as_ref()),
-        HostBackendRequirement::SmallLlm => router.llm.has_small(ctx.llm_providers.as_ref()),
+        HostBackendRequirement::Llm => router.llm.is_available(ctx.llm_provider.as_ref()),
         HostBackendRequirement::SessionEventReader => router.session.has_event_reader(),
         HostBackendRequirement::SessionReader => router.session.has_session_reader(),
         HostBackendRequirement::SessionOperations => ctx.session_ops.is_some(),
@@ -49,6 +48,10 @@ fn backend_available(
         HostBackendRequirement::SessionStoreDir => ctx.session_store_dir.is_some(),
         HostBackendRequirement::SessionStoreDirAndTasks => {
             ctx.session_store_dir.is_some() && ctx.tasks.is_some()
+        },
+        HostBackendRequirement::GlobalStoreDir => router.global_store_dir.is_some(),
+        HostBackendRequirement::GlobalStoreDirAndTasks => {
+            router.global_store_dir.is_some() && ctx.tasks.is_some()
         },
         HostBackendRequirement::EventSender => ctx.event_tx.is_some(),
         HostBackendRequirement::WorkspaceDir => {

@@ -150,6 +150,7 @@ pub(crate) fn apply_event(
 
     match &event.payload {
         DurableEventPayload::ModelIdChanged { .. }
+        | DurableEventPayload::SessionModelConfigured { .. }
         | DurableEventPayload::SessionToolsConfigured { .. } => context.usage = None,
         DurableEventPayload::SessionForked {
             input_token_anchor, ..

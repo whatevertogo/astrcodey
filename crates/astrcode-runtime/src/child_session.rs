@@ -472,10 +472,25 @@ impl ChildSessionCoordinator {
             .map_err(SessionApiError::internal)?;
 
         let working_dir = parent_model.identity.working_dir.clone();
-        let model_id = request
+        let (model_id, model_override) = match request
             .model_preference
-            .filter(|m| m != "inherit" && !m.is_empty())
-            .unwrap_or_else(|| parent_model.identity.model_id.clone());
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "inherit")
+        {
+            Some(preference) => {
+                let resolved = self
+                    .session_manager
+                    .runtime_services()
+                    .resolve_model_preference(preference)
+                    .map_err(SessionApiError::InvalidInput)?;
+                (resolved.model_id.clone(), Some(resolved))
+            },
+            None => (
+                parent_model.identity.model_id.clone(),
+                parent_model.identity.model_override.clone(),
+            ),
+        };
         let task = self
             .session_manager
             .spawn_creation_task(async move {
@@ -483,6 +498,7 @@ impl ChildSessionCoordinator {
                     .spawn_child(astrcode_session::SpawnChildParams {
                         working_dir,
                         model_id,
+                        model_override,
                         agent_name: request.name,
                         task: String::new(),
                         extra_system_prompt: request.system_prompt,

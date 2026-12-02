@@ -93,6 +93,10 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             "/api/sessions/{id}/tools",
             put(sessions::configure_session_tools),
         )
+        .route(
+            "/api/sessions/{id}/model",
+            get(sessions::get_session_model).put(sessions::configure_session_model),
+        )
         .route("/api/sessions/{id}/stream", get(stream::session_stream))
         .route(
             "/api/sessions/{id}/event-consumers",
@@ -140,14 +144,7 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             "/api/config/provider-catalog",
             get(config::get_provider_catalog),
         )
-        .route(
-            "/api/config/provider-preset/apply",
-            post(config::apply_provider_preset),
-        )
-        .route(
-            "/api/config/provider-preset/remove",
-            post(config::remove_provider_preset),
-        )
+        .route("/api/config/profiles/remove", post(config::remove_profile))
         .route(
             "/api/config/profiles/upsert",
             post(config::upsert_profile_route),
@@ -199,11 +196,6 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route("/api/models/current", get(models::get_current_model))
         .route("/api/models", get(models::list_models))
         .route("/api/models/test", post(models::test_model))
-        .route(
-            "/api/models/small/current",
-            get(models::get_small_current_model),
-        )
-        .route("/api/models/small/test", post(models::test_small_model))
         .route("/api/shutdown", post(lifecycle::shutdown));
 
     let public_extension_http = Router::new()

@@ -132,8 +132,6 @@ export default function SettingsPage({
       await api.updateActiveSelection(
         configView.activeProfile,
         configView.activeModel,
-        configView.activeSmallProfile ?? undefined,
-        configView.activeSmallModel ?? undefined,
         yoloEnabled ? 'yolo' : 'manual'
       )
       const nextConfig = await api.getConfig()

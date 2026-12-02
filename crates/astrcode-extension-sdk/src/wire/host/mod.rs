@@ -179,11 +179,15 @@ pub mod network;
 pub mod process;
 pub mod session;
 pub mod session_state;
+pub mod storage;
 pub mod tool_result;
 pub mod workspace;
 
 pub use event::{HostEventEmitOutput, HostEventEmitRequest};
-pub use llm::{HostLlmChatOutput, HostLlmChatRequest, HostLlmContent, HostLlmMessage, HostLlmRole};
+pub use llm::{
+    HostAvailableModel, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
+    HostLlmContent, HostLlmMessage, HostLlmRole,
+};
 pub use network::{
     HOST_NETWORK_DEFAULT_TIMEOUT_MS, HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_REQUEST_BODY_BYTES,
     HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRedirectPolicy, HostNetworkRequest,
@@ -197,6 +201,7 @@ pub use process::{
     HostProcessState, HostProcessStatusOutput, HostProcessTargetRequest,
 };
 pub use session::{
+    HostConfigureSessionModelOutput, HostConfigureSessionModelRequest,
     HostConfigureSessionToolsOutput, HostConfigureSessionToolsRequest, HostSessionCancelOutput,
     HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
     HostSessionProviderMessagesOutput, HostSessionSummariesOutput, HostSessionSummary,
@@ -206,6 +211,11 @@ pub use session::{
 pub use session_state::{
     HOST_SESSION_STATE_KEY_MAX_LENGTH, HOST_SESSION_STATE_VALUE_MAX_BYTES,
     HostSessionStateReadOutput, HostSessionStateReadRequest, HostSessionStateWriteRequest,
+};
+pub use storage::{
+    HOST_STORAGE_KEY_MAX_LEN, HOST_STORAGE_VALUE_MAX_BYTES, HostStorageDeleteOutput,
+    HostStorageDeleteRequest, HostStorageGetOutput, HostStorageGetRequest, HostStorageListOutput,
+    HostStorageListRequest, HostStorageSetRequest, validate_storage_key,
 };
 pub use tool_result::{
     HOST_TOOL_RESULT_DEFAULT_MAX_BYTES, HOST_TOOL_RESULT_MAX_BYTES, HOST_TOOL_RESULT_MIN_BYTES,
@@ -304,6 +314,26 @@ mod tests {
             HostSessionStateWriteRequest {
                 key: "goal".into(),
                 content: "active".into(),
+            },
+            HostStorageGetRequest {
+                key: "prefs".into()
+            },
+            HostStorageGetOutput {
+                value: Some(json!({ "ok": true })),
+            },
+            HostStorageSetRequest {
+                key: "prefs".into(),
+                value: json!(42),
+            },
+            HostStorageDeleteRequest {
+                key: "prefs".into()
+            },
+            HostStorageDeleteOutput { deleted: true },
+            HostStorageListRequest {
+                prefix: Some("pr".into()),
+            },
+            HostStorageListOutput {
+                keys: vec!["prefs".into()],
             },
             HostLlmChatRequest::new(vec![user_message()]).with_max_output_tokens(512),
             HostLlmChatOutput {

@@ -11,7 +11,7 @@ use crate::{
         HostClientTransport, TypedEventClient, TypedExtensionHttpClient, TypedModelClient,
         TypedNetworkClient, TypedProcessClient, TypedSessionControlClient,
         TypedSessionHistoryClient, TypedSessionInspectClient, TypedSessionStateClient,
-        TypedToolResultClient, TypedWorkspaceClient,
+        TypedStorageClient, TypedToolResultClient, TypedWorkspaceClient,
     },
     model_stream::ModelStream,
     wire::ErrorPayload,
@@ -20,9 +20,10 @@ use crate::{
 use crate::{extension::ExtensionHttpDispatchRequest, llm::LlmMessage};
 pub use crate::{
     host::{
+        HostAvailableModel, HostConfigureSessionModelOutput, HostConfigureSessionModelRequest,
         HostConfigureSessionToolsOutput, HostConfigureSessionToolsRequest, HostEventEmitOutput,
-        HostEventEmitRequest, HostLlmChatOutput, HostLlmChatRequest, HostLlmContent,
-        HostLlmMessage, HostLlmRole, HostNetworkRedirectPolicy, HostNetworkRequest,
+        HostEventEmitRequest, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
+        HostLlmContent, HostLlmMessage, HostLlmRole, HostNetworkRedirectPolicy, HostNetworkRequest,
         HostNetworkResponse, HostOperation, HostProcessHandleOutput, HostProcessInputAction,
         HostProcessInputRequest, HostProcessListOutput, HostProcessOutput, HostProcessReadOutput,
         HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest, HostProcessState,
@@ -31,7 +32,9 @@ pub use crate::{
         HostSessionProviderMessagesOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
         HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionSummary,
         HostSessionTokenUsage, HostSessionTokenUsageOutput, HostSessionTranscript,
-        HostSessionTranscriptMessage, HostToolResultReadOutput, HostToolResultReadRequest,
+        HostSessionTranscriptMessage, HostStorageDeleteOutput, HostStorageDeleteRequest,
+        HostStorageGetOutput, HostStorageGetRequest, HostStorageListOutput, HostStorageListRequest,
+        HostStorageSetRequest, HostToolResultReadOutput, HostToolResultReadRequest,
         HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput,
         HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
         HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry, HostWorkspaceGrepMode,
@@ -209,10 +212,40 @@ impl BackgroundServiceClient {
         self.inner.invoke(service, input).await
     }
 }
+
+#[derive(Clone)]
+pub struct BackgroundStorageClient {
+    inner: TypedStorageClient<BoundHostTransport>,
+}
+
+impl BackgroundStorageClient {
+    pub async fn get(&self, key: impl Into<String>) -> Result<Option<Value>, ErrorPayload> {
+        self.inner.get(key).await
+    }
+
+    pub async fn set(&self, key: impl Into<String>, value: Value) -> Result<(), ErrorPayload> {
+        self.inner.set(key, value).await
+    }
+
+    pub async fn delete(&self, key: impl Into<String>) -> Result<bool, ErrorPayload> {
+        self.inner.delete(key).await
+    }
+
+    pub async fn list(&self, prefix: Option<String>) -> Result<Vec<String>, ErrorPayload> {
+        self.inner.list(prefix).await
+    }
+}
+
 impl BackgroundHost {
     pub fn services(&self) -> BackgroundServiceClient {
         BackgroundServiceClient {
             inner: crate::host::internal::TypedServiceClient::new(self.transport.clone()),
+        }
+    }
+
+    pub fn storage(&self) -> BackgroundStorageClient {
+        BackgroundStorageClient {
+            inner: TypedStorageClient::new(self.transport.clone()),
         }
     }
 
@@ -230,7 +263,14 @@ impl BackgroundHost {
     pub fn root_sessions(&self) -> BackgroundRootSessionClient {
         BackgroundRootSessionClient {
             inner: TypedSessionControlClient::new(self.transport.clone()),
+            models: TypedModelClient::new(self.transport.clone()),
         }
+    }
+
+    pub async fn list_models(&self) -> Result<HostListModelsOutput, ErrorPayload> {
+        TypedModelClient::new(self.transport.clone())
+            .list_models()
+            .await
     }
 }
 
@@ -238,6 +278,7 @@ impl BackgroundHost {
 #[derive(Clone)]
 pub struct BackgroundRootSessionClient {
     inner: TypedSessionControlClient<BoundHostTransport>,
+    models: TypedModelClient<BoundHostTransport>,
 }
 
 impl BackgroundRootSessionClient {
@@ -273,6 +314,17 @@ impl BackgroundRootSessionClient {
     ) -> Result<HostCreateSessionOutput, ErrorPayload> {
         self.inner.fork_root(request).await
     }
+
+    pub async fn configure_model(
+        &self,
+        request: HostConfigureSessionModelRequest,
+    ) -> Result<HostConfigureSessionModelOutput, ErrorPayload> {
+        self.inner.configure_root_model(request).await
+    }
+
+    pub async fn list_models(&self) -> Result<HostListModelsOutput, ErrorPayload> {
+        self.models.list_models().await
+    }
 }
 
 pub type ModelClient = TypedModelClient<WorkerHostTransport>;
@@ -280,12 +332,76 @@ pub type EventClient = TypedEventClient<WorkerHostTransport>;
 pub type SessionControlClient = TypedSessionControlClient<WorkerHostTransport>;
 pub type SessionHistoryClient = TypedSessionHistoryClient<WorkerHostTransport>;
 pub type SessionStateClient = TypedSessionStateClient<WorkerHostTransport>;
+pub type StorageClient = TypedStorageClient<WorkerHostTransport>;
 pub type SessionInspectClient = TypedSessionInspectClient<WorkerHostTransport>;
 pub type ToolResultClient = TypedToolResultClient<WorkerHostTransport>;
 pub type WorkspaceClient = TypedWorkspaceClient<WorkerHostTransport>;
 pub type ProcessClient = TypedProcessClient<WorkerHostTransport>;
 pub type NetworkClient = TypedNetworkClient<WorkerHostTransport>;
 pub type ExtensionHttpClient = TypedExtensionHttpClient<WorkerHostTransport>;
+
+/// Explicit request-scoped host capability handle exposed by worker handler contexts
+/// (`ctx.host()`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkerHost;
+
+impl WorkerHost {
+    pub fn supports(&self, operation: HostOperation) -> Result<bool, ErrorPayload> {
+        HostClient::host_supports(operation)
+    }
+
+    pub const fn events(&self) -> EventClient {
+        HostClient::events()
+    }
+
+    pub const fn models(&self) -> ModelClient {
+        HostClient::models()
+    }
+
+    pub const fn session_control(&self) -> SessionControlClient {
+        HostClient::session_control()
+    }
+
+    pub const fn session_history(&self) -> SessionHistoryClient {
+        HostClient::session_history()
+    }
+
+    pub const fn session_state(&self) -> SessionStateClient {
+        HostClient::session_state()
+    }
+
+    pub const fn storage(&self) -> StorageClient {
+        HostClient::storage()
+    }
+
+    pub const fn session_inspect(&self) -> SessionInspectClient {
+        HostClient::session_inspect()
+    }
+
+    pub const fn workspace(&self) -> WorkspaceClient {
+        HostClient::workspace()
+    }
+
+    pub const fn tool_results(&self) -> ToolResultClient {
+        HostClient::tool_results()
+    }
+
+    pub const fn process(&self) -> ProcessClient {
+        HostClient::process()
+    }
+
+    pub const fn network(&self) -> NetworkClient {
+        HostClient::network()
+    }
+
+    pub const fn services(&self) -> crate::host::internal::TypedServiceClient<WorkerHostTransport> {
+        HostClient::services()
+    }
+
+    pub const fn extension_http(&self) -> ExtensionHttpClient {
+        HostClient::extension_http()
+    }
+}
 
 /// Worker-side entry point for typed host domains.
 pub struct HostClient;
@@ -313,6 +429,10 @@ impl HostClient {
 
     pub const fn session_state() -> SessionStateClient {
         SessionStateClient::new(WorkerHostTransport)
+    }
+
+    pub const fn storage() -> StorageClient {
+        StorageClient::new(WorkerHostTransport)
     }
 
     pub const fn session_inspect() -> SessionInspectClient {
@@ -493,10 +613,24 @@ mod host_tests {
 
         async fn call(&self, capability: &str, input: Value) -> Result<Value, ErrorPayload> {
             match capability {
-                "astrcode.llm.main_chat" => {
+                "astrcode.llm.chat" => {
                     assert_eq!(input["messages"][0]["role"], "user");
-                    Ok(json!({ "content": "typed", "model": "main_llm" }))
+                    Ok(json!({ "content": "typed", "model": "llm" }))
                 },
+                "astrcode.llm.list_models" => Ok(json!({
+                    "models": [{
+                        "profile_name": "default",
+                        "model_id": "llm",
+                        "provider_kind": "openai"
+                    }]
+                })),
+                "astrcode.session.control.configure_model"
+                | "astrcode.session.root.configure_model" => Ok(json!({
+                    "profile_name": "default",
+                    "model_id": "llm",
+                    "provider_kind": "openai",
+                    "is_override": true
+                })),
                 "astrcode.network.client" => Ok(json!({
                     "final_url": "https://example.com/final",
                     "status": 200,
@@ -526,6 +660,9 @@ mod host_tests {
                     "session_id": "child-1"
                 })),
                 "astrcode.session.state.read" => Ok(json!({ "content": "active" })),
+                "astrcode.storage.get" => Ok(json!({ "value": { "theme": "dark" } })),
+                "astrcode.storage.delete" => Ok(json!({ "deleted": true })),
+                "astrcode.storage.list" => Ok(json!({ "keys": ["prefs"] })),
                 capability
                     if matches!(
                         capability,
@@ -543,9 +680,9 @@ mod host_tests {
                     Ok(json!({ "ok": false }))
                 },
                 "astrcode.event.emit" => Ok(json!({ "status": "accepted" })),
-                "astrcode.session.control.dispose" | "astrcode.session.state.write" => {
-                    Ok(json!({ "ok": true }))
-                },
+                "astrcode.session.control.dispose"
+                | "astrcode.session.state.write"
+                | "astrcode.storage.set" => Ok(json!({ "ok": true })),
                 _ => Ok(json!({
                     "capability": capability,
                     "host": self.marker,
@@ -558,7 +695,7 @@ mod host_tests {
             capability: &str,
             input: Value,
         ) -> Result<ModelStream, ErrorPayload> {
-            assert_eq!(capability, "astrcode.llm.main_chat");
+            assert_eq!(capability, "astrcode.llm.chat");
             assert_eq!(input["messages"][0]["role"], "user");
             Ok(ModelStream::from_stream(
                 futures_util::stream::iter([
@@ -569,7 +706,7 @@ mod host_tests {
                         content: "ped".into(),
                     },
                     astrcode_extension_sdk::wire::protocol::ModelStreamEvent::Completed {
-                        output: json!({ "content": "typed", "model": "main_llm" }),
+                        output: json!({ "content": "typed", "model": "llm" }),
                     },
                 ]),
                 CancellationToken::new(),
@@ -630,7 +767,7 @@ mod host_tests {
         let host = Arc::new(LimitedHost::default());
         with_host_api(host.clone(), async {
             assert!(HostClient::host_supports(HostOperation::EventEmit).unwrap());
-            assert!(!HostClient::host_supports(HostOperation::LlmMainChat).unwrap());
+            assert!(!HostClient::host_supports(HostOperation::LlmChat).unwrap());
 
             expect_backend_error(HostClient::events().emit(HostEventEmitRequest {
                 event_type: "review.completed".into(),
@@ -640,11 +777,11 @@ mod host_tests {
             .await;
             for error in [
                 HostClient::models()
-                    .main_chat(vec![LlmMessage::user("hello")])
+                    .chat(vec![LlmMessage::user("hello")])
                     .await
                     .unwrap_err(),
                 HostClient::models()
-                    .main_chat_collected(vec![LlmMessage::user("hello")])
+                    .chat_collected(vec![LlmMessage::user("hello")])
                     .await
                     .unwrap_err(),
             ] {
@@ -659,10 +796,9 @@ mod host_tests {
     async fn worker_clients_route_every_typed_host_operation() {
         let expected_operations = [
             HostOperation::EventEmit,
-            HostOperation::LlmMainChat,
-            HostOperation::LlmSmallChat,
-            HostOperation::LlmMainChat,
-            HostOperation::LlmSmallChat,
+            HostOperation::LlmChat,
+            HostOperation::LlmChat,
+            HostOperation::LlmListModels,
             HostOperation::ProcessSpawn,
             HostOperation::ProcessStart,
             HostOperation::ProcessRead,
@@ -680,6 +816,7 @@ mod host_tests {
             HostOperation::SessionRootState,
             HostOperation::SessionRootDispose,
             HostOperation::SessionRootFork,
+            HostOperation::SessionRootConfigureModel,
             HostOperation::SessionControlInjectOrStart,
             HostOperation::SessionControlQueueOrStart,
             HostOperation::SessionControlDeferContext,
@@ -691,6 +828,7 @@ mod host_tests {
             HostOperation::SessionControlCreate,
             HostOperation::SessionControlSubmitTurn,
             HostOperation::SessionControlConfigureTools,
+            HostOperation::SessionControlConfigureModel,
             HostOperation::SessionControlDispose,
             HostOperation::SessionHistoryList,
             HostOperation::SessionHistoryTranscript,
@@ -712,6 +850,10 @@ mod host_tests {
             HostOperation::SessionInspectSnapshot,
             HostOperation::SessionInspectReadModel,
             HostOperation::SessionInspectProviderMessages,
+            HostOperation::StorageGet,
+            HostOperation::StorageSet,
+            HostOperation::StorageDelete,
+            HostOperation::StorageList,
         ];
         let covered = expected_operations.iter().copied().collect::<HashSet<_>>();
         let expected = crate::host::internal::HOST_OPERATION_SPECS
@@ -737,10 +879,9 @@ mod host_tests {
                 payload: json!({ "status": "ok" }),
             }))
             .await;
-            expect_backend_error(HostClient::models().main_chat(messages())).await;
-            expect_backend_error(HostClient::models().small_chat(messages())).await;
-            expect_backend_error(HostClient::models().main_chat_collected(messages())).await;
-            expect_backend_error(HostClient::models().small_chat_collected(messages())).await;
+            expect_backend_error(HostClient::models().chat(messages())).await;
+            expect_backend_error(HostClient::models().chat_collected(messages())).await;
+            expect_backend_error(HostClient::models().list_models()).await;
             expect_backend_error(HostClient::process().spawn(HostProcessRequest::new("true")))
                 .await;
             expect_backend_error(HostClient::process().start(HostProcessStartRequest::new("true")))
@@ -802,6 +943,10 @@ mod host_tests {
                 },
             ))
             .await;
+            expect_backend_error(HostClient::session_control().configure_root_model(
+                HostConfigureSessionModelRequest::for_model("root-1", "default", "llm"),
+            ))
+            .await;
             expect_backend_error(HostClient::session_control().inject_or_start(input())).await;
             expect_backend_error(HostClient::session_control().queue_or_start(input())).await;
             expect_backend_error(HostClient::session_control().defer_context(input())).await;
@@ -825,6 +970,11 @@ mod host_tests {
                     selection: SessionToolSelectionDto::no_tools(),
                 },
             ))
+            .await;
+            expect_backend_error(
+                HostClient::session_control()
+                    .configure_model(HostConfigureSessionModelRequest::inherit_default("child-1")),
+            )
             .await;
             expect_backend_error(
                 HostClient::session_control().recycle(HostRecycleSessionRequest::new("child-1")),
@@ -921,6 +1071,10 @@ mod host_tests {
             expect_backend_error(HostClient::session_inspect().read_model("session-1")).await;
             expect_backend_error(HostClient::session_inspect().provider_messages("session-1"))
                 .await;
+            expect_backend_error(WorkerHost.storage().get("prefs")).await;
+            expect_backend_error(WorkerHost.storage().set("prefs", json!({ "ok": true }))).await;
+            expect_backend_error(WorkerHost.storage().delete("prefs")).await;
+            expect_backend_error(WorkerHost.storage().list(None)).await;
         })
         .await;
 
@@ -944,15 +1098,24 @@ mod host_tests {
 
         with_host_api(Arc::new(MockHost { marker: "typed" }), async {
             let chat = HostClient::models()
-                .main_chat(vec![LlmMessage::user("hello")])
+                .chat(vec![LlmMessage::user("hello")])
                 .await
                 .unwrap();
             assert_eq!(chat.content, "typed");
             let stream = HostClient::models()
-                .main_chat_collected(vec![LlmMessage::user("hello")])
+                .chat_collected(vec![LlmMessage::user("hello")])
                 .await
                 .unwrap();
             assert_eq!(stream.content, "typed");
+            let models = HostClient::models().list_models().await.unwrap();
+            assert_eq!(models.models.len(), 1);
+            let configured = HostClient::session_control()
+                .configure_model(HostConfigureSessionModelRequest::for_model(
+                    "child-1", "default", "llm",
+                ))
+                .await
+                .unwrap();
+            assert!(configured.is_override);
 
             let network = HostClient::network()
                 .send(HostNetworkRequest::get("https://example.com"))
@@ -1017,6 +1180,21 @@ mod host_tests {
                 .await
                 .unwrap();
             assert_eq!(state.content.as_deref(), Some("active"));
+
+            WorkerHost
+                .storage()
+                .set("prefs", json!({ "theme": "dark" }))
+                .await
+                .unwrap();
+            assert_eq!(
+                WorkerHost.storage().get("prefs").await.unwrap(),
+                Some(json!({ "theme": "dark" }))
+            );
+            assert_eq!(
+                WorkerHost.storage().list(None).await.unwrap(),
+                vec!["prefs"]
+            );
+            assert!(WorkerHost.storage().delete("prefs").await.unwrap());
         })
         .await;
 

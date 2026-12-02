@@ -16,7 +16,6 @@ interface ProviderSourcesSidebarProps {
   sources: readonly ProviderSourceSummary[]
   selectedKey: string | null
   activeProfile: string
-  activeSmallProfile?: string | null
   disabled: boolean
   onSelect: (key: string) => void
   onOpenAddModal: () => void
@@ -27,7 +26,6 @@ export function ProviderSourcesSidebar({
   sources,
   selectedKey,
   activeProfile,
-  activeSmallProfile,
   disabled,
   onSelect,
   onOpenAddModal,
@@ -85,11 +83,8 @@ export function ProviderSourcesSidebar({
         <div className="hidden min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2 lg:flex">
           {sources.map((source) => {
             const selected = source.key === selectedKey
-            const isMain = Boolean(
+            const isDefault = Boolean(
               source.savedName && source.savedName === activeProfile
-            )
-            const isSmall = Boolean(
-              source.savedName && source.savedName === activeSmallProfile
             )
 
             return (
@@ -134,14 +129,9 @@ export function ProviderSourcesSidebar({
                           未保存
                         </span>
                       )}
-                      {isMain && (
+                      {isDefault && (
                         <span className="shrink-0 rounded bg-success-soft px-1.5 py-0.5 text-[12px] leading-none font-medium text-success">
-                          主
-                        </span>
-                      )}
-                      {isSmall && (
-                        <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 text-[12px] leading-none font-medium text-text-secondary">
-                          小
+                          默认
                         </span>
                       )}
                     </div>

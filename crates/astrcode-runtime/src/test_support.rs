@@ -67,6 +67,7 @@ pub fn session_started_event_for_test(
         DurableEventPayload::SessionStarted(SessionStarted {
             working_dir: working_dir.into(),
             model_id: model_id.into(),
+            model_override: None,
             parent: None,
             tool_selection: Default::default(),
             source_extension: None,
@@ -99,16 +100,10 @@ pub fn child_session_started_event_for_test(
 
 pub fn assemble_session_runtime_services_for_test(
     llm: std::sync::Arc<dyn astrcode_core::llm::LlmProvider>,
-    small_llm: std::sync::Arc<dyn astrcode_core::llm::LlmProvider>,
     effective: astrcode_core::config::EffectiveConfig,
     extension_runner: std::sync::Arc<astrcode_extensions::runner::ExtensionRunner>,
 ) -> std::sync::Arc<astrcode_session::SessionRuntimeServices> {
-    crate::config_manager::assemble_session_runtime_services(
-        llm,
-        small_llm,
-        effective,
-        extension_runner,
-    )
+    crate::config_manager::assemble_session_runtime_services(llm, effective, extension_runner)
 }
 
 pub async fn recycle_completed_session_for_test(

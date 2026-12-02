@@ -9,7 +9,7 @@ use astrcode_core::{
         RuntimeLifecycleContext, RuntimeProviderContext, runtime_lifecycle_context,
         runtime_provider_context,
     },
-    llm::{LlmMessage, LlmProviderBindings},
+    llm::{LlmMessage, LlmProvider},
     runtime_ports::{RuntimePortError, TurnHooks},
     types::*,
 };
@@ -55,7 +55,8 @@ pub(crate) struct SharedTurnContext {
     pub(crate) turn_id: Option<TurnId>,
     pub(crate) working_dir: String,
     pub(crate) model_id: String,
-    pub(crate) llm_providers: LlmProviderBindings,
+    pub(crate) model_selection: ModelSelection,
+    pub(crate) llm_provider: Arc<dyn LlmProvider>,
     pub(crate) session_store_dir: Option<std::path::PathBuf>,
     /// 当前 turn 的事件 ingress（`TurnEventBridge` 在 `process_prompt` 期间注入）。
     pub(crate) turn_event_sender: Option<crate::turn_publish::TurnEventSender>,
@@ -103,7 +104,7 @@ impl SharedTurnContext {
             self.session_store_dir.clone(),
         )
         .with_event_tx(self.turn_event_tx())
-        .with_llm_providers(self.llm_providers.clone())
+        .with_llm_provider(Arc::clone(&self.llm_provider))
         .with_cancellation(self.cancellation_token.clone());
         match &self.turn_id {
             Some(turn_id) => call.with_turn_id(turn_id.to_string()),
@@ -122,7 +123,7 @@ impl SharedTurnContext {
 
     /// 构造各 tool hook ctx 共用的 `ModelSelection`。
     fn model_selection(&self) -> ModelSelection {
-        ModelSelection::simple(self.model_id.clone())
+        self.model_selection.clone()
     }
 }
 
@@ -132,10 +133,18 @@ pub(crate) fn hook_call_context_for_read_model(
     model: &SessionReadModel,
     session_store_dir: Option<std::path::PathBuf>,
 ) -> RuntimeHookCallContext {
+    let model_selection = match &model.identity.model_override {
+        Some(override_ref) => ModelSelection {
+            profile_name: override_ref.profile_name.clone(),
+            model: override_ref.model_id.clone(),
+            provider_kind: String::new(),
+        },
+        None => ModelSelection::simple(model.identity.model_id.clone()),
+    };
     RuntimeHookCallContext::new(
         session_id.to_string(),
         model.identity.working_dir.clone(),
-        ModelSelection::simple(model.identity.model_id.clone()),
+        model_selection,
         session_store_dir,
     )
 }
@@ -172,6 +181,8 @@ pub enum TurnError {
     TaskJoin(#[from] tokio::task::JoinError),
     #[error("turn model cache not populated")]
     ModelCacheEmpty,
+    #[error("session model resolution failed: {0}")]
+    ModelResolution(String),
     #[error("turn event ingress failed: {0}")]
     EventIngress(String),
 }

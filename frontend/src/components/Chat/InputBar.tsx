@@ -442,8 +442,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       await api.updateActiveSelection(
         configView.activeProfile,
         configView.activeModel,
-        configView.activeSmallProfile ?? undefined,
-        configView.activeSmallModel ?? undefined,
         nextApprovalMode
       )
       setConfigView({ ...configView, approvalMode: nextApprovalMode })
@@ -454,6 +452,38 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       setApprovalSaving(false)
     }
   }, [approvalSaving, bumpModelRefreshKey, configView])
+
+  const getScopedCurrentModel = useCallback(async () => {
+    if (activeSessionId) {
+      return api.getSessionModel(activeSessionId)
+    }
+    return api.getCurrentModel()
+  }, [activeSessionId])
+
+  const setScopedModel = useCallback(
+    async (profileName: string, model: string) => {
+      if (activeSessionId) {
+        return api.configureSessionModel(activeSessionId, {
+          profileName,
+          modelId: model,
+        })
+      }
+      await api.updateActiveSelection(
+        profileName,
+        model,
+        configView?.approvalMode ?? 'manual'
+      )
+      bumpModelRefreshKey()
+    },
+    [activeSessionId, bumpModelRefreshKey, configView?.approvalMode]
+  )
+
+  const resetSessionModelToDefault = useCallback(async () => {
+    if (!activeSessionId) return
+    return api.configureSessionModel(activeSessionId, {
+      inheritDefault: true,
+    })
+  }, [activeSessionId])
 
   const handlePaste = useCallback(
     (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -772,19 +802,14 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <ModelSelector
+                    scopeKey={activeSessionId ?? 'global'}
                     refreshKey={modelRefreshKey}
-                    getCurrentModel={api.getCurrentModel}
+                    getCurrentModel={getScopedCurrentModel}
                     listAvailableModels={api.listModels}
-                    setModel={async (profileName, model) => {
-                      await api.updateActiveSelection(
-                        profileName,
-                        model,
-                        configView?.activeSmallProfile ?? undefined,
-                        configView?.activeSmallModel ?? undefined,
-                        configView?.approvalMode ?? 'manual'
-                      )
-                      bumpModelRefreshKey()
-                    }}
+                    setModel={setScopedModel}
+                    resetToGlobalDefault={
+                      activeSessionId ? resetSessionModelToDefault : undefined
+                    }
                   />
                   {isBusy && (
                     <button

@@ -78,7 +78,7 @@ struct WebToolsExtension {
 
 struct WebToolsShared {
     config: WebToolsConfig,
-    small_llm: Option<ModelClient>,
+    llm: Option<ModelClient>,
     outbound_network: Option<NetworkClient>,
     fetch_cache: Arc<Mutex<FetchUrlCache>>,
 }
@@ -93,7 +93,7 @@ impl Default for WebToolsShared {
                 config.fetch.cache_max_bytes,
             ))),
             config,
-            small_llm: None,
+            llm: None,
             outbound_network: None,
         }
     }
@@ -122,7 +122,7 @@ impl Extension for WebToolsExtension {
             .version(env!("CARGO_PKG_VERSION"))
             .description(env!("CARGO_PKG_DESCRIPTION"))
             .capability(ExtensionCapability::NetworkClient)
-            .capability(ExtensionCapability::SmallModel)
+            .capability(ExtensionCapability::Model)
             .build()
     }
 
@@ -133,10 +133,10 @@ impl Extension for WebToolsExtension {
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
         let network = ctx.host().network()?;
         let models = ctx.host().models()?;
-        let small_llm = models.small_available()?.then_some(models);
+        let llm = models.available()?.then_some(models);
         let mut shared = self.shared.write();
         shared.update_config(load_config(ctx.config())?);
-        shared.small_llm = small_llm;
+        shared.llm = llm;
         shared.outbound_network = Some(network);
         Ok(())
     }
@@ -238,7 +238,7 @@ impl ToolHandler for FetchUrlToolHandler {
         let args = ctx.arguments::<FetchUrlArgs>()?;
         let requested_url = args.url.trim().to_string();
         let prompt = args.prompt.trim().to_string();
-        let (config, cache, network, small_llm) = {
+        let (config, cache, network, fallback_llm) = {
             let shared = self.shared.read();
             (
                 shared.config.fetch.clone(),
@@ -246,11 +246,12 @@ impl ToolHandler for FetchUrlToolHandler {
                 shared.outbound_network.clone().ok_or_else(|| {
                     ExtensionError::Internal("outbound network service is unavailable".into())
                 })?,
-                shared.small_llm.clone(),
+                shared.llm.clone(),
             )
         };
+        let llm = ctx.host().models().ok().or(fallback_llm);
 
-        match run_fetch_url(&config, &cache, network, small_llm, args).await {
+        match run_fetch_url(&config, &cache, network, llm, args).await {
             Ok(FetchUrlResult::Content(outcome)) => {
                 let content = render_fetch_content(&outcome, config.max_output_chars);
                 Ok(ToolResult::text(

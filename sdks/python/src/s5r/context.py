@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from .errors import ErrorPayload, S5rError, WireErrorCode
+
+if TYPE_CHECKING:
+    from .host import StorageClient, WorkerHost
 
 
 class CancelToken:
@@ -46,6 +49,18 @@ class WorkerCallContext:
     extension_id: str
     cancel_token: CancelToken
 
+    @property
+    def host(self) -> WorkerHost:
+        from .host import _WORKER_HOST
+
+        return _WORKER_HOST
+
+    @property
+    def storage(self) -> StorageClient:
+        from .host import _STORAGE
+
+        return _STORAGE
+
 
 @dataclass(frozen=True)
 class WorkerServiceContext(WorkerCallContext):
@@ -64,6 +79,18 @@ class WorkerInvocationContext:
     turn_id: str | None
     tool_call_id: str | None
     cancel_token: CancelToken
+
+    @property
+    def host(self) -> WorkerHost:
+        from .host import _WORKER_HOST
+
+        return _WORKER_HOST
+
+    @property
+    def storage(self) -> StorageClient:
+        from .host import _STORAGE
+
+        return _STORAGE
 
     async def defer_context(self, content: str) -> Any:
         """Defer `content` into this invocation's own session (next step boundary).
@@ -120,6 +147,18 @@ class WorkerCommandContext:
     invocation: WorkerCommandInvocation
     cancel_token: CancelToken
 
+    @property
+    def host(self) -> WorkerHost:
+        from .host import _WORKER_HOST
+
+        return _WORKER_HOST
+
+    @property
+    def storage(self) -> StorageClient:
+        from .host import _STORAGE
+
+        return _STORAGE
+
 
 @dataclass(frozen=True)
 class WorkerCustomEventContext:
@@ -127,6 +166,18 @@ class WorkerCustomEventContext:
     session_id: str
     turn_id: str | None
     cancel_token: CancelToken
+
+    @property
+    def host(self) -> WorkerHost:
+        from .host import _WORKER_HOST
+
+        return _WORKER_HOST
+
+    @property
+    def storage(self) -> StorageClient:
+        from .host import _STORAGE
+
+        return _STORAGE
 
 
 @dataclass(frozen=True)

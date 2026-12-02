@@ -46,7 +46,6 @@ impl Extension for AgentToolsExtension {
             .description("Subagent delegation extension")
             .capability(ExtensionCapability::SessionControl)
             .capability(ExtensionCapability::SessionHistory)
-            .capability(ExtensionCapability::SmallModel)
             .build()
     }
 
@@ -100,7 +99,7 @@ const AGENT_TOOL_DESCRIPTION: &str =
      and completion arrives as `<background-agent-notification>` with `<output>` in a later turn \
      (do not poll or re-run the task)";
 
-const AGENT_TOOL_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string","description":"3-5 word task summary."},"prompt":{"type":"string","description":"Focused task packet: objective, scope, constraints, acceptance criteria, and known file/symbol anchors. Omit parent transcript and already-visible generic instructions."},"subagentType":{"type":"string","description":"Agent name from [Agents] section."},"waitForResult":{"type":"boolean","default":true,"description":"true: block until done. false: run in background, continue immediately."}},"required":["prompt","description"]}"#;
+const AGENT_TOOL_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string","description":"3-5 word task summary."},"prompt":{"type":"string","description":"Focused task packet: objective, scope, constraints, acceptance criteria, and known file/symbol anchors. Omit parent transcript and already-visible generic instructions."},"subagentType":{"type":"string","description":"Agent name from [Agents] section."},"model":{"type":"string","description":"Optional model override ('profile/model' or unambiguous model id). Omit to inherit the parent session model."},"waitForResult":{"type":"boolean","default":true,"description":"true: block until done. false: run in background, continue immediately."}},"required":["prompt","description"]}"#;
 const AGENT_TOOL_NAME: &str = "agent";
 
 fn agent_tool_definition() -> ToolDefinition {
@@ -123,6 +122,7 @@ struct AgentArgs {
     prompt: String,
     description: String,
     subagent_type: Option<String>,
+    model: Option<String>,
     #[serde(default = "default_wait_for_result")]
     wait_for_result: bool,
 }
@@ -174,8 +174,17 @@ impl ToolHandler for AgentToolHandler {
                 })?,
         };
 
-        let model_preference = resolve_child_small_model(ctx.small_model_id())?;
-        let model_label = model_preference.clone();
+        let model_preference = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let model_label = model_preference
+            .as_deref()
+            .or_else(|| ctx.model_id())
+            .unwrap_or("inherit")
+            .to_owned();
 
         let session_control = ctx.host().session_control()?;
 
@@ -184,7 +193,7 @@ impl ToolHandler for AgentToolHandler {
             .create_child(HostCreateSessionRequest {
                 name: matched.name.clone(),
                 system_prompt: Some(enhance_agent_prompt(&matched.body, &working_dir)),
-                model_preference: Some(model_preference),
+                model_preference,
                 tool_selection: matched
                     .tool_selection
                     .clone()
@@ -408,19 +417,6 @@ fn agent_tool_prompt() -> ToolPromptMetadata {
 
 // ─── 共享工具函数 ──────────────────────────────────────────────────────
 
-/// 子 session 固定使用配置的小模型（`activeSmallModel` / effective `small_llm`）。
-///
-/// agent 文件中的 `model` 字段暂不生效；后续若支持按 agent 选模型再扩展此处。
-fn resolve_child_small_model(small_model_id: Option<&str>) -> Result<String, ExtensionError> {
-    small_model_id.map(str::to_owned).ok_or_else(|| {
-        ExtensionError::Internal(
-            "子 Agent 需要已配置的小模型（activeSmallProfile + activeSmallModel）。请在设置中配置 \
-             Small LLM 后重试。"
-                .into(),
-        )
-    })
-}
-
 /// 为子 agent 的 body 追加共享增强内容：环境信息 + 行为规范。
 fn enhance_agent_prompt(agent_body: &str, working_dir: &str) -> String {
     let os = std::env::consts::OS;
@@ -585,15 +581,5 @@ mod tests {
         .expect("agent results contribute compact status");
         assert!(status.contains("inspect compact flow: running"));
         assert!(status.contains("agent task: failed"));
-    }
-
-    #[test]
-    fn resolve_child_small_model_always_uses_configured_small_llm() {
-        assert_eq!(resolve_child_small_model(Some("haiku")).unwrap(), "haiku");
-    }
-
-    #[test]
-    fn resolve_child_small_model_errors_when_missing() {
-        assert!(resolve_child_small_model(None).is_err());
     }
 }

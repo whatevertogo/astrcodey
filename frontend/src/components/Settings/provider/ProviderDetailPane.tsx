@@ -56,8 +56,6 @@ interface ProviderDetailPaneProps {
   availableModels: readonly RemoteModelDto[]
   activeProfile: string
   activeModel: string
-  activeSmallProfile?: string | null
-  activeSmallModel?: string | null
   isDirty: boolean
   saving: boolean
   busy: boolean
@@ -72,7 +70,6 @@ interface ProviderDetailPaneProps {
   onAddModel: (modelId: string) => void
   onRemoveModel: (modelId: string) => void
   onActivateMain: (modelId: string) => void
-  onActivateSmall: (modelId: string) => void
   onTestModel: (modelId: string) => void
   onConfigureModel: (model: ModelDto) => void
 }
@@ -84,8 +81,6 @@ export function ProviderDetailPane({
   availableModels,
   activeProfile,
   activeModel,
-  activeSmallProfile,
-  activeSmallModel,
   isDirty,
   saving,
   busy,
@@ -100,7 +95,6 @@ export function ProviderDetailPane({
   onAddModel,
   onRemoveModel,
   onActivateMain,
-  onActivateSmall,
   onTestModel,
   onConfigureModel,
 }: ProviderDetailPaneProps) {
@@ -437,8 +431,6 @@ export function ProviderDetailPane({
             availableModels={availableModels}
             activeProfile={activeProfile}
             activeModel={activeModel}
-            activeSmallProfile={activeSmallProfile}
-            activeSmallModel={activeSmallModel}
             isDirty={isDirty}
             busy={busy}
             fetchingModels={fetchingModels}
@@ -448,7 +440,6 @@ export function ProviderDetailPane({
             onAddModel={onAddModel}
             onRemoveModel={onRemoveModel}
             onActivateMain={onActivateMain}
-            onActivateSmall={onActivateSmall}
             onTestModel={onTestModel}
             onConfigureModel={onConfigureModel}
           />

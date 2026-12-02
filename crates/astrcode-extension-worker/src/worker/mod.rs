@@ -9,46 +9,48 @@ use std::{collections::BTreeSet, future::Future, io, pin::Pin, sync::Arc};
 pub use astrcode_s5r_runtime::InvocationCancellation as CancelToken;
 use astrcode_s5r_runtime::wire::{HandlerEffect, HandlerResult, ProcessStdioTransport};
 pub use builder::{
-    command_handler, continuation_handler, continuation_handler_args, continue_after_stop_handler,
-    custom_event_handler, custom_event_handler_args, hook_handler, hook_handler_args, http_handler,
-    parse_hook_input, parse_tool_arguments, post_compact_handler, post_tool_use_handler,
-    pre_compact_handler, pre_tool_use_handler, prompt_build_handler, provider_contribution_handler,
-    provider_handler, service_handler, tool_handler, tool_handler_args,
-    tool_input_transform_handler, tool_planner, tool_planner_args,
+    command_handler, continue_after_stop_handler, custom_event_handler, custom_event_handler_args,
+    hook_handler, hook_handler_args, http_handler, parse_hook_input, parse_tool_arguments,
+    post_compact_handler, post_tool_use_handler, pre_compact_handler, pre_tool_use_handler,
+    prompt_build_handler, provider_contribution_handler, provider_handler, service_handler,
+    tool_handler, tool_handler_args, tool_input_transform_handler, tool_planner, tool_planner_args,
 };
 pub use host::{
-    BackgroundHost, BackgroundRootSessionClient, EventClient, ExtensionHttpClient, HostClient,
-    HostConfigureSessionToolsOutput, HostConfigureSessionToolsRequest,
-    HostCreateRootSessionRequest, HostCreateSessionOutput, HostCreateSessionRequest,
-    HostEventEmitOutput, HostEventEmitRequest, HostLlmChatOutput, HostLlmChatRequest,
-    HostLlmContent, HostLlmMessage, HostLlmRole, HostNetworkRedirectPolicy, HostNetworkRequest,
-    HostNetworkResponse, HostOperation, HostProcessHandleOutput, HostProcessInputAction,
-    HostProcessInputRequest, HostProcessListOutput, HostProcessOutput, HostProcessReadOutput,
-    HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest, HostProcessState,
-    HostProcessStatusOutput, HostProcessTargetRequest, HostRecycleSessionRequest,
-    HostRootSubmitTurnRequest, HostSessionCancelOutput, HostSessionDeliveryOutput,
-    HostSessionEvent, HostSessionEventsPageOutput, HostSessionEventsPageRequest,
-    HostSessionExecutionView, HostSessionInputRequest, HostSessionProviderMessagesOutput,
-    HostSessionReactivateOutput, HostSessionStateOutput, HostSessionStateReadOutput,
-    HostSessionStateReadRequest, HostSessionStateWriteRequest, HostSessionSummariesOutput,
-    HostSessionSummary, HostSessionTargetRequest, HostSessionTokenUsage,
-    HostSessionTokenUsageOutput, HostSessionTranscript, HostSessionTranscriptMessage,
-    HostSubmitTurnOutput, HostSubmitTurnRequest, HostToolResultReadOutput,
-    HostToolResultReadRequest, HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest,
-    HostWorkspaceEditOutput, HostWorkspaceEditRequest, HostWorkspaceGlobOutput,
-    HostWorkspaceGlobRequest, HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry,
-    HostWorkspaceGrepMode, HostWorkspaceGrepOutput, HostWorkspaceGrepRequest,
-    HostWorkspaceListEntry, HostWorkspaceListOutput, HostWorkspaceListRequest,
-    HostWorkspaceReadOutput, HostWorkspaceReadRequest, HostWorkspaceTextChange,
-    HostWorkspaceWriteOutput, HostWorkspaceWriteRequest, ModelClient, NetworkClient, ProcessClient,
-    SessionControlClient, SessionHistoryClient, SessionInspectClient, SessionStateClient,
-    ToolResultClient, WorkspaceClient, llm_chat_request,
+    BackgroundHost, BackgroundRootSessionClient, BackgroundStorageClient, EventClient,
+    ExtensionHttpClient, HostAvailableModel, HostClient, HostConfigureSessionModelOutput,
+    HostConfigureSessionModelRequest, HostConfigureSessionToolsOutput,
+    HostConfigureSessionToolsRequest, HostCreateRootSessionRequest, HostCreateSessionOutput,
+    HostCreateSessionRequest, HostEventEmitOutput, HostEventEmitRequest, HostListModelsOutput,
+    HostLlmChatOutput, HostLlmChatRequest, HostLlmContent, HostLlmMessage, HostLlmRole,
+    HostNetworkRedirectPolicy, HostNetworkRequest, HostNetworkResponse, HostOperation,
+    HostProcessHandleOutput, HostProcessInputAction, HostProcessInputRequest,
+    HostProcessListOutput, HostProcessOutput, HostProcessReadOutput, HostProcessReadRequest,
+    HostProcessRequest, HostProcessStartRequest, HostProcessState, HostProcessStatusOutput,
+    HostProcessTargetRequest, HostRecycleSessionRequest, HostRootSubmitTurnRequest,
+    HostSessionCancelOutput, HostSessionDeliveryOutput, HostSessionEvent,
+    HostSessionEventsPageOutput, HostSessionEventsPageRequest, HostSessionExecutionView,
+    HostSessionInputRequest, HostSessionProviderMessagesOutput, HostSessionReactivateOutput,
+    HostSessionStateOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
+    HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionSummary,
+    HostSessionTargetRequest, HostSessionTokenUsage, HostSessionTokenUsageOutput,
+    HostSessionTranscript, HostSessionTranscriptMessage, HostStorageDeleteOutput,
+    HostStorageDeleteRequest, HostStorageGetOutput, HostStorageGetRequest, HostStorageListOutput,
+    HostStorageListRequest, HostStorageSetRequest, HostSubmitTurnOutput, HostSubmitTurnRequest,
+    HostToolResultReadOutput, HostToolResultReadRequest, HostWorkspaceApplyPatchOutput,
+    HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput, HostWorkspaceEditRequest,
+    HostWorkspaceGlobOutput, HostWorkspaceGlobRequest, HostWorkspaceGrepContextLine,
+    HostWorkspaceGrepEntry, HostWorkspaceGrepMode, HostWorkspaceGrepOutput,
+    HostWorkspaceGrepRequest, HostWorkspaceListEntry, HostWorkspaceListOutput,
+    HostWorkspaceListRequest, HostWorkspaceReadOutput, HostWorkspaceReadRequest,
+    HostWorkspaceTextChange, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest, ModelClient,
+    NetworkClient, ProcessClient, SessionControlClient, SessionHistoryClient, SessionInspectClient,
+    SessionStateClient, StorageClient, ToolResultClient, WorkerHost, WorkspaceClient,
+    llm_chat_request,
 };
 pub use registry::{
-    CommandHandlerFn, ContinuationHandlerFn, CustomEventHandlerFn, HookHandlerFn, HttpHandlerFn,
-    ServiceHandlerFn, ToolHandlerFn, ToolPlannerFn, WorkerCallContext, WorkerCommandContext,
-    WorkerCommandInvocation, WorkerCustomEventContext, WorkerInvocationContext,
-    WorkerServiceContext, WorkerToolPlanContext,
+    CommandHandlerFn, CustomEventHandlerFn, HookHandlerFn, HttpHandlerFn, ServiceHandlerFn,
+    ToolHandlerFn, ToolPlannerFn, WorkerCallContext, WorkerCommandContext, WorkerCommandInvocation,
+    WorkerCustomEventContext, WorkerInvocationContext, WorkerServiceContext, WorkerToolPlanContext,
 };
 use serde_json::json;
 
@@ -343,19 +345,6 @@ impl Worker {
             .registry
             .register_compact_hook(CompactEvent::PostCompact, handler)?;
         Ok(self.hook_registration(index))
-    }
-
-    /// 注册仅由 [`astrcode_s5r_runtime::wire::CallContinuation::Hook`](astrcode_s5r_runtime::wire::CallContinuation::Hook) 调用的 handler。
-    ///
-    /// 该 handler 不会声明为宿主事件订阅；需要订阅宿主事件时使用 [`Self::hook`]。
-    pub fn continuation_hook_handler(
-        &mut self,
-        on: impl Into<String>,
-        handler: ContinuationHandlerFn,
-    ) -> Result<&mut Self, ErrorPayload> {
-        self.registry
-            .register_continuation_hook_handler(on, handler)?;
-        Ok(self)
     }
 
     /// 注册 [`continue_after_stop`](crate::extension::ContinueAfterStopHandler) hook。

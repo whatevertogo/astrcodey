@@ -67,6 +67,7 @@ fn payload_type(payload: &EventPayload) -> &'static str {
 fn durable_payload_type(payload: &DurableEventPayload) -> &'static str {
     match payload {
         DurableEventPayload::SessionStarted(_) => "session_started",
+        DurableEventPayload::SessionModelConfigured { .. } => "session_model_configured",
         DurableEventPayload::ModelIdChanged { .. } => "model_id_changed",
         DurableEventPayload::SessionToolsConfigured { .. } => "session_tools_configured",
         DurableEventPayload::SystemPromptConfigured(_) => "system_prompt_configured",

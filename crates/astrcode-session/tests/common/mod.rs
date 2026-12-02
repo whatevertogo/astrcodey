@@ -96,7 +96,6 @@ pub async fn spawn_session_with_llm_assembler(
     let context_assembler: Arc<dyn ContextAssembler> =
         Arc::new(LlmContextAssembler::new(context.clone()));
     let caps = Arc::new(SessionRuntimeServices::new_with_context_assembler(
-        llm.clone(),
         llm,
         effective_config(context),
         SessionExtensionPorts::default(),
@@ -109,6 +108,7 @@ pub async fn spawn_session_with_llm_assembler(
     let session = Session::create_with_params(SessionCreateParams {
         working_dir: working_dir.to_string_lossy().into_owned(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,
@@ -140,6 +140,7 @@ pub async fn spawn_session_with_context_and_services(
     let session = Session::create_with_params(SessionCreateParams {
         working_dir: working_dir.to_string_lossy().into_owned(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,
@@ -169,7 +170,6 @@ pub fn test_runtime_services_with_context_and_extensions(
         extension_ports
     };
     Arc::new(SessionRuntimeServices::new_with_context_assembler(
-        llm.clone(),
         llm,
         effective_config(context),
         extension_ports,
@@ -218,8 +218,7 @@ fn effective_config(context: ContextSettings) -> EffectiveConfig {
         thinking_configured: false,
     };
     EffectiveConfig {
-        llm: llm.clone(),
-        small_llm: llm,
+        llm,
         context,
         agent: AgentSettings::default(),
         permissions: Default::default(),

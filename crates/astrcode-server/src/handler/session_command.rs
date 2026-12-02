@@ -65,12 +65,12 @@ impl CommandHandler {
     ) -> Result<CommandInvocation, HandlerError> {
         match self
             .session_commands
-            .invoke_interactive_command(session_id, command)
+            .invoke_interactive_command(session_id.clone(), command)
             .await?
         {
             CommandOutcome::Invocation(invocation) => Ok(invocation),
             CommandOutcome::ModelSelection => {
-                self.start_model_selection();
+                self.start_model_selection(Some(session_id));
                 Ok(CommandInvocation::Handled {
                     message: "model selection started".into(),
                 })

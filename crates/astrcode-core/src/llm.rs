@@ -1081,37 +1081,37 @@ pub trait LlmProvider: Send + Sync {
     fn model_limits(&self) -> ModelLimits;
 }
 
-/// 一次运行时操作固定的主/小模型 provider 组合。
-///
-/// 这是进程内能力，不是 wire 或持久化契约。运行时边界显式传递该组合，避免配置发布前
-/// 已开始的操作在执行中途静默切换 provider。
-#[derive(Clone)]
-pub struct LlmProviderBindings {
-    main: Arc<dyn LlmProvider>,
-    small: Arc<dyn LlmProvider>,
+/// 已配置的可用模型条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredModelInfo {
+    pub profile_name: String,
+    pub model_id: String,
+    pub provider_kind: String,
 }
 
-impl LlmProviderBindings {
-    pub fn new(main: Arc<dyn LlmProvider>, small: Arc<dyn LlmProvider>) -> Self {
-        Self { main, small }
+/// 按 `(profile_name, model_id)` 惰性解析并发放 `LlmProvider` 的运行时端口。
+pub trait ModelProviderResolver: Send + Sync {
+    /// 按精确 `(profile_name, model_id)` 解析或构建对应 provider 与选择元数据。
+    fn resolve(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, crate::config::ModelSelection), String>;
+
+    /// 解析自由文本模型偏好（支持 `"profile/model"` 或跨配置唯一的 `"model_id"`）。
+    fn resolve_preference(
+        &self,
+        raw_preference: &str,
+    ) -> Result<crate::config::SessionModelOverride, String>;
+
+    /// 返回当前全局默认模型的完整 [`ModelSelection`]。
+    fn default_selection(&self) -> Option<crate::config::ModelSelection> {
+        None
     }
 
-    pub fn main(&self) -> &Arc<dyn LlmProvider> {
-        &self.main
-    }
-
-    pub fn small(&self) -> &Arc<dyn LlmProvider> {
-        &self.small
-    }
-}
-
-impl std::fmt::Debug for LlmProviderBindings {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("LlmProviderBindings")
-            .field("main", &"<provider>")
-            .field("small", &"<provider>")
-            .finish()
+    /// 列出当前配置中所有可用模型。
+    fn list_models(&self) -> Vec<ConfiguredModelInfo> {
+        Vec::new()
     }
 }
 

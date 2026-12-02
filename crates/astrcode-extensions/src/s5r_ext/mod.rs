@@ -422,7 +422,7 @@ async fn invoke_hook(
 ) -> Result<HandlerResult, ExtensionError> {
     let handler = handler_id(extension_id, HandlerKind::Hook, hook_name)?;
     session
-        .invoke_handler_with_continuations(
+        .invoke_handler_once(
             &handler,
             json!({ "on": hook_name, "input": input }),
             invoke_context,
@@ -535,7 +535,7 @@ impl ToolHandler for S5rToolHandler {
         let hid = handler_id(&self.extension_id, HandlerKind::Tool, &tool_name)?;
         let resp = self
             .session
-            .invoke_handler_with_continuations(&hid, event, &invoke_ctx, self.execution_mode, None)
+            .invoke_handler_once(&hid, event, &invoke_ctx, self.execution_mode, None)
             .await?;
         parse_tool_result(&resp).map(Into::into)
     }
@@ -565,7 +565,7 @@ impl CommandHandler for S5rCommandHandler {
         let hid = handler_id(&self.extension_id, HandlerKind::Command, ctx.command_name())?;
         let resp = self
             .session
-            .invoke_handler_with_continuations(
+            .invoke_handler_once(
                 &hid,
                 event,
                 &invoke_ctx,
@@ -596,7 +596,7 @@ impl CommandHandler for S5rCommandHandler {
         let handler_id = handler_id(&self.extension_id, HandlerKind::Command, ctx.command_name())?;
         let response = self
             .session
-            .invoke_handler_with_continuations(
+            .invoke_handler_once(
                 &handler_id,
                 event,
                 &invoke_ctx,
@@ -839,7 +839,7 @@ impl CustomEventHandler for S5rCustomEventHandler {
         let handler = handler_id(&self.ext_id, HandlerKind::Event, &self.subscription_id)?;
         let result = self
             .session
-            .invoke_handler_with_continuations(
+            .invoke_handler_once(
                 &handler,
                 json!({
                     "input": {
@@ -925,7 +925,7 @@ impl astrcode_extension_sdk::extension::ServiceHandler for S5rServiceHandler {
                 ExtensionError::Host(error) => error,
                 other => HostError::new(WireErrorCode::DispatchFailed, other.to_string()),
             })?;
-        if result.effect != HandlerEffect::Ok || !result.continuations.is_empty() {
+        if result.effect != HandlerEffect::Ok {
             return Err(HostError::new(
                 WireErrorCode::InvalidInput,
                 "invalid service handler result",
