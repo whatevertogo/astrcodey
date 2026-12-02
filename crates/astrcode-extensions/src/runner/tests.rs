@@ -24,6 +24,10 @@ use astrcode_core::{
     },
     types::SessionId,
 };
+#[cfg(unix)]
+use astrcode_extension_sdk::host::{
+    HostProcessHandleOutput, HostProcessListOutput, HostProcessStartRequest,
+};
 use astrcode_extension_sdk::{
     WireErrorCode,
     builder::{ExtensionToolDefinition, command, custom_event, manifest},
