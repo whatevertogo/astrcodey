@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import * as api from '../services/api'
-import { resolveHostBridge } from '../lib/hostBridge'
+import { resolveHostBridge, shouldExpectTauriHost } from '../lib/hostBridge'
 import type { ConversationDelta, PromptAttachment } from '../services/types'
 import {
   applyDeltaToState,
@@ -97,9 +97,14 @@ function resetSessionView(
   return { ...DEFAULT_SESSION_STATE }
 }
 
+const initialExpectsDesktopHost = shouldExpectTauriHost()
+if (!initialExpectsDesktopHost && typeof window !== 'undefined') {
+  api.initBaseUrl()
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   serverPort: null,
-  connectionStatus: 'disconnected',
+  connectionStatus: initialExpectsDesktopHost ? 'connecting' : 'connected',
   connectionError: null,
   sessions: [],
   unsupportedLogCount: 0,
@@ -115,32 +120,36 @@ export const useAppStore = create<AppState>((set, get) => ({
   projectFolderOrder: [],
 
   initServer: async () => {
-    set({ connectionStatus: 'connecting', connectionError: null })
+    if (shouldExpectTauriHost()) {
+      set({ connectionStatus: 'connecting', connectionError: null })
 
-    const bridge = await resolveHostBridge()
+      const bridge = await resolveHostBridge()
 
-    if (bridge.isDesktopHost) {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core')
-        const result = await withTimeout(
-          invoke<{ port: number }>('start_server'),
-          15_000,
-          '启动 AstrCode 服务超时，请关闭残留 astrcode-http-server 进程后重试'
-        )
-        api.setServerPort(result.port)
-        set({ serverPort: result.port })
-      } catch (err) {
-        set({
-          connectionStatus: 'error',
-          connectionError: err instanceof Error ? err.message : String(err),
-        })
-        return
+      if (bridge.isDesktopHost) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core')
+          const result = await withTimeout(
+            invoke<{ port: number }>('start_server'),
+            15_000,
+            '启动 AstrCode 服务超时，请关闭残留 astrcode-http-server 进程后重试'
+          )
+          api.setServerPort(result.port)
+          set({ serverPort: result.port })
+        } catch (err) {
+          set({
+            connectionStatus: 'error',
+            connectionError: err instanceof Error ? err.message : String(err),
+          })
+          return
+        }
+      } else {
+        api.initBaseUrl()
       }
     } else {
       api.initBaseUrl()
     }
 
-    set({ connectionStatus: 'connected' })
+    set({ connectionStatus: 'connected', connectionError: null })
     pendingAskUserPoller?.stop()
     pendingAskUserPoller = new PendingAskUserPoller({
       readState: get,

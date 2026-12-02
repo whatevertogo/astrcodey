@@ -246,27 +246,29 @@ export default function MessageList({
         ref={listRef}
         data-testid="conversation-scroll"
         onScroll={handleScroll}
-        className="h-full w-full overflow-x-hidden overflow-y-auto overscroll-contain bg-panel-bg px-[var(--layout-page-padding-x)]"
+        className="h-full w-full overflow-x-hidden overflow-y-auto overscroll-contain bg-panel-bg px-[var(--layout-page-padding-x)] [scrollbar-gutter:stable_both-edges]"
       >
         {blocks.length === 0 && (
-          <div
-            className={cn(
-              emptyStateSurface,
-              'mx-auto mt-[90px] w-[min(100%,var(--layout-content-max-width))]'
-            )}
-          >
-            {sessionId ? (
-              <>
-                <p className="mb-1 text-[15px] font-medium text-text-primary">
-                  向 AstrCode 提问，开始对话
-                </p>
-                <p className="text-[13px] text-text-muted">
-                  输入问题，或使用 / 查看可用命令
-                </p>
-              </>
-            ) : (
-              '选择或创建一个会话'
-            )}
+          <div className="flex min-h-full items-center justify-center">
+            <div
+              className={cn(
+                emptyStateSurface,
+                'mx-auto w-[min(100%,var(--layout-content-max-width))]'
+              )}
+            >
+              {sessionId ? (
+                <>
+                  <p className="mb-1 text-[15px] font-medium text-text-primary">
+                    向 AstrCode 提问，开始对话
+                  </p>
+                  <p className="text-[13px] text-text-muted">
+                    输入问题，或使用 / 查看可用命令
+                  </p>
+                </>
+              ) : (
+                '选择或创建一个会话'
+              )}
+            </div>
           </div>
         )}
 

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { AgentSessionStatus } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
 import type { SessionStreamStatus } from '../../store/sessionStreamController'
-import { cn } from '../../lib/utils'
+import { cn, projectNameFromDir } from '../../lib/utils'
 import { PHASE_BG_CLASS } from '../../lib/styles'
 import { effectiveConversationPhase } from '../../store/phaseHelpers'
 import { Dropdown, Icon, IconButton } from '../ui'
@@ -51,7 +51,9 @@ export default function TopBar({
   const phase = useAppStore((state) =>
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
   const activeSessionTitle = useAppStore((s) => s.activeSessionTitle)
+  const workingDir = useAppStore((s) => s.workingDir)
   const agentSessions = useAppStore((s) => s.agentSessions)
   const switchSession = useAppStore((s) => s.switchSession)
   const sessionStreamStatus = useAppStore((s) => s.sessionStreamStatus)
@@ -62,51 +64,53 @@ export default function TopBar({
   return (
     <header
       className={cn(
-        'relative shrink-0 border-b border-border/70 bg-panel-bg/92 backdrop-blur-[12px]',
+        'relative shrink-0 border-b border-border bg-panel-bg/92 backdrop-blur-[12px]',
         isSidebarOpen ? 'z-10 md:z-30' : 'z-30'
       )}
     >
-      <div className="relative flex min-h-[48px] items-center px-[var(--layout-page-padding-x)] py-1.5">
-        {!isSidebarOpen && (
-          <div className="absolute left-[var(--layout-page-padding-x)] top-1/2 -translate-y-1/2">
+      <div className="flex h-14 items-center gap-3 px-[var(--layout-page-padding-x)]">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          {!isSidebarOpen && (
             <IconButton
               icon="sidebar"
               label="展开侧边栏"
               onClick={onToggleSidebar}
-              className="-ml-1"
+              className="-ml-1 shrink-0"
             />
-          </div>
-        )}
-
-        <div
-          className={cn(
-            'mx-auto flex w-full max-w-[var(--layout-content-max-width)] min-w-0 items-center gap-1.5',
-            !isSidebarOpen && 'pl-11'
           )}
-        >
-          <span
-            className={cn(
-              'h-[9px] w-[9px] shrink-0 rounded-full opacity-70 shadow-[0_0_0_6px_theme(colors.accent-soft/12%)] transition-[background-color] duration-300 ease-out',
-              isSidebarOpen && phase === 'idle' && 'sr-only',
-              PHASE_BG_CLASS[phase] ?? PHASE_BG_CLASS.idle
-            )}
-            title={phase}
-            aria-hidden="true"
-          />
-          {!isSidebarOpen && (
-            <span className="min-w-0 truncate text-[13px] font-semibold text-text-primary">
-              {activeSessionTitle || 'AstrCode'}
+          {activeSessionId !== null || phase !== 'idle' ? (
+            <span
+              className={cn(
+                'h-2 w-2 shrink-0 rounded-full transition-[background-color] duration-300 ease-out',
+                PHASE_BG_CLASS[phase] ?? PHASE_BG_CLASS.idle
+              )}
+              title={phase}
+              aria-hidden="true"
+            />
+          ) : (
+            <Icon name="chat" size={17} className="shrink-0 text-text-muted" />
+          )}
+          <span className="min-w-0 truncate text-[14px] font-semibold text-text-primary">
+            {activeSessionId ? activeSessionTitle || '新会话' : '对话'}
+          </span>
+          {activeSessionId && workingDir && (
+            <span
+              className="hidden shrink-0 items-center gap-1 rounded-md border border-border bg-surface-soft px-2 py-0.5 text-[12px] text-text-muted sm:inline-flex"
+              title={workingDir}
+            >
+              <Icon name="folder" size={12} />
+              {projectNameFromDir(workingDir)}
             </span>
           )}
           {phase !== 'idle' && (
-            <span className="shrink-0 text-xs text-text-secondary">
+            <span className="shrink-0 text-[12px] text-text-secondary">
               {PHASE_LABELS[phase] ?? phase}
             </span>
           )}
           {STREAM_STATUS_LABELS[sessionStreamStatus] && (
             <span
               className={cn(
-                'shrink-0 text-xs',
+                'shrink-0 text-[12px]',
                 sessionStreamStatus === 'degraded'
                   ? 'text-danger'
                   : 'text-text-secondary'
@@ -120,7 +124,7 @@ export default function TopBar({
         </div>
 
         {agentSessions.length > 0 && (
-          <div className="absolute right-[var(--layout-page-padding-x)] top-1/2 shrink-0 -translate-y-1/2">
+          <div className="ml-auto shrink-0">
             <Dropdown
               open={subsessionMenuOpen}
               onClose={() => setSubsessionMenuOpen(false)}

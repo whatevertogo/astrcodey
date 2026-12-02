@@ -607,14 +607,13 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       className={cn(
         'shrink-0',
         isHero
-          ? 'w-full px-[var(--layout-page-padding-x)] pb-5'
+          ? 'w-full'
           : 'bg-gradient-to-t from-panel-bg via-panel-bg to-panel-bg/0 px-[var(--layout-page-padding-x)] pb-4 pt-3'
       )}
     >
       <div
         className={cn(
-          'w-full translate-x-[var(--chat-assistant-center-shift)]',
-          'mx-auto',
+          'mx-auto w-full',
           isHero
             ? 'max-w-[var(--layout-hero-composer-max-width)]'
             : 'max-w-[var(--layout-content-max-width)]'
@@ -792,7 +791,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                       type="button"
                       className={cn(
                         ghostIconButton,
-                        'gap-1 px-2 py-1.5 text-[11px]',
+                        'gap-1 px-2 py-1.5 text-[12px]',
                         composerDeliveryMode === 'inject' && 'text-accent',
                         composerDeliveryMode === 'inject' &&
                           !canInject &&
@@ -877,7 +876,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         </div>
       </div>
       {!isHero && (
-        <p className="mx-auto mt-2 w-full max-w-[var(--layout-content-max-width)] text-center text-[11px] text-text-muted">
+        <p className="mx-auto mt-2 w-full max-w-[var(--layout-content-max-width)] text-center text-[12px] text-text-muted">
           AI 可能会产生误导性信息，请核实重要内容
         </p>
       )}
