@@ -45,7 +45,7 @@
     "zustand": "^5"
   },
   "overrides": {
-    "minimatch": "^11.0.6"
+    "minimatch": "^11.0.10"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
