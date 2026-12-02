@@ -117,15 +117,6 @@ pub(in crate::http) async fn test_model(State(state): State<HttpState>, body: By
     }
 }
 
-pub(in crate::http) async fn get_small_current_model(State(state): State<HttpState>) -> Response {
-    let (raw, eff) = state.app.runtime().config_manager().config_snapshot().await;
-    let profile_name = match (&raw.active_small_profile, &raw.active_small_model) {
-        (Some(p), Some(_)) => p.clone(),
-        _ => raw.active_profile.clone(),
-    };
-    current_model_response(profile_name, &eff.small_llm)
-}
-
 fn current_model_response(profile_name: String, model: &LlmSettings) -> Response {
     Json(CurrentModelResponseDto {
         profile_name,
@@ -133,19 +124,5 @@ fn current_model_response(profile_name: String, model: &LlmSettings) -> Response
         provider_kind: model.provider_kind.clone(),
         wire_format: model.wire_format.into(),
     })
-    .into_response()
-}
-
-pub(in crate::http) async fn test_small_model(State(state): State<HttpState>) -> Response {
-    Json(
-        run_model_test(
-            &state
-                .app
-                .runtime()
-                .config_manager()
-                .read_small_llm_provider(),
-        )
-        .await,
-    )
     .into_response()
 }

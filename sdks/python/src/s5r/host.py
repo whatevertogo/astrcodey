@@ -26,8 +26,8 @@ class HostOperation:
 
     EVENT_EMIT = "astrcode.event.emit"
     EXTENSION_HTTP_PUBLIC = "astrcode.extension.http.public"
-    LLM_MAIN_CHAT = "astrcode.llm.main_chat"
-    LLM_SMALL_CHAT = "astrcode.llm.small_chat"
+    LLM_CHAT = "astrcode.llm.chat"
+    LLM_LIST_MODELS = "astrcode.llm.list_models"
     NETWORK_CLIENT = "astrcode.network.client"
     PROCESS_SPAWN = "astrcode.process.spawn"
     PROCESS_START = "astrcode.process.start"
@@ -38,6 +38,7 @@ class HostOperation:
     PROCESS_KILL = "astrcode.process.kill"
     PROCESS_LIST = "astrcode.process.list"
     SESSION_CONTROL_CANCEL_TURN = "astrcode.session.control.cancel_turn"
+    SESSION_CONTROL_CONFIGURE_MODEL = "astrcode.session.control.configure_model"
     SESSION_CONTROL_CONFIGURE_TOOLS = "astrcode.session.control.configure_tools"
     SESSION_CONTROL_CREATE = "astrcode.session.control.create"
     SESSION_CONTROL_DISPOSE = "astrcode.session.control.dispose"
@@ -59,6 +60,7 @@ class HostOperation:
     SESSION_INSPECT_READ_MODEL = "astrcode.session.inspect.read_model"
     SESSION_INSPECT_SNAPSHOT = "astrcode.session.inspect.snapshot"
     SESSION_READ_EVENTS = "astrcode.session.read_events"
+    SESSION_ROOT_CONFIGURE_MODEL = "astrcode.session.root.configure_model"
     SESSION_ROOT_CREATE = "astrcode.session.root.create"
     SESSION_ROOT_DISPOSE = "astrcode.session.root.dispose"
     SESSION_ROOT_FORK = "astrcode.session.root.fork"
@@ -178,23 +180,17 @@ class EventClient:
 
 
 class ModelClient:
-    async def main_chat(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.LLM_MAIN_CHAT, request)
+    async def list_models(self) -> Any:
+        return await _call(HostOperation.LLM_LIST_MODELS, None)
 
-    async def small_chat(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.LLM_SMALL_CHAT, request)
+    async def chat(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.LLM_CHAT, request)
 
-    def main_chat_events(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        return _open_stream(HostOperation.LLM_MAIN_CHAT, request)
+    def chat_events(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        return _open_stream(HostOperation.LLM_CHAT, request)
 
-    def small_chat_events(self, request: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        return _open_stream(HostOperation.LLM_SMALL_CHAT, request)
-
-    async def main_chat_collected(self, request: Mapping[str, Any]) -> Any:
-        return await _collect(self.main_chat_events(request))
-
-    async def small_chat_collected(self, request: Mapping[str, Any]) -> Any:
-        return await _collect(self.small_chat_events(request))
+    async def chat_collected(self, request: Mapping[str, Any]) -> Any:
+        return await _collect(self.chat_events(request))
 
 
 def _root_create_request(
@@ -217,6 +213,12 @@ def _root_create_request(
 
 
 class SessionControlClient:
+    async def list_models(self) -> Any:
+        return await _call(HostOperation.LLM_LIST_MODELS, None)
+
+    async def configure_root_model(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SESSION_ROOT_CONFIGURE_MODEL, request)
+
     async def create_root(
         self,
         working_dir: str | None = None,
@@ -302,6 +304,9 @@ class SessionControlClient:
 
     async def configure_tools(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_CONTROL_CONFIGURE_TOOLS, request)
+
+    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+        return await _call(HostOperation.SESSION_CONTROL_CONFIGURE_MODEL, request)
 
     async def recycle(self, request: Mapping[str, Any]) -> None:
         await _call_ack(HostOperation.SESSION_CONTROL_DISPOSE, request)
@@ -461,12 +466,21 @@ class BackgroundHost:
     def root_sessions(self) -> BackgroundRootSessionClient:
         return BackgroundRootSessionClient(self._invoke)
 
+    async def list_models(self) -> Any:
+        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
+
 
 class BackgroundRootSessionClient:
     """Root-session domain of `BackgroundHost` (no session-scoped methods)."""
 
     def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]]):
         self._invoke = invoke
+
+    async def list_models(self) -> Any:
+        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
+
+    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+        return await self._invoke(HostOperation.SESSION_ROOT_CONFIGURE_MODEL, dict(request))
 
     async def create_root(
         self,

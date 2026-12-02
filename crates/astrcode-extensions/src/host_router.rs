@@ -31,7 +31,7 @@ use astrcode_core::{
         CustomEventAudience, CustomEventData, DurableEventPayload, EventDeliveryReceipt,
         EventPayload, EventSender, LiveEventPayload,
     },
-    llm::{LlmProvider, LlmProviderBindings},
+    llm::{LlmProvider, ModelProviderResolver},
     tool::{
         FileObservationStore, SessionOperations, ToolResultArtifactReader,
         access::{HostResource, ResourceAccess, ResourceLease},
@@ -302,8 +302,9 @@ pub(crate) struct InvokeContext {
     pub(crate) file_observation_store: Option<Arc<dyn FileObservationStore>>,
     /// Durable tool-result artifact reader scoped by the current session.
     pub(crate) tool_result_reader: Option<Arc<dyn ToolResultArtifactReader>>,
-    /// 操作拥有者固定的 provider generation；无作用域和启动期调用不存在。
-    pub(crate) llm_providers: Option<LlmProviderBindings>,
+    /// 操作拥有者固定的 provider 与模型标识；无作用域和启动期调用不存在。
+    pub(crate) llm_provider: Option<Arc<dyn LlmProvider>>,
+    pub(crate) model_id: Option<String>,
     pub(crate) event_tx: Option<EventSender>,
     pub(crate) event_causation: Option<(EventId, u8)>,
     /// Present only for tool execution; every actual Host operation must fit this lease.
@@ -328,8 +329,8 @@ pub(crate) struct InvokeContext {
 /// 宿主后端依赖。
 #[derive(Default)]
 pub struct HostBackends {
-    pub main_llm: Option<Arc<dyn LlmProvider>>,
-    pub small_llm: Option<Arc<dyn LlmProvider>>,
+    pub default_llm: Option<Arc<dyn LlmProvider>>,
+    pub model_resolver: Option<Arc<dyn ModelProviderResolver>>,
     pub event_reader: Option<Arc<dyn EventReader>>,
     pub session_reader: Option<Arc<dyn SessionReader>>,
     pub default_working_dir: Option<String>,
@@ -359,15 +360,15 @@ pub struct HostRouter {
 impl HostRouter {
     pub fn from_backends(backends: HostBackends) -> Self {
         let HostBackends {
-            main_llm,
-            small_llm,
+            default_llm,
+            model_resolver,
             event_reader,
             session_reader,
             default_working_dir,
             outbound_network,
         } = backends;
         Self {
-            llm: LlmGroup::new(main_llm, small_llm),
+            llm: LlmGroup::new(default_llm, model_resolver),
             session: SessionGroup::new(event_reader, session_reader),
             session_state_writes: context::SessionStateWriteGates::default(),
             workspace: WorkspaceGroup::new(default_working_dir.clone()),
@@ -419,7 +420,8 @@ impl HostRouter {
                     .invoke(
                         operation,
                         input,
-                        context.llm_providers.as_ref(),
+                        context.llm_provider.as_ref(),
+                        context.model_id.as_deref(),
                         context.cancel_token.as_ref(),
                     )
                     .await
@@ -512,7 +514,8 @@ impl HostRouter {
                     .invoke_event_stream(
                         spec.operation,
                         input,
-                        context.llm_providers.as_ref(),
+                        context.llm_provider.as_ref(),
+                        context.model_id.as_deref(),
                         context.cancel_token.as_ref(),
                     )
                     .await
@@ -1090,6 +1093,7 @@ mod tests {
                 DurableEventPayload::SessionStarted(SessionStarted {
                     working_dir: "/workspace".into(),
                     model_id: "test-model".into(),
+                    model_override: None,
                     parent: None,
                     tool_selection: SessionToolSelection::default(),
                     source_extension: None,
@@ -3064,11 +3068,11 @@ mod tests {
         token.cancel();
         let ctx = InvokeContext {
             cancel_token: Some(token),
-            declared_capabilities: vec![ExtensionCapability::SmallModel],
+            declared_capabilities: vec![ExtensionCapability::Model],
             ..Default::default()
         };
         let Err(err) = router
-            .invoke_event_stream("astrcode.llm.small_chat", json!({ "messages": [] }), &ctx)
+            .invoke_event_stream("astrcode.llm.chat", json!({ "messages": [] }), &ctx)
             .await
         else {
             panic!("pre-cancelled stream unexpectedly opened");
@@ -3078,11 +3082,9 @@ mod tests {
 
     #[tokio::test]
     async fn llm_capability_preserves_typed_requests_and_collected_stream_contract() {
-        let main_provider = Arc::new(CapturingLlm::default());
-        let small_provider = Arc::new(CapturingLlm::default());
+        let provider = Arc::new(CapturingLlm::default());
         let router = HostRouter::from_backends(HostBackends {
-            main_llm: Some(main_provider.clone()),
-            small_llm: Some(small_provider.clone()),
+            default_llm: Some(provider.clone()),
             ..Default::default()
         });
         let messages = vec![
@@ -3127,26 +3129,24 @@ mod tests {
         .expect("serialize capped model request");
         assert_eq!(capped_input["maxOutputTokens"], 321);
         let ctx = InvokeContext {
-            declared_capabilities: vec![
-                ExtensionCapability::MainModel,
-                ExtensionCapability::SmallModel,
-            ],
+            declared_capabilities: vec![ExtensionCapability::Model],
+            model_id: Some("session-model".into()),
             ..Default::default()
         };
 
         let output = router
-            .invoke("astrcode.llm.main_chat", capped_input, &ctx)
+            .invoke("astrcode.llm.chat", capped_input, &ctx)
             .await
-            .expect("invoke typed main model");
+            .expect("invoke typed model");
         let output = serde_json::from_value::<HostLlmChatOutput>(output)
             .expect("deserialize typed model output");
         assert_eq!(output.content, "hello world");
-        assert_eq!(output.model, "main_llm");
+        assert_eq!(output.model, "session-model");
 
         let mut events = router
-            .invoke_event_stream("astrcode.llm.small_chat", default_input, &ctx)
+            .invoke_event_stream("astrcode.llm.chat", default_input, &ctx)
             .await
-            .expect("open typed small-model stream");
+            .expect("open typed model stream");
         let mut deltas = Vec::new();
         let mut completed = None;
         while let Some(event) = events.next().await {
@@ -3163,40 +3163,29 @@ mod tests {
         assert_eq!(deltas, ["hello ", "world"]);
         let completed = completed.expect("completed stream event");
         assert_eq!(completed["content"], "hello world");
-        assert_eq!(completed["model"], "small_llm");
+        assert_eq!(completed["model"], "session-model");
 
         {
-            let captured = main_provider.requests.lock().expect("main requests");
-            assert_eq!(captured.len(), 1);
-            assert_eq!(
-                captured[0]
-                    .messages
-                    .iter()
-                    .map(|m| m.as_ref())
-                    .collect::<Vec<_>>(),
-                messages.iter().collect::<Vec<_>>()
-            );
+            let captured = provider.requests.lock().expect("model requests");
+            assert_eq!(captured.len(), 2);
+            for idx in [0, 1] {
+                assert_eq!(
+                    captured[idx]
+                        .messages
+                        .iter()
+                        .map(|m| m.as_ref())
+                        .collect::<Vec<_>>(),
+                    messages.iter().collect::<Vec<_>>()
+                );
+                assert!(captured[idx].tools.is_empty());
+            }
             assert_eq!(captured[0].max_output_tokens, Some(321));
-            assert!(captured[0].tools.is_empty());
-        }
-        {
-            let captured = small_provider.requests.lock().expect("small requests");
-            assert_eq!(captured.len(), 1);
-            assert_eq!(
-                captured[0]
-                    .messages
-                    .iter()
-                    .map(|m| m.as_ref())
-                    .collect::<Vec<_>>(),
-                messages.iter().collect::<Vec<_>>()
-            );
-            assert_eq!(captured[0].max_output_tokens, None);
-            assert!(captured[0].tools.is_empty());
+            assert_eq!(captured[1].max_output_tokens, None);
         }
 
         let zero_limit = router
             .invoke(
-                "astrcode.llm.main_chat",
+                "astrcode.llm.chat",
                 json!({
                     "messages": [{
                         "role": "user",
@@ -3212,7 +3201,7 @@ mod tests {
 
         let legacy = router
             .invoke(
-                "astrcode.llm.main_chat",
+                "astrcode.llm.chat",
                 json!({ "messages": [{ "role": "user", "content": "legacy" }] }),
                 &ctx,
             )
@@ -3259,7 +3248,7 @@ mod tests {
         let llm_started = Arc::new(Notify::new());
         let llm_dropped = Arc::new(AtomicBool::new(false));
         let llm_router = HostRouter::from_backends(HostBackends {
-            main_llm: Some(Arc::new(CapturingLlm {
+            default_llm: Some(Arc::new(CapturingLlm {
                 stalled: Some((Arc::clone(&llm_started), Arc::clone(&llm_dropped))),
                 ..Default::default()
             })),
@@ -3268,14 +3257,14 @@ mod tests {
         let cancellation = CancellationToken::new();
         let llm_ctx = InvokeContext {
             cancel_token: Some(cancellation.clone()),
-            declared_capabilities: vec![ExtensionCapability::MainModel],
+            declared_capabilities: vec![ExtensionCapability::Model],
             ..Default::default()
         };
         let llm_input = serde_json::to_value(astrcode_extension_sdk::host::llm_chat_request(vec![
             LlmMessage::user("hello"),
         ]))
         .expect("serialize LLM request");
-        let invoke = llm_router.invoke("astrcode.llm.main_chat", llm_input, &llm_ctx);
+        let invoke = llm_router.invoke("astrcode.llm.chat", llm_input, &llm_ctx);
         tokio::pin!(invoke);
         tokio::select! {
             () = llm_started.notified() => {},
@@ -3393,6 +3382,7 @@ mod tests {
                 DurableEventPayload::SessionStarted(SessionStarted {
                     working_dir: "/workspace".into(),
                     model_id: "test-model".into(),
+                    model_override: None,
                     parent: parent_session_id.map(|parent| ParentSessionRef {
                         session_id: astrcode_core::types::SessionId::new(parent),
                     }),

@@ -446,6 +446,7 @@ mod tests {
         Session::create_with_params(SessionCreateParams {
             working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             model_id: "mock-model".into(),
+            model_override: None,
             parent_session_id: None,
             tool_selection: None,
             source_extension: None,
@@ -828,14 +829,20 @@ mod tests {
         let publisher = Arc::new(TurnEvents::new(session.clone(), turn_id.clone()));
         let model = session.read_model().await.unwrap();
         let runtime_generation = runtime_services.pin_runtime_generation();
+        let (llm, selection) = runtime_generation
+            .resolve_session_llm(&model.identity)
+            .unwrap();
         let mut tool_context = crate::tool_exec::TurnToolContext::for_turn(
             &session,
             &runtime_generation,
             &model,
-            turn_id,
-            model.identity.tool_selection.clone(),
-            session.session_store_dir().await,
-            tokio_util::sync::CancellationToken::new(),
+            crate::tool_exec::TurnModelBinding { llm, selection },
+            crate::tool_exec::TurnToolScope {
+                turn_id,
+                tool_selection: model.identity.tool_selection.clone(),
+                session_store_dir: session.session_store_dir().await,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+            },
         );
         let bridge = TurnEventBridge::start(Arc::clone(&publisher), &mut tool_context.shared);
 

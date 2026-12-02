@@ -92,7 +92,7 @@ task-local `with_host_api`);在 handler 外调用会抛 `context_unavailable`。
 
 ```python
 state = await HostClient.session_state().read({"key": "goal"})
-output = await HostClient.models().main_chat_collected(
+output = await HostClient.models().chat_collected(
     {"messages": [{"role": "user", "content": "hi"}]}
 )
 ```

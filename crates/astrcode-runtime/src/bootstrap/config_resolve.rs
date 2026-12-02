@@ -61,7 +61,6 @@ fn fallback_default_effective() -> EffectiveConfig {
 
     EffectiveConfig {
         llm: LlmSettings::unconfigured(),
-        small_llm: LlmSettings::unconfigured(),
         context: ContextSettings::default(),
         agent: AgentSettings::default(),
         permissions: Default::default(),

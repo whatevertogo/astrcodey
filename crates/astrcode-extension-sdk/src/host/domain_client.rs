@@ -6,21 +6,22 @@ use super::llm_mapping::llm_chat_request;
 use crate::{
     extension::{ExtensionHttpDispatchRequest, ExtensionHttpResponse},
     host::{
-        Acknowledgement, EmptyRequest, HostConfigureSessionToolsOutput,
-        HostConfigureSessionToolsRequest, HostEventEmitOutput, HostLlmChatOutput,
-        HostLlmChatRequest, HostNetworkRequest, HostNetworkResponse, HostOperation,
-        HostProcessHandleOutput, HostProcessInputRequest, HostProcessListOutput, HostProcessOutput,
-        HostProcessReadOutput, HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
-        HostProcessStatusOutput, HostProcessTargetRequest, HostSessionCancelOutput,
-        HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
-        HostSessionProviderMessagesOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
-        HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionTokenUsageOutput,
-        HostSessionTranscript, HostToolResultReadOutput, HostToolResultReadRequest,
-        HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput,
-        HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
-        HostWorkspaceGrepOutput, HostWorkspaceGrepRequest, HostWorkspaceListOutput,
-        HostWorkspaceListRequest, HostWorkspaceReadOutput, HostWorkspaceReadRequest,
-        HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
+        Acknowledgement, EmptyRequest, HostConfigureSessionModelOutput,
+        HostConfigureSessionModelRequest, HostConfigureSessionToolsOutput,
+        HostConfigureSessionToolsRequest, HostEventEmitOutput, HostListModelsOutput,
+        HostLlmChatOutput, HostLlmChatRequest, HostNetworkRequest, HostNetworkResponse,
+        HostOperation, HostProcessHandleOutput, HostProcessInputRequest, HostProcessListOutput,
+        HostProcessOutput, HostProcessReadOutput, HostProcessReadRequest, HostProcessRequest,
+        HostProcessStartRequest, HostProcessStatusOutput, HostProcessTargetRequest,
+        HostSessionCancelOutput, HostSessionDeliveryOutput, HostSessionExecutionView,
+        HostSessionInputRequest, HostSessionProviderMessagesOutput, HostSessionStateReadOutput,
+        HostSessionStateReadRequest, HostSessionStateWriteRequest, HostSessionSummariesOutput,
+        HostSessionTokenUsageOutput, HostSessionTranscript, HostToolResultReadOutput,
+        HostToolResultReadRequest, HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest,
+        HostWorkspaceEditOutput, HostWorkspaceEditRequest, HostWorkspaceGlobOutput,
+        HostWorkspaceGlobRequest, HostWorkspaceGrepOutput, HostWorkspaceGrepRequest,
+        HostWorkspaceListOutput, HostWorkspaceListRequest, HostWorkspaceReadOutput,
+        HostWorkspaceReadRequest, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     model_stream::ModelStream,
@@ -128,100 +129,61 @@ impl<T: HostClientTransport> EventClient<T> {
 }
 
 impl<T: HostClientTransport> ModelClient<T> {
-    pub async fn main_chat(
-        &self,
-        messages: Vec<LlmMessage>,
-    ) -> Result<HostLlmChatOutput, T::Error> {
-        self.main_chat_request(llm_chat_request(messages)).await
+    pub async fn list_models(&self) -> Result<HostListModelsOutput, T::Error> {
+        invoke::<operations::LlmListModels, _>(&self.transport, &EmptyRequest::default()).await
     }
 
-    pub async fn main_chat_request(
-        &self,
-        request: HostLlmChatRequest,
-    ) -> Result<HostLlmChatOutput, T::Error> {
-        invoke::<operations::LlmMainChat, _>(&self.transport, &request).await
+    pub async fn chat(&self, messages: Vec<LlmMessage>) -> Result<HostLlmChatOutput, T::Error> {
+        self.chat_request(llm_chat_request(messages)).await
     }
 
-    pub async fn small_chat(
-        &self,
-        messages: Vec<LlmMessage>,
-    ) -> Result<HostLlmChatOutput, T::Error> {
-        self.small_chat_request(llm_chat_request(messages)).await
-    }
-
-    pub async fn small_chat_request(
+    pub async fn chat_request(
         &self,
         request: HostLlmChatRequest,
     ) -> Result<HostLlmChatOutput, T::Error> {
-        invoke::<operations::LlmSmallChat, _>(&self.transport, &request).await
+        invoke::<operations::LlmChat, _>(&self.transport, &request).await
     }
 
-    /// Starts a main-model stream and exposes each event as it arrives.
-    pub async fn main_chat_events(
-        &self,
-        messages: Vec<LlmMessage>,
-    ) -> Result<ModelStream, T::Error> {
-        self.main_chat_events_request(llm_chat_request(messages))
-            .await
+    /// Starts a model stream and exposes each event as it arrives.
+    pub async fn chat_events(&self, messages: Vec<LlmMessage>) -> Result<ModelStream, T::Error> {
+        self.chat_events_request(llm_chat_request(messages)).await
     }
 
-    pub async fn main_chat_events_request(
+    pub async fn chat_events_request(
         &self,
         request: HostLlmChatRequest,
     ) -> Result<ModelStream, T::Error> {
-        invoke_stream::<operations::LlmMainChat, _>(&self.transport, &request).await
+        invoke_stream::<operations::LlmChat, _>(&self.transport, &request).await
     }
 
-    /// Starts a small-model stream and exposes each event as it arrives.
-    pub async fn small_chat_events(
-        &self,
-        messages: Vec<LlmMessage>,
-    ) -> Result<ModelStream, T::Error> {
-        self.small_chat_events_request(llm_chat_request(messages))
-            .await
-    }
-
-    pub async fn small_chat_events_request(
-        &self,
-        request: HostLlmChatRequest,
-    ) -> Result<ModelStream, T::Error> {
-        invoke_stream::<operations::LlmSmallChat, _>(&self.transport, &request).await
-    }
-
-    /// Runs the main model stream and returns its completed response.
-    pub async fn main_chat_collected(
+    /// Runs the model stream and returns its completed response.
+    pub async fn chat_collected(
         &self,
         messages: Vec<LlmMessage>,
     ) -> Result<HostLlmChatOutput, T::Error> {
-        self.main_chat_collected_request(llm_chat_request(messages))
+        self.chat_collected_request(llm_chat_request(messages))
             .await
     }
 
-    pub async fn main_chat_collected_request(
+    pub async fn chat_collected_request(
         &self,
         request: HostLlmChatRequest,
     ) -> Result<HostLlmChatOutput, T::Error> {
-        collect_stream::<operations::LlmMainChat, _>(&self.transport, &request).await
-    }
-
-    /// Runs the small model stream and returns its completed response.
-    pub async fn small_chat_collected(
-        &self,
-        messages: Vec<LlmMessage>,
-    ) -> Result<HostLlmChatOutput, T::Error> {
-        self.small_chat_collected_request(llm_chat_request(messages))
-            .await
-    }
-
-    pub async fn small_chat_collected_request(
-        &self,
-        request: HostLlmChatRequest,
-    ) -> Result<HostLlmChatOutput, T::Error> {
-        collect_stream::<operations::LlmSmallChat, _>(&self.transport, &request).await
+        collect_stream::<operations::LlmChat, _>(&self.transport, &request).await
     }
 }
 
 impl<T: HostClientTransport> SessionControlClient<T> {
+    pub async fn list_models(&self) -> Result<HostListModelsOutput, T::Error> {
+        invoke::<operations::LlmListModels, _>(&self.transport, &EmptyRequest::default()).await
+    }
+
+    pub async fn configure_root_model(
+        &self,
+        request: HostConfigureSessionModelRequest,
+    ) -> Result<HostConfigureSessionModelOutput, T::Error> {
+        invoke::<operations::SessionRootConfigureModel, _>(&self.transport, &request).await
+    }
     pub async fn create_root(
         &self,
         request: HostCreateRootSessionRequest,
@@ -335,6 +297,13 @@ impl<T: HostClientTransport> SessionControlClient<T> {
         request: HostConfigureSessionToolsRequest,
     ) -> Result<HostConfigureSessionToolsOutput, T::Error> {
         invoke::<operations::SessionControlConfigureTools, _>(&self.transport, &request).await
+    }
+
+    pub async fn configure_model(
+        &self,
+        request: HostConfigureSessionModelRequest,
+    ) -> Result<HostConfigureSessionModelOutput, T::Error> {
+        invoke::<operations::SessionControlConfigureModel, _>(&self.transport, &request).await
     }
 
     pub async fn recycle(&self, request: HostRecycleSessionRequest) -> Result<(), T::Error> {

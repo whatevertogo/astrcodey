@@ -177,8 +177,7 @@ fn mock_router() -> Arc<astrcode_extensions::HostRouter> {
     let session_reader: Arc<dyn SessionReader> = store;
     Arc::new(astrcode_extensions::HostRouter::from_backends(
         HostBackends {
-            main_llm: Some(Arc::new(mock_llm())),
-            small_llm: Some(Arc::new(mock_llm())),
+            default_llm: Some(Arc::new(mock_llm())),
             event_reader: Some(event_reader),
             session_reader: Some(session_reader),
             ..HostBackends::default()
@@ -312,7 +311,7 @@ async fn s5r_manifest_registers_tools_hooks_and_capabilities() {
     assert!(manifest.capabilities().iter().any(|c| {
         matches!(
             c,
-            astrcode_extension_sdk::extension::ExtensionCapability::SmallModel
+            astrcode_extension_sdk::extension::ExtensionCapability::Model
         )
     }));
     assert!(manifest.capabilities().iter().any(|capability| matches!(

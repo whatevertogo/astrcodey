@@ -3,7 +3,7 @@
 use std::{panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
-    config::EffectiveConfig,
+    config::SessionModelOverride,
     tool::{CreateRootSessionRequest, SessionToolSelection},
     types::SessionId,
 };
@@ -13,34 +13,20 @@ use futures_util::FutureExt;
 
 use super::{SessionManager, SessionManagerError};
 
-/// 校验扩展提供的 root 模型偏好。
-///
-/// `"inherit"`/空串视为未指定(与子会话路径 `spawn_child` 的过滤一致);
-/// 其余值必须命中运行时实际可切换的模型集合。运行时只有主/小两个
-/// provider 实例,`llm_for_model_id` 对任何其他值都静默回退主 provider——
-/// 后台无人值守的 root 会把 typo 变成静默错模型,因此在创建边界显式拒绝。
-fn validated_root_model_preference(
+fn resolve_root_model_override(
     preference: Option<String>,
-    effective: &EffectiveConfig,
-) -> Result<Option<String>, SessionManagerError> {
-    let Some(model_id) = preference.filter(|id| !id.is_empty() && id != "inherit") else {
+    runtime_services: &astrcode_session::SessionRuntimeServices,
+) -> Result<Option<SessionModelOverride>, SessionManagerError> {
+    let Some(preference) = preference
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && value != "inherit")
+    else {
         return Ok(None);
     };
-    let candidates = [
-        effective.llm.model_id.as_str(),
-        effective.small_llm.model_id.as_str(),
-    ];
-    if candidates.contains(&model_id.as_str()) {
-        return Ok(Some(model_id));
-    }
-    Err(SessionManagerError::InvalidRequest(format!(
-        "unknown model_preference {model_id:?}; available models: {}",
-        candidates
-            .into_iter()
-            .filter(|id| !id.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )))
+    runtime_services
+        .resolve_model_preference(&preference)
+        .map(Some)
+        .map_err(SessionManagerError::InvalidRequest)
 }
 
 impl SessionManager {
@@ -63,15 +49,13 @@ impl SessionManager {
         &self,
         request: CreateRootSessionRequest,
     ) -> Result<Session, SessionManagerError> {
-        let model_preference = validated_root_model_preference(
-            request.model_preference,
-            &self.runtime_services.read_effective(),
-        )?;
+        let model_override =
+            resolve_root_model_override(request.model_preference, &self.runtime_services)?;
         self.create_root_with_options(
             &request.working_dir,
             request.tool_selection.as_ref(),
             request.source_extension,
-            model_preference,
+            model_override,
             request.system_prompt,
         )
         .await
@@ -82,7 +66,7 @@ impl SessionManager {
         working_dir: &str,
         tool_selection: Option<&SessionToolSelection>,
         source_extension: Option<String>,
-        model_preference: Option<String>,
+        model_override: Option<SessionModelOverride>,
         extra_system_prompt: Option<String>,
     ) -> Result<Session, SessionManagerError> {
         let manager = self.clone();
@@ -95,7 +79,7 @@ impl SessionManager {
                 working_dir,
                 tool_selection,
                 source_extension,
-                model_preference,
+                model_override,
                 extra_system_prompt,
             ))
             .catch_unwind()
@@ -125,7 +109,7 @@ impl SessionManager {
         working_dir: String,
         tool_selection: Option<SessionToolSelection>,
         source_extension: Option<String>,
-        model_preference: Option<String>,
+        model_override: Option<SessionModelOverride>,
         extra_system_prompt: Option<String>,
     ) -> Result<Session, SessionManagerError> {
         let runtime = self.runtime_for(&sid);
@@ -134,10 +118,14 @@ impl SessionManager {
             .event_sink
             .defer_publication(sid.clone())
             .map_err(SessionError::from)?;
+        let model_id = model_override
+            .as_ref()
+            .map(|ov| ov.model_id.clone())
+            .unwrap_or_else(|| self.runtime_services.read_effective().llm.model_id.clone());
         let session = match Session::create_with_params(SessionCreateParams {
             working_dir,
-            model_id: model_preference
-                .unwrap_or_else(|| self.runtime_services.read_effective().llm.model_id.clone()),
+            model_id,
+            model_override,
             parent_session_id: None,
             tool_selection,
             source_extension,

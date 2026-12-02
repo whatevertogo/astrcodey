@@ -322,7 +322,16 @@ impl Tool for HandlerTool {
                 resource_lease: Some(resource_lease),
                 file_observation_store: ctx.capabilities.files.observation_store.clone(),
                 tool_result_reader: ctx.capabilities.host.result_reader.clone(),
-                llm_providers: ctx.capabilities.host.llm_providers.clone(),
+                llm_provider: ctx.capabilities.host.llm_provider.clone(),
+                model_id: (!ctx
+                    .capabilities
+                    .models
+                    .model_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty())
+                .then(|| ctx.capabilities.models.model_id.clone())
+                .flatten(),
                 generation_gate: generation.generation_gate.clone(),
                 public_http_dispatcher: Some(Arc::clone(&self.public_http_dispatcher)),
                 service_dispatcher: Some(self.service_dispatcher.clone()),
@@ -331,15 +340,10 @@ impl Tool for HandlerTool {
             },
         );
         let _call_lifetime = call.cancellation().clone().drop_guard();
-        let main_model_id = self
+        let model_id = self
             .capabilities
-            .contains(&ExtensionCapability::MainModel)
-            .then(|| ctx.capabilities.models.tiers.main.clone())
-            .flatten();
-        let small_model_id = self
-            .capabilities
-            .contains(&ExtensionCapability::SmallModel)
-            .then(|| ctx.capabilities.models.tiers.small.clone())
+            .contains(&ExtensionCapability::Model)
+            .then(|| ctx.capabilities.models.model_id.clone())
             .flatten();
         let available_tools = ctx
             .capabilities
@@ -355,8 +359,7 @@ impl Tool for HandlerTool {
             self.definition.name.clone(),
             ctx.scope.tool_call_id.clone(),
             arguments,
-            main_model_id,
-            small_model_id,
+            model_id,
             available_tools,
         );
         let execution = async {

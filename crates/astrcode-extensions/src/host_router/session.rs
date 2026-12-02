@@ -8,6 +8,7 @@ use std::{
 };
 
 use astrcode_core::{
+    config::{SessionModelOverride, SessionModelTarget},
     event::{DurableEventPayload, Phase, StoredEvent},
     llm::TranscriptMessageOrigin,
     tool::{
@@ -20,7 +21,8 @@ use astrcode_core::{
 };
 use astrcode_extension_sdk::{
     host::{
-        Acknowledgement, EmptyRequest, HostConfigureSessionToolsOutput,
+        Acknowledgement, EmptyRequest, HostConfigureSessionModelOutput,
+        HostConfigureSessionModelRequest, HostConfigureSessionToolsOutput,
         HostConfigureSessionToolsRequest, HostOperation, HostSessionCancelOutput,
         HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
         HostSessionProviderMessagesOutput, HostSessionSummariesOutput, HostSessionSummary,
@@ -118,6 +120,12 @@ impl SessionGroup {
                 }))
                 .await
             },
+            HostOperation::SessionRootConfigureModel => {
+                Box::pin(dispatch(operation, &input, |request| {
+                    self.configure_root_session_model(request, ctx)
+                }))
+                .await
+            },
             HostOperation::SessionControlCreate => {
                 Box::pin(dispatch(operation, &input, |request| {
                     create_session(request, ctx)
@@ -127,6 +135,12 @@ impl SessionGroup {
             HostOperation::SessionControlConfigureTools => {
                 Box::pin(dispatch(operation, &input, |request| {
                     configure_tools(request, ctx)
+                }))
+                .await
+            },
+            HostOperation::SessionControlConfigureModel => {
+                Box::pin(dispatch(operation, &input, |request| {
+                    configure_session_model(request, ctx)
                 }))
                 .await
             },
@@ -599,6 +613,29 @@ impl SessionGroup {
         Ok(create_session_output(handle))
     }
 
+    async fn configure_root_session_model(
+        &self,
+        request: HostConfigureSessionModelRequest,
+        ctx: &InvokeContext,
+    ) -> Result<HostConfigureSessionModelOutput, ErrorPayload> {
+        let reader = self.session_reader()?;
+        let ops = required_session_ops(ctx)?;
+        let extension_id = required_extension_id(ctx)?.to_owned();
+        authorize_owned_root(&reader, &request.target_session_id, &extension_id).await?;
+        let target = map_configure_model_target(&request)?;
+        let access = SessionAccessPair::same(&request.target_session_id);
+        let (selection, is_override) = ops
+            .configure_session_model(access.as_access(), target)
+            .await
+            .map_err(wire_payload)?;
+        Ok(HostConfigureSessionModelOutput {
+            profile_name: selection.profile_name,
+            model_id: selection.model,
+            provider_kind: selection.provider_kind,
+            is_override,
+        })
+    }
+
     fn session_reader(&self) -> Result<Arc<dyn SessionReader>, ErrorPayload> {
         self.session_reader
             .as_ref()
@@ -925,6 +962,73 @@ async fn configure_tools(
     Ok(HostConfigureSessionToolsOutput {
         selection: tool_selection_to_dto(effective),
     })
+}
+
+fn map_configure_model_target(
+    request: &HostConfigureSessionModelRequest,
+) -> Result<SessionModelTarget, ErrorPayload> {
+    let profile = request
+        .profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let model = request
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let preference = request
+        .model_preference
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if request.inherit_default {
+        if profile.is_some() || model.is_some() || preference.is_some() {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                "inherit_default cannot be combined with explicit model selection fields",
+            ));
+        }
+        return Ok(SessionModelTarget::InheritDefault);
+    }
+
+    match (profile, model, preference) {
+        (Some(profile_name), Some(model_id), None) => {
+            Ok(SessionModelTarget::Explicit(SessionModelOverride {
+                profile_name: profile_name.to_owned(),
+                model_id: model_id.to_owned(),
+            }))
+        },
+        (None, None, Some(pref)) => Ok(SessionModelTarget::Preference(pref.to_owned())),
+        (None, Some(model_id), None) => Ok(SessionModelTarget::Preference(model_id.to_owned())),
+        _ => Err(ErrorPayload::new(
+            WireErrorCode::InvalidInput,
+            "specify profile_name + model_id, model_preference, or inherit_default = true",
+        )),
+    }
+}
+
+async fn configure_session_model(
+    request: HostConfigureSessionModelRequest,
+    ctx: &InvokeContext,
+) -> Result<HostConfigureSessionModelOutput, ErrorPayload> {
+    let target = map_configure_model_target(&request)?;
+    session_target_call(
+        ctx,
+        request.target_session_id,
+        |ops, access| async move {
+            ops.configure_session_model(access.as_access(), target)
+                .await
+        },
+        |(selection, is_override)| HostConfigureSessionModelOutput {
+            profile_name: selection.profile_name,
+            model_id: selection.model,
+            provider_kind: selection.provider_kind,
+            is_override,
+        },
+    )
+    .await
 }
 
 async fn submit_turn(

@@ -6,6 +6,7 @@
 //! 被持久化或发布。扩展使用独立候选实例完成启动验证，失败时保留上一已提交代。
 
 use std::{
+    collections::HashMap,
     future::Future,
     panic::AssertUnwindSafe,
     path::PathBuf,
@@ -18,11 +19,14 @@ use std::{
 use astrcode_ai::{RemoteModelInfo, create_provider, fetch_remote_models};
 use astrcode_core::{
     config::{
-        Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ProviderWireFormat,
-        ResolveError, defaults, resolve_llm_settings_for_profile_model,
-        resolve_profile_connection_api_key,
+        Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ModelSelection,
+        ProviderWireFormat, ResolveError, SessionModelOverride, defaults,
+        resolve_llm_settings_for_profile_model, resolve_profile_connection_api_key,
     },
-    llm::{LlmClientConfig, LlmProvider, ProviderExtras, thinking::ThinkingConfig},
+    llm::{
+        ConfiguredModelInfo, LlmClientConfig, LlmProvider, ModelProviderResolver, ProviderExtras,
+        thinking::ThinkingConfig,
+    },
 };
 use astrcode_extension_sdk::transport::TransportProfile;
 use astrcode_extensions::{
@@ -144,11 +148,184 @@ impl ConfigTransactionTasks {
     }
 }
 
+/// 单次查询/变更后返回给调用方的会话模型详情。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionModelInfo {
+    pub profile_name: String,
+    pub model_id: String,
+    pub provider_kind: String,
+    pub wire_format: ProviderWireFormat,
+    pub is_override: bool,
+}
+
 struct PreparedConfig {
     raw: Config,
     effective: EffectiveConfig,
     llm: Arc<dyn LlmProvider>,
-    small_llm: Arc<dyn LlmProvider>,
+}
+
+type ResolvedModelEntry = (Arc<dyn LlmProvider>, ModelSelection);
+
+/// 绑定到单个配置运行代的按需 provider 解析与缓存池。
+struct GenerationProviderPool {
+    raw: Config,
+    effective: EffectiveConfig,
+    default_llm: Arc<dyn LlmProvider>,
+    cache: parking_lot::Mutex<HashMap<SessionModelOverride, ResolvedModelEntry>>,
+}
+
+impl GenerationProviderPool {
+    fn new(raw: Config, effective: EffectiveConfig, default_llm: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            raw,
+            effective,
+            default_llm,
+            cache: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn default_selection_inner(&self) -> ModelSelection {
+        ModelSelection {
+            profile_name: self.raw.active_profile.clone(),
+            model: self.effective.llm.model_id.clone(),
+            provider_kind: self.effective.llm.provider_kind.clone(),
+        }
+    }
+}
+
+impl ModelProviderResolver for GenerationProviderPool {
+    fn resolve(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        let model_id = model_id.trim();
+        let profile_name = profile_name.trim();
+        if model_id.is_empty() {
+            return Err("model_id must not be empty".into());
+        }
+        if !self.effective.llm.model_id.is_empty()
+            && model_id == self.effective.llm.model_id
+            && (profile_name.is_empty() || profile_name == self.raw.active_profile)
+        {
+            return Ok((
+                Arc::clone(&self.default_llm),
+                self.default_selection_inner(),
+            ));
+        }
+
+        let target_profile = if profile_name.is_empty() {
+            self.resolve_preference(model_id)?.profile_name
+        } else {
+            profile_name.to_owned()
+        };
+        if target_profile.is_empty() {
+            return Err(format!(
+                "model {model_id:?} is not configured in any profile"
+            ));
+        }
+
+        let key = SessionModelOverride {
+            profile_name: target_profile.clone(),
+            model_id: model_id.to_owned(),
+        };
+        if let Some(cached) = self.cache.lock().get(&key).cloned() {
+            return Ok(cached);
+        }
+
+        let settings = resolve_llm_settings_for_profile_model(
+            &self.raw.profiles,
+            &target_profile,
+            model_id,
+            &self.raw.runtime,
+        )
+        .map_err(|error| error.to_string())?;
+        let provider =
+            build_provider_from_settings(&settings).map_err(|error| error.to_string())?;
+        let selection = ModelSelection {
+            profile_name: target_profile,
+            model: settings.model_id,
+            provider_kind: settings.provider_kind,
+        };
+        self.cache
+            .lock()
+            .insert(key, (Arc::clone(&provider), selection.clone()));
+        Ok((provider, selection))
+    }
+
+    fn resolve_preference(&self, raw_preference: &str) -> Result<SessionModelOverride, String> {
+        let trimmed = raw_preference.trim();
+        if trimmed.is_empty() || trimmed == "inherit" {
+            return Err("model preference cannot be empty or 'inherit'".into());
+        }
+        if let Some((profile, model)) = trimmed.split_once('/') {
+            let profile = profile.trim();
+            let model = model.trim();
+            if profile.is_empty() || model.is_empty() {
+                return Err(format!(
+                    "invalid model preference {raw_preference:?}; expected 'profile/model'"
+                ));
+            }
+            let Some(matched_profile) = self.raw.profiles.iter().find(|p| p.name == profile) else {
+                return Err(format!("profile {profile:?} is not configured"));
+            };
+            if !matched_profile.models.iter().any(|m| m.id == model) {
+                return Err(format!(
+                    "model {model:?} is not configured in profile {profile:?}"
+                ));
+            }
+            return Ok(SessionModelOverride {
+                profile_name: profile.to_owned(),
+                model_id: model.to_owned(),
+            });
+        }
+
+        let matches: Vec<&str> = self
+            .raw
+            .profiles
+            .iter()
+            .filter(|profile| profile.models.iter().any(|model| model.id == trimmed))
+            .map(|profile| profile.name.as_str())
+            .collect();
+        match matches.as_slice() {
+            [only_profile] => Ok(SessionModelOverride {
+                profile_name: (*only_profile).to_owned(),
+                model_id: trimmed.to_owned(),
+            }),
+            [] if !self.effective.llm.model_id.is_empty()
+                && trimmed == self.effective.llm.model_id =>
+            {
+                Ok(SessionModelOverride {
+                    profile_name: self.raw.active_profile.clone(),
+                    model_id: trimmed.to_owned(),
+                })
+            },
+            [] => Err(format!("unknown model {trimmed:?} in configured profiles")),
+            many => Err(format!(
+                "model {trimmed:?} is configured in multiple profiles ({}); specify \
+                 'profile/model'",
+                many.join(", ")
+            )),
+        }
+    }
+
+    fn default_selection(&self) -> Option<ModelSelection> {
+        (!self.effective.llm.model_id.is_empty()).then(|| self.default_selection_inner())
+    }
+
+    fn list_models(&self) -> Vec<ConfiguredModelInfo> {
+        self.raw
+            .profiles
+            .iter()
+            .flat_map(|profile| {
+                profile.models.iter().map(|model| ConfiguredModelInfo {
+                    profile_name: profile.name.clone(),
+                    model_id: model.id.clone(),
+                    provider_kind: profile.provider_kind.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 fn build_provider_from_settings(
@@ -167,13 +344,11 @@ fn build_provider_from_settings(
 
 pub fn assemble_session_runtime_services(
     llm: Arc<dyn LlmProvider>,
-    small_llm: Arc<dyn LlmProvider>,
     effective: EffectiveConfig,
     extension_runner: Arc<ExtensionRunner>,
 ) -> Arc<SessionRuntimeServices> {
     Arc::new(SessionRuntimeServices::new(
         llm,
-        small_llm,
         effective,
         SessionExtensionPorts::from_adapter(extension_runner),
     ))
@@ -192,12 +367,18 @@ impl ConfigManager {
         extension_working_dir: PathBuf,
         transport_profile: TransportProfile,
     ) -> Result<(Self, Arc<SessionRuntimeServices>), astrcode_core::llm::LlmError> {
-        let runtime_services = assemble_session_runtime_services(
-            build_provider_from_settings(&effective.llm)?,
-            build_provider_from_settings(&effective.small_llm)?,
+        let llm = build_provider_from_settings(&effective.llm)?;
+        let pool = Arc::new(GenerationProviderPool::new(
+            raw_config.clone(),
+            effective.clone(),
+            Arc::clone(&llm),
+        ));
+        let runtime_services = Arc::new(SessionRuntimeServices::new_with_resolver(
+            llm,
             effective,
-            extension_runner.clone(),
-        );
+            SessionExtensionPorts::from_adapter(extension_runner.clone()),
+            pool,
+        ));
         let manager = Self {
             config_store,
             raw_config: Arc::new(RwLock::new(raw_config)),
@@ -250,9 +431,49 @@ impl ConfigManager {
         self.runtime_services.llm()
     }
 
-    /// 读取小模型 provider。
-    pub fn read_small_llm_provider(&self) -> Arc<dyn LlmProvider> {
-        self.runtime_services.small_llm()
+    /// 按当前全局配置解析某个会话的模型展示详情。
+    pub fn session_model_info(
+        &self,
+        model_override: Option<&SessionModelOverride>,
+        fallback_model_id: &str,
+    ) -> SessionModelInfo {
+        let raw = self.raw_config_snapshot();
+        let eff = self.read_effective();
+        if let Some(override_ref) = model_override {
+            let profile = raw
+                .profiles
+                .iter()
+                .find(|candidate| candidate.name == override_ref.profile_name);
+            return SessionModelInfo {
+                profile_name: override_ref.profile_name.clone(),
+                model_id: override_ref.model_id.clone(),
+                provider_kind: profile
+                    .map(|p| p.provider_kind.clone())
+                    .unwrap_or_else(|| eff.llm.provider_kind.clone()),
+                wire_format: profile
+                    .map(|p| p.wire_format)
+                    .unwrap_or(eff.llm.wire_format),
+                is_override: true,
+            };
+        }
+        let active_profile = raw
+            .profiles
+            .iter()
+            .find(|candidate| candidate.name == raw.active_profile);
+        let model_id = if eff.llm.model_id.is_empty() {
+            fallback_model_id.to_owned()
+        } else {
+            eff.llm.model_id.clone()
+        };
+        SessionModelInfo {
+            profile_name: raw.active_profile,
+            model_id,
+            provider_kind: eff.llm.provider_kind.clone(),
+            wire_format: active_profile
+                .map(|p| p.wire_format)
+                .unwrap_or(eff.llm.wire_format),
+            is_override: false,
+        }
     }
 
     /// 为指定 `(profile, model)` 按当前配置构建独立的一次性 LLM provider（供单模型探测测试使用）。
@@ -459,7 +680,6 @@ impl ConfigManager {
             raw: self.raw_config_snapshot(),
             effective: (*self.read_effective()).clone(),
             llm: self.read_llm_provider(),
-            small_llm: self.read_small_llm_provider(),
         };
         let publication = self.start_publication_transaction(
             update,
@@ -520,13 +740,10 @@ impl ConfigManager {
             .map_err(ConfigUpdateError::Resolve)?;
         let llm =
             build_provider_from_settings(&effective.llm).map_err(ConfigUpdateError::Provider)?;
-        let small_llm = build_provider_from_settings(&effective.small_llm)
-            .map_err(ConfigUpdateError::Provider)?;
         Ok(PreparedConfig {
             raw: config,
             effective,
             llm,
-            small_llm,
         })
     }
 
@@ -536,11 +753,16 @@ impl ConfigManager {
         prepared: PreparedConfig,
         extension_generation: u64,
     ) {
-        runtime_services.publish_runtime_generation_for_extension(
+        let pool = Arc::new(GenerationProviderPool::new(
+            prepared.raw.clone(),
+            prepared.effective.clone(),
+            Arc::clone(&prepared.llm),
+        ));
+        runtime_services.publish_runtime_generation_for_extension_with_resolver(
             prepared.effective,
             prepared.llm,
-            prepared.small_llm,
             extension_generation,
+            pool,
         );
         *raw_config.write() = prepared.raw;
     }

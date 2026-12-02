@@ -4,4 +4,4 @@ import type { ApprovalModeDto } from "./ApprovalModeDto";
 /**
  * POST /api/config/active-selection 请求。
  */
-export type UpdateActiveSelectionRequest = { activeProfile: string, activeModel: string, activeSmallProfile?: string | null, activeSmallModel?: string | null, clearSmallModel?: boolean, approvalMode: ApprovalModeDto, };
+export type UpdateActiveSelectionRequest = { activeProfile: string, activeModel: string, approvalMode: ApprovalModeDto, };

@@ -671,12 +671,6 @@ pub struct ConfigViewResponseDto {
     pub config_path: String,
     pub active_profile: String,
     pub active_model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub active_small_profile: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub active_small_model: Option<String>,
     pub approval_mode: ApprovalModeDto,
     pub web_search: WebSearchConfigViewDto,
     pub channels: ChannelsConfigViewDto,
@@ -1372,56 +1366,23 @@ pub struct ProviderSpecCapabilitiesDto {
     pub strict_tool_use: bool,
 }
 
-/// POST /api/config/provider-preset/apply 请求。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplyProviderPresetRequest {
-    pub provider_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub activate: bool,
-}
-
 const fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// POST /api/config/provider-preset/apply 响应。
+/// POST /api/config/profiles/remove 请求。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ApplyProviderPresetResponseDto {
-    pub success: bool,
-    pub profile_name: String,
-    pub model_id: String,
-    pub activated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
-}
-
-/// POST /api/config/provider-preset/remove 请求。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoveProviderPresetRequest {
+pub struct RemoveProfileRequest {
     pub profile_name: String,
 }
 
-/// POST /api/config/provider-preset/remove 响应。
+/// POST /api/config/profiles/remove 响应。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RemoveProviderPresetResponseDto {
+pub struct RemoveProfileResponseDto {
     pub success: bool,
     pub removed_profile_name: String,
     pub active_profile: String,
@@ -1485,9 +1446,6 @@ pub struct ModelDto {
     pub context_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_options: Option<ModelOptionsDto>,
-    /// 当前模型的标准化 thinking 配置（归一化后）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<ThinkingConfigDto>,
     /// 当前模型已解析的 thinking 能力（显式覆盖优先，其次内置查找）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_capability: Option<ThinkingCapabilityDto>,
@@ -1611,12 +1569,6 @@ pub struct UpdateModelOptionsResponseDto {
 pub struct UpdateActiveSelectionRequest {
     pub active_profile: String,
     pub active_model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_small_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_small_model: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub clear_small_model: bool,
     pub approval_mode: ApprovalModeDto,
 }
 
@@ -1636,10 +1588,31 @@ pub struct UpdateActiveSelectionResponseDto {
 pub struct ConfigReloadResponseDto {
     pub active_profile: String,
     pub active_model: String,
+}
+
+/// PUT /api/sessions/{id}/model 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureSessionModelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_small_profile: Option<String>,
+    pub profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_small_model: Option<String>,
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherit_default: bool,
+}
+
+/// GET /api/sessions/{id}/model 与 PUT /api/sessions/{id}/model 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelResponseDto {
+    pub profile_name: String,
+    pub model_id: String,
+    pub provider_kind: String,
+    pub wire_format: ProviderWireFormatDto,
+    pub is_override: bool,
 }
 
 /// GET /api/models/current 响应。

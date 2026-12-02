@@ -159,6 +159,7 @@ async fn reopen_restores_native_extra_system_prompt() {
     let session_a = Session::create_with_params(SessionCreateParams {
         working_dir: ".".into(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,
@@ -205,6 +206,7 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
     let parent = Session::create_with_params(SessionCreateParams {
         working_dir: ".".into(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: Some(parent_selection),
         source_extension: None,
@@ -220,6 +222,7 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
     let direct_child = Session::create_with_params(SessionCreateParams {
         working_dir: ".".into(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: Some(parent.id().clone()),
         tool_selection: None,
         source_extension: None,
@@ -247,6 +250,7 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
         .spawn_child(astrcode_session::SpawnChildParams {
             working_dir: ".".into(),
             model_id: "mock-model".into(),
+            model_override: None,
             agent_name: "worker".into(),
             task: "test selection boundary".into(),
             extra_system_prompt: None,
@@ -333,6 +337,7 @@ async fn parent_and_spawned_child_each_emit_session_start_once() {
     let parent = Session::create_with_params(SessionCreateParams {
         working_dir: ".".into(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,
@@ -356,6 +361,7 @@ async fn parent_and_spawned_child_each_emit_session_start_once() {
         .spawn_child(astrcode_session::SpawnChildParams {
             working_dir: ".".into(),
             model_id: "mock-model".into(),
+            model_override: None,
             agent_name: "worker".into(),
             task: "verify lifecycle".into(),
             extra_system_prompt: None,
@@ -391,6 +397,7 @@ async fn prompt_failure_does_not_create_session() {
     let error = match Session::create_with_params(SessionCreateParams {
         working_dir: ".".into(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,
@@ -423,6 +430,7 @@ async fn inherited_initial_prompt_survives_initialization_and_reopen() {
     let session = Session::create_with_params(SessionCreateParams {
         working_dir: ".".into(),
         model_id: "mock-model".into(),
+        model_override: None,
         parent_session_id: None,
         tool_selection: None,
         source_extension: None,

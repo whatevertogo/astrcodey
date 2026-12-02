@@ -11,15 +11,14 @@ use astrcode_core::{
 };
 use astrcode_protocol::{
     http::{
-        ApplyProviderPresetRequest, ApplyProviderPresetResponseDto, ConfigReloadResponseDto,
-        ConfigViewResponseDto, FetchProfileModelsRequest, FetchProfileModelsResponseDto, ModelDto,
-        ModelOptionsDto, ProfileCapabilitiesDto, ProfileDto, ProfileModelInputDto,
-        ProviderCatalogResponseDto, ProviderEndpointPresetDto, ProviderSpecCapabilitiesDto,
-        ProviderSpecDto, RemoteModelDto, RemoveProviderPresetRequest,
-        RemoveProviderPresetResponseDto, UpdateActiveSelectionRequest,
-        UpdateActiveSelectionResponseDto, UpdateModelOptionsRequest, UpdateModelOptionsResponseDto,
-        UpdateWebSearchConfigRequest, UpdateWebSearchConfigResponseDto, UpsertProfileRequest,
-        UpsertProfileResponseDto, WebSearchConfigViewDto,
+        ConfigReloadResponseDto, ConfigViewResponseDto, FetchProfileModelsRequest,
+        FetchProfileModelsResponseDto, ModelDto, ModelOptionsDto, ProfileCapabilitiesDto,
+        ProfileDto, ProfileModelInputDto, ProviderCatalogResponseDto, ProviderEndpointPresetDto,
+        ProviderSpecCapabilitiesDto, ProviderSpecDto, RemoteModelDto, RemoveProfileRequest,
+        RemoveProfileResponseDto, UpdateActiveSelectionRequest, UpdateActiveSelectionResponseDto,
+        UpdateModelOptionsRequest, UpdateModelOptionsResponseDto, UpdateWebSearchConfigRequest,
+        UpdateWebSearchConfigResponseDto, UpsertProfileRequest, UpsertProfileResponseDto,
+        WebSearchConfigViewDto,
     },
     wire::WebSearchProviderDto,
 };
@@ -72,11 +71,6 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
                     model_options: m.model_options.as_ref().map(|o| ModelOptionsDto {
                         thinking: o.thinking.clone().map(Into::into),
                     }),
-                    thinking: m
-                        .model_options
-                        .as_ref()
-                        .and_then(|o| o.thinking.clone())
-                        .map(Into::into),
                     thinking_capability: {
                         let cap = m.thinking_capability.clone().or_else(|| {
                             resolve_thinking_capability(&p.provider_kind, p.wire_format, &m.id)
@@ -91,8 +85,6 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
         config_path,
         active_profile: raw.active_profile.clone(),
         active_model: raw.active_model.clone(),
-        active_small_profile: raw.active_small_profile.clone(),
-        active_small_model: raw.active_small_model.clone(),
         approval_mode: effective.agent.approval_mode.into(),
         web_search: web_search_config_view(&raw),
         channels: super::channels_config::channels_config_view(
@@ -115,106 +107,9 @@ pub(in crate::http) async fn get_provider_catalog() -> Response {
     .into_response()
 }
 
-pub(in crate::http) async fn apply_provider_preset(
+pub(in crate::http) async fn remove_profile(
     State(state): State<HttpState>,
-    Json(request): Json<ApplyProviderPresetRequest>,
-) -> Response {
-    let Some(spec) = builtin_provider_catalog()
-        .iter()
-        .find(|spec| spec.id == request.provider_id)
-    else {
-        return bad_request_response(
-            "unknown_provider_preset",
-            format!("Unknown provider preset {:?}", request.provider_id),
-        );
-    };
-
-    let profile_name = request
-        .profile_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(spec.id)
-        .to_string();
-    let model_id = request
-        .model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(spec.default_model)
-        .to_string();
-    let Some(base_url) = provider_preset_base_url(
-        spec,
-        request.endpoint_id.as_deref(),
-        request.base_url.as_deref(),
-    ) else {
-        return bad_request_response(
-            "invalid_provider_endpoint",
-            format!(
-                "Provider preset {:?} requires a valid endpointId or baseUrl",
-                spec.id
-            ),
-        );
-    };
-
-    let requested_api_key = request.api_key;
-    let activate = request.activate;
-    let update_result = update_config(&state, |candidate| {
-        let existing_api_key = candidate
-            .profiles
-            .iter()
-            .find(|profile| profile.name == profile_name)
-            .and_then(|profile| profile.api_key.clone());
-        let api_key = provider_preset_api_key(spec, requested_api_key.as_deref(), existing_api_key);
-        let profile = profile_from_provider_spec(
-            spec,
-            profile_name.clone(),
-            model_id.clone(),
-            base_url,
-            api_key,
-        );
-        upsert_profile(&mut candidate.profiles, profile);
-
-        if !activate {
-            return Ok((false, None));
-        }
-        let previous_profile = candidate.active_profile.clone();
-        let previous_model = candidate.active_model.clone();
-        candidate.active_profile.clone_from(&profile_name);
-        candidate.active_model.clone_from(&model_id);
-        match candidate.clone().into_effective() {
-            Ok(_) => Ok((true, None)),
-            Err(error) => {
-                candidate.active_profile = previous_profile;
-                candidate.active_model = previous_model;
-                Ok((
-                    false,
-                    Some(format!(
-                        "Profile saved but not activated: {error}. Configure the API key first."
-                    )),
-                ))
-            },
-        }
-    })
-    .await;
-    let (activated, warning) = match update_result {
-        Ok(result) => result,
-        Err(error) => return error.into_response(),
-    };
-
-    Json(ApplyProviderPresetResponseDto {
-        success: true,
-        profile_name,
-        model_id,
-        activated,
-        warning,
-    })
-    .into_response()
-}
-
-pub(in crate::http) async fn remove_provider_preset(
-    State(state): State<HttpState>,
-    Json(request): Json<RemoveProviderPresetRequest>,
+    Json(request): Json<RemoveProfileRequest>,
 ) -> Response {
     let profile_name = request.profile_name.trim();
     if profile_name.is_empty() {
@@ -241,10 +136,6 @@ pub(in crate::http) async fn remove_provider_preset(
                 candidate.active_model.clear();
             }
         }
-        if candidate.active_small_profile.as_deref() == Some(profile_name) {
-            candidate.active_small_profile = None;
-            candidate.active_small_model = None;
-        }
         Ok((
             candidate.active_profile.clone(),
             candidate.active_model.clone(),
@@ -256,7 +147,7 @@ pub(in crate::http) async fn remove_provider_preset(
         Err(error) => return error.into_response(),
     };
 
-    Json(RemoveProviderPresetResponseDto {
+    Json(RemoveProfileResponseDto {
         success: true,
         removed_profile_name: profile_name.to_string(),
         active_profile,
@@ -285,8 +176,6 @@ pub(in crate::http) async fn reload_config(State(state): State<HttpState>) -> Re
     };
     let active_profile = config.active_profile.clone();
     let active_model = config.active_model.clone();
-    let active_small_profile = config.active_small_profile.clone();
-    let active_small_model = config.active_small_model.clone();
 
     if let Err(error) = state
         .app
@@ -300,8 +189,6 @@ pub(in crate::http) async fn reload_config(State(state): State<HttpState>) -> Re
     Json(ConfigReloadResponseDto {
         active_profile,
         active_model,
-        active_small_profile,
-        active_small_model,
     })
     .into_response()
 }
@@ -315,15 +202,6 @@ pub(in crate::http) async fn update_active_selection(
     let update_result = update_config(&state, |candidate| {
         candidate.active_profile = request.active_profile;
         candidate.active_model = request.active_model;
-        if request.clear_small_model {
-            candidate.active_small_profile = None;
-            candidate.active_small_model = None;
-        } else if let (Some(profile), Some(model)) =
-            (request.active_small_profile, request.active_small_model)
-        {
-            candidate.active_small_profile = Some(profile);
-            candidate.active_small_model = Some(model);
-        }
         candidate.runtime.approval_mode = Some(approval_mode.as_str().into());
         Ok(())
     })
@@ -573,43 +451,6 @@ fn provider_spec_to_dto(spec: &ProviderSpec) -> ProviderSpecDto {
     }
 }
 
-fn provider_preset_base_url(
-    spec: &ProviderSpec,
-    endpoint_id: Option<&str>,
-    custom_base_url: Option<&str>,
-) -> Option<String> {
-    if let Some(base_url) = custom_base_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(base_url.trim_end_matches('/').to_string());
-    }
-    let endpoint = match endpoint_id {
-        Some(id) => spec.endpoints.iter().find(|endpoint| endpoint.id == id)?,
-        None => spec.endpoints.iter().find(|endpoint| endpoint.is_default)?,
-    };
-    endpoint
-        .base_url
-        .map(|base_url| base_url.trim_end_matches('/').to_string())
-}
-
-fn provider_preset_api_key(
-    spec: &ProviderSpec,
-    request_api_key: Option<&str>,
-    existing_api_key: Option<String>,
-) -> Option<String> {
-    request_api_key
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or(existing_api_key)
-        .or_else(|| {
-            spec.api_key_env_vars
-                .first()
-                .map(|env| format!("env:{env}"))
-        })
-}
-
 fn first_profile_model(profiles: &[Profile]) -> Option<(String, String)> {
     profiles.iter().find_map(|profile| {
         profile
@@ -617,36 +458,6 @@ fn first_profile_model(profiles: &[Profile]) -> Option<(String, String)> {
             .first()
             .map(|model| (profile.name.clone(), model.id.clone()))
     })
-}
-
-fn profile_from_provider_spec(
-    spec: &ProviderSpec,
-    profile_name: String,
-    model_id: String,
-    base_url: String,
-    api_key: Option<String>,
-) -> Profile {
-    Profile {
-        name: profile_name,
-        provider_kind: spec.provider_kind.to_string(),
-        wire_format: spec.wire_format,
-        auth_scheme: spec.auth_scheme,
-        base_url,
-        api_key,
-        capabilities: ProviderCapabilities {
-            supports_prompt_cache_key: spec.capabilities.prompt_cache_key.then_some(true),
-            prompt_cache_retention: None,
-            supports_stream_usage: spec.capabilities.stream_usage.then_some(true),
-            supports_strict_tool_use: spec.capabilities.strict_tool_use.then_some(true),
-        },
-        models: vec![ModelConfig {
-            id: model_id,
-            max_tokens: None,
-            context_limit: None,
-            model_options: None,
-            thinking_capability: None,
-        }],
-    }
 }
 
 fn safe_api_key_hint(raw: Option<&str>) -> Option<String> {
@@ -822,16 +633,12 @@ pub(in crate::http) async fn upsert_profile_route(
 
         if let Some(orig) = original_name.as_deref()
             && orig != name
+            && candidate.active_profile == orig
         {
-            if candidate.active_profile == orig {
-                candidate.active_profile.clone_from(&name);
-            }
-            if candidate.active_small_profile.as_deref() == Some(orig) {
-                candidate.active_small_profile = Some(name.clone());
-            }
+            candidate.active_profile.clone_from(&name);
         }
 
-        // 若当前被编辑的 profile 是正在使用的主/小模型来源，确保引用仍然有效。
+        // 若当前被编辑的 profile 是正在使用的全局默认模型来源，确保引用仍然有效。
         if candidate.active_profile == name {
             let active_still_exists = candidate
                 .profiles
@@ -856,19 +663,6 @@ pub(in crate::http) async fn upsert_profile_route(
                     candidate.active_profile.clear();
                     candidate.active_model.clear();
                 }
-            }
-        }
-        if candidate.active_small_profile.as_deref() == Some(name.as_str()) {
-            let small_exists = candidate.active_small_model.as_deref().is_some_and(|sm| {
-                candidate
-                    .profiles
-                    .iter()
-                    .find(|p| p.name == name)
-                    .is_some_and(|p| p.models.iter().any(|m| m.id == sm))
-            });
-            if !small_exists {
-                candidate.active_small_profile = None;
-                candidate.active_small_model = None;
             }
         }
 
@@ -964,17 +758,6 @@ pub(in crate::http) async fn fetch_profile_models(
             .into_response()
         },
         Err(message) => error_response(StatusCode::BAD_GATEWAY, "fetch_models_failed", message),
-    }
-}
-
-fn upsert_profile(profiles: &mut Vec<Profile>, profile: Profile) {
-    if let Some(existing) = profiles
-        .iter_mut()
-        .find(|existing| existing.name == profile.name)
-    {
-        *existing = profile;
-    } else {
-        profiles.push(profile);
     }
 }
 

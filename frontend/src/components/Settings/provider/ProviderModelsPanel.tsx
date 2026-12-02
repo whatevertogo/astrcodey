@@ -17,8 +17,6 @@ interface ProviderModelsPanelProps {
   availableModels: readonly RemoteModelDto[]
   activeProfile: string
   activeModel: string
-  activeSmallProfile?: string | null
-  activeSmallModel?: string | null
   isDirty: boolean
   busy: boolean
   fetchingModels: boolean
@@ -28,7 +26,6 @@ interface ProviderModelsPanelProps {
   onAddModel: (modelId: string) => void
   onRemoveModel: (modelId: string) => void
   onActivateMain: (modelId: string) => void
-  onActivateSmall: (modelId: string) => void
   onTestModel: (modelId: string) => void
   onConfigureModel: (model: ModelDto) => void
 }
@@ -40,8 +37,6 @@ export function ProviderModelsPanel({
   availableModels,
   activeProfile,
   activeModel,
-  activeSmallProfile,
-  activeSmallModel,
   isDirty,
   busy,
   fetchingModels,
@@ -51,7 +46,6 @@ export function ProviderModelsPanel({
   onAddModel,
   onRemoveModel,
   onActivateMain,
-  onActivateSmall,
   onTestModel,
   onConfigureModel,
 }: ProviderModelsPanelProps) {
@@ -104,7 +98,7 @@ export function ProviderModelsPanel({
             )}
           </div>
           <p className="mt-0.5 text-[12px] text-text-muted">
-            可从一个提供商挂载多个模型，并直接指定主模型、小模型、Thinking
+            可从一个提供商挂载多个模型，并直接指定全局默认模型、Thinking
             与连通性测试。
           </p>
         </div>
@@ -214,15 +208,10 @@ export function ProviderModelsPanel({
               const isSavedClean = Boolean(
                 savedProfileName && savedModel && !isDirty
               )
-              const isMain = Boolean(
+              const isDefault = Boolean(
                 savedProfileName &&
                 savedProfileName === activeProfile &&
                 activeModel === item.id
-              )
-              const isSmall = Boolean(
-                savedProfileName &&
-                savedProfileName === activeSmallProfile &&
-                activeSmallModel === item.id
               )
               const testKey = `${savedProfileName ?? ''}:${item.id}`
               const testResult = testResults[testKey]
@@ -230,7 +219,8 @@ export function ProviderModelsPanel({
               const maxTokensText = formatCompactTokens(item.maxTokens)
               const contextText = formatCompactTokens(item.contextLimit)
               const cap = savedModel?.thinkingCapability
-              const thinkingEnabled = savedModel?.thinking?.enabled
+              const thinkingEnabled =
+                savedModel?.modelOptions?.thinking?.enabled
 
               return (
                 <div
@@ -242,14 +232,9 @@ export function ProviderModelsPanel({
                       <span className="truncate font-mono text-[13px] font-semibold text-text-primary">
                         {item.id}
                       </span>
-                      {isMain && (
+                      {isDefault && (
                         <Badge variant="success" dot>
-                          主模型
-                        </Badge>
-                      )}
-                      {isSmall && (
-                        <Badge variant="accent" dot>
-                          小模型
+                          全局默认
                         </Badge>
                       )}
                       {!savedModel && (
@@ -305,32 +290,19 @@ export function ProviderModelsPanel({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
-                    {!isMain && (
-                      <Button
-                        variant="secondary"
-                        className="h-7 px-2.5 text-[12px]"
-                        disabled={busy || !isSavedClean}
-                        title={
-                          isSavedClean ? '设为主对话模型' : '请先保存提供商配置'
-                        }
-                        onClick={() => onActivateMain(item.id)}
-                      >
-                        设为主模型
-                      </Button>
-                    )}
-                    {!isSmall && (
+                    {!isDefault && (
                       <Button
                         variant="secondary"
                         className="h-7 px-2.5 text-[12px]"
                         disabled={busy || !isSavedClean}
                         title={
                           isSavedClean
-                            ? '设为轻量/辅助小模型'
+                            ? '设为全局默认模型（新会话或未覆盖会话使用）'
                             : '请先保存提供商配置'
                         }
-                        onClick={() => onActivateSmall(item.id)}
+                        onClick={() => onActivateMain(item.id)}
                       >
-                        设为小模型
+                        设为默认
                       </Button>
                     )}
                     <Button

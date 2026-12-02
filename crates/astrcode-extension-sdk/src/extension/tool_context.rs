@@ -28,8 +28,7 @@ pub struct ToolContext {
     tool_name: Arc<str>,
     call_id: Option<Arc<str>>,
     arguments: Value,
-    main_model_id: Option<Arc<str>>,
-    small_model_id: Option<Arc<str>>,
+    model_id: Option<Arc<str>>,
     available_tools: Arc<[ToolDefinition]>,
 }
 
@@ -41,8 +40,7 @@ impl ToolContext {
         tool_name: impl Into<String>,
         call_id: Option<String>,
         arguments: Value,
-        main_model_id: Option<String>,
-        small_model_id: Option<String>,
+        model_id: Option<String>,
         available_tools: Vec<ToolDefinition>,
     ) -> Self {
         Self {
@@ -51,8 +49,7 @@ impl ToolContext {
             tool_name: Arc::from(tool_name.into()),
             call_id: call_id.map(Arc::from),
             arguments,
-            main_model_id: main_model_id.map(Arc::from),
-            small_model_id: small_model_id.map(Arc::from),
+            model_id: model_id.map(Arc::from),
             available_tools: available_tools.into(),
         }
     }
@@ -83,12 +80,8 @@ impl ToolContext {
         parse_tool_arguments(&self.tool_name, &self.arguments)
     }
 
-    pub fn main_model_id(&self) -> Option<&str> {
-        self.main_model_id.as_deref()
-    }
-
-    pub fn small_model_id(&self) -> Option<&str> {
-        self.small_model_id.as_deref()
+    pub fn model_id(&self) -> Option<&str> {
+        self.model_id.as_deref()
     }
 
     pub fn available_tools(&self) -> &[ToolDefinition] {
@@ -140,8 +133,7 @@ impl std::fmt::Debug for ToolContext {
             .field("call", &self.call)
             .field("tool_name", &self.tool_name)
             .field("call_id", &self.call_id)
-            .field("main_model_id", &self.main_model_id)
-            .field("small_model_id", &self.small_model_id)
+            .field("model_id", &self.model_id)
             .field("available_tool_count", &self.available_tools.len())
             .finish_non_exhaustive()
     }

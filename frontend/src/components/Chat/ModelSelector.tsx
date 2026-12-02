@@ -3,21 +3,30 @@ import type { AvailableModel, CurrentModelInfo } from '../../services/types'
 import { providerWireFormatLabel } from '../../lib/providerLabels'
 import { cn } from '../../lib/utils'
 
+type ModelSelectorValue = CurrentModelInfo & { isOverride?: boolean }
+
 interface ModelSelectorProps {
+  scopeKey?: string | null
   refreshKey: number
-  getCurrentModel: () => Promise<CurrentModelInfo>
+  getCurrentModel: () => Promise<ModelSelectorValue>
   listAvailableModels: () => Promise<AvailableModel[]>
-  setModel: (profileName: string, model: string) => Promise<void>
+  setModel: (
+    profileName: string,
+    model: string
+  ) => Promise<ModelSelectorValue | void>
+  resetToGlobalDefault?: () => Promise<ModelSelectorValue | void>
 }
 
 export default function ModelSelector({
+  scopeKey,
   refreshKey,
   getCurrentModel,
   listAvailableModels,
   setModel,
+  resetToGlobalDefault,
 }: ModelSelectorProps) {
   const wrapperRef = useRef<HTMLDivElement>(null)
-  const [currentModel, setCurrentModel] = useState<CurrentModelInfo | null>(
+  const [currentModel, setCurrentModel] = useState<ModelSelectorValue | null>(
     null
   )
   const [options, setOptions] = useState<AvailableModel[]>([])
@@ -54,7 +63,7 @@ export default function ModelSelector({
     return () => {
       cancelled = true
     }
-  }, [getCurrentModel, listAvailableModels, refreshKey])
+  }, [getCurrentModel, listAvailableModels, refreshKey, scopeKey])
 
   useEffect(() => {
     if (!open) return
@@ -103,12 +112,32 @@ export default function ModelSelector({
     setOpen(false)
     setSearchQuery('')
     try {
-      await setModel(option.profileName, option.modelId)
-      setCurrentModel(option)
+      const updated = await setModel(option.profileName, option.modelId)
+      setCurrentModel(updated ?? option)
     } catch {
       /* error silently */
     }
   }
+
+  const handleResetToGlobalDefault = async () => {
+    if (!resetToGlobalDefault) return
+    setOpen(false)
+    setSearchQuery('')
+    try {
+      const updated = await resetToGlobalDefault()
+      if (updated) {
+        setCurrentModel(updated)
+      } else {
+        setCurrentModel(await getCurrentModel())
+      }
+    } catch {
+      /* error silently */
+    }
+  }
+
+  const isSessionOverride = Boolean(
+    resetToGlobalDefault && currentModel?.isOverride
+  )
 
   return (
     <div ref={wrapperRef} className="relative">
@@ -130,10 +159,20 @@ export default function ModelSelector({
         }}
         disabled={loading}
         aria-label="选择模型"
+        title={
+          isSessionOverride
+            ? '当前会话已单独指定模型（点击可切换或恢复跟随全局默认）'
+            : undefined
+        }
       >
         <span className="max-w-[140px] truncate font-medium">
           {currentModel?.modelId || (loading ? '加载中...' : '未选择')}
         </span>
+        {isSessionOverride && (
+          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] leading-none font-semibold text-accent-strong">
+            本会话
+          </span>
+        )}
         <svg
           className={`w-3.5 h-3.5 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
           viewBox="0 0 24 24"
@@ -160,6 +199,17 @@ export default function ModelSelector({
             />
           </div>
           <div className="overflow-y-auto p-1.5 max-h-[240px]">
+            {isSessionOverride && (
+              <div className="mb-1.5 border-b border-border px-1.5 pb-1.5">
+                <button
+                  type="button"
+                  className="flex h-[32px] w-full items-center justify-between rounded-lg px-3 text-left text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft"
+                  onClick={() => void handleResetToGlobalDefault()}
+                >
+                  <span>恢复跟随全局默认</span>
+                </button>
+              </div>
+            )}
             {groupedOptions.length === 0 ? (
               <div className="px-3 py-6 text-center text-[12px] text-text-muted">
                 {options.length === 0 ? '未配置模型' : '无结果'}

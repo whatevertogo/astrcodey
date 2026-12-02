@@ -24,6 +24,7 @@ fn started_event(session_id: &SessionId) -> DurableEvent {
         DurableEventPayload::SessionStarted(SessionStarted {
             working_dir: "/workspace".into(),
             model_id: "model-a".into(),
+            model_override: None,
             parent: None,
             tool_selection: SessionToolSelection::default(),
             source_extension: None,

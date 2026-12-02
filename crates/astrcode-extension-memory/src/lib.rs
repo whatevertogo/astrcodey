@@ -73,7 +73,7 @@ impl Extension for MemoryExtension {
         manifest("astrcode.memory")
             .version(env!("CARGO_PKG_VERSION"))
             .description(env!("CARGO_PKG_DESCRIPTION"))
-            .capability(ExtensionCapability::SmallModel)
+            .capability(ExtensionCapability::Model)
             .capability(ExtensionCapability::SessionInspect)
             .capability(ExtensionCapability::EmitCustomEvents)
             .capability(ExtensionCapability::ProviderRequest)
@@ -91,10 +91,10 @@ impl Extension for MemoryExtension {
         self.store_pool
             .set_root(data_dir.to_path_buf())
             .map_err(|error| ExtensionError::Internal(error.to_string()))?;
-        let small_model_available = ctx.host().models()?.small_available()?;
-        if !small_model_available {
+        let model_available = ctx.host().models()?.available()?;
+        if !model_available {
             return Err(ExtensionError::Internal(
-                "memory extension requires a configured small model provider".into(),
+                "memory extension requires a configured model provider".into(),
             ));
         }
         *self.config.write() = MemoryConfig::from_extension_config(ctx.config())?;

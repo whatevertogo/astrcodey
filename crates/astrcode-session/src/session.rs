@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use astrcode_core::{
+    config::SessionModelOverride,
     event::{
         DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload, PersistedSystemPrompt,
     },
@@ -29,6 +30,7 @@ use crate::{
 pub struct SessionCreateParams {
     pub working_dir: String,
     pub model_id: String,
+    pub model_override: Option<SessionModelOverride>,
     pub parent_session_id: Option<SessionId>,
     pub tool_selection: Option<SessionToolSelection>,
     pub source_extension: Option<String>,
@@ -238,6 +240,23 @@ impl Session {
 
         self.emit_durable(None, DurableEventPayload::ModelIdChanged { model_id })
             .await?;
+        Ok(true)
+    }
+
+    /// 配置或清除会话级模型覆写；活跃 turn 保留已固定的不可变快照。
+    pub async fn configure_model_override(
+        &self,
+        selection: Option<SessionModelOverride>,
+    ) -> Result<bool, SessionError> {
+        if self.read_model().await?.identity.model_override == selection {
+            return Ok(false);
+        }
+
+        self.emit_durable(
+            None,
+            DurableEventPayload::SessionModelConfigured { selection },
+        )
+        .await?;
         Ok(true)
     }
 

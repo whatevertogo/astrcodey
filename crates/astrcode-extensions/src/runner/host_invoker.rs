@@ -5,7 +5,7 @@ use std::{
 
 use astrcode_core::{
     event::{EventDeliveryReceipt, EventSendError, EventSender},
-    llm::LlmProviderBindings,
+    llm::LlmProvider,
     tool::{SessionOperations, access::ResourceLease},
     types::SessionId,
 };
@@ -43,7 +43,8 @@ pub(super) struct ExtensionCallContextInput {
     pub(super) resource_lease: Option<ResourceLease>,
     pub(super) file_observation_store: Option<Arc<dyn astrcode_core::tool::FileObservationStore>>,
     pub(super) tool_result_reader: Option<Arc<dyn astrcode_core::tool::ToolResultArtifactReader>>,
-    pub(super) llm_providers: Option<LlmProviderBindings>,
+    pub(super) llm_provider: Option<Arc<dyn LlmProvider>>,
+    pub(super) model_id: Option<String>,
     pub(super) generation_gate: ExtensionGenerationGate,
     pub(super) public_http_dispatcher: Option<Arc<dyn PublicHttpDispatcher>>,
     pub(super) service_dispatcher: Option<Arc<super::service::ServiceDispatcher>>,
@@ -163,7 +164,8 @@ impl ExtensionCallContextInput {
             resource_lease: None,
             file_observation_store: None,
             tool_result_reader: None,
-            llm_providers: None,
+            llm_provider: None,
+            model_id: None,
             generation_gate: ExtensionGenerationGate::default(),
             public_http_dispatcher: None,
             service_dispatcher: None,
@@ -188,7 +190,8 @@ impl ExtensionCallContextInput {
             resource_lease: None,
             file_observation_store: None,
             tool_result_reader: None,
-            llm_providers: runtime.llm_providers().cloned(),
+            llm_provider: runtime.llm_provider().cloned(),
+            model_id: (!runtime.model().model.is_empty()).then(|| runtime.model().model.clone()),
             generation_gate: ExtensionGenerationGate::default(),
             public_http_dispatcher: None,
             service_dispatcher: None,
@@ -234,7 +237,8 @@ impl ExtensionCallContextFactory {
             resource_lease,
             file_observation_store,
             tool_result_reader,
-            llm_providers,
+            llm_provider,
+            model_id,
             generation_gate,
             public_http_dispatcher,
             service_dispatcher,
@@ -284,7 +288,8 @@ impl ExtensionCallContextFactory {
             session_ops,
             file_observation_store,
             tool_result_reader,
-            llm_providers,
+            llm_provider,
+            model_id,
             event_tx,
             event_causation,
             resource_lease,
@@ -495,7 +500,8 @@ mod tests {
                     resource_lease: None,
                     file_observation_store: None,
                     tool_result_reader: None,
-                    llm_providers: None,
+                    llm_provider: None,
+                    model_id: None,
                     generation_gate: ExtensionGenerationGate::default(),
                     public_http_dispatcher: None,
                     service_dispatcher: None,
@@ -566,14 +572,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn bundled_host_invoke_yields_to_outer_timeout() {
         let router = Arc::new(HostRouter::from_backends(HostBackends {
-            main_llm: Some(Arc::new(DelayedLlm)),
+            default_llm: Some(Arc::new(DelayedLlm)),
             ..Default::default()
         }));
         let cancellation = CancellationToken::new();
         let invoker = RouterHostInvoker {
             router,
             invoke_context: InvokeContext {
-                declared_capabilities: vec![ExtensionCapability::MainModel],
+                declared_capabilities: vec![ExtensionCapability::Model],
                 cancel_token: Some(cancellation.clone()),
                 ..Default::default()
             },
@@ -585,7 +591,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_millis(30),
-            invoker.invoke(HostOperation::LlmMainChat, input),
+            invoker.invoke(HostOperation::LlmChat, input),
         )
         .await;
 

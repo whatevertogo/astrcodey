@@ -2,46 +2,50 @@
 
 use std::sync::Arc;
 
+use astrcode_core::{
+    config::{SessionModelOverride, SessionModelTarget},
+    types::SessionId,
+};
 use astrcode_protocol::{
     commands::UiResponseValue,
     events::{ClientNotification, UiRequestKind},
 };
-use astrcode_runtime::config_manager::{ConfigManager, ConfigUpdateError};
+use astrcode_runtime::{
+    config_manager::{ConfigManager, ConfigUpdateError},
+    session_command_service::SessionCommandService,
+};
 
 use super::HandlerError;
 
 const TARGET_REQUEST_ID: &str = "model.target";
 const MODEL_REQUEST_ID: &str = "model.model";
-const MAIN_OPTION: &str = "Main model";
-const SMALL_OPTION: &str = "Small model";
+const CURRENT_SESSION_OPTION: &str = "Current session";
+const GLOBAL_DEFAULT_OPTION: &str = "Global default";
+const FOLLOW_GLOBAL_DEFAULT_OPTION: &str = "Follow global default";
 
 /// 模型选择目标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::handler) enum ModelTarget {
-    Main,
-    Small,
-}
-
-impl ModelTarget {
-    fn display_name(self) -> &'static str {
-        match self {
-            Self::Main => "Main",
-            Self::Small => "Small",
-        }
-    }
+    CurrentSession,
+    GlobalDefault,
 }
 
 /// 当前等待客户端响应的步骤。
 #[derive(Debug, Clone)]
 pub(in crate::handler) enum ModelSelectionStep {
-    Target,
-    Model { target: ModelTarget },
+    Target {
+        session_id: Option<SessionId>,
+    },
+    Model {
+        target: ModelTarget,
+        session_id: Option<SessionId>,
+    },
 }
 
 impl ModelSelectionStep {
     pub(in crate::handler) fn request_id(&self) -> &'static str {
         match self {
-            Self::Target => TARGET_REQUEST_ID,
+            Self::Target { .. } => TARGET_REQUEST_ID,
             Self::Model { .. } => MODEL_REQUEST_ID,
         }
     }
@@ -58,19 +62,18 @@ pub(in crate::handler) struct ModelSelectionController {
 }
 
 impl ModelSelectionController {
-    pub(super) fn is_idle(&self) -> bool {
-        self.pending.is_none()
-    }
-
-    pub(super) fn new(config_manager: Arc<ConfigManager>) -> Self {
+    pub(super) fn new(
+        config_manager: Arc<ConfigManager>,
+        session_commands: SessionCommandService,
+    ) -> Self {
         Self {
-            flow: ModelSelectionFlow::new(config_manager),
+            flow: ModelSelectionFlow::new(config_manager, session_commands),
             pending: None,
         }
     }
 
-    pub(super) fn start(&mut self) -> ClientNotification {
-        self.pending = Some(ModelSelectionStep::Target);
+    pub(super) fn start(&mut self, session_id: Option<SessionId>) -> ClientNotification {
+        self.pending = Some(ModelSelectionStep::Target { session_id });
         ModelSelectionFlow::target_request()
     }
 
@@ -100,18 +103,22 @@ impl ModelSelectionController {
 
 struct ModelSelectionFlow {
     config_manager: Arc<ConfigManager>,
+    session_commands: SessionCommandService,
 }
 
 impl ModelSelectionFlow {
-    fn new(config_manager: Arc<ConfigManager>) -> Self {
-        Self { config_manager }
+    fn new(config_manager: Arc<ConfigManager>, session_commands: SessionCommandService) -> Self {
+        Self {
+            config_manager,
+            session_commands,
+        }
     }
 
     fn target_request() -> ClientNotification {
         select_request(
             TARGET_REQUEST_ID,
-            "Select which model to change:",
-            vec![MAIN_OPTION.into(), SMALL_OPTION.into()],
+            "Select which scope to configure:",
+            vec![CURRENT_SESSION_OPTION.into(), GLOBAL_DEFAULT_OPTION.into()],
         )
     }
 
@@ -121,44 +128,82 @@ impl ModelSelectionFlow {
         response: UiResponseValue,
     ) -> Result<ModelSelectionTransition, HandlerError> {
         match step {
-            ModelSelectionStep::Target => {
+            ModelSelectionStep::Target { session_id } => {
                 let target = parse_target(response)?;
+                if target == ModelTarget::CurrentSession && session_id.is_none() {
+                    return Err(HandlerError::InvalidRequest(
+                        "No active session for session-scoped model selection".into(),
+                    ));
+                }
                 Ok(ModelSelectionTransition {
-                    next_step: Some(ModelSelectionStep::Model { target }),
+                    next_step: Some(ModelSelectionStep::Model { target, session_id }),
                     notification: self.model_request(target)?,
                 })
             },
-            ModelSelectionStep::Model { target } => {
+            ModelSelectionStep::Model { target, session_id } => {
                 let selected = selected_value(response);
-                let (profile, model) = parse_model_option(&selected)?;
-                self.apply_selection(target, &profile, &model).await?;
+                let content = match target {
+                    ModelTarget::CurrentSession => {
+                        let sid = session_id.ok_or_else(|| {
+                            HandlerError::InvalidRequest(
+                                "No active session for session-scoped model selection".into(),
+                            )
+                        })?;
+                        if selected == FOLLOW_GLOBAL_DEFAULT_OPTION {
+                            let info = self
+                                .session_commands
+                                .configure_session_model(&sid, SessionModelTarget::InheritDefault)
+                                .await?;
+                            format!(
+                                "Current session model set to follow global default ({}/{}). It \
+                                 will work for next turn.",
+                                info.profile_name, info.model_id
+                            )
+                        } else {
+                            let (profile, model) = parse_model_option(&selected)?;
+                            let info = self
+                                .session_commands
+                                .configure_session_model(
+                                    &sid,
+                                    SessionModelTarget::Explicit(SessionModelOverride {
+                                        profile_name: profile,
+                                        model_id: model,
+                                    }),
+                                )
+                                .await?;
+                            format!(
+                                "Current session model set to {}/{}. It will work for next turn.",
+                                info.profile_name, info.model_id
+                            )
+                        }
+                    },
+                    ModelTarget::GlobalDefault => {
+                        let (profile, model) = parse_model_option(&selected)?;
+                        self.apply_global_default(&profile, &model).await?;
+                        format!(
+                            "Global default model set to {}/{}. It will work for next turn.",
+                            profile, model
+                        )
+                    },
+                };
                 Ok(ModelSelectionTransition {
                     next_step: None,
-                    notification: Self::success_notification(target, &profile, &model),
+                    notification: ClientNotification::ExtensionCommandResult {
+                        command_name: "model".into(),
+                        content,
+                        is_error: false,
+                    },
                 })
             },
         }
     }
 
-    async fn apply_selection(
-        &self,
-        target: ModelTarget,
-        profile: &str,
-        model: &str,
-    ) -> Result<(), HandlerError> {
+    async fn apply_global_default(&self, profile: &str, model: &str) -> Result<(), HandlerError> {
         self.config_manager
             .update_and_save(|candidate| {
                 validate_profile_model(candidate, profile, model)?;
-                match target {
-                    ModelTarget::Main => {
-                        candidate.active_profile = profile.to_string();
-                        candidate.active_model = model.to_string();
-                    },
-                    ModelTarget::Small => {
-                        candidate.active_small_profile = Some(profile.to_string());
-                        candidate.active_small_model = Some(model.to_string());
-                    },
-                }
+                candidate.active_profile = profile.to_string();
+                candidate.active_model = model.to_string();
                 Ok(())
             })
             .await
@@ -185,19 +230,6 @@ impl ModelSelectionFlow {
             })
     }
 
-    fn success_notification(target: ModelTarget, profile: &str, model: &str) -> ClientNotification {
-        ClientNotification::ExtensionCommandResult {
-            command_name: "model".into(),
-            content: format!(
-                "{} model set to {}/{}. it will work for next turn.",
-                target.display_name(),
-                profile,
-                model
-            ),
-            is_error: false,
-        }
-    }
-
     fn model_request(&self, target: ModelTarget) -> Result<ClientNotification, HandlerError> {
         let config = self.config_manager.raw_config_snapshot();
         let models: Vec<String> = config
@@ -215,35 +247,21 @@ impl ModelSelectionFlow {
             return Err(HandlerError::InvalidRequest("No models configured".into()));
         }
 
-        let active_model = match target {
-            ModelTarget::Main => Some(format!("{}/{}", config.active_profile, config.active_model)),
-            ModelTarget::Small => config
-                .active_small_profile
-                .as_ref()
-                .zip(config.active_small_model.as_ref())
-                .map(|(profile, model)| format!("{profile}/{model}")),
-        };
-        let options = if let Some(active) = active_model {
-            if let Some(position) = models.iter().position(|model| model == &active) {
-                let mut options = models;
-                options.remove(position);
-                options.insert(0, active);
-                options
-            } else {
-                models
-            }
-        } else {
-            models
-        };
+        let active = format!("{}/{}", config.active_profile, config.active_model);
+        let mut options = models;
+        if let Some(position) = options.iter().position(|model| model == &active) {
+            options.remove(position);
+            options.insert(0, active);
+        }
+        if target == ModelTarget::CurrentSession {
+            options.insert(0, FOLLOW_GLOBAL_DEFAULT_OPTION.into());
+        }
 
-        Ok(select_request(
-            MODEL_REQUEST_ID,
-            format!(
-                "Select a model for the {} model:",
-                target.display_name().to_ascii_lowercase()
-            ),
-            options,
-        ))
+        let prompt = match target {
+            ModelTarget::CurrentSession => "Select a model for the current session:",
+            ModelTarget::GlobalDefault => "Select a model for the global default:",
+        };
+        Ok(select_request(MODEL_REQUEST_ID, prompt, options))
     }
 }
 
@@ -263,8 +281,8 @@ fn parse_model_option(selected: &str) -> Result<(String, String), HandlerError> 
 
 fn parse_target(response: UiResponseValue) -> Result<ModelTarget, HandlerError> {
     match selected_value(response).as_str() {
-        MAIN_OPTION => Ok(ModelTarget::Main),
-        SMALL_OPTION => Ok(ModelTarget::Small),
+        CURRENT_SESSION_OPTION => Ok(ModelTarget::CurrentSession),
+        GLOBAL_DEFAULT_OPTION => Ok(ModelTarget::GlobalDefault),
         selected => Err(HandlerError::InvalidRequest(format!(
             "Invalid model target selection: {selected}"
         ))),

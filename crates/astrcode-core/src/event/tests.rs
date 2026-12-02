@@ -87,6 +87,7 @@ fn event_lifecycles_have_distinct_envelopes_and_wire_shapes() {
         DurableEventPayload::SessionStarted(SessionStarted {
             working_dir: ".".into(),
             model_id: "model".into(),
+            model_override: None,
             parent: None,
             tool_selection: SessionToolSelection::default(),
             source_extension: None,
@@ -204,6 +205,7 @@ fn stored_event_flat_codec_preserves_wire_keys_and_round_trips() {
             DurableEventPayload::SessionStarted(SessionStarted {
                 working_dir: ".".into(),
                 model_id: "model".into(),
+                model_override: None,
                 parent: None,
                 tool_selection: SessionToolSelection::default(),
                 source_extension: None,

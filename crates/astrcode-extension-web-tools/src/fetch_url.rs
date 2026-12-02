@@ -37,7 +37,7 @@ struct FinalizeInput<'a> {
     is_preapproved: bool,
     max_output_chars: usize,
     summarizer_max_output_tokens: usize,
-    small_llm: Option<&'a ModelClient>,
+    llm: Option<&'a ModelClient>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,7 +100,7 @@ pub(crate) async fn run_fetch_url(
     config: &FetchConfig,
     cache: &Arc<Mutex<FetchUrlCache>>,
     network: NetworkClient,
-    small_llm: Option<ModelClient>,
+    llm: Option<ModelClient>,
     args: FetchUrlArgs,
 ) -> Result<FetchUrlResult, FetchError> {
     let started = Instant::now();
@@ -122,7 +122,7 @@ pub(crate) async fn run_fetch_url(
             is_preapproved: is_preapproved_url(&request_url),
             max_output_chars: config.max_output_chars,
             summarizer_max_output_tokens: config.summarizer_max_output_tokens,
-            small_llm: small_llm.as_ref(),
+            llm: llm.as_ref(),
         })
         .await?;
         return Ok(FetchUrlResult::Content(FetchUrlOutcome {
@@ -199,7 +199,7 @@ pub(crate) async fn run_fetch_url(
                     .is_some_and(is_preapproved_url),
                 max_output_chars: config.max_output_chars,
                 summarizer_max_output_tokens: config.summarizer_max_output_tokens,
-                small_llm: small_llm.as_ref(),
+                llm: llm.as_ref(),
             })
             .await?;
             Ok(FetchUrlResult::Content(FetchUrlOutcome {
@@ -337,7 +337,7 @@ async fn finalize_result(input: FinalizeInput<'_>) -> Result<String, FetchError>
         && input.markdown.chars().count() < MAX_SUMMARIZER_INPUT_CHARS
     {
         input.markdown.to_string()
-    } else if let Some(llm) = input.small_llm {
+    } else if let Some(llm) = input.llm {
         apply_prompt_to_markdown(
             llm,
             input.prompt,
@@ -348,9 +348,9 @@ async fn finalize_result(input: FinalizeInput<'_>) -> Result<String, FetchError>
         .await?
     } else {
         format!(
-            "Fetched `{}` from `{}`.\n\nPrompt: {}\n\nContent:\n---\n{}\n---\n\nNote: Small LLM \
-             is not configured, so the raw page content was returned instead of a prompt-focused \
-             summary.",
+            "Fetched `{}` from `{}`.\n\nPrompt: {}\n\nContent:\n---\n{}\n---\n\nNote: Model \
+             provider is not configured, so the raw page content was returned instead of a \
+             prompt-focused summary.",
             input.final_url, input.original_url, input.prompt, input.markdown
         )
     };
@@ -359,7 +359,7 @@ async fn finalize_result(input: FinalizeInput<'_>) -> Result<String, FetchError>
 }
 
 async fn apply_prompt_to_markdown(
-    small_llm: &ModelClient,
+    llm: &ModelClient,
     prompt: &str,
     markdown: &str,
     is_preapproved: bool,
@@ -373,8 +373,8 @@ async fn apply_prompt_to_markdown(
         name: None,
         reasoning_content: None,
     }];
-    let output = small_llm
-        .small_chat_collected_request(
+    let output = llm
+        .chat_collected_request(
             llm_chat_request(messages).with_max_output_tokens(max_output_tokens),
         )
         .await
@@ -514,7 +514,7 @@ mod tests {
                 is_preapproved,
                 max_output_chars: 80,
                 summarizer_max_output_tokens: 256,
-                small_llm: None,
+                llm: None,
             })
             .await
             .expect("bounded result");

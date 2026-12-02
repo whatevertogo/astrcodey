@@ -267,38 +267,12 @@ mod tests {
                 thinking_capability: None,
                 thinking_configured: false,
             },
-            small_llm: LlmSettings {
-                provider_kind: "mock".into(),
-                base_url: String::new(),
-                api_key: String::new(),
-                wire_format: ProviderWireFormat::OpenAiChatCompletions,
-                auth_scheme: ProviderAuthScheme::Bearer,
-                model_id: "mock".into(),
-                max_tokens: 1024,
-                context_limit: 1024,
-                connect_timeout_secs: 1,
-                read_timeout_secs: 1,
-                max_retries: 0,
-                retry_base_delay_ms: 0,
-                supports_prompt_cache_key: false,
-                supports_stream_usage: false,
-                supports_strict_tool_use: false,
-                prompt_cache_retention: None,
-                thinking: Default::default(),
-                thinking_capability: None,
-                thinking_configured: false,
-            },
             context: Default::default(),
             agent: Default::default(),
             permissions: Default::default(),
             extensions: ExtensionSettings::default(),
         };
-        crate::config_manager::assemble_session_runtime_services(
-            Arc::clone(&llm),
-            llm,
-            effective,
-            extension_runner,
-        )
+        crate::config_manager::assemble_session_runtime_services(llm, effective, extension_runner)
     }
 
     async fn make_session(sid: &str) -> Arc<Session> {
@@ -311,6 +285,7 @@ mod tests {
             Session::create_with_params(SessionCreateParams {
                 working_dir: ".".into(),
                 model_id: "mock".into(),
+                model_override: None,
                 parent_session_id: None,
                 tool_selection: None,
                 source_extension: None,

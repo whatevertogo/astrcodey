@@ -3,6 +3,7 @@
 use std::{collections::HashSet, panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
+    config::SessionModelOverride,
     event::{DurableEvent, DurableEventPayload, ParentSessionRef, SessionStarted},
     hooks::LifecycleEvent,
     tool::SessionToolSelection,
@@ -67,6 +68,7 @@ impl Session {
             DurableEventPayload::SessionStarted(SessionStarted {
                 working_dir: params.working_dir,
                 model_id,
+                model_override: params.model_override,
                 parent: params
                     .parent_session_id
                     .map(|session_id| ParentSessionRef { session_id }),
@@ -152,6 +154,7 @@ pub(crate) async fn resolve_effective_tool_selection(
 pub struct SpawnChildParams {
     pub working_dir: String,
     pub model_id: String,
+    pub model_override: Option<SessionModelOverride>,
     pub agent_name: String,
     pub task: String,
     pub extra_system_prompt: Option<String>,
@@ -225,6 +228,7 @@ impl Session {
         let SpawnChildParams {
             working_dir,
             model_id,
+            model_override,
             agent_name,
             task,
             extra_system_prompt,
@@ -238,6 +242,7 @@ impl Session {
             SessionCreateParams {
                 working_dir,
                 model_id,
+                model_override,
                 parent_session_id: Some(self.id().clone()),
                 tool_selection: tool_selection.clone(),
                 source_extension,

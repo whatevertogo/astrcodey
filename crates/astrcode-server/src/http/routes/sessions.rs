@@ -1,6 +1,7 @@
 //! Session 生命周期与对话快照路由。
 
 use astrcode_core::{
+    config::{SessionModelOverride, SessionModelTarget},
     tool::{SessionApiError, SessionToolSelection},
     types::SessionId,
     user_input::UserInput,
@@ -8,11 +9,11 @@ use astrcode_core::{
 use astrcode_protocol::http::{
     CommandCompletionItemDto, CommandCompletionRequest, CommandCompletionResponse,
     CommandInvokeRequest, CommandInvokeResponse, CompactSessionRequest, CompactSessionResponse,
-    ConfigureSessionToolsRequest, ConfigureSessionToolsResponse, ConversationCursorDto,
-    ConversationItemsPageResponseDto, ConversationTimelineCursorDto, CreateSessionRequest,
-    CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest, PromptSubmitResponse,
-    SessionListItemDto, SessionListResponseDto, SlashCommandListResponseDto, ToolApprovalRequest,
-    ToolSelectionDto,
+    ConfigureSessionModelRequest, ConfigureSessionToolsRequest, ConfigureSessionToolsResponse,
+    ConversationCursorDto, ConversationItemsPageResponseDto, ConversationTimelineCursorDto,
+    CreateSessionRequest, CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest,
+    PromptSubmitResponse, SessionListItemDto, SessionListResponseDto, SessionModelResponseDto,
+    SlashCommandListResponseDto, ToolApprovalRequest, ToolSelectionDto,
 };
 use astrcode_runtime::session_command_contract::{
     CommandInvocation, HandlerError, PromptSubmission,
@@ -104,6 +105,101 @@ pub(in crate::http) async fn configure_session_tools(
         })
         .into_response(),
         Err(error) => handler_error_response(error, "configure_tools_failed"),
+    }
+}
+
+pub(in crate::http) async fn get_session_model(
+    State(state): State<HttpState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let session_id = SessionId::from(session_id);
+    match state
+        .app
+        .runtime()
+        .session_manager()
+        .read_model(&session_id)
+        .await
+    {
+        Ok(snapshot) => {
+            let info = state.app.runtime().config_manager().session_model_info(
+                snapshot.identity.model_override.as_ref(),
+                &snapshot.identity.model_id,
+            );
+            Json(SessionModelResponseDto {
+                profile_name: info.profile_name,
+                model_id: info.model_id,
+                provider_kind: info.provider_kind,
+                wire_format: info.wire_format.into(),
+                is_override: info.is_override,
+            })
+            .into_response()
+        },
+        Err(error) => session_read_error_response(error),
+    }
+}
+
+pub(in crate::http) async fn configure_session_model(
+    State(state): State<HttpState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<ConfigureSessionModelRequest>,
+) -> Response {
+    let profile = request
+        .profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let model = request
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let (target, _override_hint) = if request.inherit_default {
+        if profile.is_some() || model.is_some() {
+            return bad_request_response(
+                "invalid_model_selection",
+                "inheritDefault cannot be combined with profileName or modelId",
+            );
+        }
+        (SessionModelTarget::InheritDefault, None)
+    } else {
+        match (profile, model) {
+            (Some(profile_name), Some(model_id)) => {
+                let selection = SessionModelOverride {
+                    profile_name: profile_name.to_owned(),
+                    model_id: model_id.to_owned(),
+                };
+                (
+                    SessionModelTarget::Explicit(selection.clone()),
+                    Some(selection),
+                )
+            },
+            (None, Some(model_id)) => (SessionModelTarget::Preference(model_id.to_owned()), None),
+            _ => {
+                return bad_request_response(
+                    "invalid_model_selection",
+                    "specify profileName + modelId, modelId, or inheritDefault = true",
+                );
+            },
+        }
+    };
+
+    let session_id = SessionId::from(session_id);
+    match state
+        .app
+        .session_commands()
+        .configure_session_model(&session_id, target)
+        .await
+    {
+        Ok(info) => Json(SessionModelResponseDto {
+            profile_name: info.profile_name,
+            model_id: info.model_id,
+            provider_kind: info.provider_kind,
+            wire_format: info.wire_format.into(),
+            is_override: info.is_override,
+        })
+        .into_response(),
+        Err(error) => handler_error_response(error, "configure_model_failed"),
     }
 }
 

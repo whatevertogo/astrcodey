@@ -127,7 +127,7 @@ async fn run() -> Result<(), ErrorPayload> {
 
     let mut worker = Worker::new(EXT_ID, "0.1.0");
     worker
-        .capability(ExtensionCapability::SmallModel)
+        .capability(ExtensionCapability::Model)
         .capability(ExtensionCapability::EmitCustomEvents)
         .capability(ExtensionCapability::WorkspaceRead)
         .capability(ExtensionCapability::SessionInspect)
@@ -264,7 +264,7 @@ async fn run() -> Result<(), ErrorPayload> {
         host_resource(HostResource::Model),
         tool_handler_args(|args: AskLlmArgs, _ctx| async move {
             let output = HostClient::models()
-                .small_chat(vec![LlmMessage::user(args.prompt)])
+                .chat(vec![LlmMessage::user(args.prompt)])
                 .await?;
             Ok(tool_text(output.content, false))
         }),
@@ -528,7 +528,7 @@ async fn run() -> Result<(), ErrorPayload> {
                 2 => {
                     PIPELINE_STEP_2_CALLS.fetch_add(1, Ordering::SeqCst);
                     let mut stream = HostClient::models()
-                        .small_chat_events(vec![LlmMessage::user("continuation pipeline")])
+                        .chat_events(vec![LlmMessage::user("continuation pipeline")])
                         .await?;
                     let mut saw_started = false;
                     let mut content = String::new();

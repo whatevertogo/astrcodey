@@ -26,6 +26,7 @@ pub(crate) fn read_model(session_id: SessionId) -> SessionReadModel {
         DurableEventPayload::SessionStarted(SessionStarted {
             working_dir: "/workspace".into(),
             model_id: "model".into(),
+            model_override: None,
             parent: None,
             tool_selection: SessionToolSelection::default(),
             source_extension: None,
@@ -66,12 +67,11 @@ pub(crate) fn test_llm_settings() -> LlmSettings {
     }
 }
 
-/// 统一的 mock EffectiveConfig（主/小模型同用一份 mock LlmSettings）。
+/// 统一的 mock EffectiveConfig。
 pub(crate) fn test_effective_config(context: ContextSettings) -> EffectiveConfig {
     let llm = test_llm_settings();
     EffectiveConfig {
-        llm: llm.clone(),
-        small_llm: llm,
+        llm,
         context,
         agent: AgentSettings::default(),
         permissions: Default::default(),
@@ -130,7 +130,6 @@ pub(crate) fn test_runtime_services_with_hooks(
 ) -> Arc<crate::SessionRuntimeServices> {
     let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not call the LLM"));
     Arc::new(crate::SessionRuntimeServices::new_with_context_assembler(
-        llm.clone(),
         llm,
         test_effective_config(ContextSettings::default()),
         crate::SessionExtensionPorts::with_turn_hooks(turn_hooks),

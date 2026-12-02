@@ -131,6 +131,7 @@ mod tests {
             // 子 Agent 血缘 delta 仅在 live 流发出；重放依赖快照/rehydrate 重建。
             SessionStarted(_)
             | ModelIdChanged { .. }
+            | SessionModelConfigured { .. }
             | SessionToolsConfigured { .. }
             | SystemPromptConfigured(_)
             | StepStarted { .. }

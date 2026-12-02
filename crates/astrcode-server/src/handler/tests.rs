@@ -793,27 +793,6 @@ fn test_runtime_with_runner(
             thinking_capability: None,
             thinking_configured: false,
         },
-        small_llm: LlmSettings {
-            provider_kind: "mock".into(),
-            base_url: String::new(),
-            api_key: String::new(),
-            wire_format: ProviderWireFormat::OpenAiChatCompletions,
-            auth_scheme: ProviderAuthScheme::Bearer,
-            model_id: "mock-model".into(),
-            max_tokens: 1024,
-            context_limit: 1024,
-            connect_timeout_secs: 1,
-            read_timeout_secs: 1,
-            max_retries: 0,
-            retry_base_delay_ms: 0,
-            supports_prompt_cache_key: false,
-            supports_stream_usage: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: Default::default(),
-            thinking_capability: None,
-            thinking_configured: false,
-        },
         context: ContextSettings {
             auto_compact_enabled: context_settings.auto_compact_enabled,
             predictive_compact_enabled: context_settings.predictive_compact_enabled,
@@ -836,7 +815,6 @@ fn test_runtime_with_runner(
     };
     let event_store = Arc::new(InMemoryEventStore::new()) as Arc<dyn SessionStore>;
     let runtime_services = astrcode_runtime::config_manager::assemble_session_runtime_services(
-        llm_provider.clone(),
         llm_provider,
         effective,
         extension_runner.clone(),

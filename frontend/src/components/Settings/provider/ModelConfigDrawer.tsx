@@ -51,7 +51,10 @@ function ModelConfigDrawerBody({
     model.contextLimit != null ? String(model.contextLimit) : ''
   )
   const [thinkingForm, setThinkingForm] = useState<ThinkingFormValue>(() =>
-    deriveThinkingFormValue(model.thinkingCapability, model.thinking)
+    deriveThinkingFormValue(
+      model.thinkingCapability,
+      model.modelOptions?.thinking
+    )
   )
   const [localError, setLocalError] = useState<string | null>(null)
 
@@ -348,7 +351,7 @@ export function ModelConfigDrawer({
     >
       {model && (
         <ModelConfigDrawerBody
-          key={`${profileName}:${model.id}:${model.maxTokens ?? ''}:${model.contextLimit ?? ''}:${JSON.stringify(model.thinking ?? null)}`}
+          key={`${profileName}:${model.id}:${model.maxTokens ?? ''}:${model.contextLimit ?? ''}:${JSON.stringify(model.modelOptions?.thinking ?? null)}`}
           profileName={profileName}
           model={model}
           busy={busy}

@@ -39,19 +39,19 @@ fn reject_non_empty_config(config: &ExtensionConfig) -> Result<(), ExtensionErro
 }
 
 const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
-    #[cfg(feature = "agent-tools")]
-    BundledExtensionSpec {
-        id: "astrcode-agent-tools",
-        default_enabled: true,
-        factory: astrcode_builtin_extensions::agent_tools::extension,
-        validate_config: reject_non_empty_config,
-    },
     #[cfg(feature = "coding")]
     BundledExtensionSpec {
         id: "astrcode-coding",
         default_enabled: true,
         factory: astrcode_extension_coding::extension,
         validate_config: astrcode_extension_coding::validate_config,
+    },
+    #[cfg(feature = "agent-tools")]
+    BundledExtensionSpec {
+        id: "astrcode-agent-tools",
+        default_enabled: true,
+        factory: astrcode_builtin_extensions::agent_tools::extension,
+        validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "mcp")]
     BundledExtensionSpec {

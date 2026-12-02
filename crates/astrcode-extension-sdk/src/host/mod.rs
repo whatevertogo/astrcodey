@@ -43,18 +43,12 @@ struct ExtensionHostInner {
 }
 
 impl ExtensionHost {
-    /// Access the model domain. One of [`ExtensionCapability::MainModel`] or
-    /// [`ExtensionCapability::SmallModel`] must be granted; per-operation
-    /// availability is reported by [`ModelClient::main_available`] and
-    /// [`ModelClient::small_available`].
+    /// Access the model domain. Requires [`ExtensionCapability::Model`]; per-operation
+    /// availability is reported by [`ModelClient::available`].
     pub fn models(&self) -> Result<ModelClient, HostError> {
-        self.inner.scope.preflight_any_capability(
-            &[
-                ExtensionCapability::MainModel,
-                ExtensionCapability::SmallModel,
-            ],
-            "models",
-        )?;
+        self.inner
+            .scope
+            .preflight_capability(ExtensionCapability::Model)?;
         Ok(ModelClient::new(self.clone()))
     }
 

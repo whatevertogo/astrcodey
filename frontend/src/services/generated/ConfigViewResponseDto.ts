@@ -7,4 +7,4 @@ import type { WebSearchConfigViewDto } from "./WebSearchConfigViewDto";
 /**
  * GET /api/config 响应。
  */
-export type ConfigViewResponseDto = { configPath: string, activeProfile: string, activeModel: string, activeSmallProfile?: string, activeSmallModel?: string, approvalMode: ApprovalModeDto, webSearch: WebSearchConfigViewDto, channels: ChannelsConfigViewDto, profiles: Array<ProfileDto>, warning: string | null, };
+export type ConfigViewResponseDto = { configPath: string, activeProfile: string, activeModel: string, approvalMode: ApprovalModeDto, webSearch: WebSearchConfigViewDto, channels: ChannelsConfigViewDto, profiles: Array<ProfileDto>, warning: string | null, };

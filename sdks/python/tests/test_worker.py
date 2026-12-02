@@ -393,16 +393,16 @@ class HostApiTest(unittest.IsolatedAsyncioTestCase):
 
         @worker.tool(ToolDefinition(name="chat", description="", parameters={}))
         async def chat(arguments, ctx):
-            output = await HostClient.models().main_chat_collected(
+            output = await HostClient.models().chat_collected(
                 {"messages": [{"role": "user", "content": "hi"}]}
             )
             return tool_text(output["content"])
 
-        host = FakeHost(worker, host_operations=[HostOperation.LLM_MAIN_CHAT])
+        host = FakeHost(worker, host_operations=[HostOperation.LLM_CHAT])
         await host.handshake()
         await host.invoke_handler("r-1", f"{EXT_ID}:tool:chat", tool_event({}))
         stream_request = await host.recv()
-        self.assertEqual(stream_request.operation, HostOperation.LLM_MAIN_CHAT)
+        self.assertEqual(stream_request.operation, HostOperation.LLM_CHAT)
         self.assertTrue(stream_request.stream)
         for event in (
             {"type": "started"},
@@ -1122,7 +1122,7 @@ class OutboundWriteFailureTest(unittest.IsolatedAsyncioTestCase):
         driver = make_driver(features={FEATURE_MODEL_STREAM_V1})
         self.fill_write_queue(driver)
         with self.assertRaises(S5rError) as raised:
-            driver.invoke_stream("astrcode.llm.main_chat", {})
+            driver.invoke_stream("astrcode.llm.chat", {})
         self.assertEqual(raised.exception.code, WireErrorCode.PEER_OVERLOADED)
         self.assertEqual(raised.exception.payload.message, "peer write queue is full")
         self.assertEqual(driver._pending, {})
@@ -1175,7 +1175,7 @@ class OutboundAdmissionAndTombstoneTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_stream_terminal_event_evicts_tombstone(self) -> None:
         driver = make_driver(features={FEATURE_MODEL_STREAM_V1})
-        stream = driver.invoke_stream("astrcode.llm.main_chat", {})
+        stream = driver.invoke_stream("astrcode.llm.chat", {})
         request_id = next(iter(driver._pending))
         pending = driver._pending[request_id]
         driver._route_stream(StreamMsg(id=request_id, event={"type": "started"}))

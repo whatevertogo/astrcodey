@@ -183,7 +183,10 @@ pub mod tool_result;
 pub mod workspace;
 
 pub use event::{HostEventEmitOutput, HostEventEmitRequest};
-pub use llm::{HostLlmChatOutput, HostLlmChatRequest, HostLlmContent, HostLlmMessage, HostLlmRole};
+pub use llm::{
+    HostAvailableModel, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
+    HostLlmContent, HostLlmMessage, HostLlmRole,
+};
 pub use network::{
     HOST_NETWORK_DEFAULT_TIMEOUT_MS, HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_REQUEST_BODY_BYTES,
     HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRedirectPolicy, HostNetworkRequest,
@@ -197,6 +200,7 @@ pub use process::{
     HostProcessState, HostProcessStatusOutput, HostProcessTargetRequest,
 };
 pub use session::{
+    HostConfigureSessionModelOutput, HostConfigureSessionModelRequest,
     HostConfigureSessionToolsOutput, HostConfigureSessionToolsRequest, HostSessionCancelOutput,
     HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
     HostSessionProviderMessagesOutput, HostSessionSummariesOutput, HostSessionSummary,

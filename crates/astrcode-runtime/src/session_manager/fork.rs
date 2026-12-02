@@ -3,6 +3,7 @@
 use std::{panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
+    config::SessionModelOverride,
     event::{ContextTokenAnchor, DurableEventPayload, PersistedSystemPrompt, SystemPromptSource},
     llm::TranscriptMessage,
     tool::SessionToolSelection,
@@ -19,6 +20,7 @@ struct ForkCreationInput {
     session_id: SessionId,
     working_dir: String,
     model_id: String,
+    model_override: Option<SessionModelOverride>,
     tool_selection: SessionToolSelection,
     initial_system_prompt: PersistedSystemPrompt,
     source_cursor: Cursor,
@@ -92,6 +94,7 @@ impl SessionManager {
             session_id: astrcode_core::types::new_session_id(),
             working_dir: source_model.identity.working_dir.clone(),
             model_id: source_model.identity.model_id.clone(),
+            model_override: source_model.identity.model_override.clone(),
             tool_selection: source_model.identity.tool_selection.clone(),
             initial_system_prompt: PersistedSystemPrompt {
                 text: source_model.system_prompt.text.clone(),
@@ -149,6 +152,7 @@ impl SessionManager {
             session_id: new_sid,
             working_dir,
             model_id,
+            model_override,
             tool_selection,
             initial_system_prompt,
             source_cursor,
@@ -166,6 +170,7 @@ impl SessionManager {
         let session = match Session::create_with_params(SessionCreateParams {
             working_dir,
             model_id,
+            model_override,
             parent_session_id: None,
             tool_selection: Some(tool_selection),
             source_extension,

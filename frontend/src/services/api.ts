@@ -27,12 +27,11 @@ import type {
   UpsertProfileResponseDto,
 } from './generated'
 import type {
-  ApplyProviderPresetRequest,
-  ApplyProviderPresetResponse,
   ApprovalMode,
   CommandCompletionResponse,
   CommandInvokeResponse,
   ConfigView,
+  ConfigureSessionModelRequest,
   ConversationItemsPage,
   ConversationState,
   CreateDirectoryResponse,
@@ -43,8 +42,9 @@ import type {
   PromptAttachmentWire,
   PromptSubmitResponse,
   ProviderCatalogView,
-  RemoveProviderPresetResponse,
+  RemoveProfileResponse,
   SessionListResponse,
+  SessionModelInfo,
   SlashCommandListResponse,
 } from './types'
 
@@ -358,28 +358,13 @@ export async function getProviderCatalog(): Promise<ProviderCatalogView> {
   return request<ProviderCatalogView>('/api/config/provider-catalog')
 }
 
-export async function applyProviderPreset(
-  preset: ApplyProviderPresetRequest
-): Promise<ApplyProviderPresetResponse> {
-  return request<ApplyProviderPresetResponse>(
-    '/api/config/provider-preset/apply',
-    {
-      method: 'POST',
-      body: JSON.stringify(preset),
-    }
-  )
-}
-
-export async function removeProviderPreset(
+export async function removeProfile(
   profileName: string
-): Promise<RemoveProviderPresetResponse> {
-  return request<RemoveProviderPresetResponse>(
-    '/api/config/provider-preset/remove',
-    {
-      method: 'POST',
-      body: JSON.stringify({ profileName }),
-    }
-  )
+): Promise<RemoveProfileResponse> {
+  return request<RemoveProfileResponse>('/api/config/profiles/remove', {
+    method: 'POST',
+    body: JSON.stringify({ profileName }),
+  })
 }
 
 export async function upsertProfile(
@@ -410,21 +395,11 @@ export async function reloadConfig(): Promise<ConfigReloadResponseDto> {
 export async function updateActiveSelection(
   activeProfile: string,
   activeModel: string,
-  activeSmallProfile?: string,
-  activeSmallModel?: string,
-  approvalMode: ApprovalMode = 'manual',
-  clearSmallModel = false
+  approvalMode: ApprovalMode = 'manual'
 ): Promise<UpdateActiveSelectionResponseDto> {
   const body: UpdateActiveSelectionRequest = {
     activeProfile,
     activeModel,
-    activeSmallProfile: clearSmallModel
-      ? undefined
-      : activeSmallProfile || undefined,
-    activeSmallModel: clearSmallModel
-      ? undefined
-      : activeSmallModel || undefined,
-    clearSmallModel: clearSmallModel || undefined,
     approvalMode,
   }
   return request('/api/config/active-selection', {
@@ -453,6 +428,27 @@ export async function updateWebSearchConfig(
 
 export async function getCurrentModel(): Promise<CurrentModelInfo> {
   return request<CurrentModelInfo>('/api/models/current')
+}
+
+export async function getSessionModel(
+  sessionId: string
+): Promise<SessionModelInfo> {
+  return request<SessionModelInfo>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/model`
+  )
+}
+
+export async function configureSessionModel(
+  sessionId: string,
+  requestBody: ConfigureSessionModelRequest
+): Promise<SessionModelInfo> {
+  return request<SessionModelInfo>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/model`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(requestBody),
+    }
+  )
 }
 
 export async function listModels(): Promise<ModelListResponseDto['models']> {

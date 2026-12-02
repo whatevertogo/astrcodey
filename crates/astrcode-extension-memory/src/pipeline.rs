@@ -43,7 +43,7 @@ struct SessionExtraction {
 pub async fn run(
     scoped: &ScopedMemoryStores,
     session_inspect: SessionInspectClient,
-    small_model: &ModelClient,
+    model: &ModelClient,
     current_session_id: &str,
     current_working_dir: &str,
     config: &MemoryConfig,
@@ -80,7 +80,7 @@ pub async fn run(
 
     let extractions = extract_batch(
         session_inspect,
-        small_model,
+        model,
         &candidates,
         &existing_memory,
         config.min_conversation_chars,
@@ -178,7 +178,7 @@ async fn find_changed_candidates(
 
 async fn extract_batch(
     session_inspect: SessionInspectClient,
-    small_model: &ModelClient,
+    model: &ModelClient,
     candidates: &[Candidate],
     existing_memories: &str,
     min_conversation_chars: usize,
@@ -230,8 +230,8 @@ async fn extract_batch(
         },
     ];
 
-    let text = small_model
-        .small_chat_collected(messages)
+    let text = model
+        .chat_collected(messages)
         .await
         .map_err(|e| ExtensionError::Internal(e.to_string()))?
         .content;

@@ -469,8 +469,7 @@ pub struct ToolContextBuilder {
     tool_name: String,
     call_id: Option<String>,
     arguments: Value,
-    main_model_id: Option<String>,
-    small_model_id: Option<String>,
+    model_id: Option<String>,
     available_tools: Vec<ToolDefinition>,
 }
 
@@ -481,8 +480,7 @@ impl ToolContextBuilder {
             tool_name: tool_name.into(),
             call_id: None,
             arguments: Value::Null,
-            main_model_id: None,
-            small_model_id: None,
+            model_id: None,
             available_tools: Vec::new(),
         }
     }
@@ -504,13 +502,8 @@ impl ToolContextBuilder {
         self
     }
 
-    pub fn main_model_id(mut self, model_id: impl Into<String>) -> Self {
-        self.main_model_id = Some(model_id.into());
-        self
-    }
-
-    pub fn small_model_id(mut self, model_id: impl Into<String>) -> Self {
-        self.small_model_id = Some(model_id.into());
+    pub fn model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = Some(model_id.into());
         self
     }
 
@@ -530,8 +523,7 @@ impl ToolContextBuilder {
             self.tool_name,
             self.call_id,
             self.arguments,
-            self.main_model_id,
-            self.small_model_id,
+            self.model_id,
             self.available_tools,
         )
     }

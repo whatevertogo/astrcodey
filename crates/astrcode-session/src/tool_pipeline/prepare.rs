@@ -462,6 +462,7 @@ mod tests {
         let session = Session::create_with_params(SessionCreateParams {
             working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             model_id: "mock-model".into(),
+            model_override: None,
             parent_session_id: None,
             tool_selection: None,
             source_extension: None,
@@ -482,14 +483,23 @@ mod tests {
         let cancellation = CancellationToken::new();
         let state = session.read_model().await.unwrap();
         let runtime_generation = runtime_services.pin_runtime_generation();
+        let (llm, model_selection) = runtime_generation
+            .resolve_session_llm(&state.identity)
+            .unwrap();
         let mut turn = TurnToolContext::for_turn(
             &session,
             &runtime_generation,
             &state,
-            new_turn_id(),
-            Default::default(),
-            None,
-            cancellation.clone(),
+            crate::tool_exec::TurnModelBinding {
+                llm,
+                selection: model_selection,
+            },
+            crate::tool_exec::TurnToolScope {
+                turn_id: new_turn_id(),
+                tool_selection: Default::default(),
+                session_store_dir: None,
+                cancellation_token: cancellation.clone(),
+            },
         );
         turn.shared.permission_chain = Arc::new(PermissionChain::new(vec![Box::new(
             RecordingPermission(Arc::clone(&observations)),

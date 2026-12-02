@@ -345,8 +345,8 @@ pub fn bind_extension_host_router(
         .unwrap_or_else(astrcode_extensions::host_router::default_outbound_network_service);
     let host_router = build_host_router_with_public_http_dispatcher(
         HostBackends {
-            main_llm: Some(runtime_services.live_llm()),
-            small_llm: Some(runtime_services.live_small_llm()),
+            default_llm: Some(runtime_services.live_llm()),
+            model_resolver: Some(runtime_services.live_model_resolver()),
             event_reader: Some(event_reader),
             session_reader: Some(session_reader),
             default_working_dir: Some(working_dir.clone()),

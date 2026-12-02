@@ -12,14 +12,15 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use astrcode_context::{ContextAssembler, context_assembler::LlmContextAssembler};
 use astrcode_core::{
-    config::EffectiveConfig,
+    config::{EffectiveConfig, ModelSelection, SessionModelOverride},
     llm::{
-        LlmError, LlmEvent, LlmMessage, LlmProvider, LlmProviderBindings, LlmRequest, ModelLimits,
-        ProviderInputTokenCount,
+        ConfiguredModelInfo, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, ModelLimits,
+        ModelProviderResolver, ProviderInputTokenCount,
     },
     runtime_ports::{RuntimeSnapshotState, TurnExtensionView},
     tool::ToolDefinition,
 };
+use astrcode_session_projection::SessionIdentity;
 
 use crate::{
     SessionExtensionPorts, SessionResourceStore,
@@ -35,10 +36,10 @@ pub struct SessionRuntimeServices {
 
 struct RuntimeGeneration {
     llm: Arc<dyn LlmProvider>,
-    small_llm: Arc<dyn LlmProvider>,
     effective_config: Arc<EffectiveConfig>,
     context_assembler: Arc<dyn ContextAssembler>,
     extension_generation: u64,
+    provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
 }
 
 #[derive(Clone)]
@@ -55,20 +56,63 @@ impl RuntimeGenerationView {
         Arc::clone(&self.generation.llm)
     }
 
-    pub(crate) fn llm_for_model_id(&self, model_id: &str) -> Arc<dyn LlmProvider> {
-        let effective = self.effective();
-        if model_id == effective.small_llm.model_id && model_id != effective.llm.model_id {
-            Arc::clone(&self.generation.small_llm)
-        } else {
-            self.llm()
-        }
+    pub(crate) fn llm_for_model_id(&self, _model_id: &str) -> Arc<dyn LlmProvider> {
+        self.llm()
     }
 
-    pub(crate) fn llm_bindings_for_model_id(&self, model_id: &str) -> LlmProviderBindings {
-        LlmProviderBindings::new(
-            self.llm_for_model_id(model_id),
-            Arc::clone(&self.generation.small_llm),
-        )
+    pub(crate) fn resolve_model(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        if let Some(resolver) = &self.generation.provider_resolver {
+            return resolver.resolve(profile_name, model_id);
+        }
+        let effective = self.effective();
+        if model_id == effective.llm.model_id {
+            return Ok((
+                Arc::clone(&self.generation.llm),
+                ModelSelection {
+                    profile_name: profile_name.to_owned(),
+                    model: model_id.to_owned(),
+                    provider_kind: effective.llm.provider_kind.clone(),
+                },
+            ));
+        }
+        Err(format!(
+            "model {profile_name}/{model_id} is not configured in current runtime"
+        ))
+    }
+
+    pub(crate) fn resolve_session_llm(
+        &self,
+        identity: &SessionIdentity,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        if let Some(override_ref) = &identity.model_override {
+            return self.resolve_model(&override_ref.profile_name, &override_ref.model_id);
+        }
+        if identity.parent.is_some() {
+            let effective = self.effective();
+            return Ok((
+                self.llm(),
+                ModelSelection {
+                    profile_name: String::new(),
+                    model: identity.model_id.clone(),
+                    provider_kind: effective.llm.provider_kind.clone(),
+                },
+            ));
+        }
+        let selection = self
+            .generation
+            .provider_resolver
+            .as_deref()
+            .and_then(ModelProviderResolver::default_selection)
+            .unwrap_or_else(|| ModelSelection {
+                profile_name: String::new(),
+                model: self.effective().llm.model_id.clone(),
+                provider_kind: self.effective().llm.provider_kind.clone(),
+            });
+        Ok((self.llm(), selection))
     }
 
     pub(crate) fn context_assembler(&self) -> &Arc<dyn ContextAssembler> {
@@ -80,24 +124,13 @@ impl RuntimeGenerationView {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ProviderKind {
-    Main,
-    Small,
-}
-
 struct LiveLlmProvider {
     source: Arc<ArcSwap<RuntimeGeneration>>,
-    kind: ProviderKind,
 }
 
 impl LiveLlmProvider {
     fn current(&self) -> Arc<dyn LlmProvider> {
-        let generation = self.source.load_full();
-        match self.kind {
-            ProviderKind::Main => Arc::clone(&generation.llm),
-            ProviderKind::Small => Arc::clone(&generation.small_llm),
-        }
+        Arc::clone(&self.source.load_full().llm)
     }
 }
 
@@ -132,18 +165,30 @@ impl SessionRuntimeServices {
     /// what [`Self::publish_runtime_generation`] installs on config updates.
     pub fn new(
         llm: Arc<dyn LlmProvider>,
-        small_llm: Arc<dyn LlmProvider>,
         effective_config: EffectiveConfig,
         extension_ports: SessionExtensionPorts,
     ) -> Self {
         let context_assembler =
             Arc::new(LlmContextAssembler::new(effective_config.context.clone()));
-        Self::new_with_context_assembler(
+        Self::new_with_context_assembler(llm, effective_config, extension_ports, context_assembler)
+    }
+
+    /// Installs a caller-provided resolver for multi-profile/model resolution alongside
+    /// the global default provider.
+    pub fn new_with_resolver(
+        llm: Arc<dyn LlmProvider>,
+        effective_config: EffectiveConfig,
+        extension_ports: SessionExtensionPorts,
+        provider_resolver: Arc<dyn ModelProviderResolver>,
+    ) -> Self {
+        let context_assembler =
+            Arc::new(LlmContextAssembler::new(effective_config.context.clone()));
+        Self::new_inner(
             llm,
-            small_llm,
             effective_config,
             extension_ports,
             context_assembler,
+            Some(provider_resolver),
         )
     }
 
@@ -152,10 +197,25 @@ impl SessionRuntimeServices {
     /// rebuilds the assembler from the new effective config.
     pub fn new_with_context_assembler(
         llm: Arc<dyn LlmProvider>,
-        small_llm: Arc<dyn LlmProvider>,
         effective_config: EffectiveConfig,
         extension_ports: SessionExtensionPorts,
         context_assembler: Arc<dyn ContextAssembler>,
+    ) -> Self {
+        Self::new_inner(
+            llm,
+            effective_config,
+            extension_ports,
+            context_assembler,
+            None,
+        )
+    }
+
+    fn new_inner(
+        llm: Arc<dyn LlmProvider>,
+        effective_config: EffectiveConfig,
+        extension_ports: SessionExtensionPorts,
+        context_assembler: Arc<dyn ContextAssembler>,
+        provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     ) -> Self {
         let extension_generation = match extension_ports.runtime_snapshot_state() {
             RuntimeSnapshotState::Stable(generation) => generation,
@@ -164,10 +224,10 @@ impl SessionRuntimeServices {
         Self {
             runtime_generation: Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
                 llm,
-                small_llm,
                 effective_config: Arc::new(effective_config),
                 context_assembler,
                 extension_generation,
+                provider_resolver,
             })),
             extension_ports,
             session_resources: SessionResourceStore::default(),
@@ -178,28 +238,27 @@ impl SessionRuntimeServices {
         self.pin_runtime_generation().llm()
     }
 
-    /// 返回始终转发到当前主模型 provider 的稳定句柄。
+    /// 返回始终转发到当前全局默认模型 provider 的稳定句柄。
     pub fn live_llm(&self) -> Arc<dyn LlmProvider> {
         Arc::new(LiveLlmProvider {
             source: Arc::clone(&self.runtime_generation),
-            kind: ProviderKind::Main,
         })
     }
 
-    /// 返回小模型 provider。
-    ///
-    /// 返回的是当前 generation 中配置的实例；"未配置小模型时按主模型处理"由 turn 固定
-    /// generation 后按模型 id 判定，不在本方法内。
-    pub fn small_llm(&self) -> Arc<dyn LlmProvider> {
-        Arc::clone(&self.runtime_generation.load_full().small_llm)
-    }
-
-    /// 返回始终转发到当前小模型 provider 的稳定句柄。
-    pub fn live_small_llm(&self) -> Arc<dyn LlmProvider> {
-        Arc::new(LiveLlmProvider {
+    /// 返回始终转发到当前运行代的模型解析器句柄，配置热更新后自动生效。
+    pub fn live_model_resolver(&self) -> Arc<dyn ModelProviderResolver> {
+        Arc::new(LiveModelProviderResolver {
             source: Arc::clone(&self.runtime_generation),
-            kind: ProviderKind::Small,
         })
+    }
+
+    /// 返回当前运行代的模型解析器，供宿主插件路由等组件读取最新配置代。
+    pub fn provider_resolver(&self) -> Option<Arc<dyn ModelProviderResolver>> {
+        self.runtime_generation
+            .load_full()
+            .provider_resolver
+            .as_ref()
+            .map(Arc::clone)
     }
 
     pub(crate) async fn pin_extension_view(&self) -> Result<TurnExtensionView, SessionError> {
@@ -269,10 +328,10 @@ impl SessionRuntimeServices {
         let current = self.runtime_generation.load_full();
         self.runtime_generation.store(Arc::new(RuntimeGeneration {
             llm: current.llm.clone(),
-            small_llm: current.small_llm.clone(),
             effective_config: current.effective_config.clone(),
             context_assembler: current.context_assembler.clone(),
             extension_generation,
+            provider_resolver: current.provider_resolver.clone(),
         }));
     }
 
@@ -280,18 +339,51 @@ impl SessionRuntimeServices {
         &self,
         effective_config: EffectiveConfig,
         llm: Arc<dyn LlmProvider>,
-        small_llm: Arc<dyn LlmProvider>,
         extension_generation: u64,
+    ) {
+        self.publish_runtime_generation_inner(effective_config, llm, extension_generation, None);
+    }
+
+    pub fn publish_runtime_generation_for_extension_with_resolver(
+        &self,
+        effective_config: EffectiveConfig,
+        llm: Arc<dyn LlmProvider>,
+        extension_generation: u64,
+        provider_resolver: Arc<dyn ModelProviderResolver>,
+    ) {
+        self.publish_runtime_generation_inner(
+            effective_config,
+            llm,
+            extension_generation,
+            Some(provider_resolver),
+        );
+    }
+
+    fn publish_runtime_generation_inner(
+        &self,
+        effective_config: EffectiveConfig,
+        llm: Arc<dyn LlmProvider>,
+        extension_generation: u64,
+        provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     ) {
         let context_assembler =
             Arc::new(LlmContextAssembler::new(effective_config.context.clone()));
         self.runtime_generation.store(Arc::new(RuntimeGeneration {
             llm,
-            small_llm,
             effective_config: Arc::new(effective_config),
             context_assembler,
             extension_generation,
+            provider_resolver,
         }));
+    }
+
+    /// 按运行代解析自由文本模型偏好（`"profile/model"` 或跨配置唯一的 `"model_id"`）。
+    pub fn resolve_model_preference(
+        &self,
+        raw_preference: &str,
+    ) -> Result<SessionModelOverride, String> {
+        let generation = self.runtime_generation.load_full();
+        resolve_model_preference_from_generation(&generation, raw_preference)
     }
 
     /// 获取 session_ops 能力引用。
@@ -301,6 +393,85 @@ impl SessionRuntimeServices {
 
     pub fn session_resources(&self) -> &SessionResourceStore {
         &self.session_resources
+    }
+}
+
+fn resolve_model_preference_from_generation(
+    generation: &RuntimeGeneration,
+    raw_preference: &str,
+) -> Result<SessionModelOverride, String> {
+    if let Some(resolver) = &generation.provider_resolver {
+        return resolver.resolve_preference(raw_preference);
+    }
+    let effective = &generation.effective_config;
+    let trimmed = raw_preference.trim();
+    let (requested_profile, requested_model) = match trimmed.split_once('/') {
+        Some((profile, model)) => (Some(profile.trim()), model.trim()),
+        None => (None, trimmed),
+    };
+    let default_model = effective.llm.model_id.as_str();
+    if !requested_model.is_empty() && requested_model == default_model {
+        return Ok(SessionModelOverride {
+            profile_name: requested_profile.unwrap_or_default().to_owned(),
+            model_id: requested_model.to_owned(),
+        });
+    }
+    Err(format!(
+        "unknown model_preference {raw_preference:?}; available model: {default_model}"
+    ))
+}
+
+struct LiveModelProviderResolver {
+    source: Arc<ArcSwap<RuntimeGeneration>>,
+}
+
+impl ModelProviderResolver for LiveModelProviderResolver {
+    fn resolve(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        let view = RuntimeGenerationView {
+            generation: self.source.load_full(),
+        };
+        view.resolve_model(profile_name, model_id)
+    }
+
+    fn resolve_preference(&self, raw_preference: &str) -> Result<SessionModelOverride, String> {
+        let generation = self.source.load_full();
+        resolve_model_preference_from_generation(&generation, raw_preference)
+    }
+
+    fn default_selection(&self) -> Option<ModelSelection> {
+        let generation = self.source.load_full();
+        generation
+            .provider_resolver
+            .as_deref()
+            .and_then(ModelProviderResolver::default_selection)
+            .or_else(|| {
+                (!generation.effective_config.llm.model_id.is_empty()).then(|| ModelSelection {
+                    profile_name: String::new(),
+                    model: generation.effective_config.llm.model_id.clone(),
+                    provider_kind: generation.effective_config.llm.provider_kind.clone(),
+                })
+            })
+    }
+
+    fn list_models(&self) -> Vec<ConfiguredModelInfo> {
+        let generation = self.source.load_full();
+        if let Some(resolver) = &generation.provider_resolver {
+            return resolver.list_models();
+        }
+        let llm = &generation.effective_config.llm;
+        if llm.model_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![ConfiguredModelInfo {
+                profile_name: String::new(),
+                model_id: llm.model_id.clone(),
+                provider_kind: llm.provider_kind.clone(),
+            }]
+        }
     }
 }
 
@@ -415,7 +586,6 @@ mod tests {
             Arc::new(NoopContextAssembler::new(context.clone()));
 
         let services = SessionRuntimeServices::new_with_context_assembler(
-            llm.clone(),
             llm,
             test_effective_config(context),
             SessionExtensionPorts::default(),
@@ -437,7 +607,6 @@ mod tests {
         let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not call the LLM"));
         let context = ContextSettings::default();
         let services = SessionRuntimeServices::new_with_context_assembler(
-            llm.clone(),
             llm,
             test_effective_config(context.clone()),
             SessionExtensionPorts::from_adapter(Arc::clone(&extension_runtime)),
@@ -468,9 +637,6 @@ mod tests {
             Arc::new(TaggedLlm {
                 max_input_tokens: 1,
             }),
-            Arc::new(TaggedLlm {
-                max_input_tokens: 2,
-            }),
             old_effective,
             SessionExtensionPorts::from_adapter(Arc::clone(&extension_runtime)),
             Arc::new(NoopContextAssembler::new(context.clone())),
@@ -487,9 +653,6 @@ mod tests {
                 effective,
                 Arc::new(TaggedLlm {
                     max_input_tokens: 3,
-                }),
-                Arc::new(TaggedLlm {
-                    max_input_tokens: 4,
                 }),
                 2,
             );
@@ -512,23 +675,17 @@ mod tests {
         };
         let mut effective = test_effective_config(context.clone());
         effective.llm.model_id = "old-main".into();
-        effective.small_llm.model_id = "old-small".into();
         let services = SessionRuntimeServices::new(
             Arc::new(TaggedLlm {
                 max_input_tokens: 1,
-            }),
-            Arc::new(TaggedLlm {
-                max_input_tokens: 2,
             }),
             effective,
             SessionExtensionPorts::default(),
         );
         let live_main = services.live_llm();
-        let live_small = services.live_small_llm();
         let old_generation = services.pin_runtime_generation();
 
         assert_eq!(live_main.model_limits().max_input_tokens, 1);
-        assert_eq!(live_small.model_limits().max_input_tokens, 2);
         assert_eq!(old_generation.effective().llm.model_id, "old-main");
         assert_eq!(
             old_generation
@@ -544,30 +701,18 @@ mod tests {
         };
         let mut new_effective = test_effective_config(new_context.clone());
         new_effective.llm.model_id = "new-main".into();
-        new_effective.small_llm.model_id = "new-small".into();
         let extension_generation = services.runtime_generation.load_full().extension_generation;
         services.publish_runtime_generation_for_extension(
             new_effective,
             Arc::new(TaggedLlm {
                 max_input_tokens: 3,
             }),
-            Arc::new(TaggedLlm {
-                max_input_tokens: 4,
-            }),
             extension_generation,
         );
         let new_generation = services.pin_runtime_generation();
 
         assert_eq!(live_main.model_limits().max_input_tokens, 3);
-        assert_eq!(live_small.model_limits().max_input_tokens, 4);
         assert_eq!(old_generation.effective().llm.model_id, "old-main");
-        assert_eq!(
-            old_generation
-                .llm_for_model_id("old-small")
-                .model_limits()
-                .max_input_tokens,
-            2
-        );
         assert_eq!(
             old_generation
                 .context_assembler()
@@ -576,13 +721,6 @@ mod tests {
             40.0
         );
         assert_eq!(new_generation.effective().llm.model_id, "new-main");
-        assert_eq!(
-            new_generation
-                .llm_for_model_id("new-small")
-                .model_limits()
-                .max_input_tokens,
-            4
-        );
         assert_eq!(
             new_generation
                 .context_assembler()

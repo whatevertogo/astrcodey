@@ -524,6 +524,11 @@ fn apply_event(app: &mut App, event: &Event) {
         EventPayload::Durable(DurableEventPayload::ModelIdChanged { model_id }) => {
             app.model_name = model_id.clone();
         },
+        EventPayload::Durable(DurableEventPayload::SessionModelConfigured { selection }) => {
+            if let Some(selection) = selection {
+                app.model_name = selection.model_id.clone();
+            }
+        },
         EventPayload::Durable(DurableEventPayload::AgentSessionSpawned {
             child_session_id,
             agent_name,
@@ -1123,6 +1128,7 @@ mod tests {
             DurableEventPayload::SessionStarted(SessionStarted {
                 working_dir: working_dir.into(),
                 model_id: "model-main".into(),
+                model_override: None,
                 parent,
                 tool_selection: SessionToolSelection::default(),
                 source_extension: None,

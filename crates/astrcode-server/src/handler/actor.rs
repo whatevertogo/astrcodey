@@ -87,8 +87,10 @@ impl CommandHandler {
         event_bus: Arc<crate::server_event_bus::ServerEventBus>,
         session_commands: SessionCommandService,
     ) -> Self {
-        let model_selection =
-            super::model_selection::ModelSelectionController::new(runtime.config_manager().clone());
+        let model_selection = super::model_selection::ModelSelectionController::new(
+            runtime.config_manager().clone(),
+            session_commands.clone(),
+        );
         Self {
             runtime,
             focused_session_id: None,

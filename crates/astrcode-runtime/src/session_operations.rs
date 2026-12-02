@@ -292,6 +292,28 @@ impl SessionOperations for ServerSessionOperations {
         Ok(effective)
     }
 
+    async fn configure_session_model(
+        &self,
+        access: SessionAccess<'_>,
+        target: astrcode_core::config::SessionModelTarget,
+    ) -> Result<(astrcode_core::config::ModelSelection, bool), SessionApiError> {
+        let (_, target_sid) = self.verified_session_ids(access).await?;
+        let session = self
+            .session_manager
+            .open(target_sid.clone())
+            .await
+            .map_err(|error| SessionApiError::NotFound(error.to_string()))?;
+        self.session_manager
+            .configure_session_model(&session, target)
+            .await
+            .map_err(|error| match error {
+                SessionManagerError::InvalidRequest(message) => {
+                    SessionApiError::InvalidInput(message)
+                },
+                error => SessionApiError::internal(error),
+            })
+    }
+
     async fn submit_turn(
         &self,
         request: SubmitTurnRequest,

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use astrcode_core::{
+    config::SessionModelOverride,
     event::{ParentSessionRef, Phase, SessionStarted},
     time::format_rfc3339,
     tool::SessionToolSelection,
@@ -36,6 +37,7 @@ pub struct SessionIdentity {
     pub session_id: SessionId,
     pub working_dir: String,
     pub model_id: String,
+    pub model_override: Option<SessionModelOverride>,
     pub parent: Option<ParentSessionRef>,
     pub tool_selection: SessionToolSelection,
     pub source_extension: Option<String>,
@@ -60,6 +62,7 @@ impl SessionReadModel {
                 session_id,
                 working_dir: started.working_dir.clone(),
                 model_id: started.model_id.clone(),
+                model_override: started.model_override.clone(),
                 parent: started.parent.clone(),
                 tool_selection: started.tool_selection.clone(),
                 source_extension: started.source_extension.clone(),
@@ -102,6 +105,7 @@ impl SessionReadModel {
             updated_at: format_rfc3339(self.stats.updated_at),
             working_dir: self.identity.working_dir.clone(),
             model_id: self.identity.model_id.clone(),
+            model_override: self.identity.model_override.clone(),
             parent_session_id: self
                 .identity
                 .parent
@@ -155,6 +159,8 @@ pub struct SessionSummary {
     pub updated_at: String,
     pub working_dir: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<SessionModelOverride>,
     pub parent_session_id: Option<SessionId>,
     pub phase: Phase,
     pub latest_cursor: Cursor,

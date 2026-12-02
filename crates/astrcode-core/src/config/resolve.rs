@@ -324,20 +324,8 @@ impl Config {
             &process_env_lookup,
         )?;
 
-        let small_llm = match (&self.active_small_profile, &self.active_small_model) {
-            (Some(profile), Some(model)) => resolve_llm_settings(
-                &self.profiles,
-                profile,
-                model,
-                &self.runtime,
-                &process_env_lookup,
-            )?,
-            _ => llm.clone(),
-        };
-
         Ok(EffectiveConfig {
             llm,
-            small_llm,
             context: build_context_settings(&self.runtime),
             agent: build_agent_settings(&self.runtime),
             permissions: self.permissions.clone().unwrap_or_default(),
@@ -497,12 +485,6 @@ pub fn merge_overlay(mut base: Config, overlay: ConfigOverlay) -> Config {
     if let Some(m) = overlay.active_model {
         base.active_model = m;
     }
-    if let Some(p) = overlay.active_small_profile {
-        base.active_small_profile = Some(p);
-    }
-    if let Some(m) = overlay.active_small_model {
-        base.active_small_model = Some(m);
-    }
     if let Some(profiles) = overlay.profiles {
         base.profiles = profiles;
     }
@@ -649,7 +631,6 @@ mod tests {
 
         let effective = config.into_effective().unwrap();
         assert!(effective.llm.model_id.is_empty());
-        assert!(effective.small_llm.model_id.is_empty());
     }
 
     #[test]
@@ -742,8 +723,6 @@ mod tests {
         let effective = config.into_effective().unwrap();
         assert_eq!(effective.llm.model_id, "deepseek-chat");
         assert!(!effective.llm.supports_strict_tool_use);
-        // 未配置小模型时回退到主模型
-        assert_eq!(effective.small_llm.model_id, "deepseek-chat");
     }
 
     #[test]
@@ -783,53 +762,51 @@ mod tests {
     }
 
     #[test]
-    fn test_small_model_resolves_from_different_profile() {
-        let config = Config {
-            profiles: vec![
-                Profile {
-                    name: "deepseek".into(),
-                    provider_kind: "openai".into(),
-                    base_url: "https://api.deepseek.com".into(),
-                    api_key: Some("sk-deep".into()),
-                    wire_format: ProviderWireFormat::OpenAiChatCompletions,
-                    auth_scheme: ProviderAuthScheme::Bearer,
-                    capabilities: ProviderCapabilities::default(),
-                    models: vec![ModelConfig {
-                        id: "deepseek-chat".into(),
-                        max_tokens: Some(8192),
-                        context_limit: Some(65536),
-                        model_options: None,
-                        thinking_capability: None,
-                    }],
-                },
-                Profile {
-                    name: "anthropic".into(),
-                    provider_kind: "anthropic".into(),
-                    base_url: "https://api.anthropic.com/v1".into(),
-                    api_key: Some("sk-ant".into()),
-                    wire_format: ProviderWireFormat::AnthropicMessages,
-                    auth_scheme: ProviderAuthScheme::XApiKey,
-                    capabilities: ProviderCapabilities::default(),
-                    models: vec![ModelConfig {
-                        id: "claude-haiku-4-5-20251001".into(),
-                        max_tokens: Some(8192),
-                        context_limit: Some(200000),
-                        model_options: None,
-                        thinking_capability: None,
-                    }],
-                },
-            ],
-            active_profile: "deepseek".into(),
-            active_model: "deepseek-chat".into(),
-            active_small_profile: Some("anthropic".into()),
-            active_small_model: Some("claude-haiku-4-5-20251001".into()),
-            ..Config::default()
-        };
+    fn test_resolve_llm_settings_for_arbitrary_profile_model() {
+        let profiles = vec![
+            Profile {
+                name: "deepseek".into(),
+                provider_kind: "openai".into(),
+                base_url: "https://api.deepseek.com".into(),
+                api_key: Some("sk-deep".into()),
+                wire_format: ProviderWireFormat::OpenAiChatCompletions,
+                auth_scheme: ProviderAuthScheme::Bearer,
+                capabilities: ProviderCapabilities::default(),
+                models: vec![ModelConfig {
+                    id: "deepseek-chat".into(),
+                    max_tokens: Some(8192),
+                    context_limit: Some(65536),
+                    model_options: None,
+                    thinking_capability: None,
+                }],
+            },
+            Profile {
+                name: "anthropic".into(),
+                provider_kind: "anthropic".into(),
+                base_url: "https://api.anthropic.com/v1".into(),
+                api_key: Some("sk-ant".into()),
+                wire_format: ProviderWireFormat::AnthropicMessages,
+                auth_scheme: ProviderAuthScheme::XApiKey,
+                capabilities: ProviderCapabilities::default(),
+                models: vec![ModelConfig {
+                    id: "claude-haiku-4-5-20251001".into(),
+                    max_tokens: Some(8192),
+                    context_limit: Some(200000),
+                    model_options: None,
+                    thinking_capability: None,
+                }],
+            },
+        ];
 
-        let effective = config.into_effective().unwrap();
-        assert_eq!(effective.llm.model_id, "deepseek-chat");
-        assert_eq!(effective.small_llm.model_id, "claude-haiku-4-5-20251001");
-        assert_eq!(effective.small_llm.provider_kind, "anthropic");
+        let resolved = resolve_llm_settings_for_profile_model(
+            &profiles,
+            "anthropic",
+            "claude-haiku-4-5-20251001",
+            &RuntimeSection::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.model_id, "claude-haiku-4-5-20251001");
+        assert_eq!(resolved.provider_kind, "anthropic");
     }
 
     #[test]
