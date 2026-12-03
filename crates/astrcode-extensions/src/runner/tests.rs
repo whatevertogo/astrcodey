@@ -138,6 +138,7 @@ struct RetirementFailureExtension {
     fail_stop: bool,
 }
 
+#[cfg(unix)]
 struct RetirementCleanupExtension {
     stop_entered: Arc<Notify>,
     stop_release: Arc<Notify>,
@@ -577,6 +578,7 @@ impl Extension for RetirementFailureExtension {
     }
 }
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl Extension for RetirementCleanupExtension {
     fn manifest(&self) -> ExtensionManifest {
@@ -2952,9 +2954,18 @@ async fn command_completion_dispatches_to_resolved_handler() {
     assert_eq!(completions.items.len(), 1);
     assert_eq!(completions.items[0].label, "complete-high:de:2");
     assert_eq!(completions.items[0].insert_text, "complete-high");
+    let expected_session_data = PathBuf::from("/tmp/session-store")
+        .join("extension_data")
+        .join("complete-high");
     assert_eq!(
         completions.items[0].detail.as_deref(),
-        Some("complete-high:session:pick:.:mock:/tmp/session-store/extension_data/complete-high")
+        Some(
+            format!(
+                "complete-high:session:pick:.:mock:{}",
+                expected_session_data.display()
+            )
+            .as_str()
+        )
     );
 }
 

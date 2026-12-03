@@ -215,46 +215,6 @@ impl_bidirectional_wire_conversion!(ApprovalMode => ApprovalModeDto { Manual, Yo
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WebSearchProviderDto {
-    DuckDuckGo,
-    DeepSeek,
-    Brave,
-    Serper,
-}
-
-impl_wire_values!(WebSearchProviderDto {
-    DuckDuckGo,
-    DeepSeek,
-    Brave,
-    Serper,
-});
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum QqTransportModeDto {
-    ReverseWs,
-    ForwardWs,
-}
-
-impl_wire_values!(QqTransportModeDto {
-    ReverseWs,
-    ForwardWs,
-});
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum QqOfficialTransportModeDto {
-    Webhook,
-    Websocket,
-}
-
-impl_wire_values!(QqOfficialTransportModeDto { Webhook, Websocket });
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderWireFormatDto {
     #[serde(rename = "openai_chat_completions")]
     OpenAiChatCompletions,
@@ -450,10 +410,6 @@ mod tests {
         assert_wire_values(ApprovalModeDto::ALL, &["manual", "yolo"]);
         assert!(serde_json::from_str::<ApprovalModeDto>(r#""future_mode""#).is_err());
         assert_wire_values(
-            WebSearchProviderDto::ALL,
-            &["duckduckgo", "deepseek", "brave", "serper"],
-        );
-        assert_wire_values(
             CommandAvailabilityDto::ALL,
             &["all_transports", "interactive_only"],
         );
@@ -473,8 +429,6 @@ mod tests {
             ExtensionStageStatusDto::ALL,
             &["unknown", "running", "succeeded", "failed", "skipped"],
         );
-        assert_wire_values(QqTransportModeDto::ALL, &["reverseWs", "forwardWs"]);
-        assert_wire_values(QqOfficialTransportModeDto::ALL, &["webhook", "websocket"]);
         assert_wire_values(
             MessageRoleDto::ALL,
             &["system", "user", "assistant", "tool"],

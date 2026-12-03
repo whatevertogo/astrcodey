@@ -1350,10 +1350,42 @@ cacheTtlSecs = 600
     let reload_resp = post_json(app.clone(), "/api/config/reload", "{}").await;
     assert_eq!(reload_resp.status(), StatusCode::OK);
 
-    let initial = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
-    assert_eq!(initial["webSearch"]["provider"], "duckduckgo");
-    assert_eq!(initial["webSearch"]["defaultMaxResults"], 5);
-    assert_eq!(initial["webSearch"]["requestTimeoutSecs"], 30);
+    let core_config = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
+    assert!(
+        core_config.get("webSearch").is_none(),
+        "GET /api/config must not expose plugin-owned webSearch config"
+    );
+    assert!(
+        core_config.get("channels").is_none(),
+        "GET /api/config must not expose plugin-owned channels config"
+    );
+    let legacy_web_search = post_json(app.clone(), "/api/config/web-search", "{}").await;
+    assert_eq!(legacy_web_search.status(), StatusCode::NOT_FOUND);
+    let legacy_channels = post_json(app.clone(), "/api/config/channels", "{}").await;
+    assert_eq!(legacy_channels.status(), StatusCode::NOT_FOUND);
+
+    let initial =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-web-tools/config")
+            .await;
+    assert_eq!(initial["provider"], "duckduckgo");
+    assert_eq!(initial["defaultMaxResults"], 5);
+    assert_eq!(initial["requestTimeoutSecs"], 30);
+
+    let invalid_max = post_json_owned(
+        app.clone(),
+        "/api/extensions/astrcode-web-tools/config",
+        serde_json::json!({ "provider": "duckduckgo", "defaultMaxResults": 25 }).to_string(),
+    )
+    .await;
+    assert_eq!(invalid_max.status(), StatusCode::BAD_REQUEST);
+
+    let invalid_timeout = post_json_owned(
+        app.clone(),
+        "/api/extensions/astrcode-web-tools/config",
+        serde_json::json!({ "provider": "duckduckgo", "requestTimeoutSecs": 0 }).to_string(),
+    )
+    .await;
+    assert_eq!(invalid_timeout.status(), StatusCode::BAD_REQUEST);
 
     let body = serde_json::json!({
         "provider": "deepseek",
@@ -1363,21 +1395,30 @@ cacheTtlSecs = 600
         "requestTimeoutSecs": 45
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/web-search", body).await;
+    let response = post_json_owned(
+        app.clone(),
+        "/api/extensions/astrcode-web-tools/config",
+        body,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
+    let save_body: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(save_body["success"], true);
+    assert_eq!(save_body["config"]["provider"], "deepseek");
+    assert_eq!(save_body["config"]["hasDeepseekApiKey"], true);
+    assert!(save_body["config"].get("deepseekApiKey").is_none());
 
-    let updated = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
-    assert_eq!(updated["webSearch"]["provider"], "deepseek");
-    assert_eq!(updated["webSearch"]["hasDeepseekApiKey"], true);
-    assert_eq!(
-        updated["webSearch"]["deepseekApiKeyEnv"],
-        "CUSTOM_DEEPSEEK_SEARCH_KEY"
-    );
-    assert_eq!(updated["webSearch"]["defaultMaxResults"], 8);
-    assert_eq!(updated["webSearch"]["requestTimeoutSecs"], 45);
+    let updated =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-web-tools/config")
+            .await;
+    assert_eq!(updated["provider"], "deepseek");
+    assert_eq!(updated["hasDeepseekApiKey"], true);
+    assert_eq!(updated["deepseekApiKeyEnv"], "CUSTOM_DEEPSEEK_SEARCH_KEY");
+    assert_eq!(updated["defaultMaxResults"], 8);
+    assert_eq!(updated["requestTimeoutSecs"], 45);
     assert!(
-        updated["webSearch"].get("deepseekApiKey").is_none(),
-        "secret API key must not be echoed in GET /api/config"
+        updated.get("deepseekApiKey").is_none(),
+        "secret API key must not be echoed in GET /api/extensions/astrcode-web-tools/config"
     );
 
     let raw = runtime.config_manager().raw_config_snapshot();
@@ -1392,7 +1433,12 @@ cacheTtlSecs = 600
         "deepseekApiKeyEnv": ""
     })
     .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/web-search", keep_key_body).await;
+    let response = post_json_owned(
+        app.clone(),
+        "/api/extensions/astrcode-web-tools/config",
+        keep_key_body,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let raw = runtime.config_manager().raw_config_snapshot();
     let search = &raw.extensions.as_ref().unwrap()["astrcode-web-tools"]["search"];
@@ -1404,11 +1450,223 @@ cacheTtlSecs = 600
         "clearDeepseekApiKey": true
     })
     .to_string();
-    let response = post_json_owned(app, "/api/config/web-search", clear_key_body).await;
+    let response = post_json_owned(
+        app.clone(),
+        "/api/extensions/astrcode-web-tools/config",
+        clear_key_body,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let raw = runtime.config_manager().raw_config_snapshot();
     let search = &raw.extensions.as_ref().unwrap()["astrcode-web-tools"]["search"];
     assert!(search.get("deepseekApiKey").is_none());
+
+    // Web-tools owns its own workbench UI assets under /api/extensions/astrcode-web-tools/ui/*.
+    let ui_html = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-web-tools/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_html.status(), StatusCode::OK);
+    let csp = ui_html
+        .headers()
+        .get(axum::http::header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("/api/extensions/astrcode-web-tools/ui/"));
+
+    let ui_js = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-web-tools/ui/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_js.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn coding_and_memory_extension_config_and_ui_routes_work() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime)).unwrap();
+
+    // 1. astrcode-coding (default enabled): config CRUD, validation, and self-hosted UI assets.
+    let coding_initial =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-coding/config").await;
+    assert_eq!(coding_initial["enabled"], true);
+    assert_eq!(coding_initial["maxShellTimeoutSecs"], 600);
+    assert!(coding_initial.get("shellTimeoutSecs").is_none());
+
+    for invalid in [
+        r#"{"shellTimeoutSecs":0}"#,
+        r#"{"shellTimeoutSecs":601}"#,
+        r#"{"unknownField":true}"#,
+    ] {
+        let resp = post_json(
+            app.clone(),
+            "/api/extensions/astrcode-coding/config",
+            invalid,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+
+    let coding_saved = post_json(
+        app.clone(),
+        "/api/extensions/astrcode-coding/config",
+        r#"{"shellTimeoutSecs":180}"#,
+    )
+    .await;
+    assert_eq!(coding_saved.status(), StatusCode::OK);
+    let coding_saved_json: serde_json::Value =
+        serde_json::from_slice(&body_bytes(coding_saved).await).unwrap();
+    assert_eq!(coding_saved_json["success"], true);
+    assert_eq!(coding_saved_json["config"]["shellTimeoutSecs"], 180);
+    assert!(coding_saved_json.get("warning").is_none());
+
+    let coding_cleared = post_json(
+        app.clone(),
+        "/api/extensions/astrcode-coding/config",
+        r#"{"clearShellTimeoutSecs":true}"#,
+    )
+    .await;
+    assert_eq!(coding_cleared.status(), StatusCode::OK);
+    let coding_cleared_json: serde_json::Value =
+        serde_json::from_slice(&body_bytes(coding_cleared).await).unwrap();
+    assert!(
+        coding_cleared_json["config"]
+            .get("shellTimeoutSecs")
+            .is_none()
+    );
+
+    let coding_html = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-coding/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(coding_html.status(), StatusCode::OK);
+    let coding_csp = coding_html
+        .headers()
+        .get(axum::http::header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(coding_csp.contains("/api/extensions/astrcode-coding/ui/"));
+
+    let coding_js = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode-coding/ui/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(coding_js.status(), StatusCode::OK);
+
+    // 2. astrcode.memory (default disabled): configurable while disabled, partial merge,
+    //    validation, and self-hosted UI assets once enabled.
+    let mem_initial =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode.memory/config").await;
+    assert_eq!(mem_initial["enabled"], false);
+    assert_eq!(mem_initial["maxContexts"], 10);
+    assert_eq!(mem_initial["minProjectMemoryScore"], 0.35);
+
+    for invalid in [
+        r#"{"maxContexts":0}"#,
+        r#"{"minProjectMemoryScore":1.5}"#,
+        r#"{"unknownField":true}"#,
+    ] {
+        let resp = post_json(
+            app.clone(),
+            "/api/extensions/astrcode.memory/config",
+            invalid,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+
+    let mem_disabled_save = post_json(
+        app.clone(),
+        "/api/extensions/astrcode.memory/config",
+        r#"{"maxContexts":20,"autoExtract":false}"#,
+    )
+    .await;
+    assert_eq!(mem_disabled_save.status(), StatusCode::OK);
+    let mem_disabled_json: serde_json::Value =
+        serde_json::from_slice(&body_bytes(mem_disabled_save).await).unwrap();
+    assert_eq!(mem_disabled_json["config"]["maxContexts"], 20);
+    assert_eq!(mem_disabled_json["config"]["autoExtract"], false);
+    assert!(
+        mem_disabled_json["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("disabled"))
+    );
+
+    let mem_partial = post_json(
+        app.clone(),
+        "/api/extensions/astrcode.memory/config",
+        r#"{"enabled":true,"maxInjectedMemoryChars":2048}"#,
+    )
+    .await;
+    assert_eq!(mem_partial.status(), StatusCode::OK);
+    let mem_partial_json: serde_json::Value =
+        serde_json::from_slice(&body_bytes(mem_partial).await).unwrap();
+    assert_eq!(mem_partial_json["config"]["enabled"], true);
+    assert_eq!(mem_partial_json["config"]["maxContexts"], 20);
+    assert_eq!(mem_partial_json["config"]["autoExtract"], false);
+    assert_eq!(mem_partial_json["config"]["maxInjectedMemoryChars"], 2048);
+    assert!(mem_partial_json.get("warning").is_none());
+
+    let mem_html = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode.memory/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mem_html.status(), StatusCode::OK);
+    let mem_csp = mem_html
+        .headers()
+        .get(axum::http::header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(mem_csp.contains("/api/extensions/astrcode.memory/ui/"));
+
+    let mem_js = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/astrcode.memory/ui/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mem_js.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1416,21 +1674,17 @@ async fn channels_config_routes_persist_validate_redact_secrets_and_support_part
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();
 
-    let initial_config = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
-    assert_eq!(initial_config["channels"]["enabled"], false);
-    assert_eq!(initial_config["channels"]["qqOfficial"]["hasAppId"], false);
-    assert_eq!(
-        initial_config["channels"]["qqOfficial"]["hasClientSecret"],
-        false
-    );
-
-    let initial_channels = get_json::<serde_json::Value>(app.clone(), "/api/config/channels").await;
-    assert_eq!(initial_channels, initial_config["channels"]);
+    let initial_channels =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/config")
+            .await;
+    assert_eq!(initial_channels["enabled"], false);
+    assert_eq!(initial_channels["qqOfficial"]["hasAppId"], false);
+    assert_eq!(initial_channels["qqOfficial"]["hasClientSecret"], false);
 
     // Reject invalid config via extension's `validate_config` (enabled official bot without creds).
     let invalid_resp = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({
             "qqOfficial": { "enabled": true }
         })
@@ -1443,7 +1697,7 @@ async fn channels_config_routes_persist_validate_redact_secrets_and_support_part
     // and never echoes clientSecret.
     let save_official = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({
             "qqOfficial": {
                 "enabled": true,
@@ -1489,14 +1743,16 @@ async fn channels_config_routes_persist_validate_redact_secrets_and_support_part
         "plaintext clientSecret must never be returned in HTTP DTO"
     );
 
-    let after_get = get_json::<serde_json::Value>(app.clone(), "/api/config/channels").await;
+    let after_get =
+        get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/config")
+            .await;
     assert_eq!(after_get["qqOfficial"]["hasClientSecret"], true);
     assert!(after_get["qqOfficial"].get("clientSecret").is_none());
 
     // Partial update of qq leaves qqOfficial secret & settings intact.
     let save_qq = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({
             "qq": {
                 "enabled": false,
@@ -1520,7 +1776,7 @@ async fn channels_config_routes_persist_validate_redact_secrets_and_support_part
     // disabling qqOfficial in the same request allows clearing it cleanly.
     let clear_resp = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({
             "qqOfficial": {
                 "enabled": false,
@@ -1587,7 +1843,7 @@ id = "test-model"
 
     let enable_resp = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({
             "enabled": true,
             "qqOfficial": {
@@ -1644,7 +1900,7 @@ id = "test-model"
     // transient AddrInUse while the retiring generation stops.
     let reload_resp = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({
             "qqOfficial": {
                 "allowedUserIds": ["user-open-after-reload"]
@@ -1691,7 +1947,7 @@ id = "test-model"
     // Disable extension so listener is torn down cleanly.
     let disable_resp = post_json_owned(
         app.clone(),
-        "/api/config/channels",
+        "/api/extensions/astrcode-channels/config",
         serde_json::json!({ "enabled": false }).to_string(),
     )
     .await;

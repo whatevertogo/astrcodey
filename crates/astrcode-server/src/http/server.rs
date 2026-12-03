@@ -20,8 +20,7 @@ use super::{
     auth::collect_allowed_origins,
     conversation_timeline::EventLogConversationTimeline,
     routes::{
-        channels_config, config, event_consumers, extensions, filesystem, lifecycle, models,
-        sessions, ui_kit,
+        config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
     },
     stream,
 };
@@ -161,14 +160,6 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route(
             "/api/config/model-options",
             post(config::update_model_options),
-        )
-        .route(
-            "/api/config/web-search",
-            post(config::update_web_search_config),
-        )
-        .route(
-            "/api/config/channels",
-            get(channels_config::get_channels_config).post(channels_config::update_channels_config),
         )
         .route("/api/extensions", get(extensions::list_extensions))
         .route(

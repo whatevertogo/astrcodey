@@ -20,6 +20,10 @@ use serde_json::Value;
 
 use crate::wire::HandlerId;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitializeManifest {
@@ -46,6 +50,10 @@ pub struct InitializeManifest {
     pub custom_event_subscriptions: Vec<CustomEventSubscription>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workbench_views: Vec<WorkbenchView>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_config_view: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_config_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,8 +465,14 @@ mod tests {
             custom_events: Vec::new(),
             custom_event_subscriptions: Vec::new(),
             workbench_views: Vec::new(),
+            has_config_view: false,
+            has_config_update: false,
         };
         let value = serde_json::to_value(manifest).unwrap();
+        assert!(
+            value.get("has_config_view").is_none() && value.get("has_config_update").is_none(),
+            "default false config flags must stay absent for older hosts"
+        );
         assert_eq!(value["hooks"][0]["options"]["max_per_turn"], -1);
         let command = &value["commands"][0];
         assert_eq!(

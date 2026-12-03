@@ -38,6 +38,8 @@ pub(crate) struct ExtensionRegistration {
     pub(crate) workbench_views: Vec<WorkbenchView>,
     pub(crate) custom_events: Vec<CustomEventDeclaration>,
     pub(crate) custom_event_subscriptions: Vec<CustomEventSubscription>,
+    pub(crate) has_config_view: bool,
+    pub(crate) has_config_update: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +134,13 @@ pub(crate) fn validate_registration_features(
         return Err(
             "initialize manifest declares custom events but custom_event_v1 was not negotiated"
                 .into(),
+        );
+    }
+    if (registration.has_config_view || registration.has_config_update)
+        && !negotiated_features.contains(&FeatureName::config_api_v1())
+    {
+        return Err(
+            "initialize manifest declares config hooks but config_api_v1 was not negotiated".into(),
         );
     }
     Ok(())
@@ -246,6 +255,8 @@ fn registration_from_manifest(
         workbench_views,
         custom_events,
         custom_event_subscriptions,
+        has_config_view: manifest.has_config_view,
+        has_config_update: manifest.has_config_update,
     })
 }
 
@@ -598,6 +609,30 @@ mod tests {
         assert_eq!(
             error,
             "capability workspace_sensitive_paths is reserved for bundled first-party extensions"
+        );
+    }
+
+    #[test]
+    fn s5r_config_hooks_require_negotiated_config_api_v1_feature() {
+        let manifest: InitializeManifest = serde_json::from_value(json!({
+            "required_transport_features": [],
+            "has_config_view": true,
+            "has_config_update": true
+        }))
+        .unwrap();
+        let registration = registration_from_manifest("cfg-test", "1.0.0", manifest).unwrap();
+        assert!(registration.has_config_view);
+        assert!(registration.has_config_update);
+        assert!(
+            validate_registration_features(&registration, &BTreeSet::new()).is_err(),
+            "config hooks must require config_api_v1"
+        );
+        assert!(
+            validate_registration_features(
+                &registration,
+                &BTreeSet::from([FeatureName::config_api_v1()])
+            )
+            .is_ok()
         );
     }
 

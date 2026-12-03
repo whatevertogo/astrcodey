@@ -1168,3 +1168,80 @@ async fn service_source_disable_crash_and_recovery_preserve_dependency_state() {
     drop(tool);
     assert!(runner.shutdown().await.is_empty());
 }
+
+#[tokio::test]
+async fn s5r_config_view_and_update_round_trip_through_worker() {
+    let runner = runner_with_s5r(minimal_router()).await;
+    let ext = runner
+        .loaded_extension("s5r-guest-demo")
+        .await
+        .expect("loaded s5r-guest-demo extension");
+
+    let initial_view = ext
+        .config_view(&serde_json::json!({}), true)
+        .await
+        .expect("worker registered custom config_view");
+    assert_eq!(initial_view["enabled"], true);
+    assert_eq!(initial_view["hasApiKey"], false);
+    assert!(initial_view["endpoint"].is_null());
+
+    // Partial merge preserves sibling fields, trims endpoint, stores secret, and toggles enabled.
+    let mut stored = serde_json::json!({ "sibling": "keep-me" });
+    let update = ext
+        .apply_config_update(
+            &mut stored,
+            &serde_json::json!({
+                "enabled": false,
+                "apiKey": "  sk-s5r-secret  ",
+                "endpoint": "  https://example.test/api  "
+            }),
+            true,
+        )
+        .await
+        .expect("worker registered custom apply_config_update")
+        .expect("valid patch should succeed");
+    assert_eq!(update.enabled, Some(false));
+    assert!(update.warning.is_some());
+    assert_eq!(stored["sibling"], "keep-me");
+    assert_eq!(stored["apiKey"], "sk-s5r-secret");
+    assert_eq!(stored["endpoint"], "https://example.test/api");
+
+    // View redacts the secret while reflecting presence and normalized endpoint.
+    let view = ext
+        .config_view(&stored, false)
+        .await
+        .expect("config view after update");
+    assert_eq!(view["enabled"], false);
+    assert_eq!(view["hasApiKey"], true);
+    assert_eq!(view["endpoint"], "https://example.test/api");
+    assert!(!view.to_string().contains("sk-s5r-secret"));
+
+    // Explicit clear removes the stored secret; invalid input maps to ExtensionError::InvalidInput.
+    let clear_update = ext
+        .apply_config_update(
+            &mut stored,
+            &serde_json::json!({ "clearApiKey": true }),
+            false,
+        )
+        .await
+        .expect("clear hook present")
+        .expect("clear should succeed");
+    assert!(clear_update.warning.is_some());
+    assert!(stored.get("apiKey").is_none());
+
+    let err = ext
+        .apply_config_update(
+            &mut stored,
+            &serde_json::json!({ "endpoint": "invalid:bad" }),
+            true,
+        )
+        .await
+        .expect("validation hook present")
+        .expect_err("invalid endpoint must be rejected");
+    assert!(
+        matches!(err, ExtensionError::InvalidInput { .. }),
+        "remote InvalidInput must map to ExtensionError::InvalidInput, got {err:?}"
+    );
+
+    assert!(runner.shutdown().await.is_empty());
+}

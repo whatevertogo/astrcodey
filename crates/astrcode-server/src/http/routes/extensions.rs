@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use astrcode_extension_sdk::extension::{
-    ExtensionHttpAccess, ExtensionHttpMethod, ExtensionHttpRequest, validate_workbench_asset,
+    Extension, ExtensionConfigUpdate, ExtensionError, ExtensionHttpAccess, ExtensionHttpMethod,
+    ExtensionHttpRequest, validate_workbench_asset,
 };
 use astrcode_extensions::runner::{
     ExtensionHttpDispatchResult, ExtensionStageDiagnostics, ExtensionStageStatus,
@@ -29,7 +30,7 @@ use super::{
         HttpState, bad_request_response, error_response, internal_error_response,
         not_found_response,
     },
-    channels_config, reload_extension_registry, update_config,
+    config_update_error_response, reload_extension_registry, update_config,
 };
 use crate::protocol_mapping::{
     custom_event_declaration_to_dto, custom_event_subscription_to_dto, extension_capability_to_dto,
@@ -272,10 +273,12 @@ pub(in crate::http) async fn get_extension_config(
     State(state): State<HttpState>,
     Path(extension_id): Path<String>,
 ) -> Response {
-    if extension_id == channels_config::CHANNELS_EXTENSION_ID {
-        return channels_config::get_channels_config(State(state)).await;
-    }
-
+    let loaded = state
+        .app
+        .runtime()
+        .extension_runner()
+        .loaded_extension(&extension_id)
+        .await;
     let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
     let enabled = astrcode_bundled_extensions::extension_enabled(
         &effective.extensions.extension_states,
@@ -288,12 +291,11 @@ pub(in crate::http) async fn get_extension_config(
         .cloned()
         .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
 
-    Json(serde_json::json!({
-        "extensionId": extension_id,
-        "enabled": enabled,
-        "config": redact_secret_fields(raw_config),
-    }))
-    .into_response()
+    let view =
+        resolve_extension_config_view(loaded.as_deref(), &extension_id, &raw_config, enabled)
+            .await
+            .unwrap_or_else(|| default_extension_config_view(&extension_id, enabled, raw_config));
+    Json(view).into_response()
 }
 
 pub(in crate::http) async fn update_extension_config(
@@ -301,17 +303,6 @@ pub(in crate::http) async fn update_extension_config(
     Path(extension_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    if extension_id == channels_config::CHANNELS_EXTENSION_ID {
-        let request: astrcode_protocol::http::UpdateChannelsConfigRequest =
-            match serde_json::from_slice(&body) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    return bad_request_response("invalid_input", error.to_string());
-                },
-            };
-        return channels_config::update_channels_config(State(state), Json(request)).await;
-    }
-
     let payload = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(val) if val.is_object() => val,
         Ok(_) => {
@@ -325,22 +316,186 @@ pub(in crate::http) async fn update_extension_config(
         },
     };
 
+    let loaded = state
+        .app
+        .runtime()
+        .extension_runner()
+        .loaded_extension(&extension_id)
+        .await;
+
     let target_id = extension_id.clone();
-    if let Err(error) = update_config(&state, move |candidate| {
-        let extensions = candidate.extensions.get_or_insert_with(Default::default);
-        extensions.insert(target_id, payload);
-        Ok(())
-    })
-    .await
+    let custom_update = match state
+        .app
+        .runtime()
+        .config_manager()
+        .update_and_save_async(move |mut candidate| async move {
+            let empty_states = BTreeMap::new();
+            let states = candidate
+                .runtime
+                .extension_states
+                .as_ref()
+                .unwrap_or(&empty_states);
+            let currently_enabled =
+                astrcode_bundled_extensions::extension_enabled(states, &target_id);
+            let mut entry_value = candidate
+                .extensions
+                .as_ref()
+                .and_then(|map| map.get(&target_id))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+
+            match resolve_extension_config_update(
+                loaded.as_deref(),
+                &target_id,
+                &mut entry_value,
+                &payload,
+                currently_enabled,
+            )
+            .await
+            {
+                Some(Ok(update)) => {
+                    if let Some(enabled) = update.enabled {
+                        candidate
+                            .runtime
+                            .extension_states
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(target_id.clone(), enabled);
+                    }
+                    if entry_value.is_null() {
+                        if let Some(extensions) = candidate.extensions.as_mut() {
+                            extensions.remove(&target_id);
+                        }
+                    } else {
+                        candidate
+                            .extensions
+                            .get_or_insert_with(Default::default)
+                            .insert(target_id, entry_value);
+                    }
+                    Ok((candidate, Some(update)))
+                },
+                Some(Err(error)) => Err(error),
+                None => {
+                    candidate
+                        .extensions
+                        .get_or_insert_with(Default::default)
+                        .insert(target_id, payload);
+                    Ok((candidate, None))
+                },
+            }
+        })
+        .await
     {
-        return error.into_response();
-    }
+        Ok(update) => update,
+        Err(error) => {
+            return config_update_error_response(
+                error,
+                "save_failed",
+                extension_config_mutation_error_response,
+            );
+        },
+    };
 
     state
         .app
         .event_bus()
         .send_notification(astrcode_protocol::events::ClientNotification::ExtensionRegistryChanged);
-    Json(serde_json::json!({ "success": true })).into_response()
+
+    let Some(update) = custom_update else {
+        return Json(serde_json::json!({ "success": true })).into_response();
+    };
+
+    let fresh_loaded = state
+        .app
+        .runtime()
+        .extension_runner()
+        .loaded_extension(&extension_id)
+        .await;
+    let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
+    let enabled = astrcode_bundled_extensions::extension_enabled(
+        &effective.extensions.extension_states,
+        &extension_id,
+    );
+    let raw_config = raw
+        .extensions
+        .as_ref()
+        .and_then(|map| map.get(&extension_id))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    let view =
+        resolve_extension_config_view(fresh_loaded.as_deref(), &extension_id, &raw_config, enabled)
+            .await
+            .unwrap_or_else(|| default_extension_config_view(&extension_id, enabled, raw_config));
+
+    let mut response = serde_json::json!({
+        "success": true,
+        "config": view,
+    });
+    if let Some(warning) = update.warning {
+        response["warning"] = serde_json::Value::String(warning);
+    }
+    Json(response).into_response()
+}
+
+async fn resolve_extension_config_view(
+    loaded: Option<&dyn Extension>,
+    extension_id: &str,
+    raw: &serde_json::Value,
+    enabled: bool,
+) -> Option<serde_json::Value> {
+    match loaded {
+        Some(extension) => extension.config_view(raw, enabled).await,
+        None => {
+            astrcode_bundled_extensions::bundled_extension_config_view(extension_id, raw, enabled)
+                .await
+        },
+    }
+}
+
+async fn resolve_extension_config_update(
+    loaded: Option<&dyn Extension>,
+    extension_id: &str,
+    current: &mut serde_json::Value,
+    patch: &serde_json::Value,
+    currently_enabled: bool,
+) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+    match loaded {
+        Some(extension) => {
+            extension
+                .apply_config_update(current, patch, currently_enabled)
+                .await
+        },
+        None => {
+            astrcode_bundled_extensions::apply_bundled_extension_config_update(
+                extension_id,
+                current,
+                patch,
+                currently_enabled,
+            )
+            .await
+        },
+    }
+}
+
+fn default_extension_config_view(
+    extension_id: &str,
+    enabled: bool,
+    raw_config: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "extensionId": extension_id,
+        "enabled": enabled,
+        "config": redact_secret_fields(raw_config),
+    })
+}
+
+fn extension_config_mutation_error_response(error: ExtensionError) -> Response {
+    match error {
+        ExtensionError::InvalidInput { message, .. } => {
+            bad_request_response("invalid_input", message)
+        },
+        ExtensionError::Config(error) => bad_request_response("invalid_extension_config", error),
+        other => internal_error_response("extension_config_update_failed", other),
+    }
 }
 
 fn redact_secret_fields(value: serde_json::Value) -> serde_json::Value {

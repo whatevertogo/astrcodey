@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use astrcode_extension_sdk::{extension::*, tool::ToolDefinition};
 
 use super::{ExtensionRunner, supervisor::SupervisorState};
@@ -73,6 +75,15 @@ impl ExtensionRunner {
             break declarations;
         };
         ExtensionRegistrySnapshot { extensions }
+    }
+
+    /// Return the active extension instance for `extension_id`, if currently loaded.
+    pub async fn loaded_extension(&self, extension_id: &str) -> Option<Arc<dyn Extension>> {
+        let hosted_extensions = self.registry.extensions.read().await;
+        hosted_extensions
+            .iter()
+            .find(|hosted| hosted.manifest.id() == extension_id)
+            .map(|hosted| Arc::clone(&hosted.extension))
     }
 }
 

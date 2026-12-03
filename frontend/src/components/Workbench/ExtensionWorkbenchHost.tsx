@@ -270,6 +270,11 @@ function WebviewWorkbenchView({
               await refreshExtensionData().catch(() => {})
               return res
             }
+            case 'config.reload': {
+              await api.reloadConfig()
+              await refreshExtensionData().catch(() => {})
+              return api.getExtensionConfig(extensionId)
+            }
             case 'host.openSession': {
               const sessionId =
                 typeof payload.sessionId === 'string'

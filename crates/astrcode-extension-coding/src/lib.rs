@@ -14,14 +14,17 @@ use astrcode_extension_sdk::extension::internal::extension_config;
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
-        Extension, ExtensionCapability, ExtensionConfig, ExtensionError, ExtensionManifest,
-        ExtensionStartContext, Registrar,
+        Extension, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate, ExtensionError,
+        ExtensionManifest, ExtensionStartContext, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 const EXTENSION_ID: &str = "astrcode-coding";
 const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
+const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
+const UI_APP_JS: &str = include_str!("../ui/app.js");
 
 /// Shared `InvalidInput` error constructor so tool modules keep one consistent hint shape.
 pub(crate) fn invalid_input(message: impl Into<String>, hint: &str) -> ExtensionError {
@@ -56,19 +59,107 @@ struct CodingConfig {
     shell_timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodingConfigView {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_timeout_secs: Option<u64>,
+    max_shell_timeout_secs: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateCodingConfigPatch {
+    /// `None` = untouched; `Some(None)` = clear (JSON `null`); `Some(Some(secs))` = set timeout.
+    #[serde(default, deserialize_with = "deserialize_nullable_u64")]
+    shell_timeout_secs: Option<Option<u64>>,
+    #[serde(default)]
+    clear_shell_timeout_secs: bool,
+}
+
+fn deserialize_nullable_u64<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+fn validate_shell_timeout(timeout: u64) -> Result<(), ExtensionError> {
+    if !(1..=MAX_SHELL_TIMEOUT_SECS).contains(&timeout) {
+        return Err(ExtensionError::invalid_input(
+            format!("shellTimeoutSecs must be between 1 and {MAX_SHELL_TIMEOUT_SECS}"),
+            Some(format!(
+                "set extensions.{EXTENSION_ID}.shellTimeoutSecs to a valid number of seconds"
+            )),
+        ));
+    }
+    Ok(())
+}
+
+fn build_config_view(raw: &Value, enabled: bool) -> Value {
+    let config = CodingConfig::deserialize(raw).unwrap_or_default();
+    let view = CodingConfigView {
+        enabled,
+        shell_timeout_secs: config.shell_timeout_secs,
+        max_shell_timeout_secs: MAX_SHELL_TIMEOUT_SECS,
+    };
+    serde_json::to_value(view).unwrap_or_else(|_| Value::Object(Map::new()))
+}
+
+fn apply_config_patch(
+    current: &mut Value,
+    patch: &Value,
+    currently_enabled: bool,
+) -> Result<ExtensionConfigUpdate, ExtensionError> {
+    let request = UpdateCodingConfigPatch::deserialize(patch).map_err(|error| {
+        ExtensionError::invalid_input(
+            error.to_string(),
+            Some(format!(
+                "set extensions.{EXTENSION_ID}.shellTimeoutSecs to 1..={MAX_SHELL_TIMEOUT_SECS} \
+                 or clear it"
+            )),
+        )
+    })?;
+
+    if let Some(Some(timeout)) = request.shell_timeout_secs
+        && !request.clear_shell_timeout_secs
+    {
+        validate_shell_timeout(timeout)?;
+    }
+
+    let mut root = match std::mem::take(current) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+
+    if request.clear_shell_timeout_secs || matches!(request.shell_timeout_secs, Some(None)) {
+        root.remove("shellTimeoutSecs");
+    } else if let Some(Some(timeout)) = request.shell_timeout_secs {
+        root.insert("shellTimeoutSecs".to_owned(), serde_json::json!(timeout));
+    }
+
+    *current = if root.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(root)
+    };
+
+    let warning = (!currently_enabled).then(|| {
+        "astrcode-coding extension is currently disabled; enable it in Plugins to use coding tools"
+            .to_owned()
+    });
+    Ok(ExtensionConfigUpdate {
+        enabled: None,
+        warning,
+    })
+}
+
 impl CodingExtension {
     fn parse_config(config: &ExtensionConfig) -> Result<CodingConfig, ExtensionError> {
         let config = config.deserialize_or_default::<CodingConfig>()?;
-        if config
-            .shell_timeout_secs
-            .is_some_and(|timeout| !(1..=MAX_SHELL_TIMEOUT_SECS).contains(&timeout))
-        {
-            return Err(ExtensionError::invalid_input(
-                format!("shellTimeoutSecs must be between 1 and {MAX_SHELL_TIMEOUT_SECS}"),
-                Some(format!(
-                    "set extensions.{EXTENSION_ID}.shellTimeoutSecs to a valid number of seconds"
-                )),
-            ));
+        if let Some(timeout) = config.shell_timeout_secs {
+            validate_shell_timeout(timeout)?;
         }
         Ok(config)
     }
@@ -100,10 +191,30 @@ impl Extension for CodingExtension {
         compact::register(registrar);
         files::register(registrar);
         process::register(registrar, Arc::clone(&self.default_shell_timeout_secs));
+        registrar.workbench_view(
+            WorkbenchView::webview("coding", "编码工具", "/index.html")
+                .icon("edit")
+                .order(30),
+        );
+        registrar.workbench_asset(WorkbenchAsset::html("/index.html", UI_INDEX_HTML));
+        registrar.workbench_asset(WorkbenchAsset::js("/app.js", UI_APP_JS));
     }
 
     fn validate_config(&self, config: &ExtensionConfig) -> Result<(), ExtensionError> {
         validate_config(config)
+    }
+
+    async fn config_view(&self, raw: &Value, enabled: bool) -> Option<Value> {
+        Some(build_config_view(raw, enabled))
+    }
+
+    async fn apply_config_update(
+        &self,
+        current: &mut Value,
+        patch: &Value,
+        currently_enabled: bool,
+    ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+        Some(apply_config_patch(current, patch, currently_enabled))
     }
 
     async fn start(&self, context: ExtensionStartContext) -> Result<(), ExtensionError> {
@@ -211,6 +322,67 @@ mod tests {
         assert_eq!(
             extension.default_shell_timeout_secs.load(Ordering::Acquire),
             0
+        );
+    }
+
+    #[test]
+    fn coding_config_view_update_and_workbench_assets_roundtrip() {
+        let mut raw = Value::Null;
+        let view = build_config_view(&raw, true);
+        assert_eq!(view["enabled"], true);
+        assert!(view.get("shellTimeoutSecs").is_none());
+        assert_eq!(view["maxShellTimeoutSecs"], MAX_SHELL_TIMEOUT_SECS);
+
+        let update = apply_config_patch(
+            &mut raw,
+            &serde_json::json!({ "shellTimeoutSecs": 120 }),
+            true,
+        )
+        .unwrap();
+        assert!(update.warning.is_none());
+        assert_eq!(raw["shellTimeoutSecs"], 120);
+        assert_eq!(build_config_view(&raw, true)["shellTimeoutSecs"], 120);
+
+        for bad in [
+            serde_json::json!({ "shellTimeoutSecs": 0 }),
+            serde_json::json!({ "shellTimeoutSecs": MAX_SHELL_TIMEOUT_SECS + 1 }),
+            serde_json::json!({ "unknownField": true }),
+        ] {
+            let err = apply_config_patch(&mut raw, &bad, true).unwrap_err();
+            assert!(matches!(err, ExtensionError::InvalidInput { .. }));
+        }
+
+        let cleared = apply_config_patch(
+            &mut raw,
+            &serde_json::json!({ "clearShellTimeoutSecs": true }),
+            false,
+        )
+        .unwrap();
+        assert!(raw.is_null());
+        assert!(
+            cleared
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("disabled"))
+        );
+
+        let ext = extension();
+        let mut registrar = Registrar::new();
+        ext.register(&mut registrar);
+        let (_, registrations) = registrar.finish(ext.manifest()).unwrap();
+        assert_eq!(registrations.workbench_views().len(), 1);
+        assert_eq!(registrations.workbench_views()[0].id, "coding");
+        assert!(
+            registrations
+                .workbench_assets()
+                .iter()
+                .any(|asset| asset.path == "/index.html")
+        );
+        assert!(
+            registrations
+                .workbench_assets()
+                .iter()
+                .any(|asset| asset.path == "/app.js")
         );
     }
 }

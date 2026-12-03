@@ -16,9 +16,9 @@ use std::{sync::Arc, time::Duration};
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest},
     extension::{
-        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionError,
-        ExtensionManifest, ExtensionStartContext, Registrar, ToolContext, ToolHandler,
-        ToolPlanContext,
+        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate,
+        ExtensionError, ExtensionManifest, ExtensionStartContext, Registrar, ToolContext,
+        ToolHandler, ToolPlanContext, WorkbenchAsset, WorkbenchView,
     },
     host::{HOST_NETWORK_MAX_TIMEOUT_MS, ModelClient, NetworkClient},
     tool::{
@@ -130,6 +130,27 @@ impl Extension for WebToolsExtension {
         validate_config(config)
     }
 
+    async fn config_view(
+        &self,
+        raw: &serde_json::Value,
+        enabled: bool,
+    ) -> Option<serde_json::Value> {
+        Some(config::config_view(raw, enabled))
+    }
+
+    async fn apply_config_update(
+        &self,
+        current: &mut serde_json::Value,
+        patch: &serde_json::Value,
+        currently_enabled: bool,
+    ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+        Some(config::apply_config_update(
+            current,
+            patch,
+            currently_enabled,
+        ))
+    }
+
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
         let network = ctx.host().network()?;
         let models = ctx.host().models()?;
@@ -155,6 +176,16 @@ impl Extension for WebToolsExtension {
                 .with_execution_policy(ToolExecutionPolicy::PARALLEL),
             Arc::new(FetchUrlToolHandler { shared }),
         );
+        reg.workbench_view(
+            WorkbenchView::webview("web-search", "网络搜索", "/index.html")
+                .icon("globe")
+                .order(20),
+        );
+        reg.workbench_asset(WorkbenchAsset::html(
+            "/index.html",
+            include_str!("../ui/index.html"),
+        ));
+        reg.workbench_asset(WorkbenchAsset::js("/app.js", include_str!("../ui/app.js")));
     }
 }
 
@@ -367,6 +398,36 @@ mod tests {
         assert_eq!(
             host_timeout_ms(Duration::from_secs(u64::MAX)),
             HOST_NETWORK_MAX_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn register_declares_web_search_workbench_view_and_ui_assets() {
+        let ext = extension();
+        let mut registrar = Registrar::new();
+        ext.register(&mut registrar);
+        let (_, registrations) = registrar
+            .finish(ext.manifest())
+            .expect("web-tools registrations should be valid");
+        assert_eq!(
+            registrations.workbench_views(),
+            &[
+                WorkbenchView::webview("web-search", "网络搜索", "/index.html")
+                    .icon("globe")
+                    .order(20)
+            ]
+        );
+        assert!(
+            registrations
+                .workbench_assets()
+                .iter()
+                .any(|asset| asset.path == "/index.html")
+        );
+        assert!(
+            registrations
+                .workbench_assets()
+                .iter()
+                .any(|asset| asset.path == "/app.js")
         );
     }
 }

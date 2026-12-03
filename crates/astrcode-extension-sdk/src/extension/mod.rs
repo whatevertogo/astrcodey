@@ -70,7 +70,7 @@ pub use http::{
     ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse,
     ExtensionHttpRoute, ExtensionHttpRouteRegistration, HttpContext, MAX_EXTENSION_HTTP_BODY_BYTES,
 };
-pub use lifecycle::Extension;
+pub use lifecycle::{Extension, ExtensionConfigUpdate};
 pub use package_manifest::{ExtensionPackageManifest, ExtensionPackageProtocol};
 pub use paths::{ExtensionPathError, ExtensionPaths};
 pub use registrar::{

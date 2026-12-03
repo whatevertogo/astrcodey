@@ -11,11 +11,13 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::{
-    config::{DEFAULT_USER_AGENT, SearchConfig, SearchProvider, resolve_api_key},
+    config::{
+        DEEPSEEK_DEFAULT_API_KEY_ENV, DEFAULT_USER_AGENT, MAX_SEARCH_RESULTS, SearchConfig,
+        SearchProvider, resolve_api_key,
+    },
     host_timeout_ms,
 };
 
-const MAX_RESULTS_LIMIT: usize = 20;
 const MIN_QUERY_LEN: usize = 2;
 const BRAVE_SEARCH_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const DEEPSEEK_SEARCH_URL: &str = "https://api.deepseek.com/v1/tools/search";
@@ -80,7 +82,7 @@ pub(crate) async fn run_web_search(
     let max_results = args
         .max_results
         .unwrap_or(config.default_max_results)
-        .clamp(1, MAX_RESULTS_LIMIT);
+        .clamp(1, MAX_SEARCH_RESULTS);
     let backend = SearchNetworkBackend {
         client: &network,
         timeout: Duration::from_secs(config.request_timeout_secs.max(1)),
@@ -205,7 +207,7 @@ async fn search_deepseek(
             config
                 .deepseek_api_key_env
                 .as_deref()
-                .unwrap_or("DEEPSEEK_API_KEY"),
+                .unwrap_or(DEEPSEEK_DEFAULT_API_KEY_ENV),
         ),
     )
     .ok_or(SearchError::MissingApiKey("deepseek"))?;

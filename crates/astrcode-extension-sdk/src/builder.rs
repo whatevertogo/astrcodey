@@ -791,10 +791,16 @@ mod tests {
             )
             .await
             .unwrap();
+        let expected_session_data = PathBuf::from("/session-store")
+            .join("extension_data")
+            .join("command-extension");
         assert!(matches!(
             result,
             ExtensionCommandResult::Handled { message }
-                if message == "command-extension:session-1:review:staged:/workspace:model-1:/session-store/extension_data/command-extension"
+                if message == format!(
+                    "command-extension:session-1:review:staged:/workspace:model-1:{}",
+                    expected_session_data.display()
+                )
         ));
         assert!(!command.supports_argument_completions());
 
