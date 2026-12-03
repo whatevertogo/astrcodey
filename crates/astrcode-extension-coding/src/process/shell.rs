@@ -10,8 +10,9 @@ use std::{
 use astrcode_extension_sdk::{
     extension::{ExtensionCall, ExtensionError, ToolContext, ToolHandler, ToolPlanContext},
     host::{
-        HostError, HostProcessLifetime, HostProcessReadRequest, HostProcessStartRequest,
-        HostProcessState, HostProcessTargetRequest,
+        HOST_PROCESS_MAX_STDIN_BYTES, HOST_PROCESS_MAX_WAIT_MS, HostError, HostProcessLifetime,
+        HostProcessReadRequest, HostProcessStartRequest, HostProcessState,
+        HostProcessTargetRequest,
     },
     shell::{ShellFamily, ShellInfo, resolve_shell},
     tool::{ToolDefinition, ToolExecutionResult, ToolOrigin, ToolPlan, ToolResult},
@@ -24,10 +25,13 @@ use crate::invalid_input;
 const DEFAULT_YIELD_TIME_MS: u64 = 10_000;
 const MAX_YIELD_TIME_MS: u64 = 30_000;
 const MAX_RESPONSE_OUTPUT_BYTES: usize = 1024 * 1024;
+const HEAD_RESPONSE_OUTPUT_BYTES: usize = 256 * 1024;
+const TAIL_RESPONSE_OUTPUT_BYTES: usize = MAX_RESPONSE_OUTPUT_BYTES - HEAD_RESPONSE_OUTPUT_BYTES;
 
 #[derive(Default)]
 struct BoundedOutput {
-    content: String,
+    head: String,
+    tail: String,
     dropped_bytes: usize,
 }
 
@@ -38,6 +42,7 @@ struct ProcessPresentation {
     stderr_bytes: usize,
     dropped_bytes: usize,
     state: HostProcessState,
+    killed_by_request: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,17 +52,69 @@ struct PipelineSemantics {
 
 impl BoundedOutput {
     fn push(&mut self, chunk: &str) {
-        self.content.push_str(chunk);
-        if self.content.len() <= MAX_RESPONSE_OUTPUT_BYTES {
+        if chunk.is_empty() {
             return;
         }
+        if self.tail.is_empty()
+            && self.dropped_bytes == 0
+            && self.head.len() < HEAD_RESPONSE_OUTPUT_BYTES
+        {
+            let room = HEAD_RESPONSE_OUTPUT_BYTES - self.head.len();
+            if chunk.len() <= room {
+                self.head.push_str(chunk);
+                return;
+            }
+            let mut split = room;
+            while split > 0 && !chunk.is_char_boundary(split) {
+                split -= 1;
+            }
+            self.head.push_str(&chunk[..split]);
+            self.push_tail(&chunk[split..]);
+        } else {
+            self.push_tail(chunk);
+        }
+    }
 
-        let mut discard = self.content.len() - MAX_RESPONSE_OUTPUT_BYTES;
-        while !self.content.is_char_boundary(discard) {
+    fn push_tail(&mut self, chunk: &str) {
+        self.tail.push_str(chunk);
+        if self.tail.len() <= TAIL_RESPONSE_OUTPUT_BYTES {
+            return;
+        }
+        let mut discard = self.tail.len() - TAIL_RESPONSE_OUTPUT_BYTES;
+        while !self.tail.is_char_boundary(discard) {
             discard += 1;
         }
-        self.content.drain(..discard);
+        self.tail.drain(..discard);
         self.dropped_bytes = self.dropped_bytes.saturating_add(discard);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_empty() && self.tail.is_empty()
+    }
+
+    fn into_string(mut self) -> String {
+        if self.dropped_bytes == 0 {
+            self.head.push_str(&self.tail);
+            return self.head;
+        }
+        format!(
+            "{}\n... [omitted {} bytes from middle] ...\n{}",
+            self.head, self.dropped_bytes, self.tail
+        )
+    }
+
+    fn render_snapshot(&self) -> String {
+        if self.dropped_bytes == 0 {
+            let mut joined = String::with_capacity(self.head.len() + self.tail.len());
+            joined.push_str(&self.head);
+            joined.push_str(&self.tail);
+            joined
+        } else {
+            format!(
+                "{}\n... [omitted {} bytes from middle] ...\n{}",
+                self.head, self.dropped_bytes, self.tail
+            )
+        }
     }
 }
 
@@ -74,9 +131,20 @@ struct ShellStartArgs {
     #[serde(default)]
     stdin: Option<String>,
     #[serde(default)]
+    keep_stdin_open: bool,
+    #[serde(default)]
     run_in_background: bool,
     #[serde(default)]
     yield_time_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ShellPollAction {
+    #[default]
+    Poll,
+    CloseStdin,
+    Kill,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,9 +152,11 @@ struct ShellStartArgs {
 struct ShellPollArgs {
     shell_id: String,
     #[serde(default)]
-    intent: Option<String>,
-    #[serde(default)]
     block_until_ms: Option<u64>,
+    #[serde(default)]
+    stdin: Option<String>,
+    #[serde(default)]
+    action: ShellPollAction,
 }
 
 pub(super) struct ShellHandler {
@@ -160,7 +230,7 @@ impl ToolHandler for ShellHandler {
         let process = context.host().process()?;
 
         let shell = resolve_shell();
-        let (command, pipeline_semantics) = prepare_shell_command(&shell, &args.command)?;
+        let (command, pipeline_semantics) = prepare_shell_command(&shell, &args.command);
         let display_cwd = args
             .cwd
             .clone()
@@ -178,7 +248,9 @@ impl ToolHandler for ShellHandler {
         if let Some(input) = &args.stdin {
             process.write(handle.id.clone(), input.clone()).await?;
         }
-        process.close_stdin(handle.id.clone()).await?;
+        if !args.keep_stdin_open {
+            process.close_stdin(handle.id.clone()).await?;
+        }
 
         let wait_ms = if args.run_in_background {
             0
@@ -217,14 +289,53 @@ impl ToolHandler for ShellPollHandler {
     async fn execute(&self, context: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
         let args: ShellPollArgs = context.arguments()?;
         validate_poll(&args)?;
-        let _active = self.claim(args.shell_id.trim())?;
+        let shell_id = args.shell_id.trim();
+        let _active = self.claim(shell_id)?;
+        let process = context.host().process()?;
+
+        if args.action == ShellPollAction::Kill {
+            let drained = process
+                .read(HostProcessReadRequest {
+                    id: shell_id.to_owned(),
+                    wait_ms: Some(0),
+                })
+                .await?;
+            let (state, killed_by_request) = if drained.state.is_running() {
+                process
+                    .kill(HostProcessTargetRequest {
+                        id: shell_id.to_owned(),
+                    })
+                    .await?;
+                (HostProcessState::Killed { status: None }, true)
+            } else {
+                (drained.state, false)
+            };
+            let presentation = ProcessPresentation {
+                id: drained.id,
+                content: drained.combined,
+                stdout_bytes: drained.stdout.len(),
+                stderr_bytes: drained.stderr.len(),
+                dropped_bytes: drained.dropped_bytes,
+                state,
+                killed_by_request,
+            };
+            return Ok(render_completed(presentation, None).into());
+        }
+
+        if let Some(input) = &args.stdin {
+            process.write(shell_id.to_owned(), input.clone()).await?;
+        }
+        if args.action == ShellPollAction::CloseStdin {
+            process.close_stdin(shell_id.to_owned()).await?;
+        }
+
         let output = collect_output(
             &context,
-            args.shell_id.trim(),
+            shell_id,
             args.block_until_ms.unwrap_or(DEFAULT_YIELD_TIME_MS),
         )
         .await?;
-        Ok(render_process_result(output, args.intent).into())
+        Ok(render_process_result(output, None).into())
     }
 }
 
@@ -241,18 +352,21 @@ async fn collect_output(
     let mut dropped_bytes = 0usize;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_chunk_ms = remaining
+            .as_millis()
+            .min(u128::from(HOST_PROCESS_MAX_WAIT_MS)) as u64;
         let output = process
             .read(HostProcessReadRequest {
                 id: id.to_owned(),
-                wait_ms: Some(remaining.as_millis().min(1_000) as u64),
+                wait_ms: Some(wait_chunk_ms),
             })
             .await
             .map_err(|mut error| {
-                if !combined.content.is_empty() {
+                if !combined.is_empty() {
                     error
                         .message
                         .push_str("\nOutput collected before interruption:\n");
-                    error.message.push_str(&combined.content);
+                    error.message.push_str(&combined.render_snapshot());
                 }
                 error
             })?;
@@ -261,13 +375,15 @@ async fn collect_output(
         dropped_bytes = dropped_bytes.saturating_add(output.dropped_bytes);
         combined.push(&output.combined);
         if !output.state.is_running() || Instant::now() >= deadline {
+            let total_dropped = dropped_bytes.saturating_add(combined.dropped_bytes);
             return Ok(ProcessPresentation {
                 id: output.id,
-                content: combined.content,
+                content: combined.into_string(),
                 stdout_bytes,
                 stderr_bytes,
-                dropped_bytes: dropped_bytes.saturating_add(combined.dropped_bytes),
+                dropped_bytes: total_dropped,
                 state: output.state,
+                killed_by_request: false,
             });
         }
     }
@@ -298,6 +414,16 @@ fn validate_start(args: &ShellStartArgs) -> Result<(), ExtensionError> {
             "set yieldTimeMs to a value between 0 and 30000; use timeout for an execution deadline",
         ));
     }
+    if args
+        .stdin
+        .as_ref()
+        .is_some_and(|input| input.len() > HOST_PROCESS_MAX_STDIN_BYTES)
+    {
+        return Err(invalid_input(
+            format!("stdin must not exceed {HOST_PROCESS_MAX_STDIN_BYTES} bytes"),
+            "pass a smaller stdin payload or write the input to a file",
+        ));
+    }
     Ok(())
 }
 
@@ -310,44 +436,47 @@ fn validate_poll(args: &ShellPollArgs) -> Result<(), ExtensionError> {
     }
     if args
         .block_until_ms
-        .is_some_and(|wait| wait > astrcode_extension_sdk::host::HOST_PROCESS_MAX_WAIT_MS)
+        .is_some_and(|wait| wait > HOST_PROCESS_MAX_WAIT_MS)
     {
         return Err(invalid_input(
             "blockUntilMs must not exceed 600000",
             "set blockUntilMs to a value between 0 and 600000",
         ));
     }
+    if args.action == ShellPollAction::Kill && args.stdin.is_some() {
+        return Err(invalid_input(
+            "action='kill' cannot be combined with stdin",
+            "call shell_poll with action='kill' alone to terminate the process",
+        ));
+    }
+    if args
+        .stdin
+        .as_ref()
+        .is_some_and(|input| input.len() > HOST_PROCESS_MAX_STDIN_BYTES)
+    {
+        return Err(invalid_input(
+            format!("stdin must not exceed {HOST_PROCESS_MAX_STDIN_BYTES} bytes"),
+            "pass a smaller stdin payload",
+        ));
+    }
     Ok(())
 }
 
-fn prepare_shell_command(
-    shell: &ShellInfo,
-    command: &str,
-) -> Result<(String, PipelineSemantics), ExtensionError> {
+fn prepare_shell_command(shell: &ShellInfo, command: &str) -> (String, PipelineSemantics) {
     let command = preprocess_shell_command(command, shell);
     let has_pipeline = has_pipeline_operator(shell, &command);
     let pipefail = supports_pipefail(shell);
-    if has_pipeline && !pipefail {
-        return Err(invalid_input(
-            format!(
-                "strict pipeline status cannot be enforced by shell '{}'; run without a pipeline \
-                 or select bash/zsh",
-                shell.name
-            ),
-            "run without a pipeline or use bash/zsh",
-        ));
-    }
     let command = if pipefail {
         format!("set -o pipefail\n{command}")
     } else {
         command
     };
-    Ok((
+    (
         command,
         PipelineSemantics {
             enforced: !has_pipeline || pipefail,
         },
-    ))
+    )
 }
 
 fn supports_pipefail(shell: &ShellInfo) -> bool {
@@ -523,16 +652,21 @@ fn render_completed(output: ProcessPresentation, intent: Option<String>) -> Tool
         stderr_bytes,
         dropped_bytes,
         state,
+        killed_by_request,
     } = output;
     let status = state.status();
     let timed_out = matches!(state, HostProcessState::TimedOut { .. });
-    let semantic_error = sudo_authentication_failed(&combined);
-    let execution_status = match state {
-        HostProcessState::Running {} => "running",
-        HostProcessState::TimedOut { .. } => "timed_out",
-        HostProcessState::Killed { .. } | HostProcessState::Cancelled { .. } => "cancelled",
-        HostProcessState::Exited { status: Some(0) } if !semantic_error => "succeeded",
-        HostProcessState::Exited { .. } => "failed",
+    let semantic_error = !killed_by_request && sudo_authentication_failed(&combined);
+    let execution_status = if killed_by_request {
+        "killed"
+    } else {
+        match state {
+            HostProcessState::Running {} => "running",
+            HostProcessState::TimedOut { .. } => "timed_out",
+            HostProcessState::Killed { .. } | HostProcessState::Cancelled { .. } => "cancelled",
+            HostProcessState::Exited { status: Some(0) } if !semantic_error => "succeeded",
+            HostProcessState::Exited { .. } => "failed",
+        }
     };
     let mut metadata = BTreeMap::from([
         ("shellId".into(), serde_json::Value::Null),
@@ -553,14 +687,18 @@ fn render_completed(output: ProcessPresentation, intent: Option<String>) -> Tool
             serde_json::json!("sudo_authentication_required"),
         );
     }
-    let process_status = match state {
-        HostProcessState::TimedOut { .. } => "Process timed out".into(),
-        HostProcessState::Killed { .. } => "Process was killed".into(),
-        HostProcessState::Cancelled { .. } => "Process was cancelled".into(),
-        HostProcessState::Exited { .. } => {
-            format!("Process exited with code {}", status.unwrap_or(-1))
-        },
-        HostProcessState::Running {} => "Process is still running".into(),
+    let process_status = if killed_by_request {
+        "Process was terminated as requested".into()
+    } else {
+        match state {
+            HostProcessState::TimedOut { .. } => "Process timed out".into(),
+            HostProcessState::Killed { .. } => "Process was killed".into(),
+            HostProcessState::Cancelled { .. } => "Process was cancelled".into(),
+            HostProcessState::Exited { .. } => {
+                format!("Process exited with code {}", status.unwrap_or(-1))
+            },
+            HostProcessState::Running {} => "Process is still running".into(),
+        }
     };
     let diagnostic = semantic_error.then_some(
         "Command output indicates sudo authentication failed. Do not retry with sudo; report the \
@@ -576,7 +714,7 @@ fn render_completed(output: ProcessPresentation, intent: Option<String>) -> Tool
     let content = format!(
         "{process_status}. This process has finished; do not poll it again.\nOutput:\n{output}"
     );
-    if execution_status == "succeeded" {
+    if matches!(execution_status, "succeeded" | "killed") {
         ToolResult::success(content).with_metadata(metadata)
     } else {
         ToolResult::error(content).with_metadata(metadata)
@@ -622,15 +760,18 @@ pub(super) fn definition() -> ToolDefinition {
                 "- Interactive commands that require a TTY are not supported\n\n",
                 "Tips:\n- yieldTimeMs controls how long this call waits (default 10000ms, max \
                  30000ms).\n",
-                "- A running command returns shellId; continue it with `shell_poll`. Do not rerun \
-                 it.\n",
+                "- A running command returns shellId; continue, feed input, or stop it with \
+                 `shell_poll`. Do not rerun it.\n",
+                "- Set keepStdinOpen=true only when you plan to send follow-up input via \
+                 `shell_poll`; otherwise stdin closes immediately after optional initial \
+                 `stdin`.\n",
                 "- runInBackground returns immediately. It does not set an execution timeout.\n",
                 "- timeout is an optional 1-600s execution deadline, independent of yieldTimeMs \
                  and polling. Without timeout or configured shellTimeoutSecs, the process runs \
                  until exit or session cleanup.\n",
                 "- Set cwd instead of using cd. Shell state does not persist between calls.\n",
-                "- Terminal results have no usable shellId; stop polling after exit, timeout or \
-                 cancellation.\n",
+                "- Terminal results have no usable shellId; stop polling after exit, timeout, \
+                 kill or cancellation.\n",
                 "- Non-zero exit codes are errors."
             ),
             shell = shell.name,
@@ -645,6 +786,10 @@ pub(super) fn definition() -> ToolDefinition {
                 "cwd": { "type": "string" },
                 "timeout": { "type": "integer", "minimum": 1, "maximum": 600 },
                 "stdin": { "type": "string" },
+                "keepStdinOpen": {
+                    "type": "boolean",
+                    "description": "Keep stdin pipe open after startup so subsequent shell_poll calls can send input."
+                },
                 "runInBackground": { "type": "boolean" },
                 "yieldTimeMs": {
                     "type": "integer", "minimum": 0, "maximum": 30000,
@@ -660,8 +805,9 @@ pub(super) fn definition() -> ToolDefinition {
 pub(super) fn poll_definition() -> ToolDefinition {
     ToolDefinition {
         name: "shell_poll".into(),
-        description: "Read incremental output from a running shell process. Use only with a \
-                      shellId returned by `shell`; stop polling once the process is terminal."
+        description: "Interact with a running shell process returned by `shell`: read incremental \
+                      output, optionally send `stdin`, close stdin (`action='close_stdin'`), or \
+                      terminate it (`action='kill'`). Stop polling once the process is terminal."
             .into(),
         strict: true,
         origin: ToolOrigin::Bundled,
@@ -669,12 +815,20 @@ pub(super) fn poll_definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "shellId": { "type": "string", "description": "Process ID returned by shell." },
-                "intent": { "type": "string" },
                 "blockUntilMs": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 600000,
                     "description": "Collect output until exit or this wait budget expires, default 10000ms. Does not change the command execution deadline."
+                },
+                "stdin": {
+                    "type": "string",
+                    "description": "Optional text to write to the running process stdin (requires keepStdinOpen=true on shell)."
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["poll", "close_stdin", "kill"],
+                    "description": "Lifecycle action: 'poll' (default), 'close_stdin' (signal EOF after optional stdin), or 'kill' (terminate process)."
                 }
             },
             "required": ["shellId"],
@@ -725,10 +879,25 @@ mod tests {
 
         let empty_poll = ShellPollArgs {
             shell_id: " ".into(),
-            intent: None,
             block_until_ms: None,
+            stdin: None,
+            action: ShellPollAction::Poll,
         };
         assert!(validate_poll(&empty_poll).is_err());
+        let conflicting_kill = ShellPollArgs {
+            shell_id: "process-1".into(),
+            block_until_ms: None,
+            stdin: Some("hi\n".into()),
+            action: ShellPollAction::Kill,
+        };
+        assert!(validate_poll(&conflicting_kill).is_err());
+        let valid_kill = ShellPollArgs {
+            shell_id: "process-1".into(),
+            block_until_ms: None,
+            stdin: None,
+            action: ShellPollAction::Kill,
+        };
+        assert!(validate_poll(&valid_kill).is_ok());
         for (wait, valid) in [(0, true), (30_000, true), (30_001, false)] {
             let start: ShellStartArgs = serde_json::from_value(serde_json::json!({
                 "command": "true", "yieldTimeMs": wait,
@@ -739,25 +908,21 @@ mod tests {
     }
 
     #[test]
-    fn bounded_output_keeps_a_valid_utf8_tail_and_counts_discarded_bytes() {
+    fn bounded_output_keeps_valid_utf8_head_and_tail_and_marks_omission() {
         let mut output = BoundedOutput::default();
-        output.push(&"x".repeat(MAX_RESPONSE_OUTPUT_BYTES - 1));
+        output.push("HEAD-ERR\n");
+        output.push(&"x".repeat(MAX_RESPONSE_OUTPUT_BYTES));
         output.push("界界");
 
-        assert_eq!(output.content.len(), MAX_RESPONSE_OUTPUT_BYTES);
-        assert_eq!(
-            output.content,
-            format!("{}界界", "x".repeat(MAX_RESPONSE_OUTPUT_BYTES - 6))
-        );
-        assert_eq!(
-            output.dropped_bytes + output.content.len(),
-            MAX_RESPONSE_OUTPUT_BYTES + 5
-        );
-        assert!(output.content.ends_with("界界"));
+        assert!(output.dropped_bytes > 0);
+        let rendered = output.into_string();
+        assert!(rendered.starts_with("HEAD-ERR\n"));
+        assert!(rendered.contains("bytes from middle"));
+        assert!(rendered.ends_with("界界"));
     }
 
     #[test]
-    fn shell_semantics_fail_closed_without_misreading_quoted_pipes() {
+    fn shell_semantics_enforce_pipefail_where_supported_and_allow_powershell_pipelines() {
         let bash = ShellInfo {
             family: ShellFamily::Posix,
             name: "bash".into(),
@@ -769,11 +934,14 @@ mod tests {
             path: "pwsh".into(),
         };
 
-        let (pipeline, policy) =
-            prepare_shell_command(&bash, "printf x | cat").expect("bash pipeline");
+        let (pipeline, policy) = prepare_shell_command(&bash, "printf x | cat");
         assert_eq!(pipeline, "set -o pipefail\nprintf x | cat");
         assert!(policy.enforced);
-        assert!(prepare_shell_command(&powershell, "Get-Item . | Format-List").is_err());
+
+        let (pwsh_pipeline, pwsh_policy) =
+            prepare_shell_command(&powershell, "Get-Item . | Format-List");
+        assert_eq!(pwsh_pipeline, "Get-Item . | Format-List");
+        assert!(!pwsh_policy.enforced);
         assert!(!has_pipeline_operator(&powershell, "Write-Output 'a|b'"));
         assert!(!has_pipeline_operator(
             &bash,
@@ -794,6 +962,7 @@ mod tests {
                 stderr_bytes: 0,
                 dropped_bytes: 0,
                 state: HostProcessState::Exited { status: Some(0) },
+                killed_by_request: false,
             },
             Some("verify".into()),
         );
@@ -805,8 +974,21 @@ mod tests {
                 stderr_bytes: 6,
                 dropped_bytes: 0,
                 state: HostProcessState::Exited { status: Some(2) },
+                killed_by_request: false,
             },
             None,
+        );
+        let killed = render_completed(
+            ProcessPresentation {
+                id: "killed".into(),
+                content: "server started".into(),
+                stdout_bytes: 14,
+                stderr_bytes: 0,
+                dropped_bytes: 0,
+                state: HostProcessState::Killed { status: None },
+                killed_by_request: true,
+            },
+            Some("stop server".into()),
         );
         let running = background_result("running".into(), None, "partial".into(), 7, 0, 0);
 
@@ -818,9 +1000,13 @@ mod tests {
         assert!(failed.is_error);
         assert_eq!(failed.error.as_deref(), Some(failed.content.as_str()));
         assert_eq!(failed.metadata["executionStatus"], "failed");
+        assert!(!killed.is_error);
+        assert_eq!(killed.metadata["executionStatus"], "killed");
+        assert!(killed.metadata["shellId"].is_null());
+        assert!(killed.content.contains("terminated as requested"));
         assert_eq!(running.metadata["executionStatus"], "running");
         assert!(
-            [&succeeded, &failed, &running]
+            [&succeeded, &failed, &killed, &running]
                 .into_iter()
                 .all(|result| result.duration_ms.is_none())
         );

@@ -12,6 +12,7 @@ mod runtime;
 mod sensitive_file_ask;
 mod session_approval_history;
 mod session_tool_selection;
+mod shell_command;
 mod yolo_mode_approve;
 
 use std::{path::Path, sync::Arc};

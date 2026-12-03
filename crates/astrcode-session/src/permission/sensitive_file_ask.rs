@@ -47,7 +47,7 @@ impl SensitiveFileAskPolicy {
     }
 }
 
-fn build_sensitive_globset() -> Result<GlobSet, globset::Error> {
+pub(super) fn build_sensitive_globset() -> Result<GlobSet, globset::Error> {
     let mut builder = GlobSetBuilder::new();
     for pattern in SENSITIVE_PATTERNS {
         builder.add(Glob::new(pattern)?);

@@ -133,7 +133,19 @@ pub(super) fn tool_call_summary(tool_name: &str, arguments: Option<&serde_json::
             let shell_id = arguments
                 .and_then(|arguments| arguments["shellId"].as_str())
                 .unwrap_or("...");
-            format!("Polling {shell_id}")
+            if arguments
+                .and_then(|arguments| arguments["kill"].as_bool())
+                .unwrap_or(false)
+            {
+                format!("Stopping {shell_id}")
+            } else if arguments
+                .and_then(|arguments| arguments["stdin"].as_str())
+                .is_some()
+            {
+                format!("Sending input to {shell_id}")
+            } else {
+                format!("Polling {shell_id}")
+            }
         },
         "read" => {
             let path = arguments.and_then(|a| a["path"].as_str()).unwrap_or("...");

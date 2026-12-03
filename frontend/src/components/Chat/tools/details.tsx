@@ -158,7 +158,10 @@ export function ShellToolDetails({ block }: { block: ToolCall }) {
   const stdoutBytes = numberValue(meta, 'stdoutBytes')
   const stderrBytes = numberValue(meta, 'stderrBytes')
   const stdin = stringValue(args, 'stdin')
-  const invocation = command || (shellId ? `poll ${shellId}` : '')
+  const kill = boolValue(args, 'kill')
+  const executionStatus = stringValue(meta, 'executionStatus')
+  const pollAction = kill ? 'kill' : stdin ? 'stdin' : 'poll'
+  const invocation = command || (shellId ? `${pollAction} ${shellId}` : '')
   const streaming = !toolCallIsTerminal(block.status)
   const elapsed = useElapsedSeconds(streaming && !block.text)
   const output =
@@ -187,9 +190,11 @@ export function ShellToolDetails({ block }: { block: ToolCall }) {
             value={
               timedOut
                 ? 'timed out'
-                : exitCode != null
-                  ? String(exitCode)
-                  : undefined
+                : executionStatus === 'killed'
+                  ? 'killed'
+                  : exitCode != null
+                    ? String(exitCode)
+                    : undefined
             }
           />
           <MetaRow

@@ -28,6 +28,8 @@ use crate::process_supervision::SupervisedChild;
 const MAX_SESSION_PROCESSES: usize = 8;
 const MAX_SESSION_PROCESS_HANDLES: usize = 64;
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
+const HEAD_BUFFER_BYTES: usize = 256 * 1024;
+const TAIL_BUFFER_BYTES: usize = MAX_BUFFER_BYTES - HEAD_BUFFER_BYTES;
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -40,33 +42,88 @@ enum ProcessTermination {
 
 #[derive(Default)]
 struct IncrementalOutput {
-    bytes: Vec<u8>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
     dropped_bytes: usize,
 }
 
 impl IncrementalOutput {
     fn append(&mut self, chunk: &[u8]) {
-        self.bytes.extend_from_slice(chunk);
-        if self.bytes.len() > MAX_BUFFER_BYTES {
-            let overflow = self.bytes.len() - MAX_BUFFER_BYTES;
-            self.bytes.drain(..overflow);
+        if chunk.is_empty() {
+            return;
+        }
+        if self.tail.is_empty() && self.dropped_bytes == 0 && self.head.len() < HEAD_BUFFER_BYTES {
+            let head_room = HEAD_BUFFER_BYTES - self.head.len();
+            let head_take = head_room.min(chunk.len());
+            self.head.extend_from_slice(&chunk[..head_take]);
+            let rest = &chunk[head_take..];
+            if rest.is_empty() {
+                return;
+            }
+            self.append_tail(rest);
+        } else {
+            self.append_tail(chunk);
+        }
+    }
+
+    fn append_tail(&mut self, chunk: &[u8]) {
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > TAIL_BUFFER_BYTES {
+            let overflow = self.tail.len() - TAIL_BUFFER_BYTES;
+            self.tail.drain(..overflow);
             self.dropped_bytes = self.dropped_bytes.saturating_add(overflow);
         }
     }
 
     fn take(&mut self, retain_incomplete_utf8: bool) -> (String, usize) {
-        let mut bytes = std::mem::take(&mut self.bytes);
-        if retain_incomplete_utf8 && let Some(incomplete_start) = incomplete_utf8_start(&bytes) {
-            self.bytes = bytes.split_off(incomplete_start);
-        }
+        let mut head = std::mem::take(&mut self.head);
+        let mut tail = std::mem::take(&mut self.tail);
         let dropped = std::mem::take(&mut self.dropped_bytes);
-        (String::from_utf8_lossy(&bytes).into_owned(), dropped)
+
+        if retain_incomplete_utf8 {
+            let trailing = if !tail.is_empty() {
+                incomplete_utf8_start(&tail).map(|start| tail.split_off(start))
+            } else {
+                incomplete_utf8_start(&head).map(|start| head.split_off(start))
+            };
+            if let Some(trailing) = trailing {
+                self.head = trailing;
+            }
+        }
+
+        if dropped == 0 {
+            head.extend_from_slice(&tail);
+            return (String::from_utf8_lossy(&head).into_owned(), 0);
+        }
+
+        let head_clean_len = incomplete_utf8_start(&head).unwrap_or(head.len());
+        let tail_start = leading_utf8_continuation_bytes(&tail);
+        let head_text = String::from_utf8_lossy(&head[..head_clean_len]);
+        let tail_text = String::from_utf8_lossy(&tail[tail_start..]);
+        let total_dropped = dropped
+            .saturating_add(head.len() - head_clean_len)
+            .saturating_add(tail_start);
+        (
+            format!(
+                "{head_text}\n... [truncated {total_dropped} bytes from middle] ...\n{tail_text}"
+            ),
+            total_dropped,
+        )
     }
 
     fn is_empty(&self) -> bool {
         self.dropped_bytes == 0
-            && (self.bytes.is_empty() || incomplete_utf8_start(&self.bytes) == Some(0))
+            && self.tail.is_empty()
+            && (self.head.is_empty() || incomplete_utf8_start(&self.head) == Some(0))
     }
+}
+
+fn leading_utf8_continuation_bytes(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take(3)
+        .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
+        .count()
 }
 
 fn incomplete_utf8_start(bytes: &[u8]) -> Option<usize> {
@@ -84,6 +141,7 @@ struct ProcessOutputState {
     running: bool,
     status: Option<i32>,
     termination: Option<ProcessTermination>,
+    finished_at: Option<std::time::Instant>,
 }
 
 struct ProcessController {
@@ -106,7 +164,7 @@ struct ProcessEntry {
     requested_termination: Mutex<Option<ProcessTermination>>,
     lifetime_owner: Mutex<ProcessLifetimeOwner>,
     controller: ProcessController,
-    _handle_permit: OwnedSemaphorePermit,
+    handle_permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl ProcessEntry {
@@ -170,8 +228,13 @@ impl ProcessEntry {
             output.status = status;
         }
         output.termination = Some(termination);
+        output.finished_at = Some(std::time::Instant::now());
         drop(output);
         self.output_changed.notify_waiters();
+    }
+
+    fn release_handle_permit(&self) {
+        let _ = self.handle_permit.lock().take();
     }
 
     fn cancel(&self, termination: ProcessTermination) {
@@ -252,14 +315,21 @@ impl ProcessHandleStore {
             HostProcessLifetime::Session => ProcessLifetimeOwner::Session,
         };
         let cwd = resolve_cwd(working_dir, request.cwd.as_deref())?;
-        let handle_permit = self
+        let handle_semaphore = self
             .session_handle_permits
             .lock()
             .entry(session_id.to_owned())
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_SESSION_PROCESS_HANDLES)))
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| process_handle_limit_error())?;
+            .clone();
+        let handle_permit = match handle_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.evict_oldest_finished_handle(session_id);
+                handle_semaphore
+                    .try_acquire_owned()
+                    .map_err(|_| process_handle_limit_error())?
+            },
+        };
         let process_permit = self
             .session_process_permits
             .lock()
@@ -310,7 +380,7 @@ impl ProcessHandleStore {
                 cancel: cancel.clone(),
                 task: Mutex::new(None),
             },
-            _handle_permit: handle_permit,
+            handle_permit: Mutex::new(Some(handle_permit)),
         });
         self.entries.lock().insert(id.clone(), Arc::clone(&entry));
 
@@ -521,6 +591,32 @@ impl ProcessHandleStore {
             .is_some_and(|entry| Arc::ptr_eq(entry, expected))
         {
             entries.remove(id);
+        }
+    }
+
+    fn evict_oldest_finished_handle(&self, session_id: &str) -> bool {
+        let victim_id = {
+            let entries = self.entries.lock();
+            entries
+                .values()
+                .filter(|entry| entry.session_id == session_id)
+                .filter_map(|entry| {
+                    let output = entry.output.lock();
+                    (!output.running).then_some((output.finished_at, entry.id.clone()))
+                })
+                .min_by(|(a_time, a_id), (b_time, b_id)| a_time.cmp(b_time).then(a_id.cmp(b_id)))
+                .map(|(_, id)| id)
+        };
+        let Some(victim_id) = victim_id else {
+            return false;
+        };
+        let removed = self.entries.lock().remove(&victim_id);
+        if let Some(entry) = removed {
+            // Release permit immediately so the next start does not race with task drop.
+            entry.release_handle_permit();
+            true
+        } else {
+            false
         }
     }
 }
@@ -740,6 +836,68 @@ mod tests {
 
         output.append(&character[2..]);
         assert_eq!(output.take(true), ("你".into(), 0));
+    }
+
+    #[test]
+    fn incremental_output_preserves_head_and_tail_when_buffer_overflows() {
+        let mut output = IncrementalOutput::default();
+        output.append(b"FIRST-ERROR-LINE\n");
+        output.append(&vec![b'x'; MAX_BUFFER_BYTES]);
+        output.append(b"\nFINAL-SUMMARY-LINE");
+
+        let (text, dropped) = output.take(false);
+        assert!(dropped > 0);
+        assert!(text.starts_with("FIRST-ERROR-LINE\n"));
+        assert!(text.contains("bytes from middle"));
+        assert!(text.ends_with("\nFINAL-SUMMARY-LINE"));
+    }
+
+    #[test]
+    fn evict_oldest_finished_handle_reclaims_permit_without_touching_running_entries() {
+        let store = ProcessHandleStore::default();
+        let owner = ExtensionInstanceId::new();
+        let sem = Arc::new(Semaphore::new(2));
+        store
+            .session_handle_permits
+            .lock()
+            .insert("session-lru".into(), Arc::clone(&sem));
+
+        let make_entry = |id: &str, running: bool, finished_at: Option<std::time::Instant>| {
+            let permit = sem.clone().try_acquire_owned().unwrap();
+            Arc::new(ProcessEntry {
+                id: id.into(),
+                session_id: "session-lru".into(),
+                extension_instance_id: owner,
+                output: Mutex::new(ProcessOutputState {
+                    running,
+                    finished_at,
+                    termination: (!running).then_some(ProcessTermination::Exited),
+                    ..Default::default()
+                }),
+                output_changed: Notify::new(),
+                requested_termination: Mutex::new(None),
+                lifetime_owner: Mutex::new(ProcessLifetimeOwner::Session),
+                controller: ProcessController {
+                    stdin: Arc::new(AsyncMutex::new(None)),
+                    cancel: CancellationToken::new(),
+                    task: Mutex::new(None),
+                },
+                handle_permit: Mutex::new(Some(permit)),
+            })
+        };
+
+        let earlier = std::time::Instant::now();
+        let older_done = make_entry("proc-1", false, Some(earlier));
+        let still_running = make_entry("proc-2", true, None);
+        store.entries.lock().insert("proc-1".into(), older_done);
+        store.entries.lock().insert("proc-2".into(), still_running);
+        assert_eq!(sem.available_permits(), 0);
+
+        assert!(store.evict_oldest_finished_handle("session-lru"));
+        assert_eq!(sem.available_permits(), 1);
+        assert!(store.entries.lock().contains_key("proc-2"));
+        assert!(!store.entries.lock().contains_key("proc-1"));
+        assert!(!store.evict_oldest_finished_handle("session-lru"));
     }
 
     #[test]

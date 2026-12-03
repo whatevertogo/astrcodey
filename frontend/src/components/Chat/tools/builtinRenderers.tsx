@@ -199,11 +199,16 @@ registerToolRenderer({
   summary: ({ args, meta }) => {
     const command = stringValue(meta, 'command') || stringValue(args, 'command')
     const shellId = stringValue(meta, 'shellId') || stringValue(args, 'shellId')
-    return command
-      ? `$ ${compactPreviewLine(command, 140)}`
-      : shellId
-        ? `poll ${compactPreviewLine(shellId, 140)}`
-        : ''
+    if (command) {
+      return `$ ${compactPreviewLine(command, 140)}`
+    }
+    if (!shellId) return ''
+    const action = boolValue(args, 'kill')
+      ? 'kill'
+      : stringValue(args, 'stdin')
+        ? 'stdin'
+        : 'poll'
+    return `${action} ${compactPreviewLine(shellId, 140)}`
   },
   render: ({ block }) => <ShellToolDetails block={block} />,
 })

@@ -36,19 +36,55 @@ const NONINTERACTIVE_ENV: &[(&str, &str)] = &[
     ("TERM", "dumb"),
     ("PIP_PROGRESS_BAR", "off"),
 ];
-const SAFE_INHERITED_ENV: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
+const SECRET_ENV_EXACT: &[&str] = &[
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGO_URI",
+    "MONGODB_URI",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_CLIENT_SECRET",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "NPM_TOKEN",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "BRAVE_API_KEY",
+    "SERPER_API_KEY",
+    "STRIPE_API_KEY",
+    "STRIPE_SECRET_KEY",
+    "SLACK_BOT_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "DISCORD_TOKEN",
+];
+const SECRET_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_APIKEY",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_ACCESS_KEY",
+    "_PRIVATE_KEY",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_TOKEN",
+    "_COOKIE",
+    "_SESSION_KEY",
+];
+const SECRET_ENV_PREFIXES: &[&str] = &[
+    "AWS_SECRET_",
+    "OPENAI_API_",
+    "ANTHROPIC_API_",
+    "DEEPSEEK_API_",
+    "GEMINI_API_",
 ];
 
 pub(super) struct ProcessGroup {
@@ -484,13 +520,21 @@ pub(super) fn spawn_supervised(
         .map_err(|error| ErrorPayload::new(WireErrorCode::SpawnFailed, error.to_string()))
 }
 
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_ENV_EXACT.contains(&upper.as_str())
+        || SECRET_ENV_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+        || SECRET_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
 fn filter_safe_child_env(
     environment: impl Iterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = (OsString, OsString)> {
-    environment.filter(|(key, _)| {
-        key.to_str()
-            .is_some_and(|key| SAFE_INHERITED_ENV.contains(&key) || key.starts_with("LC_"))
-    })
+    environment.filter(|(key, _)| key.to_str().is_some_and(|name| !is_secret_env_name(name)))
 }
 
 fn cancelled() -> ErrorPayload {
@@ -517,6 +561,46 @@ mod tests {
         let timed_out = ensure_spawn_active(Instant::now() - Duration::from_secs(1), None)
             .expect_err("expired process must not spawn");
         assert_eq!(timed_out.code_enum(), Some(WireErrorCode::Timeout));
+    }
+
+    #[test]
+    fn child_environment_preserves_toolchain_vars_and_strips_secrets_case_insensitively() {
+        let input: Vec<(OsString, OsString)> = vec![
+            ("Path".into(), "C:\\Windows".into()),
+            ("SystemRoot".into(), "C:\\Windows".into()),
+            ("ComSpec".into(), "C:\\Windows\\System32\\cmd.exe".into()),
+            ("USERPROFILE".into(), "C:\\Users\\dev".into()),
+            ("APPDATA".into(), "C:\\Users\\dev\\AppData\\Roaming".into()),
+            ("CARGO_HOME".into(), "/home/dev/.cargo".into()),
+            ("RUSTUP_HOME".into(), "/home/dev/.rustup".into()),
+            ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ("SSH_AUTH_SOCK".into(), "/tmp/agent.sock".into()),
+            ("OPENAI_API_KEY".into(), "sk-secret".into()),
+            ("deepseek_api_key".into(), "sk-lower".into()),
+            ("GH_TOKEN".into(), "ghp_secret".into()),
+            ("my_service_secret".into(), "top-secret".into()),
+            ("DB_PASSWORD".into(), "pw".into()),
+            ("DATABASE_URL".into(), "postgres://u:p@host/db".into()),
+            ("AWS_SESSION_TOKEN".into(), "tok".into()),
+        ];
+
+        let kept: Vec<String> = filter_safe_child_env(input.into_iter())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "Path",
+                "SystemRoot",
+                "ComSpec",
+                "USERPROFILE",
+                "APPDATA",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "HTTP_PROXY",
+                "SSH_AUTH_SOCK",
+            ]
+        );
     }
 
     #[cfg(unix)]

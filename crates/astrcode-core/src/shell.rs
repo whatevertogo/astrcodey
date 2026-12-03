@@ -45,7 +45,11 @@ pub fn resolve_shell() -> ShellInfo {
             "pwsh" => ShellInfo {
                 family: ShellFamily::PowerShell,
                 name: "pwsh".into(),
-                path: "pwsh.exe".into(),
+                path: if cfg!(windows) {
+                    "pwsh.exe".into()
+                } else {
+                    "pwsh".into()
+                },
             },
             "powershell" => ShellInfo {
                 family: ShellFamily::PowerShell,

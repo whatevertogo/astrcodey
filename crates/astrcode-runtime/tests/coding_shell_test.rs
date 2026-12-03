@@ -1,13 +1,9 @@
-#![cfg(unix)]
-
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+#[cfg(unix)]
+use std::time::Instant;
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use astrcode_core::{
+    shell::{ShellFamily, resolve_shell},
     tool::{
         ToolCapabilities, ToolExecutionContext, ToolPlanningContext, ToolResult,
         access::ResourceLease,
@@ -63,6 +59,7 @@ async fn coding_runner() -> Arc<ExtensionRunner> {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn shell_yields_without_restarting_and_collects_terminal_output() {
     let workspace = tempfile::tempdir().unwrap();
@@ -187,6 +184,7 @@ async fn shell_yields_without_restarting_and_collects_terminal_output() {
     assert!(runner.shutdown().await.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn shell_poll_keeps_partial_output_on_cancellation_and_excludes_overlapping_polls() {
     let workspace = tempfile::tempdir().unwrap();
@@ -250,5 +248,90 @@ async fn shell_poll_keeps_partial_output_on_cancellation_and_excludes_overlappin
     assert!(completed.metadata["shellId"].is_null());
     assert_eq!(busy.metadata["errorCode"], "peer_busy");
     assert_eq!(busy.metadata["retryable"], true);
+    assert!(runner.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn shell_poll_supports_follow_up_stdin_and_explicit_kill() {
+    let workspace = tempfile::tempdir().unwrap();
+    let runner = coding_runner().await;
+    let is_powershell = resolve_shell().family == ShellFamily::PowerShell;
+    let echo_stdin_cmd = if is_powershell {
+        "[Console]::In.ReadToEnd()"
+    } else {
+        "cat"
+    };
+    let sleep_cmd = if is_powershell {
+        "Write-Output 'boot'; Start-Sleep -Seconds 30"
+    } else {
+        "printf boot; sleep 30"
+    };
+
+    // 1. Keep stdin open, send follow-up input via shell_poll, and close stdin for EOF.
+    let started = invoke(
+        &runner,
+        workspace.path(),
+        "shell",
+        json!({
+            "command": echo_stdin_cmd,
+            "keepStdinOpen": true,
+            "yieldTimeMs": 50
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!started.is_error, "{started:?}");
+    assert_eq!(started.metadata["executionStatus"], "running");
+    let shell_id = started.metadata["shellId"].as_str().unwrap().to_owned();
+
+    let fed = invoke(
+        &runner,
+        workspace.path(),
+        "shell_poll",
+        json!({
+            "shellId": shell_id,
+            "stdin": "hello from poll\n",
+            "action": "close_stdin",
+            "blockUntilMs": 5000
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!fed.is_error, "{fed:?}");
+    assert_eq!(fed.metadata["executionStatus"], "succeeded");
+    assert!(fed.metadata["shellId"].is_null());
+    assert!(fed.content.contains("hello from poll"), "{fed:?}");
+
+    // 2. Start a background sleeper and explicitly terminate it via shell_poll(action="kill").
+    let bg = invoke(
+        &runner,
+        workspace.path(),
+        "shell",
+        json!({
+            "command": sleep_cmd,
+            "yieldTimeMs": 200
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!bg.is_error, "{bg:?}");
+    assert_eq!(bg.metadata["executionStatus"], "running");
+    let bg_id = bg.metadata["shellId"].as_str().unwrap().to_owned();
+
+    let killed = invoke(
+        &runner,
+        workspace.path(),
+        "shell_poll",
+        json!({
+            "shellId": bg_id,
+            "action": "kill"
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!killed.is_error, "{killed:?}");
+    assert_eq!(killed.metadata["executionStatus"], "killed");
+    assert!(killed.metadata["shellId"].is_null());
+    assert!(killed.content.contains("terminated as requested"));
     assert!(runner.shutdown().await.is_empty());
 }
