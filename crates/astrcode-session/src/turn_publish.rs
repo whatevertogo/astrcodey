@@ -156,9 +156,18 @@ async fn durable_with_retry(
     payload: DurableEventPayload,
 ) -> Result<StoredEvent, TurnError> {
     let mut attempt = 0u32;
+    let mut payload = Some(payload);
     loop {
         attempt += 1;
-        match publisher.persist_durable(payload.clone()).await {
+        let current = if attempt < DURABLE_PUBLISH_MAX_ATTEMPTS {
+            payload
+                .as_ref()
+                .expect("payload retained for retry")
+                .clone()
+        } else {
+            payload.take().expect("payload retained for final attempt")
+        };
+        match publisher.persist_durable(current).await {
             Ok(stored) => return Ok(stored),
             Err(error)
                 if attempt < DURABLE_PUBLISH_MAX_ATTEMPTS
@@ -403,10 +412,7 @@ mod tests {
     use astrcode_core::{
         event::{CustomEventData, DurableEventPayload, EventPayload, LiveEventPayload},
         hooks::{
-            ContinueAfterStopResult, LifecycleEvent, PostToolUseResult, PreToolUseAdmission,
-            ProviderEvent, ProviderResult, RuntimeContinueAfterStopContext,
-            RuntimeLifecycleContext, RuntimePostToolUseContext, RuntimePreToolUseContext,
-            RuntimeProviderContext, RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
+            LifecycleEvent, PreToolUseAdmission, RuntimeLifecycleContext, RuntimePreToolUseContext,
             runtime_pre_tool_use_context,
         },
         runtime_ports::{RuntimePortError, TurnHooks},
@@ -742,43 +748,6 @@ mod tests {
             .map_err(|_| RuntimePortError::Internal("turn event sender closed".into()))?;
             Ok(PreToolUseAdmission::Allow)
         }
-
-        async fn emit_post_tool_use(
-            &self,
-            _ctx: RuntimePostToolUseContext,
-        ) -> Result<PostToolUseResult, RuntimePortError> {
-            Ok(PostToolUseResult::Allow)
-        }
-
-        async fn emit_provider(
-            &self,
-            _event: ProviderEvent,
-            _ctx: RuntimeProviderContext,
-        ) -> Result<ProviderResult, RuntimePortError> {
-            Ok(ProviderResult::Allow)
-        }
-
-        async fn emit_continue_after_stop(
-            &self,
-            _ctx: RuntimeContinueAfterStopContext,
-        ) -> Result<ContinueAfterStopResult, RuntimePortError> {
-            Ok(ContinueAfterStopResult::EndTurn)
-        }
-
-        async fn emit_user_message_envelope(
-            &self,
-            _ctx: RuntimeUserMessageEnvelopeContext,
-        ) -> Result<UserMessageEnvelopeResult, RuntimePortError> {
-            Ok(UserMessageEnvelopeResult::Allow)
-        }
-
-        async fn emit_lifecycle(
-            &self,
-            _event: LifecycleEvent,
-            _ctx: RuntimeLifecycleContext,
-        ) -> Result<(), RuntimePortError> {
-            Ok(())
-        }
     }
 
     struct FailTurnStartAndEmitOnEnd;
@@ -828,7 +797,7 @@ mod tests {
         let turn_id = new_turn_id();
         let publisher = Arc::new(TurnEvents::new(session.clone(), turn_id.clone()));
         let model = session.read_model().await.unwrap();
-        let runtime_generation = runtime_services.pin_runtime_generation();
+        let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
         let (llm, selection) = runtime_generation
             .resolve_session_llm(&model.identity)
             .unwrap();

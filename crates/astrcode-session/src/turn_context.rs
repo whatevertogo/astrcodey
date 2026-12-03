@@ -7,7 +7,7 @@ use astrcode_core::{
     hooks::{
         ExchangeSummary, LifecycleEvent, ProviderRequestId, RuntimeHookCallContext,
         RuntimeLifecycleContext, RuntimeProviderContext, runtime_lifecycle_context,
-        runtime_provider_context,
+        runtime_lifecycle_context_with_metadata, runtime_provider_context,
     },
     llm::{LlmMessage, LlmProvider},
     runtime_ports::{RuntimePortError, TurnHooks},
@@ -20,27 +20,15 @@ use tokio_util::sync::CancellationToken;
 /// Turn 内扩展/工具 → event bridge 的有界入口；背压显式返回，durable 由单 worker 保序。
 pub(crate) type TurnEventTx = astrcode_core::event::EventSender;
 
-/// StepEnd 生命周期钩子：失败只记录 warn，不中断 turn。
-pub(crate) async fn on_step_end_best_effort(
+/// 最佳努力生命周期钩子：失败只记录 warn，不中断主流程。
+pub(crate) async fn emit_lifecycle_best_effort(
     extension_runner: &dyn TurnHooks,
-    ctx: &RuntimeLifecycleContext,
+    event: LifecycleEvent,
+    ctx: RuntimeLifecycleContext,
 ) {
-    if let Err(error) = extension_runner
-        .emit_lifecycle(LifecycleEvent::StepEnd, ctx.clone())
-        .await
-    {
-        tracing::warn!(error = %error, "StepEnd lifecycle hook failed (best-effort)");
+    if let Err(error) = extension_runner.emit_lifecycle(event.clone(), ctx).await {
+        tracing::warn!(event = event.as_str(), error = %error, "lifecycle hook failed (best-effort)");
     }
-}
-
-/// Turn 循环内的 typed early-return；`TurnEnd` 由
-/// [`TurnLoop::finalize_turn_on_error`](crate::turn_runner::TurnLoop::finalize_turn_on_error)
-/// 统一补发。
-pub(crate) fn end_turn_with_error_typed<T, E>(error: E) -> Result<T, TurnError>
-where
-    E: Into<TurnError>,
-{
-    Err(error.into())
 }
 
 // ─── SharedTurnContext ───────────────────────────────────────────────────
@@ -54,7 +42,6 @@ pub(crate) struct SharedTurnContext {
     pub(crate) session_id: SessionId,
     pub(crate) turn_id: Option<TurnId>,
     pub(crate) working_dir: String,
-    pub(crate) model_id: String,
     pub(crate) model_selection: ModelSelection,
     pub(crate) llm_provider: Arc<dyn LlmProvider>,
     pub(crate) session_store_dir: Option<std::path::PathBuf>,
@@ -75,19 +62,33 @@ impl SharedTurnContext {
             .map(|sender| sender.event_tx())
     }
 
-    /// 构造扩展 lifecycle hook 的 ctx。
+    /// 构造扩展 lifecycle hook 的 ctx（携带当前 turn 取消令牌）。
     pub(crate) fn lifecycle_ctx(&self) -> RuntimeLifecycleContext {
         runtime_lifecycle_context(self.hook_call_context(), None, 0)
     }
 
-    /// 构造带当轮消息摘要的 lifecycle hook ctx（用于 TurnEnd）。
-    pub(crate) fn lifecycle_ctx_with_exchange(
+    /// 构造带结构化元数据的 lifecycle hook ctx。
+    pub(crate) fn lifecycle_ctx_with_metadata(
+        &self,
+        metadata: serde_json::Value,
+    ) -> RuntimeLifecycleContext {
+        runtime_lifecycle_context_with_metadata(self.hook_call_context(), metadata)
+    }
+
+    /// 构造终态清理用 lifecycle hook ctx（使用独立未取消的 token，避免 abort/turn 结束
+    /// 立刻取消 `TurnAborted` / `TurnEnd` / `StepEnd` 及后台 `NonBlocking` hook）。
+    pub(crate) fn cleanup_lifecycle_ctx(&self) -> RuntimeLifecycleContext {
+        runtime_lifecycle_context(self.cleanup_hook_call_context(), None, 0)
+    }
+
+    /// 构造带当轮消息摘要的终态 lifecycle hook ctx（用于正常完成的 TurnEnd）。
+    pub(crate) fn cleanup_lifecycle_ctx_with_exchange(
         &self,
         user_message: String,
         assistant_message: String,
     ) -> RuntimeLifecycleContext {
         runtime_lifecycle_context(
-            self.hook_call_context(),
+            self.cleanup_hook_call_context(),
             Some(ExchangeSummary {
                 user_message,
                 assistant_message,
@@ -97,15 +98,26 @@ impl SharedTurnContext {
     }
 
     pub(crate) fn hook_call_context(&self) -> RuntimeHookCallContext {
+        self.hook_call_context_with_cancellation(self.cancellation_token.clone())
+    }
+
+    fn cleanup_hook_call_context(&self) -> RuntimeHookCallContext {
+        self.hook_call_context_with_cancellation(CancellationToken::new())
+    }
+
+    fn hook_call_context_with_cancellation(
+        &self,
+        cancellation: CancellationToken,
+    ) -> RuntimeHookCallContext {
         let call = RuntimeHookCallContext::new(
             self.session_id.to_string(),
             self.working_dir.clone(),
-            self.model_selection(),
+            self.model_selection.clone(),
             self.session_store_dir.clone(),
         )
         .with_event_tx(self.turn_event_tx())
         .with_llm_provider(Arc::clone(&self.llm_provider))
-        .with_cancellation(self.cancellation_token.clone());
+        .with_cancellation(cancellation);
         match &self.turn_id {
             Some(turn_id) => call.with_turn_id(turn_id.to_string()),
             None => call,
@@ -119,11 +131,6 @@ impl SharedTurnContext {
         messages: Vec<Arc<LlmMessage>>,
     ) -> RuntimeProviderContext {
         runtime_provider_context(self.hook_call_context(), request_id, messages)
-    }
-
-    /// 构造各 tool hook ctx 共用的 `ModelSelection`。
-    fn model_selection(&self) -> ModelSelection {
-        self.model_selection.clone()
     }
 }
 

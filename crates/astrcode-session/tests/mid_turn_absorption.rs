@@ -4,24 +4,28 @@
 //! transcript 切成「assistant tool_calls → user → tool results」的非法序列。接受与吸收
 //! 分离后,`UserMessage` 只能在 step 边界(工具结果配对落盘之后)由被归属的 turn 提交。
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use astrcode_core::{
-    event::DurableEventPayload,
+    config::ContextSettings,
+    event::{DurableEventPayload, Event, EventPayload},
     llm::{LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRole, ModelLimits},
     runtime_ports::{RuntimePortError, ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot},
     tool::{Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolOrigin, access::ToolPlan},
     types::{TurnId, new_turn_id},
     user_input::UserInput,
 };
-use astrcode_session::{Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeState};
-use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
-use tokio::sync::{Semaphore, mpsc};
+use astrcode_storage::EventReader;
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 mod common;
+use common::{TestSession, TestSessionBuilder};
 
 struct SlowTool {
     release: Arc<Semaphore>,
@@ -122,16 +126,14 @@ impl LlmProvider for ToolThenRecordLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 4096,
-        }
+        ModelLimits::testing(4096)
     }
 }
 
 /// 首次调用挂起直到放行,用于让 turn 在注入窗口内保持活跃。
 struct GatedStopLlm {
     calls: AtomicUsize,
+    entered: Notify,
     release: Arc<Semaphore>,
 }
 
@@ -142,6 +144,7 @@ impl LlmProvider for GatedStopLlm {
         _request: astrcode_core::llm::LlmRequest,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
             self.release.acquire().await.unwrap().forget();
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -155,63 +158,42 @@ impl LlmProvider for GatedStopLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 4096,
-        }
+        ModelLimits::testing(4096)
     }
 }
 
-async fn spawn_session_with_services(
+async fn spawn_test_session(
     llm: Arc<dyn LlmProvider>,
     tool_catalog: Arc<dyn ToolCatalogProvider>,
-) -> (Session, Arc<dyn SessionStore>) {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+) -> TestSession {
     // 禁用 auto-compact:本测试断言精确的 provider 请求轮次,压缩会重写 transcript。
-    let context = astrcode_core::config::ContextSettings {
-        auto_compact_enabled: false,
-        ..Default::default()
-    };
-    let caps = common::test_runtime_services_with_context_and_extensions(
-        llm,
-        context,
-        SessionExtensionPorts::default(),
-        Some(tool_catalog),
-    );
-    let sid = astrcode_core::types::new_session_id();
-    let runtime = Arc::new(SessionRuntimeState::new(sid.clone(), store.clone()));
-    let working_dir = std::env::temp_dir().join(sid.as_str());
-    std::fs::create_dir_all(&working_dir).unwrap();
-    let session = Session::create_with_params(SessionCreateParams {
-        working_dir: working_dir.to_string_lossy().into_owned(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime,
-        runtime_services: caps,
-    })
-    .await
-    .unwrap();
-    (session, store)
+    TestSessionBuilder::new(llm)
+        .context(ContextSettings {
+            auto_compact_enabled: false,
+            ..Default::default()
+        })
+        .tool_catalog(tool_catalog)
+        .with_event_channel()
+        .build()
+        .await
 }
 
-async fn wait_for_event(
-    store: &Arc<dyn SessionStore>,
-    sid: &astrcode_core::types::SessionId,
+async fn wait_for_durable_event(
+    events_rx: &mut mpsc::UnboundedReceiver<Arc<Event>>,
     matches: impl Fn(&DurableEventPayload) -> bool,
 ) {
-    for _ in 0..200 {
-        let events = store.replay_events(sid).await.unwrap();
-        if events.iter().any(|event| matches(&event.payload)) {
-            return;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = events_rx.recv().await {
+            if let EventPayload::Durable(payload) = &event.payload
+                && matches(payload)
+            {
+                return;
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for durable event");
+        panic!("event channel closed before matching durable event arrived");
+    })
+    .await
+    .expect("timed out waiting for durable event");
 }
 
 #[tokio::test]
@@ -222,27 +204,28 @@ async fn mid_turn_input_is_absorbed_after_tool_round_settles() {
         recorded_requests: Mutex::new(Vec::new()),
     });
     let provider: Arc<dyn LlmProvider> = llm.clone();
-    let (session, store) = spawn_session_with_services(
+    let mut harness = spawn_test_session(
         provider,
         Arc::new(SlowToolCatalog {
             release: Arc::clone(&tool_release),
         }),
     )
     .await;
-    let sid = session.id().clone();
+    let mut events_rx = harness.events_rx.take().unwrap();
+    let sid = harness.id().clone();
 
     let turn_id = new_turn_id();
-    let handle = session
+    let handle = harness
         .submit("run the slow tool".into(), turn_id.clone(), None)
         .await
         .unwrap();
 
     // 工具执行中(轮次未结算)注入:只落 UserInputAccepted,不进 transcript。
-    wait_for_event(&store, &sid, |payload| {
+    wait_for_durable_event(&mut events_rx, |payload| {
         matches!(payload, DurableEventPayload::ToolCallRequested { .. })
     })
     .await;
-    let accepted = session
+    let accepted = harness
         .emit_durable(
             Some(&turn_id),
             DurableEventPayload::UserInputAccepted {
@@ -251,7 +234,7 @@ async fn mid_turn_input_is_absorbed_after_tool_round_settles() {
         )
         .await
         .unwrap();
-    let model = session.read_model().await.unwrap();
+    let model = harness.read_model().await.unwrap();
     assert!(
         !model.model_context.messages.iter().any(|message| {
             message.message.role == LlmRole::User
@@ -268,7 +251,7 @@ async fn mid_turn_input_is_absorbed_after_tool_round_settles() {
     let result = handle.wait().await.unwrap();
     assert!(result.output.is_ok(), "{:?}", result.output);
 
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = harness.store.replay_events(&sid).await.unwrap();
     let seq_of = |matches: &dyn Fn(&DurableEventPayload) -> bool| {
         events
             .iter()
@@ -301,7 +284,7 @@ async fn mid_turn_input_is_absorbed_after_tool_round_settles() {
         "absorption must link back to the accepted seq"
     );
     assert!(
-        session
+        harness
             .read_model()
             .await
             .unwrap()
@@ -357,37 +340,32 @@ async fn accepted_input_attributed_to_another_turn_is_not_absorbed() {
     let llm_release = Arc::new(Semaphore::new(0));
     let llm = Arc::new(GatedStopLlm {
         calls: AtomicUsize::new(0),
+        entered: Notify::new(),
         release: Arc::clone(&llm_release),
     });
     let provider: Arc<dyn LlmProvider> = llm.clone();
-    let (session, store) = spawn_session_with_services(
+    let harness = spawn_test_session(
         provider,
         Arc::new(SlowToolCatalog {
             release: Arc::new(Semaphore::new(0)),
         }),
     )
     .await;
-    let sid = session.id().clone();
+    let sid = harness.id().clone();
 
+    let entered = llm.entered.notified();
     let turn_id = new_turn_id();
-    let handle = session
+    let handle = harness
         .submit("start turn a".into(), turn_id.clone(), None)
         .await
         .unwrap();
-    for _ in 0..200 {
-        if llm.calls.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        llm.calls.load(Ordering::SeqCst) > 0,
-        "turn a must be active"
-    );
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("turn a must reach the provider");
 
     // 归属给其它(已结束)turn 的 accepted 输入:turn A 不得吸收。
     let foreign_turn: TurnId = new_turn_id();
-    session
+    harness
         .emit_durable(
             Some(&foreign_turn),
             DurableEventPayload::UserInputAccepted {
@@ -401,7 +379,7 @@ async fn accepted_input_attributed_to_another_turn_is_not_absorbed() {
     let result = handle.wait().await.unwrap();
     assert!(result.output.is_ok(), "{:?}", result.output);
 
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = harness.store.replay_events(&sid).await.unwrap();
     assert!(
         !events.iter().any(|event| matches!(
             &event.payload,
@@ -415,7 +393,7 @@ async fn accepted_input_attributed_to_another_turn_is_not_absorbed() {
         1,
         "no extra step should run for foreign-attributed input"
     );
-    let pending = &session.read_model().await.unwrap().execution.pending_inputs;
+    let pending = &harness.read_model().await.unwrap().execution.pending_inputs;
     assert_eq!(
         pending.len(),
         1,

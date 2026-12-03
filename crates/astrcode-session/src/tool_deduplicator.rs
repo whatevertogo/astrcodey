@@ -1,30 +1,28 @@
-//! 工具调用去重：同 step 复用结果，跨 step 检测死循环并注入提醒。
+//! 工具调用去重：同 step 复用只读并行结果，跨 step 检测死循环并注入提醒。
 
 use std::collections::HashMap;
 
-use tokio::sync::watch;
-
 use crate::tool_types::ToolExecutionOutcome;
+
+const MAX_REMINDER_ARGS_CHARS: usize = 200;
 
 /// 同 step 内 `check_same_step` 的判定结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SameStepCheck {
     /// 首次出现，正常执行。
     Primary,
-    /// 同 step 内重复，等待 Primary 的最终结果。
+    /// 同 step 内重复，复用 Primary 的最终结果。
     Duplicate,
 }
 
-struct SameStepInFlight {
+struct SameStepEntry {
     primary_call_id: String,
-    outcome_tx: watch::Sender<Option<ToolExecutionOutcome>>,
-    /// 保持至少一个 receiver 存活，确保 `send` 能写入最新结果。
-    _outcome_rx: watch::Receiver<Option<ToolExecutionOutcome>>,
+    outcome: Option<ToolExecutionOutcome>,
 }
 
 /// 防止模型对相同 `(toolName, args)` 陷入死循环。
 pub(crate) struct ToolCallDeduplicator {
-    same_step_in_flight: HashMap<String, SameStepInFlight>,
+    same_step_entries: HashMap<String, SameStepEntry>,
     call_key_by_call_id: HashMap<String, String>,
     step_call_keys: Vec<String>,
     consecutive_key: Option<String>,
@@ -40,7 +38,7 @@ impl Default for ToolCallDeduplicator {
 impl ToolCallDeduplicator {
     pub(crate) fn new() -> Self {
         Self {
-            same_step_in_flight: HashMap::new(),
+            same_step_entries: HashMap::new(),
             call_key_by_call_id: HashMap::new(),
             step_call_keys: Vec::new(),
             consecutive_key: None,
@@ -50,12 +48,12 @@ impl ToolCallDeduplicator {
 
     /// 每个 agent step 开始时调用：清空同 step 状态。
     pub(crate) fn begin_step(&mut self) {
-        self.same_step_in_flight.clear();
+        self.same_step_entries.clear();
         self.call_key_by_call_id.clear();
         self.step_call_keys.clear();
     }
 
-    /// 在 `prepare_tool_calls` 阶段同步调用；锁定注册时的 call key。
+    /// 对幂等并行工具做同 step 去重登记；返回是否应复用同 step 主调用结果。
     pub(crate) fn check_same_step(
         &mut self,
         call_id: &str,
@@ -63,17 +61,16 @@ impl ToolCallDeduplicator {
         args: &serde_json::Value,
     ) -> SameStepCheck {
         let key = make_call_key(tool_name, args);
+        // 保护已有 primary call_id 映射不被 provider 重复 call_id 覆盖。
         self.call_key_by_call_id
-            .insert(call_id.to_string(), key.clone());
+            .entry(call_id.to_string())
+            .or_insert_with(|| key.clone());
 
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.same_step_in_flight.entry(key)
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.same_step_entries.entry(key)
         {
-            let (outcome_tx, outcome_rx) = watch::channel(None);
-            entry.insert(SameStepInFlight {
+            entry.insert(SameStepEntry {
                 primary_call_id: call_id.to_string(),
-                outcome_tx,
-                _outcome_rx: outcome_rx,
+                outcome: None,
             });
             SameStepCheck::Primary
         } else {
@@ -82,62 +79,50 @@ impl ToolCallDeduplicator {
         }
     }
 
-    /// 在 `commit_tool_results` 完成后调用；释放同 step 等待者并记录跨 step 统计。
-    ///
-    /// `call_id` 未注册是**可达路径**：工具结果可能跨 step 边界迟到提交（early exec 的
-    /// commit 发生在后续 step），此时 `begin_step` 已清空注册表，静默丢弃即可。
+    /// 登记未参与同 step 去重的调用（如串行变更工具），供跨 step 死循环检测统计。
+    pub(crate) fn record_step_call(&mut self, tool_name: &str, args: &serde_json::Value) {
+        self.step_call_keys.push(make_call_key(tool_name, args));
+    }
+
+    /// 在工具终态提交（含 PostToolUse 与大结果落盘）后调用：写入同 step 复用结果并记录跨 step
+    /// 统计。
     pub(crate) fn finalize_outcome(&mut self, call_id: &str, outcome: &ToolExecutionOutcome) {
         let Some(key) = self.call_key_by_call_id.get(call_id).cloned() else {
             return;
         };
 
-        if let Some(entry) = self.same_step_in_flight.get(&key)
+        if let Some(entry) = self.same_step_entries.get_mut(&key)
             && entry.primary_call_id == call_id
-            && entry.outcome_tx.send(Some(outcome.clone())).is_err()
         {
-            tracing::warn!(
-                call_id,
-                "tool deduplication result send failed: no receivers"
-            );
+            entry.outcome = Some(outcome.clone());
         }
 
         self.step_call_keys.push(key);
     }
 
-    /// 同 step 重复调用等待 Primary 的最终结果（含 PostToolUse 处理后的内容）。
-    ///
-    /// 三种异常路径（未注册 / Primary 缺失 / 无结果）与 `finalize_outcome` 同理：
-    /// 跨 step 边界迟到会触发，返回 `Failed` 结果作为兜底而非成功结果。
-    pub(crate) async fn await_same_step_outcome(
-        &self,
-        duplicate_call_id: &str,
-    ) -> ToolExecutionOutcome {
+    /// 同步取出同 step Primary 的最终结果（调用前并行批次已由 execute 阶段 flush 完成）。
+    pub(crate) fn same_step_outcome(&self, duplicate_call_id: &str) -> ToolExecutionOutcome {
         let Some(key) = self.call_key_by_call_id.get(duplicate_call_id) else {
             return deduplication_error("duplicate call was not registered in the current step");
         };
 
-        let Some(entry) = self.same_step_in_flight.get(key) else {
+        let Some(entry) = self.same_step_entries.get(key) else {
             return deduplication_error("primary call is missing from the current step");
         };
 
-        let mut rx = entry.outcome_tx.subscribe();
-        loop {
-            if let Some(outcome) = rx.borrow().clone() {
-                return outcome;
-            }
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-
-        deduplication_error("primary call did not produce a result")
+        entry
+            .outcome
+            .clone()
+            .unwrap_or_else(|| deduplication_error("primary call did not produce a result"))
     }
 
-    /// 每个含工具调用的 step 结束时调用，更新跨 step 连续重复计数。
-    ///
-    /// 注意：只统计本 step **最后一个** call key——模型在 step 内交替调用不同工具时
-    /// （如 A,B,A,B）不会触发连续重复提醒，这是当前实现的已知边界。
+    /// 每个 step 结束时更新跨 step 连续重复计数；无工具调用的 step 会打断连续重复计数。
     pub(crate) fn end_step(&mut self) {
+        if self.step_call_keys.is_empty() {
+            self.consecutive_key = None;
+            self.consecutive_count = 0;
+            return;
+        }
         for key in self.step_call_keys.drain(..) {
             if self.consecutive_key.as_deref() == Some(key.as_str()) {
                 self.consecutive_count += 1;
@@ -149,9 +134,6 @@ impl ToolCallDeduplicator {
     }
 
     /// 构建 LLM 请求前检查；连续 3 / 5 / ≥8 次重复时返回 `<system-reminder>` 文本。
-    ///
-    /// 8 次之后每次 step 都继续提醒：连续重复 9+ 次是最严重的死循环场景，
-    /// 不应在提醒最该生效时静默（历史实现 `_ => None` 会在此处停止提醒）。
     pub(crate) fn check_reminder(&self) -> Option<String> {
         let count = self.consecutive_count;
         let key = self.consecutive_key.as_ref()?;
@@ -165,15 +147,28 @@ impl ToolCallDeduplicator {
                 "<system-reminder>Warning: you have called `{tool_name}` with identical arguments \
                  {count} times in recent steps. Vary your strategy.</system-reminder>"
             ),
-            n if n >= 8 => format!(
-                "<system-reminder>Critical: `{tool_name}` has been invoked {count} consecutive \
-                 times with the same arguments: {args_json}. Stop repeating this call and change \
-                 your approach.</system-reminder>"
-            ),
+            n if n >= 8 => {
+                let preview = truncate_args_preview(args_json, MAX_REMINDER_ARGS_CHARS);
+                format!(
+                    "<system-reminder>Critical: `{tool_name}` has been invoked {count} \
+                     consecutive times with the same arguments: {preview}. Stop repeating this \
+                     call and change your approach.</system-reminder>"
+                )
+            },
             _ => return None,
         };
 
         Some(reminder)
+    }
+}
+
+fn truncate_args_preview(args_json: &str, max_chars: usize) -> String {
+    let mut chars = args_json.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...(truncated)")
+    } else {
+        prefix
     }
 }
 
@@ -220,8 +215,8 @@ mod tests {
     }
 
     fn completed(content: &str) -> ToolExecutionOutcome {
-        ToolExecutionOutcome::Completed(crate::tool_types::ToolResultCommit::completed(
-            ToolResult::success(content),
+        ToolExecutionOutcome::Completed(crate::tool_types::ToolResultCommit::from_execution_result(
+            ToolResult::success(content).into(),
         ))
     }
 
@@ -233,41 +228,41 @@ mod tests {
     }
 
     #[test]
-    fn same_step_second_call_is_duplicate() {
+    fn same_step_second_call_is_duplicate_and_reuses_primary_outcome() {
         let mut dedup = ToolCallDeduplicator::new();
         dedup.begin_step();
         let args = sample_args();
 
         assert_eq!(
-            dedup.check_same_step("call-1", "Grep", &args),
+            dedup.check_same_step("primary", "Read", &args),
             SameStepCheck::Primary
         );
         assert_eq!(
-            dedup.check_same_step("call-2", "Grep", &args),
+            dedup.check_same_step("duplicate", "Read", &args),
             SameStepCheck::Duplicate
         );
+
+        dedup.finalize_outcome(
+            "primary",
+            &ToolExecutionOutcome::Completed(
+                crate::tool_types::ToolResultCommit::from_execution_result(
+                    ToolResult::success("file contents")
+                        .with_duration_ms(Some(12))
+                        .into(),
+                ),
+            ),
+        );
+
+        let ToolExecutionOutcome::Completed(duplicate) = dedup.same_step_outcome("duplicate")
+        else {
+            panic!("duplicate should reuse the completed result");
+        };
+        assert_eq!(duplicate.content, "file contents");
+        assert_eq!(duplicate.duration_ms, Some(12));
     }
 
     #[test]
-    fn cross_step_streak_increments_on_identical_calls() {
-        let mut dedup = ToolCallDeduplicator::new();
-        let args = sample_args();
-
-        dedup.begin_step();
-        dedup.check_same_step("c1", "Grep", &args);
-        dedup.finalize_outcome("c1", &completed("ok"));
-        dedup.end_step();
-        assert_eq!(dedup.consecutive_count, 1);
-
-        dedup.begin_step();
-        dedup.check_same_step("c2", "Grep", &args);
-        dedup.finalize_outcome("c2", &completed("ok"));
-        dedup.end_step();
-        assert_eq!(dedup.consecutive_count, 2);
-    }
-
-    #[test]
-    fn cross_step_streak_resets_on_different_call() {
+    fn cross_step_streak_resets_on_different_call_or_toolless_step() {
         let mut dedup = ToolCallDeduplicator::new();
         let args_a = sample_args();
         let args_b = serde_json::json!({"path": "/other.rs"});
@@ -281,60 +276,42 @@ mod tests {
         dedup.check_same_step("c2", "Read", &args_b);
         dedup.finalize_outcome("c2", &completed("ok"));
         dedup.end_step();
-
         assert_eq!(dedup.consecutive_count, 1);
+
+        // Tool-less step breaks streak.
+        dedup.begin_step();
+        dedup.end_step();
+        assert_eq!(dedup.consecutive_count, 0);
     }
 
     #[test]
-    fn check_reminder_fires_at_thresholds_only() {
+    fn check_reminder_fires_at_thresholds_and_truncates_large_args() {
         let mut dedup = ToolCallDeduplicator::new();
-        let args = sample_args();
+        let large_args = serde_json::json!({"content": "x".repeat(500)});
 
         for step in 1..=8 {
             dedup.begin_step();
-            dedup.check_same_step(&format!("c{step}"), "Grep", &args);
-            dedup.finalize_outcome(&format!("c{step}"), &completed("ok"));
+            dedup.record_step_call("write", &large_args);
             dedup.end_step();
 
             let reminder = dedup.check_reminder();
             match step {
-                3 | 5 | 8 => assert!(reminder.is_some(), "step {step} should remind"),
+                3 | 5 => assert!(reminder.is_some(), "step {step} should remind"),
+                8 => {
+                    let reminder = reminder.expect("step 8 should remind");
+                    assert!(reminder.contains("...(truncated)"));
+                    assert!(reminder.len() < 400);
+                },
                 _ => assert!(reminder.is_none(), "step {step} should not remind"),
             }
         }
     }
 
-    #[tokio::test]
-    async fn duplicate_awaits_primary_finalized_result() {
-        let mut dedup = ToolCallDeduplicator::new();
-        dedup.begin_step();
-        let args = sample_args();
-        dedup.check_same_step("primary", "Read", &args);
-        dedup.check_same_step("duplicate", "Read", &args);
-
-        dedup.finalize_outcome(
-            "primary",
-            &ToolExecutionOutcome::Completed(crate::tool_types::ToolResultCommit::completed(
-                ToolResult::success("file contents").with_duration_ms(Some(12)),
-            )),
-        );
-
-        let ToolExecutionOutcome::Completed(duplicate) =
-            dedup.await_same_step_outcome("duplicate").await
-        else {
-            panic!("duplicate should reuse the completed result");
-        };
-        assert_eq!(duplicate.content, "file contents");
-        assert_eq!(duplicate.duration_ms, Some(12));
-    }
-
-    #[tokio::test]
-    async fn missing_duplicate_state_returns_error_result() {
+    #[test]
+    fn missing_duplicate_state_returns_error_result() {
         let dedup = ToolCallDeduplicator::new();
 
-        let ToolExecutionOutcome::Failed { error, .. } =
-            dedup.await_same_step_outcome("missing").await
-        else {
+        let ToolExecutionOutcome::Failed { error, .. } = dedup.same_step_outcome("missing") else {
             panic!("missing duplicate state should fail");
         };
 

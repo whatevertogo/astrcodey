@@ -12,16 +12,18 @@ use astrcode_context::{
 };
 use astrcode_core::{
     compaction::{CompactStrategy, CompactTrigger},
+    config::ModelSelection,
     event::LiveEventPayload,
     hooks::{
         CompactContributions, CompactRetainedContext, PreCompactResult, RuntimeHookCallContext,
         runtime_post_compact_context, runtime_pre_compact_context,
     },
-    llm::{self, LlmMessage, LlmProvider, LlmRequest},
+    llm::{self, LlmError, LlmMessage, LlmProvider, LlmRequest},
     runtime_ports::{RuntimePortError, TurnHooks},
     tool::ToolDefinition,
 };
 use astrcode_storage::CompactSnapshotInput;
+use tokio_util::sync::CancellationToken;
 
 use super::persistence::persist_compaction;
 use crate::{SessionError, projection_context::context_snapshot, session::Session};
@@ -36,6 +38,9 @@ pub(crate) struct CompactionPipeline<'a> {
     pub tools: &'a [ToolDefinition],
     pub strategy: CompactStrategy,
     pub use_llm: bool,
+    /// `compact_gate` 阶段若已向 provider 请求过 pre-compact token 数，透传复用避免重复 HTTP
+    /// 调用。
+    pub pre_tokens_hint: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -100,6 +105,13 @@ impl CompactionPipeline<'_> {
     }
 
     async fn run_inner(&self) -> CompactionPipelineOutcome {
+        let cancellation = self.hook_call.cancellation();
+        if cancellation.is_cancelled() {
+            return CompactionPipelineOutcome::Skipped {
+                message: "compact cancelled before start".into(),
+            };
+        }
+
         let trigger = self.strategy.trigger();
         let contributions = match collect_compact_contributions(
             self.extension_runner,
@@ -126,6 +138,12 @@ impl CompactionPipeline<'_> {
                 };
             },
         };
+
+        if cancellation.is_cancelled() {
+            return CompactionPipelineOutcome::Skipped {
+                message: "compact cancelled after PreCompact hook".into(),
+            };
+        }
 
         // PreCompact 可追加 durable facts；provider context 必须在 hook 返回后重新冻结。
         let source_model = match self.session.read_model().await {
@@ -186,6 +204,7 @@ impl CompactionPipeline<'_> {
             .collect();
         let execution = if self.use_llm {
             let max_output_tokens = context_assembler.settings().compact_max_output_tokens;
+            let cancel_for_llm = cancellation.clone();
             compact_messages_with_fallback(
                 &source_messages,
                 Some(&source_snapshot.system_prompt),
@@ -194,7 +213,12 @@ impl CompactionPipeline<'_> {
                 &render_options,
                 keep_recent_turns,
                 |messages| {
-                    request_compact_summary(Arc::clone(&self.llm), messages, max_output_tokens)
+                    request_compact_summary(
+                        Arc::clone(&self.llm),
+                        messages,
+                        max_output_tokens,
+                        cancel_for_llm.clone(),
+                    )
                 },
             )
             .await
@@ -206,6 +230,11 @@ impl CompactionPipeline<'_> {
                 keep_recent_turns,
             )
         };
+        if cancellation.is_cancelled() {
+            return CompactionPipelineOutcome::Skipped {
+                message: "compact cancelled during summary generation".into(),
+            };
+        }
         let execution = match execution {
             Ok(execution) => execution,
             Err(reason) => {
@@ -225,14 +254,26 @@ impl CompactionPipeline<'_> {
                 .collect(),
             context_assembler.settings(),
         );
+        // 若 PreCompact 未改动消息数且上游已测得 provider pre_tokens，直接复用避免二次 HTTP 调用。
+        let reusable_pre_tokens = (source_snapshot.messages.len() == self.pre_hook_messages.len())
+            .then_some(self.pre_tokens_hint)
+            .flatten();
         update_compaction_token_counts(
-            self.session,
+            self.hook_call.model(),
             &self.llm,
             self.tools,
             &source_snapshot,
             &mut compaction,
+            reusable_pre_tokens,
+            cancellation,
         )
         .await;
+
+        if cancellation.is_cancelled() {
+            return CompactionPipelineOutcome::Skipped {
+                message: "compact cancelled before persist".into(),
+            };
+        }
 
         if let Err(error) =
             persist_compaction(self.session, &compaction, &source_snapshot, self.strategy).await
@@ -245,11 +286,13 @@ impl CompactionPipeline<'_> {
             };
         }
 
+        let post_compact_message_count =
+            compaction.summary_messages.len() + compaction.retained_messages.len();
         if let Err(error) = dispatch_post_compact(
             self.extension_runner,
             self.hook_call.clone(),
             trigger,
-            source_snapshot.messages.len(),
+            post_compact_message_count,
             &compaction,
         )
         .await
@@ -265,25 +308,33 @@ impl CompactionPipeline<'_> {
 }
 
 pub(crate) async fn try_provider_input_tokens(
-    session: &Session,
+    model_selection: &ModelSelection,
     llm: &Arc<dyn LlmProvider>,
     messages: Vec<Arc<LlmMessage>>,
     tools: &[ToolDefinition],
     stage: &'static str,
+    cancellation: &CancellationToken,
 ) -> Option<usize> {
+    if cancellation.is_cancelled() {
+        return None;
+    }
     tracing::debug!(
         target: "astrcode::perf",
         stage,
         "provider count_tokens call"
     );
-    match llm.count_input_tokens(messages, tools.to_vec()).await {
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return None,
+        result = llm.count_input_tokens(messages, tools.to_vec()) => result,
+    };
+    match result {
         Ok(count) => match usize::try_from(count.input_tokens) {
             Ok(tokens) => Some(tokens),
             Err(_) => {
-                let effective = session.runtime_services().read_effective();
                 tracing::warn!(
-                    provider = %effective.llm.provider_kind,
-                    model = %effective.llm.model_id,
+                    provider = %model_selection.provider_kind,
+                    model = %model_selection.model,
                     stage,
                     input_tokens = count.input_tokens,
                     max_tokens = usize::MAX,
@@ -293,10 +344,9 @@ pub(crate) async fn try_provider_input_tokens(
             },
         },
         Err(error) => {
-            let effective = session.runtime_services().read_effective();
             tracing::warn!(
-                provider = %effective.llm.provider_kind,
-                model = %effective.llm.model_id,
+                provider = %model_selection.provider_kind,
+                model = %model_selection.model,
                 stage,
                 error = %error,
                 "provider input token count unavailable; falling back to local estimate"
@@ -307,11 +357,13 @@ pub(crate) async fn try_provider_input_tokens(
 }
 
 async fn update_compaction_token_counts(
-    session: &Session,
+    model_selection: &ModelSelection,
     llm: &Arc<dyn LlmProvider>,
     tools: &[ToolDefinition],
     snapshot: &ContextSnapshot,
     compaction: &mut CompactResult,
+    reusable_pre_tokens: Option<usize>,
+    cancellation: &CancellationToken,
 ) {
     let compacted_messages = compaction
         .summary_messages
@@ -319,22 +371,31 @@ async fn update_compaction_token_counts(
         .chain(&compaction.retained_messages)
         .map(|message| Arc::new(message.clone()))
         .collect();
-    let (pre_tokens, post_tokens) = tokio::join!(
-        try_provider_input_tokens(
-            session,
-            llm,
-            snapshot.request_messages(snapshot.messages.clone()),
-            tools,
-            "compact_pre_tokens",
-        ),
-        try_provider_input_tokens(
-            session,
-            llm,
-            snapshot.request_messages(compacted_messages),
-            tools,
-            "compact_post_tokens",
-        ),
+    let pre_fut = async {
+        match reusable_pre_tokens {
+            Some(tokens) => Some(tokens),
+            None => {
+                try_provider_input_tokens(
+                    model_selection,
+                    llm,
+                    snapshot.request_messages(snapshot.messages.clone()),
+                    tools,
+                    "compact_pre_tokens",
+                    cancellation,
+                )
+                .await
+            },
+        }
+    };
+    let post_fut = try_provider_input_tokens(
+        model_selection,
+        llm,
+        snapshot.request_messages(compacted_messages),
+        tools,
+        "compact_post_tokens",
+        cancellation,
     );
+    let (pre_tokens, post_tokens) = tokio::join!(pre_fut, post_fut);
     if let Some(tokens) = pre_tokens {
         compaction.pre_tokens = tokens;
     }
@@ -412,17 +473,24 @@ async fn request_compact_summary(
     llm: Arc<dyn LlmProvider>,
     messages: Vec<LlmMessage>,
     max_output_tokens: usize,
+    cancellation: CancellationToken,
 ) -> Result<String, CompactError> {
-    let rx = llm
-        .generate_request(
-            LlmRequest::new(messages.into_iter().map(Arc::new).collect(), vec![])
-                .with_max_output_tokens(max_output_tokens),
-        )
-        .await
-        .map_err(CompactError::Llm)?;
-    llm::collect_stream_text(rx)
-        .await
-        .map_err(CompactError::Llm)
+    let request = LlmRequest::new(messages.into_iter().map(Arc::new).collect(), vec![])
+        .with_max_output_tokens(max_output_tokens);
+    let rx = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            return Err(CompactError::Llm(LlmError::transport("compaction cancelled")));
+        }
+        result = llm.generate_request(request) => result.map_err(CompactError::Llm)?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            Err(CompactError::Llm(LlmError::transport("compaction cancelled")))
+        }
+        result = llm::collect_stream_text(rx) => result.map_err(CompactError::Llm),
+    }
 }
 
 #[cfg(test)]

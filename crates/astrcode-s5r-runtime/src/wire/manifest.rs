@@ -92,6 +92,9 @@ pub enum ManifestHook {
     ToolInputTransform(ToolHookManifest),
     PreToolUse(ToolHookManifest),
     PostToolUse(ToolHookManifest),
+    PostToolUseFailure(CommonHookManifest),
+    ToolApprovalRequested(CommonHookManifest),
+    ToolApprovalResolved(CommonHookManifest),
     ContinueAfterStop(ContinueAfterStopHookManifest),
     PreCompact(CommonHookManifest),
     PostCompact(CommonHookManifest),
@@ -106,10 +109,13 @@ pub enum ManifestHook {
     BeforeProviderRequest(CommonHookManifest),
     ProviderContribution(CommonHookManifest),
     AfterProviderResponse(CommonHookManifest),
+    ProviderRetry(CommonHookManifest),
     UserPromptSubmit(CommonHookManifest),
     UserMessageEnvelope(CommonHookManifest),
     PromptBuild(CommonHookManifest),
     PostRecap(CommonHookManifest),
+    SubagentSpawned(CommonHookManifest),
+    SubagentCompleted(CommonHookManifest),
 }
 
 /// Declaration payload for most hooks: mode and an optional priority only.
@@ -194,13 +200,19 @@ impl ManifestHook {
                 LifecycleEvent::TurnAborted => Self::TurnAborted(common(mode)),
                 LifecycleEvent::StepStart => Self::StepStart(common(mode)),
                 LifecycleEvent::StepEnd => Self::StepEnd(common(mode)),
+                LifecycleEvent::PostToolUseFailure => Self::PostToolUseFailure(common(mode)),
+                LifecycleEvent::ToolApprovalRequested => Self::ToolApprovalRequested(common(mode)),
+                LifecycleEvent::ToolApprovalResolved => Self::ToolApprovalResolved(common(mode)),
                 LifecycleEvent::BeforeProviderRequest => Self::BeforeProviderRequest(common(mode)),
                 LifecycleEvent::ProviderContribution => Self::ProviderContribution(common(mode)),
                 LifecycleEvent::AfterProviderResponse => Self::AfterProviderResponse(common(mode)),
+                LifecycleEvent::ProviderRetry => Self::ProviderRetry(common(mode)),
                 LifecycleEvent::UserPromptSubmit => Self::UserPromptSubmit(common(mode)),
                 LifecycleEvent::UserMessageEnvelope => Self::UserMessageEnvelope(common(mode)),
                 LifecycleEvent::PromptBuild => Self::PromptBuild(common(mode)),
                 LifecycleEvent::PostRecap => Self::PostRecap(common(mode)),
+                LifecycleEvent::SubagentSpawned => Self::SubagentSpawned(common(mode)),
+                LifecycleEvent::SubagentCompleted => Self::SubagentCompleted(common(mode)),
             },
         }
     }
@@ -211,6 +223,9 @@ impl ManifestHook {
             Self::ToolInputTransform(_) => LifecycleEvent::ToolInputTransform,
             Self::PreToolUse(_) => LifecycleEvent::PreToolUse,
             Self::PostToolUse(_) => LifecycleEvent::PostToolUse,
+            Self::PostToolUseFailure(_) => LifecycleEvent::PostToolUseFailure,
+            Self::ToolApprovalRequested(_) => LifecycleEvent::ToolApprovalRequested,
+            Self::ToolApprovalResolved(_) => LifecycleEvent::ToolApprovalResolved,
             Self::ContinueAfterStop(_) => LifecycleEvent::ContinueAfterStop,
             Self::PreCompact(_) => return CompactEvent::PreCompact.into(),
             Self::PostCompact(_) => return CompactEvent::PostCompact.into(),
@@ -225,10 +240,13 @@ impl ManifestHook {
             Self::BeforeProviderRequest(_) => LifecycleEvent::BeforeProviderRequest,
             Self::ProviderContribution(_) => LifecycleEvent::ProviderContribution,
             Self::AfterProviderResponse(_) => LifecycleEvent::AfterProviderResponse,
+            Self::ProviderRetry(_) => LifecycleEvent::ProviderRetry,
             Self::UserPromptSubmit(_) => LifecycleEvent::UserPromptSubmit,
             Self::UserMessageEnvelope(_) => LifecycleEvent::UserMessageEnvelope,
             Self::PromptBuild(_) => LifecycleEvent::PromptBuild,
             Self::PostRecap(_) => LifecycleEvent::PostRecap,
+            Self::SubagentSpawned(_) => LifecycleEvent::SubagentSpawned,
+            Self::SubagentCompleted(_) => LifecycleEvent::SubagentCompleted,
         };
         event.into()
     }
@@ -251,13 +269,19 @@ impl ManifestHook {
             | Self::TurnAborted(p)
             | Self::StepStart(p)
             | Self::StepEnd(p)
+            | Self::PostToolUseFailure(p)
+            | Self::ToolApprovalRequested(p)
+            | Self::ToolApprovalResolved(p)
             | Self::BeforeProviderRequest(p)
             | Self::ProviderContribution(p)
             | Self::AfterProviderResponse(p)
+            | Self::ProviderRetry(p)
             | Self::UserPromptSubmit(p)
             | Self::UserMessageEnvelope(p)
             | Self::PromptBuild(p)
-            | Self::PostRecap(p) => p.mode,
+            | Self::PostRecap(p)
+            | Self::SubagentSpawned(p)
+            | Self::SubagentCompleted(p) => p.mode,
         }
     }
 
@@ -275,13 +299,19 @@ impl ManifestHook {
             | Self::TurnAborted(p)
             | Self::StepStart(p)
             | Self::StepEnd(p)
+            | Self::PostToolUseFailure(p)
+            | Self::ToolApprovalRequested(p)
+            | Self::ToolApprovalResolved(p)
             | Self::BeforeProviderRequest(p)
             | Self::ProviderContribution(p)
             | Self::AfterProviderResponse(p)
+            | Self::ProviderRetry(p)
             | Self::UserPromptSubmit(p)
             | Self::UserMessageEnvelope(p)
             | Self::PromptBuild(p)
-            | Self::PostRecap(p) => p.priority,
+            | Self::PostRecap(p)
+            | Self::SubagentSpawned(p)
+            | Self::SubagentCompleted(p) => p.priority,
         }
     }
 
@@ -301,13 +331,19 @@ impl ManifestHook {
             | Self::TurnAborted(p)
             | Self::StepStart(p)
             | Self::StepEnd(p)
+            | Self::PostToolUseFailure(p)
+            | Self::ToolApprovalRequested(p)
+            | Self::ToolApprovalResolved(p)
             | Self::BeforeProviderRequest(p)
             | Self::ProviderContribution(p)
             | Self::AfterProviderResponse(p)
+            | Self::ProviderRetry(p)
             | Self::UserPromptSubmit(p)
             | Self::UserMessageEnvelope(p)
             | Self::PromptBuild(p)
-            | Self::PostRecap(p) => &mut p.priority,
+            | Self::PostRecap(p)
+            | Self::SubagentSpawned(p)
+            | Self::SubagentCompleted(p) => &mut p.priority,
         };
         *slot = priority;
     }

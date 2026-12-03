@@ -4133,3 +4133,205 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
     assert_eq!(Arc::strong_count(&session_ops), 1);
     assert!(startup_rx.is_closed());
 }
+
+#[tokio::test]
+async fn continue_after_stop_enforces_per_hook_limits_independently() {
+    use std::collections::HashMap;
+
+    let unlimited_calls = Arc::new(AtomicUsize::new(0));
+    let limited_calls = Arc::new(AtomicUsize::new(0));
+    let runner = ExtensionRunner::new(Duration::from_secs(1));
+    runner
+        .register(Arc::new(ContinueAfterStopProbeExtension {
+            id: "a-limited-once",
+            options: ContinueAfterStopOptions::limited(1),
+            calls: Arc::clone(&limited_calls),
+        }))
+        .await
+        .unwrap();
+    runner
+        .register(Arc::new(ContinueAfterStopProbeExtension {
+            id: "z-unlimited",
+            options: ContinueAfterStopOptions::default(),
+            calls: Arc::clone(&unlimited_calls),
+        }))
+        .await
+        .unwrap();
+
+    let per_hook = Arc::new(std::sync::Mutex::new(HashMap::<String, u32>::new()));
+    // First call: a-limited-once handles it and increments only its own budget.
+    let first = runner
+        .emit_continue_after_stop(
+            continue_after_stop_ctx(0)
+                .map_payload(|p| p.with_per_hook_continuations(Arc::clone(&per_hook))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first, ContinueAfterStopResult::ContinueOneStep);
+    assert_eq!(limited_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(unlimited_calls.load(Ordering::SeqCst), 0);
+
+    // Second call: a-limited-once is exhausted (used=1 == max=1), so z-unlimited takes over.
+    let second = runner
+        .emit_continue_after_stop(
+            continue_after_stop_ctx(1)
+                .map_payload(|p| p.with_per_hook_continuations(Arc::clone(&per_hook))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second, ContinueAfterStopResult::ContinueOneStep);
+    assert_eq!(limited_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(unlimited_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn post_compact_isolates_handler_errors_so_sibling_extensions_still_run() {
+    use astrcode_extension_sdk::extension::{PostCompactContext, PostCompactHandler};
+
+    struct FailingPostCompactExt;
+    struct FailingPostCompactHandler;
+    struct RecordingPostCompactExt(Arc<AtomicUsize>);
+    struct RecordingPostCompactHandler(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl PostCompactHandler for FailingPostCompactHandler {
+        async fn handle(&self, _ctx: PostCompactContext) -> Result<(), ExtensionError> {
+            Err(ExtensionError::Internal("post compact boom".into()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for FailingPostCompactExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(
+                "a-failing-post-compact",
+                &[ExtensionCapability::SessionHistory],
+            )
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_post_compact(0, Arc::new(FailingPostCompactHandler));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PostCompactHandler for RecordingPostCompactHandler {
+        async fn handle(&self, _ctx: PostCompactContext) -> Result<(), ExtensionError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for RecordingPostCompactExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(
+                "z-sibling-post-compact",
+                &[ExtensionCapability::SessionHistory],
+            )
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_post_compact(
+                0,
+                Arc::new(RecordingPostCompactHandler(Arc::clone(&self.0))),
+            );
+        }
+    }
+
+    let sibling_calls = Arc::new(AtomicUsize::new(0));
+    let runner = ExtensionRunner::new(Duration::from_secs(1));
+    runner
+        .register(Arc::new(FailingPostCompactExt))
+        .await
+        .unwrap();
+    runner
+        .register(Arc::new(RecordingPostCompactExt(Arc::clone(
+            &sibling_calls,
+        ))))
+        .await
+        .unwrap();
+
+    let ctx = astrcode_core::hooks::runtime_post_compact_context(
+        runtime_hook_call(),
+        astrcode_core::compaction::CompactTrigger::ManualCommand,
+        2,
+        100,
+        20,
+        "summary".into(),
+    );
+    let err = TurnExtensionViewProvider::turn_extension_view(&runner)
+        .turn_hooks()
+        .notify_post_compact(ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("post compact boom"));
+    assert_eq!(
+        sibling_calls.load(Ordering::SeqCst),
+        1,
+        "sibling PostCompact handler must still execute when an earlier handler fails"
+    );
+}
+
+#[tokio::test]
+async fn before_provider_request_returns_append_delta_without_copying_base_messages() {
+    struct AppendOnlyProviderExt;
+    struct AppendOnlyProviderHandler;
+
+    #[async_trait::async_trait]
+    impl ProviderHandler for AppendOnlyProviderHandler {
+        async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
+            Ok(ProviderResult::AppendMessages {
+                messages: vec![astrcode_core::llm::LlmMessage::user("injected reminder")],
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for AppendOnlyProviderExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(
+                "append-only-provider",
+                &[ExtensionCapability::ProviderRequest],
+            )
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_before_provider_request(
+                HookMode::Blocking,
+                0,
+                Arc::new(AppendOnlyProviderHandler),
+            );
+        }
+    }
+
+    let runner = ExtensionRunner::new(Duration::from_secs(1));
+    runner
+        .register(Arc::new(AppendOnlyProviderExt))
+        .await
+        .unwrap();
+
+    let base_messages = vec![
+        Arc::new(astrcode_core::llm::LlmMessage::user("base 1")),
+        Arc::new(astrcode_core::llm::LlmMessage::assistant("base 2")),
+    ];
+    let result = runner
+        .emit_provider(
+            ProviderEvent::BeforeRequest,
+            runtime_provider_context(
+                runtime_hook_call(),
+                ProviderRequestId::new("req-append"),
+                base_messages,
+            ),
+        )
+        .await
+        .unwrap();
+
+    match result {
+        ProviderResult::AppendMessages { messages } => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].joined_display_text("\n"), "injected reminder");
+        },
+        other => panic!("expected AppendMessages delta, got {other:?}"),
+    }
+}

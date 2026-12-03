@@ -27,12 +27,6 @@ pub struct ToolRegistry {
     tools: BTreeMap<String, RegisteredTool>,
 }
 
-/// 工具定义与其 prompt 元数据的配对，供 prompt 构建与 turn state 共享同一数据形状。
-pub(crate) struct DefinitionWithPromptMetadata {
-    pub(crate) definition: ToolDefinition,
-    pub(crate) prompt_metadata: Option<ToolPromptMetadata>,
-}
-
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ToolRegistryError {
     #[error("duplicate tool registered: {0}")]
@@ -66,6 +60,10 @@ impl ToolRegistry {
         Ok(())
     }
 
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
     pub fn list_definitions(&self) -> Vec<ToolDefinition> {
         self.tools
             .values()
@@ -73,12 +71,10 @@ impl ToolRegistry {
             .collect()
     }
 
-    pub(crate) fn list_definitions_with_prompt_metadata(
-        &self,
-    ) -> Vec<DefinitionWithPromptMetadata> {
+    pub(crate) fn list_tool_snapshots(&self) -> Vec<crate::deferred_tools::ToolSnapshot> {
         self.tools
             .values()
-            .map(|entry| DefinitionWithPromptMetadata {
+            .map(|entry| crate::deferred_tools::ToolSnapshot {
                 definition: entry.definition.clone(),
                 prompt_metadata: entry.prompt_metadata.clone(),
             })
@@ -107,7 +103,11 @@ impl ToolRegistry {
             .tools
             .get(name)
             .ok_or_else(|| ToolError::NotFound(name.into()))?;
-        normalize_stringified_booleans(args, &entry.definition.parameters);
+        normalize_stringified_booleans(
+            args,
+            &entry.definition.parameters,
+            &entry.definition.parameters,
+        );
         if entry.definition.strict {
             normalize_strict_arguments(
                 args,
@@ -198,9 +198,18 @@ impl ToolRegistry {
     }
 }
 
-fn normalize_stringified_booleans(arguments: &mut Value, schema: &Value) -> usize {
+fn schema_type_includes_boolean(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind == "boolean",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "boolean"),
+        _ => false,
+    }
+}
+
+fn normalize_stringified_booleans(arguments: &mut Value, schema: &Value, root_schema: &Value) {
+    let schema = resolve_local_schema(schema, root_schema).unwrap_or(schema);
     match arguments {
-        Value::String(raw) if schema["type"] == "boolean" => {
+        Value::String(raw) if schema_type_includes_boolean(schema) => {
             let normalized = match raw.trim().to_ascii_lowercase().as_str() {
                 "true" => Some(true),
                 "false" => Some(false),
@@ -208,37 +217,31 @@ fn normalize_stringified_booleans(arguments: &mut Value, schema: &Value) -> usiz
             };
             if let Some(normalized) = normalized {
                 *arguments = Value::Bool(normalized);
-                1
-            } else {
-                0
             }
         },
-        Value::Object(values) => schema["properties"]
-            .as_object()
-            .map(|properties| {
-                values
-                    .iter_mut()
-                    .filter_map(|(name, value)| {
-                        properties
-                            .get(name)
-                            .map(|field_schema| normalize_stringified_booleans(value, field_schema))
-                    })
-                    .sum()
-            })
-            .unwrap_or_default(),
-        Value::Array(values) => match &schema["items"] {
-            Value::Array(item_schemas) => values
-                .iter_mut()
-                .zip(item_schemas)
-                .map(|(value, item_schema)| normalize_stringified_booleans(value, item_schema))
-                .sum(),
-            Value::Object(_) => values
-                .iter_mut()
-                .map(|value| normalize_stringified_booleans(value, &schema["items"]))
-                .sum(),
-            _ => 0,
+        Value::Object(values) => {
+            if let Some(properties) = schema["properties"].as_object() {
+                for (name, value) in values {
+                    if let Some(field_schema) = properties.get(name) {
+                        normalize_stringified_booleans(value, field_schema, root_schema);
+                    }
+                }
+            }
         },
-        _ => 0,
+        Value::Array(values) => match &schema["items"] {
+            Value::Array(item_schemas) => {
+                for (value, item_schema) in values.iter_mut().zip(item_schemas) {
+                    normalize_stringified_booleans(value, item_schema, root_schema);
+                }
+            },
+            Value::Object(_) => {
+                for value in values {
+                    normalize_stringified_booleans(value, &schema["items"], root_schema);
+                }
+            },
+            _ => {},
+        },
+        _ => {},
     }
 }
 
@@ -289,22 +292,36 @@ fn normalize_strict_arguments(value: &mut Value, schema: &Value, root_schema: &V
                 }
             }
         },
-        (Value::Array(arguments), Value::Object(schema)) => {
-            // 数组元素按 items schema 递归归一化（元素内的 null 规则与对象属性一致）。
-            if let Some(item_schema) = schema.get("items") {
+        (Value::Array(arguments), Value::Object(schema)) => match schema.get("items") {
+            Some(Value::Array(item_schemas)) => {
+                for (argument, item_schema) in arguments.iter_mut().zip(item_schemas) {
+                    normalize_strict_arguments(argument, item_schema, root_schema);
+                }
+            },
+            Some(item_schema) => {
                 for argument in arguments {
                     normalize_strict_arguments(argument, item_schema, root_schema);
                 }
-            }
+            },
+            None => {},
         },
         _ => {},
     }
 }
 
-fn resolve_local_schema<'a>(schema: &'a Value, root_schema: &'a Value) -> Option<&'a Value> {
-    let reference = schema.get("$ref")?.as_str()?;
-    let pointer = reference.strip_prefix('#')?;
-    root_schema.pointer(pointer)
+fn resolve_local_schema<'a>(mut schema: &'a Value, root_schema: &'a Value) -> Option<&'a Value> {
+    let mut visited = Vec::new();
+    let mut resolved_any = false;
+    while let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if visited.contains(&reference) {
+            return None;
+        }
+        visited.push(reference);
+        let pointer = reference.strip_prefix('#')?;
+        schema = root_schema.pointer(pointer)?;
+        resolved_any = true;
+    }
+    resolved_any.then_some(schema)
 }
 
 fn schema_allows_null(schema: &Value, root_schema: &Value, visited_refs: &mut Vec<String>) -> bool {
@@ -551,7 +568,7 @@ mod tests {
             "items": [{"flag": "TRUE"}, {"flag": null}]
         });
 
-        assert_eq!(normalize_stringified_booleans(&mut arguments, &schema), 1);
+        normalize_stringified_booleans(&mut arguments, &schema, &schema);
         normalize_strict_arguments(&mut arguments, &schema, &schema);
 
         assert_eq!(

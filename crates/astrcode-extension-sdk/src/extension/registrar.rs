@@ -585,6 +585,26 @@ impl ExtensionRegistrations {
         )?;
 
         for (event, mode, _, _) in &self.lifecycle {
+            if matches!(
+                event,
+                LifecycleEvent::ToolInputTransform
+                    | LifecycleEvent::PreToolUse
+                    | LifecycleEvent::PostToolUse
+                    | LifecycleEvent::BeforeProviderRequest
+                    | LifecycleEvent::ProviderContribution
+                    | LifecycleEvent::ContinueAfterStop
+                    | LifecycleEvent::UserMessageEnvelope
+                    | LifecycleEvent::PromptBuild
+            ) {
+                return Err(invalid_registration(
+                    extension_id,
+                    format!(
+                        "lifecycle event `{}` requires its typed registration method instead of \
+                         `on_lifecycle`",
+                        event.as_str()
+                    ),
+                ));
+            }
             if *mode == HookMode::Blocking && !lifecycle_event_allows_blocking(event) {
                 return Err(RegistrationError::InvalidLifecycleMode {
                     extension_id: extension_id.to_owned(),

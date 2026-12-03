@@ -13,18 +13,20 @@ use astrcode_core::{
         ProviderContributionId, ProviderResult, RuntimeProviderContext,
         RuntimeProviderSettlementContext,
     },
-    llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, LlmTokenUsage, ModelLimits},
-    runtime_ports::{
-        NoopRuntimePorts, ProviderRequestAcknowledgements, ProviderRequestPreparation,
-        RuntimePortError, TurnHooks,
+    llm::{
+        LlmError, LlmEvent, LlmProvider, LlmRequest, LlmTokenUsage, ModelLimits,
+        testing::ScriptedLlm,
     },
-    types::{new_session_id, new_turn_id},
+    runtime_ports::{
+        ProviderRequestAcknowledgements, ProviderRequestPreparation, RuntimePortError, TurnHooks,
+    },
+    types::new_turn_id,
 };
-use astrcode_session::{Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeState};
-use astrcode_storage::{EventReader, SessionStore, in_memory::InMemoryEventStore};
+use astrcode_storage::{EventReader, in_memory::InMemoryEventStore};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 mod common;
+use common::{TestSession, TestSessionBuilder};
 
 #[derive(Default)]
 struct RecordingAckHandler {
@@ -145,23 +147,7 @@ impl LlmProvider for FailThenSucceedLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        test_model_limits()
-    }
-}
-
-struct SuccessfulLlm;
-
-#[async_trait::async_trait]
-impl LlmProvider for SuccessfulLlm {
-    async fn generate_request(
-        &self,
-        _request: LlmRequest,
-    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-        Ok(successful_stream())
-    }
-
-    fn model_limits(&self) -> ModelLimits {
-        test_model_limits()
+        ModelLimits::testing(4096)
     }
 }
 
@@ -179,7 +165,7 @@ impl LlmProvider for OverflowLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        test_model_limits()
+        ModelLimits::testing(4096)
     }
 }
 
@@ -201,69 +187,49 @@ impl LlmProvider for BlockingLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        test_model_limits()
+        ModelLimits::testing(4096)
     }
+}
+
+fn successful_events() -> Vec<LlmEvent> {
+    vec![
+        LlmEvent::Usage {
+            usage: LlmTokenUsage {
+                input_tokens: Some(10),
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                input_accounting: None,
+                output_tokens: Some(2),
+                reasoning_output_tokens: None,
+                total_tokens: Some(12),
+                source: None,
+            },
+        },
+        LlmEvent::ContentDelta { delta: "ok".into() },
+        LlmEvent::Done {
+            finish_reason: "stop".into(),
+        },
+    ]
 }
 
 fn successful_stream() -> mpsc::UnboundedReceiver<LlmEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
-    tx.send(LlmEvent::Usage {
-        usage: LlmTokenUsage {
-            input_tokens: Some(10),
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            input_accounting: None,
-            output_tokens: Some(2),
-            reasoning_output_tokens: None,
-            total_tokens: Some(12),
-            source: None,
-        },
-    })
-    .unwrap();
-    tx.send(LlmEvent::ContentDelta { delta: "ok".into() })
-        .unwrap();
-    tx.send(LlmEvent::Done {
-        finish_reason: "stop".into(),
-    })
-    .unwrap();
-    rx
-}
-
-fn test_model_limits() -> ModelLimits {
-    ModelLimits {
-        max_input_tokens: 200_000,
-        max_output_tokens: 4096,
+    for event in successful_events() {
+        tx.send(event).unwrap();
     }
+    rx
 }
 
 async fn spawn_session(
     store: Arc<InMemoryEventStore>,
     llm: Arc<dyn LlmProvider>,
     hooks: Arc<RecordingHooks>,
-) -> Session {
-    let noop = Arc::new(NoopRuntimePorts);
-    let extension_ports =
-        SessionExtensionPorts::from_immutable_ports(noop.clone(), noop.clone(), hooks, noop);
-    let services = common::test_runtime_services_with_extensions(llm, extension_ports);
-    let session_id = new_session_id();
-    let store_port: Arc<dyn SessionStore> = store;
-    let runtime = Arc::new(SessionRuntimeState::new(session_id.clone(), store_port));
-    let working_dir = std::env::temp_dir().join(session_id.as_str());
-    std::fs::create_dir_all(&working_dir).unwrap();
-    Session::create_with_params(SessionCreateParams {
-        working_dir: working_dir.to_string_lossy().into_owned(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime,
-        runtime_services: services,
-    })
-    .await
-    .unwrap()
+) -> TestSession {
+    TestSessionBuilder::new(llm)
+        .store(store)
+        .turn_hooks(hooks)
+        .build()
+        .await
 }
 
 #[tokio::test]
@@ -331,7 +297,7 @@ async fn contribution_settlement_requires_durable_success_and_keeps_exact_handle
     let sync_failure_hooks = RecordingHooks::new(Arc::clone(&sync_failure_store));
     let sync_failure_session = spawn_session(
         Arc::clone(&sync_failure_store),
-        Arc::new(SuccessfulLlm),
+        Arc::new(ScriptedLlm::always(successful_events()).with_limits(ModelLimits::testing(4096))),
         Arc::clone(&sync_failure_hooks),
     )
     .await;

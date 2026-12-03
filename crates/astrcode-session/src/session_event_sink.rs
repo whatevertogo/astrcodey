@@ -62,18 +62,22 @@ pub struct SessionEventSink {
     state: Mutex<SinkState>,
 }
 
-type DeferredEvents = Arc<Mutex<Vec<Arc<Event>>>>;
+struct DeferredEntry {
+    token: u64,
+    events: Vec<Arc<Event>>,
+}
 
 struct PublicationState {
     observer: Arc<dyn SessionEventObserver>,
-    deferred: Mutex<HashMap<SessionId, DeferredEvents>>,
+    next_defer_token: std::sync::atomic::AtomicU64,
+    deferred: Mutex<HashMap<SessionId, DeferredEntry>>,
 }
 
 impl SessionEventObserver for PublicationState {
     fn publish(&self, event: Arc<Event>) {
-        let deferred = self.deferred.lock();
-        if let Some(events) = deferred.get(&event.session_id) {
-            events.lock().push(event);
+        let mut deferred = self.deferred.lock();
+        if let Some(entry) = deferred.get_mut(&event.session_id) {
+            entry.events.push(event);
             return;
         }
         drop(deferred);
@@ -84,14 +88,14 @@ impl SessionEventObserver for PublicationState {
 pub struct SessionEventPublicationGuard {
     publication: Arc<PublicationState>,
     session_id: SessionId,
-    events: DeferredEvents,
+    token: u64,
     finished: bool,
 }
 
 impl SessionEventPublicationGuard {
     pub fn commit(mut self) {
         self.publication
-            .commit_deferred(&self.session_id, &self.events);
+            .commit_deferred(&self.session_id, self.token);
         self.finished = true;
     }
 }
@@ -100,7 +104,7 @@ impl Drop for SessionEventPublicationGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.publication
-                .discard_deferred(&self.session_id, &self.events);
+                .discard_deferred(&self.session_id, self.token);
         }
     }
 }
@@ -109,20 +113,19 @@ impl PublicationState {
     /// 提交 defer 期间收集的事件，按入队顺序发布。
     ///
     /// 竞态说明：发布循环在**释放 `deferred` 锁**之后才向 observer 派发事件，期间
-    /// 同一 session 的新事件可能再次被 `publish` 路由进 defer 表（`deferred.get` 命中），
-    /// 因此必须回环重取，直到表中不再是本 guard 的 `events`（新的 defer 抢占）或取空移除。
-    /// 任何"只取一次"的简化都会在并发下丢事件或乱序。
-    fn commit_deferred(&self, session_id: &SessionId, events: &DeferredEvents) {
+    /// 同一 session 的新事件可能再次被 `publish` 路由进 defer 表（`deferred.get_mut` 命中），
+    /// 因此必须回环重取，直到表中不再是本 guard 的 `token`（新的 defer 抢占）或取空移除。
+    fn commit_deferred(&self, session_id: &SessionId, token: u64) {
         loop {
             let mut deferred = self.deferred.lock();
-            let Some(current) = deferred.get(session_id) else {
+            let Some(current) = deferred.get_mut(session_id) else {
                 return;
             };
-            if !Arc::ptr_eq(current, events) {
+            if current.token != token {
                 return;
             }
 
-            let pending = std::mem::take(&mut *events.lock());
+            let pending = std::mem::take(&mut current.events);
             if pending.is_empty() {
                 deferred.remove(session_id);
                 return;
@@ -135,12 +138,12 @@ impl PublicationState {
     }
 
     /// 丢弃 defer 期间收集的事件（guard 析构时），不向 observer 发布。
-    fn discard_deferred(&self, session_id: &SessionId, events: &DeferredEvents) {
+    fn discard_deferred(&self, session_id: &SessionId, token: u64) {
         let mut deferred = self.deferred.lock();
         let Some(current) = deferred.get(session_id) else {
             return;
         };
-        if !Arc::ptr_eq(current, events) {
+        if current.token != token {
             return;
         }
         deferred.remove(session_id);
@@ -163,6 +166,7 @@ impl SessionEventSink {
         Self {
             publication: Arc::new(PublicationState {
                 observer,
+                next_defer_token: std::sync::atomic::AtomicU64::new(1),
                 deferred: Mutex::new(HashMap::new()),
             }),
             state: Mutex::new(SinkState::default()),
@@ -173,20 +177,25 @@ impl SessionEventSink {
         &self,
         session_id: SessionId,
     ) -> Result<SessionEventPublicationGuard, SessionEventPublishError> {
-        let events = Arc::new(Mutex::new(Vec::new()));
+        let token = self
+            .publication
+            .next_defer_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut deferred = self.publication.deferred.lock();
-        match deferred.entry(session_id.clone()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Arc::clone(&events));
-            },
-            std::collections::hash_map::Entry::Occupied(_) => {
-                return Err(SessionEventPublishError::AlreadyDeferred { session_id });
-            },
+        if deferred.contains_key(&session_id) {
+            return Err(SessionEventPublishError::AlreadyDeferred { session_id });
         }
+        deferred.insert(
+            session_id.clone(),
+            DeferredEntry {
+                token,
+                events: Vec::new(),
+            },
+        );
         Ok(SessionEventPublicationGuard {
             publication: Arc::clone(&self.publication),
             session_id,
-            events,
+            token,
             finished: false,
         })
     }
@@ -200,16 +209,17 @@ impl SessionEventSink {
         if state.closed || state.inactive_sessions.contains(session_id) {
             return Err(SessionEventPublishError::Closed);
         }
-        Ok(Arc::clone(
-            state.lanes.entry(session_id.clone()).or_insert_with(|| {
-                let observer: Arc<dyn SessionEventObserver> = self.publication.clone();
-                Arc::new(SessionEventLane::start(
-                    session_id.clone(),
-                    journal,
-                    observer,
-                ))
-            }),
-        ))
+        if let Some(existing) = state.lanes.get(session_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let observer: Arc<dyn SessionEventObserver> = self.publication.clone();
+        let lane = Arc::new(SessionEventLane::start(
+            session_id.clone(),
+            journal,
+            observer,
+        ));
+        state.lanes.insert(session_id.clone(), Arc::clone(&lane));
+        Ok(lane)
     }
 
     pub fn activate(&self, session_id: &SessionId) -> Result<(), SessionEventPublishError> {
@@ -221,7 +231,7 @@ impl SessionEventSink {
         Ok(())
     }
 
-    pub async fn create(
+    pub(crate) async fn create(
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,
@@ -231,7 +241,7 @@ impl SessionEventSink {
             .await
     }
 
-    pub async fn append(
+    pub(crate) async fn append(
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,

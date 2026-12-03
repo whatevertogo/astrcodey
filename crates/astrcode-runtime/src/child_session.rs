@@ -768,6 +768,15 @@ impl ChildSessionCoordinator {
                     .unwrap_or_else(|| "missing".into()),
             });
         }
+        let lifecycle_meta = match &update {
+            ChildRelationUpdate::Completed {
+                child_session_id, ..
+            } => Some((child_session_id.clone(), "completed")),
+            ChildRelationUpdate::Failed {
+                child_session_id, ..
+            } => Some((child_session_id.clone(), "failed")),
+            ChildRelationUpdate::Recycled { .. } => None,
+        };
         parent_session
             .emit_durable(None, update.into_payload())
             .await
@@ -776,6 +785,26 @@ impl ChildSessionCoordinator {
             .sync_durable_events_required(parent_sid)
             .await
             .map_err(TurnScheduleError::SessionManager)?;
+        if let Some((child_session_id, status)) = lifecycle_meta
+            && let Err(error) = parent_session
+                .emit_lifecycle_with_metadata(
+                    astrcode_core::hooks::LifecycleEvent::SubagentCompleted,
+                    serde_json::json!({
+                        "parentSessionId": parent_sid.as_str(),
+                        "childSessionId": child_session_id.as_str(),
+                        "status": status,
+                    }),
+                )
+                .await
+        {
+            tracing::warn!(
+                parent_session_id = %parent_sid,
+                child_session_id = %child_session_id,
+                status,
+                %error,
+                "SubagentCompleted lifecycle hook failed"
+            );
+        }
         Ok(())
     }
 

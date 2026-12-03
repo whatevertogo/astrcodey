@@ -6,7 +6,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use astrcode_core::tool::{FileObservation, FileObservationStore};
+use astrcode_core::{
+    hostpaths::{
+        has_sensitive_path_component, is_sensitive_path_component,
+        pattern_explicitly_targets_sensitive_path,
+    },
+    tool::{FileObservation, FileObservationStore},
+};
 use astrcode_extension_sdk::{
     extension::{ExtensionCapability, ExtensionTasks},
     host::{
@@ -1527,34 +1533,7 @@ pub(super) fn reject_sensitive_path(relative_path: &str) -> Result<(), ErrorPayl
 }
 
 fn is_sensitive_path(path: &str) -> bool {
-    Path::new(path)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(value) => value.to_str(),
-            _ => None,
-        })
-        .any(is_sensitive_component)
-}
-
-fn pattern_explicitly_targets_sensitive_path(pattern: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    [
-        ".git",
-        ".ssh",
-        ".aws",
-        ".azure",
-        ".gcloud",
-        ".npmrc",
-        ".env",
-        "credential",
-        "secret",
-        ".pem",
-        ".key",
-        "id_rsa",
-        "id_ed25519",
-    ]
-    .iter()
-    .any(|sensitive| pattern.contains(sensitive))
+    has_sensitive_path_component(Path::new(path))
 }
 
 fn enforce_sensitive_path(
@@ -1568,25 +1547,8 @@ fn enforce_sensitive_path(
     }
 }
 
-// astrcode-session::permission::sensitive_file_ask::SENSITIVE_PATTERNS 有对应的 glob
-// 定义,修改时需同步。
 fn is_sensitive_component(component: &str) -> bool {
-    let name = component.to_ascii_lowercase();
-    name == ".git"
-        || name == ".ssh"
-        || name == ".aws"
-        || name == ".azure"
-        || name == ".gcloud"
-        || name == ".gitconfig"
-        || name == ".npmrc"
-        || name == ".env"
-        || name.starts_with(".env.")
-        || name.starts_with("credentials")
-        || name.starts_with("secret")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.starts_with("id_rsa")
-        || name.starts_with("id_ed25519")
+    is_sensitive_path_component(component)
 }
 
 fn required_non_empty<'a>(value: &'a str, key: &str) -> Result<&'a str, ErrorPayload> {

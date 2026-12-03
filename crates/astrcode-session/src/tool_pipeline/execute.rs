@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    panic::AssertUnwindSafe,
     sync::Arc,
     time::Duration,
 };
@@ -10,6 +11,7 @@ use astrcode_core::{
     tool::{ExecutionMode, ToolDefinition},
     types::ToolCallId,
 };
+use futures_util::FutureExt;
 use tokio::{sync::oneshot, task::JoinSet};
 
 use super::{ToolCalls, events::finish_tool_call};
@@ -60,15 +62,13 @@ impl ToolCalls {
         let mut parallel_batch_start = None;
 
         for position in 0..input.batch.calls.len() {
-            if self.cancellation_token.is_cancelled() {
+            if self.cancellation_token().is_cancelled() {
                 return Err(TurnError::Aborted);
             }
-            let call = input.batch.calls[position].clone();
+            let call = &input.batch.calls[position];
 
-            // 并行调用加入当前并行批次；其余调用必须先 flush：
-            // 并行批次在 flush 时才执行并提交，串行/审批/去重复用调用必须等它完成，
-            // 否则 durable 事件乱序；去重复用还依赖 flush 中 finalize 主调用结果，
-            // 顺序颠倒会死锁。
+            // 并行调用加入当前并行批次；其余调用必须先 flush，保证 durable 事件有序且
+            // 同 step 去重调用在读取前主调用结果已 finalize。
             let joins_parallel = matches!(
                 &call.disposition,
                 PreparedToolDisposition::Execute if call.mode == ExecutionMode::Parallel
@@ -87,6 +87,7 @@ impl ToolCalls {
             }
 
             // 每个分支只产出本调用的 outcome；None 表示已加入并行批次，稍后统一提交。
+            let call = &input.batch.calls[position];
             let outcome = match &call.disposition {
                 PreparedToolDisposition::Rejected { error } => {
                     Some(ToolExecutionOutcome::failed(error.clone()))
@@ -95,18 +96,20 @@ impl ToolCalls {
                     input
                         .state
                         .tool_deduplicator()
-                        .await_same_step_outcome(&call.call_id)
-                        .await,
+                        .same_step_outcome(&call.call_id),
                 ),
-                PreparedToolDisposition::AwaitApprovals(approvals) => Some(
-                    self.request_approvals_and_resolve(
-                        input,
-                        position,
-                        approvals,
-                        Arc::clone(&tools),
+                PreparedToolDisposition::AwaitApprovals(approvals) => {
+                    let approvals = approvals.clone();
+                    Some(
+                        self.request_approvals_and_resolve(
+                            input,
+                            position,
+                            &approvals,
+                            Arc::clone(&tools),
+                        )
+                        .await?,
                     )
-                    .await?,
-                ),
+                },
                 PreparedToolDisposition::Execute if call.mode == ExecutionMode::Parallel => {
                     if parallel_batch_start.is_none() {
                         parallel_batch_start = Some(position);
@@ -122,10 +125,20 @@ impl ToolCalls {
                 },
             };
             if let Some(outcome) = outcome {
+                let was_cancelled = matches!(outcome, ToolExecutionOutcome::Cancelled { .. });
                 discovered_tools.extend(
-                    self.commit_single_outcome(input, uncommitted_calls, position, outcome)
-                        .await?,
+                    self.commit_single_prepared_call(
+                        &input.batch.calls[position],
+                        outcome,
+                        uncommitted_calls,
+                        input.state,
+                        &input.publisher,
+                    )
+                    .await?,
                 );
+                if was_cancelled && self.cancellation_token().is_cancelled() {
+                    return Err(TurnError::Aborted);
+                }
             }
         }
 
@@ -139,6 +152,10 @@ impl ToolCalls {
             )
             .await?,
         );
+
+        if self.cancellation_token().is_cancelled() {
+            return Err(TurnError::Aborted);
+        }
 
         Ok(discovered_tools)
     }
@@ -192,6 +209,18 @@ impl ToolCalls {
             source,
         } in approvals
         {
+            // 同批次前置调用可能刚刚记录了 AllowAlways / DenyAlways，需在弹窗前复查记忆。
+            if let Some(key) = rule_key.as_deref() {
+                if self.turn.shared.approval_history.is_denied_always(key) {
+                    return Ok(ToolExecutionOutcome::failed(format!(
+                        "Denied by session approval memory ({key})"
+                    )));
+                }
+                if self.turn.shared.approval_history.is_allowed_always(key) {
+                    continue;
+                }
+            }
+
             let (tx, rx) = oneshot::channel();
             let runtime = self.session.runtime();
             let _pending_approval =
@@ -207,9 +236,49 @@ impl ToolCalls {
                     arguments: call.tool_input.clone(),
                 })
                 .await?;
+            crate::turn_context::emit_lifecycle_best_effort(
+                self.extension_runner.as_ref(),
+                astrcode_core::hooks::LifecycleEvent::ToolApprovalRequested,
+                self.turn
+                    .shared
+                    .lifecycle_ctx_with_metadata(serde_json::json!({
+                        "callId": call.call_id,
+                        "toolName": call.name,
+                        "prompt": prompt,
+                        "ruleKey": rule_key,
+                        "source": source,
+                    })),
+            )
+            .await;
 
             let (decision, resolution_detail) = tokio::select! {
-                _ = self.cancellation_token.cancelled() => return Err(TurnError::Aborted),
+                biased;
+                _ = self.cancellation_token().cancelled() => {
+                    let detail = "turn aborted while awaiting approval";
+                    let _ = input
+                        .publisher
+                        .durable(DurableEventPayload::ToolApprovalResolved {
+                            call_id: call.call_id.clone().into(),
+                            decision: ApprovalDecision::DenyOnce,
+                            detail: Some(detail.into()),
+                        })
+                        .await;
+                    crate::turn_context::emit_lifecycle_best_effort(
+                        self.extension_runner.as_ref(),
+                        astrcode_core::hooks::LifecycleEvent::ToolApprovalResolved,
+                        astrcode_core::hooks::runtime_lifecycle_context_with_metadata(
+                            self.turn.shared.cleanup_lifecycle_ctx().call().clone(),
+                            serde_json::json!({
+                                "callId": call.call_id,
+                                "toolName": call.name,
+                                "decision": ApprovalDecision::DenyOnce,
+                                "detail": detail,
+                            }),
+                        ),
+                    )
+                    .await;
+                    return Err(TurnError::Aborted);
+                }
                 result = tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx) => {
                     match result {
                         Ok(Ok(decision)) => (decision, None),
@@ -232,6 +301,19 @@ impl ToolCalls {
                     detail: resolution_detail.clone(),
                 })
                 .await?;
+            crate::turn_context::emit_lifecycle_best_effort(
+                self.extension_runner.as_ref(),
+                astrcode_core::hooks::LifecycleEvent::ToolApprovalResolved,
+                self.turn
+                    .shared
+                    .lifecycle_ctx_with_metadata(serde_json::json!({
+                        "callId": call.call_id,
+                        "toolName": call.name,
+                        "decision": decision,
+                        "detail": resolution_detail,
+                    })),
+            )
+            .await;
             if matches!(
                 decision,
                 ApprovalDecision::AllowAlways | ApprovalDecision::DenyAlways
@@ -281,7 +363,7 @@ impl ToolCalls {
             outcomes,
             uncommitted_calls,
             input.state,
-            Arc::clone(&input.publisher),
+            &input.publisher,
         )
         .await
     }
@@ -300,21 +382,29 @@ impl ToolCalls {
         let mut join_set = JoinSet::new();
 
         for _ in 0..max_parallel {
+            if self.cancellation_token().is_cancelled() {
+                break;
+            }
             let Some(call) = pending.next() else { break };
             self.spawn_tool_call(&mut join_set, call, Arc::clone(&tools));
         }
 
-        loop {
-            let joined = join_set.join_next().await;
-            let Some(joined) = joined else {
-                break;
-            };
+        while let Some(joined) = join_set.join_next().await {
             let (index, outcome) = joined?;
             outcomes.insert(index, outcome);
 
-            if let Some(call) = pending.next() {
+            if !self.cancellation_token().is_cancelled()
+                && let Some(call) = pending.next()
+            {
                 self.spawn_tool_call(&mut join_set, call, Arc::clone(&tools));
             }
+        }
+
+        for remaining in pending {
+            outcomes.insert(
+                remaining.index,
+                ToolExecutionOutcome::cancelled("tool execution cancelled", Some(0)),
+            );
         }
         Ok(())
     }
@@ -327,7 +417,26 @@ impl ToolCalls {
     ) {
         let tool_registry = Arc::clone(&self.tool_registry);
         let ctx = self.make_runtime_context(tools);
-        join_set.spawn(async move { execute_tool_call(tool_registry, ctx, call).await });
+        let index = call.index;
+        let tool_name = call.name.clone();
+        join_set.spawn(async move {
+            match AssertUnwindSafe(execute_tool_call(tool_registry, ctx, call))
+                .catch_unwind()
+                .await
+            {
+                Ok(result) => result,
+                Err(panic_payload) => {
+                    let detail = panic_payload_message(panic_payload);
+                    tracing::error!(tool = %tool_name, panic = %detail, "parallel tool task panicked");
+                    (
+                        index,
+                        ToolExecutionOutcome::failed(format!(
+                            "tool `{tool_name}` panicked during execution: {detail}"
+                        )),
+                    )
+                },
+            }
+        });
     }
 
     async fn execute_single_tool(
@@ -343,23 +452,14 @@ impl ToolCalls {
         .await;
         outcome
     }
+}
 
-    async fn commit_single_outcome(
-        &self,
-        input: &mut ExecuteToolBatch<'_>,
-        uncommitted_calls: &mut HashSet<String>,
-        position: usize,
-        outcome: ToolExecutionOutcome,
-    ) -> Result<Vec<String>, TurnError> {
-        let mut outcomes = HashMap::new();
-        outcomes.insert(input.batch.calls[position].index, outcome);
-        self.commit_tool_outcomes(
-            &input.batch.calls[position..position + 1],
-            outcomes,
-            uncommitted_calls,
-            input.state,
-            Arc::clone(&input.publisher),
-        )
-        .await
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }

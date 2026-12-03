@@ -1934,8 +1934,14 @@ impl ExtensionView {
             return Ok(ProviderResult::Allow);
         };
 
+        enum ProviderDelta {
+            Unchanged,
+            Appended(Vec<astrcode_core::llm::LlmMessage>),
+            Replaced,
+        }
+
         let mut ctx = ctx;
-        let mut modified = false;
+        let mut delta = ProviderDelta::Unchanged;
         for (extension_id, mode, handler) in handlers {
             let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
             let handler_ctx = author_hook_context(call, &ctx);
@@ -1960,25 +1966,31 @@ impl ExtensionView {
                 },
                 ProviderResult::ReplaceMessages { messages } => {
                     replace_provider_messages(&mut ctx, messages);
-                    modified = true;
+                    delta = ProviderDelta::Replaced;
                 },
                 ProviderResult::AppendMessages { messages } => {
+                    match &mut delta {
+                        ProviderDelta::Unchanged => {
+                            delta = ProviderDelta::Appended(messages.clone())
+                        },
+                        ProviderDelta::Appended(acc) => acc.extend(messages.iter().cloned()),
+                        ProviderDelta::Replaced => {},
+                    }
                     append_provider_messages(&mut ctx, messages);
-                    modified = true;
                 },
                 ProviderResult::Allow => {},
             }
         }
-        if modified {
-            Ok(ProviderResult::ReplaceMessages {
+        match delta {
+            ProviderDelta::Unchanged => Ok(ProviderResult::Allow),
+            ProviderDelta::Appended(messages) => Ok(ProviderResult::AppendMessages { messages }),
+            ProviderDelta::Replaced => Ok(ProviderResult::ReplaceMessages {
                 messages: ctx
                     .shared_messages()
                     .iter()
                     .map(|message| (**message).clone())
                     .collect(),
-            })
-        } else {
-            Ok(ProviderResult::Allow)
+            }),
         }
     }
 
@@ -1987,8 +1999,14 @@ impl ExtensionView {
         &self,
         ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, ExtensionError> {
+        enum ProviderDelta {
+            Unchanged,
+            Appended(Vec<astrcode_core::llm::LlmMessage>),
+            Replaced,
+        }
+
         let mut ctx = ctx;
-        let mut modified = false;
+        let mut delta = ProviderDelta::Unchanged;
         match self
             .emit_provider(ProviderEvent::BeforeRequest, ctx.clone())
             .await?
@@ -2000,11 +2018,11 @@ impl ExtensionView {
             },
             ProviderResult::ReplaceMessages { messages } => {
                 replace_provider_messages(&mut ctx, messages);
-                modified = true;
+                delta = ProviderDelta::Replaced;
             },
             ProviderResult::AppendMessages { messages } => {
+                delta = ProviderDelta::Appended(messages.clone());
                 append_provider_messages(&mut ctx, messages);
-                modified = true;
             },
             ProviderResult::Allow => {},
         }
@@ -2035,24 +2053,30 @@ impl ExtensionView {
                 PreparedProviderEffect::Unchanged => {},
                 PreparedProviderEffect::ReplaceMessages(messages) => {
                     replace_provider_messages(&mut ctx, messages);
-                    modified = true;
+                    delta = ProviderDelta::Replaced;
                 },
                 PreparedProviderEffect::AppendMessages(messages) => {
+                    match &mut delta {
+                        ProviderDelta::Unchanged => {
+                            delta = ProviderDelta::Appended(messages.clone())
+                        },
+                        ProviderDelta::Appended(acc) => acc.extend(messages.iter().cloned()),
+                        ProviderDelta::Replaced => {},
+                    }
                     append_provider_messages(&mut ctx, messages);
-                    modified = true;
                 },
             }
         }
-        let result = if modified {
-            ProviderResult::ReplaceMessages {
+        let result = match delta {
+            ProviderDelta::Unchanged => ProviderResult::Allow,
+            ProviderDelta::Appended(messages) => ProviderResult::AppendMessages { messages },
+            ProviderDelta::Replaced => ProviderResult::ReplaceMessages {
                 messages: ctx
                     .shared_messages()
                     .iter()
                     .map(|message| (**message).clone())
                     .collect(),
-            }
-        } else {
-            ProviderResult::Allow
+            },
         };
         Ok(ProviderRequestPreparation::from_runtime(
             result,
@@ -2169,34 +2193,53 @@ impl ExtensionView {
         ctx: RuntimePostCompactContext,
     ) -> Result<(), ExtensionError> {
         let index = &self.index;
+        let mut first_error = None;
         for (extension_id, handler) in &index.post_compact {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            self.run_recorded_hook(
-                extension_id,
-                "post_compact",
-                cancellation,
-                handler.handle(handler_ctx),
-            )
-            .await?;
+            let result = match self.make_hook_call_context(extension_id, ctx.call()) {
+                Ok((call, cancellation)) => {
+                    let handler_ctx = author_hook_context(call, &ctx);
+                    self.run_recorded_hook(
+                        extension_id,
+                        "post_compact",
+                        cancellation,
+                        handler.handle(handler_ctx),
+                    )
+                    .await
+                },
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    extension_id,
+                    error = %error,
+                    "post_compact handler failed; continuing remaining handlers"
+                );
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// LLM 自然结束（无 tool call）后询问扩展是否再跑一个 step。
     ///
     /// 按优先级降序；首个返回 [`ContinueAfterStopResult::ContinueOneStep`] 的 blocking
-    /// handler 生效。每个 handler 的每轮预算由插件注册时声明。
+    /// handler 生效。每个 handler 的每轮预算独立计数，避免无限制扩展耗尽受限扩展的配额。
     pub(crate) async fn emit_continue_after_stop(
         &self,
         ctx: RuntimeContinueAfterStopContext,
     ) -> Result<ContinueAfterStopResult, ExtensionError> {
         let index = &self.index;
         for (extension_id, options, handler) in &index.continue_after_stop {
-            if !options.allows(ctx.continuations_this_turn()) {
+            let used = ctx.continuations_for_hook(extension_id);
+            if !options.allows(used) {
                 tracing::debug!(
                     extension_id = %extension_id,
-                    continuations_this_turn = ctx.continuations_this_turn(),
+                    continuations_for_hook = used,
                     "ContinueAfterStop: extension continuation limit exhausted"
                 );
                 continue;
@@ -2212,6 +2255,7 @@ impl ExtensionView {
                 )
                 .await?;
             if result == ContinueAfterStopResult::ContinueOneStep {
+                ctx.record_hook_continuation(extension_id);
                 tracing::debug!(
                     extension_id = %extension_id,
                     "ContinueAfterStop: extension requested one more step"

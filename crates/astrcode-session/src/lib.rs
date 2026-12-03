@@ -19,15 +19,12 @@ mod session_prompt;
 mod session_resource_store;
 mod session_runtime;
 mod session_runtime_services;
-pub(crate) mod session_setup;
-mod session_state;
 mod session_turn;
 pub(crate) mod steer;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tool_deduplicator;
 pub(crate) mod tool_exec;
-pub(crate) mod tool_json_repair;
 pub(crate) mod tool_pipeline;
 mod tool_registry;
 pub(crate) mod tool_results;
@@ -38,7 +35,6 @@ pub(crate) mod turn_publish;
 pub(crate) mod turn_runner;
 pub(crate) mod turn_stages;
 
-pub use payload::{agent_session_completed_payload, agent_session_failed_payload};
 pub use session::{Session, SessionCreateParams, emit_lifecycle_for_read_model};
 pub use session_error::SessionError;
 pub use session_event_sink::{

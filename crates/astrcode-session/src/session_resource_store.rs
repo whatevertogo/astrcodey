@@ -23,14 +23,12 @@ impl SessionResourceStore {
         create: impl FnOnce() -> Arc<SessionRuntimeState>,
     ) -> Arc<SessionRuntimeState> {
         let mut entries = self.entries.lock();
-        match entries.entry(session_id.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let runtime = create();
-                entry.insert(Arc::clone(&runtime));
-                runtime
-            },
+        if let Some(existing) = entries.get(session_id) {
+            return Arc::clone(existing);
         }
+        let runtime = create();
+        entries.insert(session_id.clone(), Arc::clone(&runtime));
+        runtime
     }
 
     /// 仅当资源表是 `runtime` 之外的唯一持有者时移除该实例。

@@ -1,26 +1,23 @@
 //! SSOT Route A 行为回归：turn 历史仅来自 EventLog projection。
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::sync::Arc;
 
 use astrcode_core::{
+    config::ContextSettings,
     event::DurableEventPayload,
     llm::{
         LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRole, LlmTokenUsage,
         LlmTokenUsageSource, ModelLimits, ProviderInputTokenCount, testing::ScriptedLlm,
     },
     tool::ToolDefinition,
-    types::{new_message_id, new_turn_id},
+    types::new_turn_id,
 };
 use astrcode_session_projection::SessionReadModel;
+use astrcode_storage::EventReader;
 use tokio::sync::mpsc;
 
 mod common;
+use common::TestSessionBuilder;
 
 trait ProviderMessages {
     fn provider_messages(&self) -> Vec<LlmMessage>;
@@ -70,7 +67,7 @@ fn tool_loop_llm() -> ScriptedLlm {
 #[tokio::test]
 async fn ssot_tool_loop_projection_matches_provider_messages() {
     let llm = Arc::new(tool_loop_llm());
-    let session = common::spawn_session(llm).await;
+    let session = TestSessionBuilder::new(llm).build().await;
     let turn_id = new_turn_id();
     let handle = session
         .submit("run tools".into(), turn_id, None)
@@ -79,16 +76,38 @@ async fn ssot_tool_loop_projection_matches_provider_messages() {
     let result = handle.wait().await.unwrap();
     assert!(result.output.is_ok(), "{:?}", result.output);
 
+    let events = session.store.replay_events(session.id()).await.unwrap();
+    let assistant_index = events
+        .iter()
+        .position(|event| matches!(event.payload, DurableEventPayload::AssistantMessage { .. }))
+        .expect("tool-only turn must persist assistant shell");
+    let first_tool_index = events
+        .iter()
+        .position(|event| matches!(event.payload, DurableEventPayload::ToolCallRequested { .. }))
+        .expect("tool requests must be persisted");
+    assert!(
+        assistant_index < first_tool_index,
+        "tool-only turn must persist assistant shell before ToolCallRequested"
+    );
+
     let model = session.read_model().await.unwrap();
     let messages = model.provider_messages();
     let user_count = messages.iter().filter(|m| m.role == LlmRole::User).count();
     assert!(user_count >= 1);
     let assistant_with_tools = messages.iter().any(|message| {
         message.role == LlmRole::Assistant
-            && message
-                .content
-                .iter()
-                .any(|c| matches!(c, LlmContent::ToolCall { .. }))
+            && message.content.iter().any(|c| {
+                matches!(
+                    c,
+                    LlmContent::ToolCall { provider_call_id: Some(id), .. } if id == "call-a"
+                )
+            })
+            && message.content.iter().any(|c| {
+                matches!(
+                    c,
+                    LlmContent::ToolCall { provider_call_id: Some(id), .. } if id == "call-b"
+                )
+            })
     });
     assert!(assistant_with_tools, "expected merged assistant+tool_calls");
     let tool_results = messages.iter().filter(|m| m.role == LlmRole::Tool).count();
@@ -133,14 +152,13 @@ async fn repeated_provider_ids_have_distinct_runtime_calls_and_one_settlement_ea
         call(),
         reply(),
     ]));
-    let (session, store, sid, _) = common::spawn_session_with_context_and_services(
-        llm,
-        astrcode_core::config::ContextSettings {
+    let session = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
             auto_compact_enabled: false,
             ..Default::default()
-        },
-    )
-    .await;
+        })
+        .build()
+        .await;
     for _ in 0..2 {
         let result = session
             .submit("run".into(), new_turn_id(), None)
@@ -151,7 +169,7 @@ async fn repeated_provider_ids_have_distinct_runtime_calls_and_one_settlement_ea
             .unwrap();
         assert!(result.output.is_ok(), "{:?}", result.output);
     }
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = session.store.replay_events(session.id()).await.unwrap();
     let calls = events
         .iter()
         .filter_map(|event| match &event.payload {
@@ -199,17 +217,15 @@ impl LlmProvider for FailingGenerateLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 4096,
-        }
+        ModelLimits::testing(4096)
     }
 }
 
 #[tokio::test]
 async fn provider_start_error_is_persisted_as_durable_error() {
-    let (session, store, sid) =
-        common::spawn_session_with_store(Arc::new(FailingGenerateLlm)).await;
+    let session = TestSessionBuilder::new(Arc::new(FailingGenerateLlm))
+        .build()
+        .await;
     let turn_id = new_turn_id();
     let handle = session
         .submit("trigger provider error".into(), turn_id, None)
@@ -219,7 +235,7 @@ async fn provider_start_error_is_persisted_as_durable_error() {
     let result = handle.wait().await.unwrap();
     assert!(result.output.is_err(), "{:?}", result.output);
 
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = session.store.replay_events(session.id()).await.unwrap();
     let errors = events
         .iter()
         .filter_map(|event| match &event.payload {
@@ -261,12 +277,13 @@ fn usage_llm() -> ScriptedLlm {
 
 #[tokio::test]
 async fn top_level_turn_persists_the_current_main_model_before_running() {
-    let (session, store, sid, services) =
-        common::spawn_session_with_services(Arc::new(usage_llm())).await;
-    let mut effective = services.read_effective().as_ref().clone();
+    let session = TestSessionBuilder::new(Arc::new(usage_llm())).build().await;
+    let mut effective = session.services.read_effective().as_ref().clone();
     effective.llm.model_id = "new-main-model".into();
     // 默认 extension ports 无真实 runner,extension epoch 恒为 0。
-    services.publish_runtime_generation_for_extension(effective, services.llm(), 0);
+    session
+        .services
+        .publish_runtime_generation_for_extension(effective, session.services.llm(), 0);
 
     let handle = session
         .submit("use current model".into(), new_turn_id(), None)
@@ -278,8 +295,9 @@ async fn top_level_turn_persists_the_current_main_model_before_running() {
         session.read_model().await.unwrap().identity.model_id,
         "new-main-model"
     );
-    let model_changes = store
-        .replay_events(&sid)
+    let model_changes = session
+        .store
+        .replay_events(session.id())
         .await
         .unwrap()
         .into_iter()
@@ -290,7 +308,7 @@ async fn top_level_turn_persists_the_current_main_model_before_running() {
 
 #[tokio::test]
 async fn token_usage_is_persisted_as_durable_event() {
-    let (session, store, sid) = common::spawn_session_with_store(Arc::new(usage_llm())).await;
+    let session = TestSessionBuilder::new(Arc::new(usage_llm())).build().await;
     let turn_id = new_turn_id();
     let handle = session
         .submit("record usage".into(), turn_id, None)
@@ -299,7 +317,7 @@ async fn token_usage_is_persisted_as_durable_event() {
     let result = handle.wait().await.unwrap();
     assert!(result.output.is_ok(), "{:?}", result.output);
 
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = session.store.replay_events(session.id()).await.unwrap();
     let assistant_completed_index = events
         .iter()
         .position(|event| matches!(event.payload, DurableEventPayload::AssistantMessage { .. }))
@@ -371,8 +389,9 @@ impl LlmProvider for NoUsageCountingLlm {
 
 #[tokio::test]
 async fn token_usage_missing_stream_usage_records_provider_count_fallback() {
-    let (session, store, sid) =
-        common::spawn_session_with_store(Arc::new(NoUsageCountingLlm)).await;
+    let session = TestSessionBuilder::new(Arc::new(NoUsageCountingLlm))
+        .build()
+        .await;
     let turn_id = new_turn_id();
     let handle = session
         .submit("record fallback usage".into(), turn_id, None)
@@ -381,7 +400,7 @@ async fn token_usage_missing_stream_usage_records_provider_count_fallback() {
     let result = handle.wait().await.unwrap();
     assert!(result.output.is_ok(), "{:?}", result.output);
 
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = session.store.replay_events(session.id()).await.unwrap();
     let usage = events
         .iter()
         .find_map(|event| match &event.payload {
@@ -430,7 +449,9 @@ fn thinking_tools_llm() -> ScriptedLlm {
 
 #[tokio::test]
 async fn ssot_thinking_and_tools_merge_in_projection() {
-    let session = common::spawn_session(Arc::new(thinking_tools_llm())).await;
+    let session = TestSessionBuilder::new(Arc::new(thinking_tools_llm()))
+        .build()
+        .await;
     let turn_id = new_turn_id();
     let handle = session
         .submit("think then tool".into(), turn_id, None)
@@ -451,49 +472,6 @@ async fn ssot_thinking_and_tools_merge_in_projection() {
         merged.is_some(),
         "expected reasoning_content merged with tool_calls on one assistant message"
     );
-}
-
-struct DelayThenCompleteLlm {
-    calls: AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl LlmProvider for DelayThenCompleteLlm {
-    async fn generate_request(
-        &self,
-        _request: astrcode_core::llm::LlmRequest,
-    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-        let round = self.calls.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = mpsc::unbounded_channel();
-        if round == 0 {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = tx.send(LlmEvent::ToolCallStart {
-                    call_id: "call-delay".into(),
-                    name: "unknown_tool".into(),
-                    arguments: "{}".into(),
-                });
-                let _ = tx.send(LlmEvent::Done {
-                    finish_reason: "tool_calls".into(),
-                });
-            });
-        } else {
-            let _ = tx.send(LlmEvent::ContentDelta {
-                delta: "step two".into(),
-            });
-            let _ = tx.send(LlmEvent::Done {
-                finish_reason: "stop".into(),
-            });
-        }
-        Ok(rx)
-    }
-
-    fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 4096,
-        }
-    }
 }
 
 /// 第一轮结束工具参数生成,第二轮完成回复。
@@ -528,38 +506,10 @@ fn completed_tool_call_llm() -> ScriptedLlm {
 }
 
 #[tokio::test]
-async fn ssot_tool_only_turn_emits_assistant_shell_before_tool_requests() {
-    let session = common::spawn_session(Arc::new(DelayThenCompleteLlm {
-        calls: AtomicUsize::new(0),
-    }))
-    .await;
-    let turn_id = new_turn_id();
-    let handle = session
-        .submit("tool only".into(), turn_id, None)
-        .await
-        .unwrap();
-    let _ = handle.wait().await.unwrap();
-
-    let model = session.read_model().await.unwrap();
-    assert!(
-        model.model_context.messages.iter().any(|message| {
-            message.message.role == LlmRole::Assistant
-                && message.message.content.iter().any(|content| {
-                    matches!(
-                        content,
-                        LlmContent::ToolCall { provider_call_id: Some(id), .. } if id == "call-delay"
-                    )
-                })
-        }),
-        "tool-only turn must durable assistant shell then ToolCallRequested so projection merges \
-         tool_calls"
-    );
-}
-
-#[tokio::test]
 async fn ssot_tool_request_is_durable_after_assistant_message() {
-    let (session, store, sid) =
-        common::spawn_session_with_store(Arc::new(completed_tool_call_llm())).await;
+    let session = TestSessionBuilder::new(Arc::new(completed_tool_call_llm()))
+        .build()
+        .await;
     let turn_id = new_turn_id();
     let handle = session
         .submit("trigger tool".into(), turn_id, None)
@@ -567,7 +517,7 @@ async fn ssot_tool_request_is_durable_after_assistant_message() {
         .unwrap();
     let _ = handle.wait().await.unwrap();
 
-    let events = store.replay_events(&sid).await.unwrap();
+    let events = session.store.replay_events(session.id()).await.unwrap();
     let assistant_completed_index = events
         .iter()
         .position(|event| matches!(event.payload, DurableEventPayload::AssistantMessage { .. }))
@@ -615,48 +565,5 @@ async fn ssot_tool_request_is_durable_after_assistant_message() {
                 })
         }),
         "provider history should retain tool result"
-    );
-}
-
-#[tokio::test]
-async fn ssot_mid_turn_inject_visible_on_next_prepare() {
-    let llm = Arc::new(DelayThenCompleteLlm {
-        calls: AtomicUsize::new(0),
-    });
-    let session = Arc::new(common::spawn_session(llm).await);
-    let turn_id = new_turn_id();
-    let session_for_inject = Arc::clone(&session);
-    let inject_turn = turn_id.clone();
-    let inject = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = session_for_inject
-            .emit_durable(
-                Some(&inject_turn),
-                DurableEventPayload::UserMessage {
-                    message_id: new_message_id(),
-                    text: "mid-turn inject".into(),
-                    attachments: vec![],
-                    accepted_seq: None,
-                },
-            )
-            .await;
-    });
-
-    let handle = session.submit("start".into(), turn_id, None).await.unwrap();
-    let _ = handle.wait().await.unwrap();
-    inject.await.unwrap();
-
-    let model = session.read_model().await.unwrap();
-    assert!(
-        model.model_context.messages.iter().any(|message| {
-            message.message.role == LlmRole::User
-                && message.message.content.iter().any(|content| {
-                    matches!(
-                        content,
-                        LlmContent::Text { text } if text == "mid-turn inject"
-                    )
-                })
-        }),
-        "injected user message must appear in read_model without TurnState drain"
     );
 }

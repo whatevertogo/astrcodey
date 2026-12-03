@@ -219,37 +219,136 @@ fn with_state_file_lock<R>(
 /// Return whether `candidate` stays inside `root`.
 ///
 /// Existing paths are canonicalized so symlink escapes are rejected. For a path
-/// that does not exist yet, its nearest existing ancestor is checked instead.
+/// that does not exist yet, lexical normalization runs first so `..` segments
+/// after non-existent components cannot collapse back into `root`, and any
+/// existing symlink prefix before `..` is also checked.
 pub fn is_path_within(candidate: &Path, root: &Path) -> bool {
-    let Some(root) = root.canonicalize().ok() else {
-        return normalize_path(candidate).starts_with(normalize_path(root));
+    let normalized_candidate = normalize_lexical_path(candidate);
+    let Some(canon_root) = root.canonicalize().ok() else {
+        let normalized_root = normalize_lexical_path(root);
+        return !normalized_candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+            && normalized_candidate.starts_with(&normalized_root);
     };
 
-    if let Ok(candidate) = candidate.canonicalize() {
-        return candidate.starts_with(root);
+    if let Ok(canon_candidate) = candidate.canonicalize() {
+        return canon_candidate.starts_with(&canon_root);
     }
 
-    nearest_existing_ancestor(candidate)
+    if normalized_candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        let mut prefix = PathBuf::new();
+        for component in candidate.components() {
+            if matches!(component, Component::ParentDir)
+                && let Ok(canon_prefix) = prefix.canonicalize()
+                && !canon_prefix.starts_with(&canon_root)
+            {
+                return false;
+            }
+            prefix.push(component);
+        }
+    }
+
+    nearest_existing_ancestor(&normalized_candidate)
         .and_then(|ancestor| ancestor.canonicalize().ok())
-        .is_some_and(|ancestor| ancestor.starts_with(root))
+        .is_some_and(|ancestor| ancestor.starts_with(&canon_root))
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|ancestor| ancestor.exists())
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
+/// Lexically collapse `.` and `..` without touching the filesystem.
+///
+/// Leading `..` on relative paths are preserved instead of silently dropped.
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut components: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
-            Component::ParentDir => {
-                normalized.pop();
-            },
             Component::CurDir => {},
-            other => normalized.push(other),
+            Component::ParentDir => match components.last() {
+                Some(Component::Normal(_)) => {
+                    components.pop();
+                },
+                Some(Component::RootDir | Component::Prefix(_)) => {},
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    components.push(Component::ParentDir);
+                },
+            },
+            other => components.push(other),
         }
     }
-    normalized
+    components.into_iter().collect()
+}
+
+/// Single source of truth for sensitive filename/directory-name matching across
+/// session permission policies and workspace host routing.
+pub fn is_sensitive_path_component(component: &str) -> bool {
+    let name = component.to_ascii_lowercase();
+    name == ".git"
+        || name == ".ssh"
+        || name == ".aws"
+        || name == ".azure"
+        || name == ".gcloud"
+        || name == ".gitconfig"
+        || name == ".npmrc"
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name.starts_with("credentials")
+        || name.starts_with("secret")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+}
+
+/// Return whether `path` (raw or lexically normalized) touches any sensitive component.
+pub fn has_sensitive_path_component(path: &Path) -> bool {
+    let normalized = normalize_lexical_path(path);
+    path_has_raw_sensitive_component(path) || path_has_raw_sensitive_component(&normalized)
+}
+
+fn path_has_raw_sensitive_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(value) => value
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(is_sensitive_path_component),
+        _ => false,
+    })
+}
+
+/// Return whether a search glob/pattern explicitly references a sensitive path fragment.
+pub fn pattern_explicitly_targets_sensitive_path(pattern: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    [
+        ".git",
+        ".ssh",
+        ".aws",
+        ".azure",
+        ".gcloud",
+        ".gitconfig",
+        ".npmrc",
+        ".env",
+        "credential",
+        "secret",
+        ".pem",
+        ".key",
+        "id_rsa",
+        "id_ed25519",
+    ]
+    .iter()
+    .any(|sensitive| pattern.contains(sensitive))
 }
 
 #[cfg(test)]
@@ -286,6 +385,70 @@ mod tests {
         );
         assert!(is_path_within(Path::new("workspace/src/main.rs"), root));
         assert!(!is_path_within(Path::new("workspace/../outside"), root));
+        assert!(!is_path_within(Path::new("../outside"), root));
+        assert_eq!(
+            normalize_lexical_path(Path::new("./src/../.env")),
+            PathBuf::from(".env")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("../../etc/passwd")),
+            PathBuf::from("../../etc/passwd")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "astrcode-hostpaths-within-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_path_within(
+            &dir.join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("outside"),
+            &dir
+        ));
+        assert!(is_path_within(
+            &dir.join("nonexistent").join("file.txt"),
+            &dir
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensitive_path_component_matching_handles_normalization_and_case() {
+        for sensitive in [
+            ".env",
+            "./.env",
+            "sub/.env",
+            "src/../.env",
+            ".ENV",
+            "config/.env.production",
+            ".git/config",
+            "sub/.GIT/HEAD",
+            ".ssh/id_rsa",
+            "certs/server.KEY",
+            "certs/ca.PEM",
+            "secrets/credentials.json",
+        ] {
+            assert!(
+                has_sensitive_path_component(Path::new(sensitive)),
+                "expected sensitive: {sensitive}"
+            );
+        }
+        for safe in [
+            "src/lib.rs",
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".github/workflows/ci.yml",
+            "src/../Cargo.toml",
+        ] {
+            assert!(
+                !has_sensitive_path_component(Path::new(safe)),
+                "expected non-sensitive: {safe}"
+            );
+        }
     }
 
     #[tokio::test]

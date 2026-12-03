@@ -94,6 +94,8 @@ pub(crate) struct StreamOutcome {
 
 impl StreamOutcome {
     pub(crate) fn needs_context_recovery(&self) -> bool {
+        // 仅产生 reasoning 而无可见正文/工具调用且触发 Length 时，同样需要压缩后重试，
+        // 避免向用户交付一条空白回复。
         self.finish_reason == TurnCompletionReason::Length
             && self.response.text.is_empty()
             && self.response.tool_calls.is_empty()
@@ -115,6 +117,10 @@ pub(crate) async fn consume_llm_stream(
     response: StreamResponse,
     cancellation_token: &CancellationToken,
     model_context_window: usize,
+    retry_hook: Option<(
+        &dyn astrcode_core::runtime_ports::TurnHooks,
+        &crate::turn_context::SharedTurnContext,
+    )>,
 ) -> Result<StreamOutcome, Box<StreamFailure>> {
     let mut consumer = StreamConsumer {
         publisher,
@@ -125,6 +131,7 @@ pub(crate) async fn consume_llm_stream(
     let result = async {
         loop {
             let event = tokio::select! {
+                biased;
                 _ = cancellation_token.cancelled() => {
                     return Err(TurnError::Aborted);
                 }
@@ -157,6 +164,19 @@ pub(crate) async fn consume_llm_stream(
                         max_retries,
                         delay_ms,
                     });
+                    if let Some((hooks, shared)) = retry_hook {
+                        crate::turn_context::emit_lifecycle_best_effort(
+                            hooks,
+                            astrcode_core::hooks::LifecycleEvent::ProviderRetry,
+                            shared.lifecycle_ctx_with_metadata(serde_json::json!({
+                                "status": status,
+                                "attempt": attempt,
+                                "maxRetries": max_retries,
+                                "delayMs": delay_ms,
+                            })),
+                        )
+                        .await;
+                    }
                 },
                 LlmEvent::RetryRecovered => {
                     consumer.publisher.live(LiveEventPayload::LlmRetryRecovered)
@@ -266,8 +286,23 @@ impl StreamConsumer<'_> {
                 "duplicate ToolCallStart with same call_id, replacing previous entry"
             );
             ensure_tool_call_args_limit(arguments.len())?;
-            existing.name = name;
-            existing.arguments = arguments;
+            existing.name = name.clone();
+            existing.arguments = arguments.clone();
+            let runtime_call_id = existing.call_id.clone().into();
+            self.publisher
+                .live(LiveEventPayload::ToolCallPreviewStarted {
+                    message_id: self.response.message_id.clone(),
+                    call_id: runtime_call_id,
+                    tool_name: name,
+                });
+            if !arguments.is_empty() {
+                self.publisher
+                    .live(LiveEventPayload::ToolCallArgumentsDelta {
+                        message_id: self.response.message_id.clone(),
+                        call_id: existing.call_id.clone().into(),
+                        delta: arguments,
+                    });
+            }
         } else {
             if self.response.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
                 return Err(stream_parse_limit_error(format!(
@@ -462,6 +497,7 @@ mod tests {
                 StreamResponse::empty(message_id.clone()),
                 &cancellation,
                 100_000,
+                None,
             );
             let result = if terminal == "cancel" {
                 let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -615,6 +651,7 @@ mod tests {
             StreamResponse::empty(message_id.clone()),
             &CancellationToken::new(),
             100_000,
+            None,
         )
         .await
         .unwrap();

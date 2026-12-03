@@ -6,10 +6,10 @@
 //! `astrcode-extension-sdk`.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use crate::{
     llm::{LlmMessage, LlmProvider},
     message_attachment::MessageAttachment,
     permission::ApprovalMode,
-    tool::{ToolDefinition, ToolResult},
+    tool::{ToolDefinition, ToolResult, access::ResourceAccess},
     types::{SessionId, ToolCallId},
 };
 
@@ -60,14 +60,20 @@ pub enum LifecycleEvent {
     ToolInputTransform,
     PreToolUse,
     PostToolUse,
+    PostToolUseFailure,
+    ToolApprovalRequested,
+    ToolApprovalResolved,
     BeforeProviderRequest,
     ProviderContribution,
     AfterProviderResponse,
+    ProviderRetry,
     ContinueAfterStop,
     UserPromptSubmit,
     UserMessageEnvelope,
     PromptBuild,
     PostRecap,
+    SubagentSpawned,
+    SubagentCompleted,
 }
 
 impl LifecycleEvent {
@@ -84,14 +90,20 @@ impl LifecycleEvent {
             Self::ToolInputTransform => "tool_input_transform",
             Self::PreToolUse => "pre_tool_use",
             Self::PostToolUse => "post_tool_use",
+            Self::PostToolUseFailure => "post_tool_use_failure",
+            Self::ToolApprovalRequested => "tool_approval_requested",
+            Self::ToolApprovalResolved => "tool_approval_resolved",
             Self::BeforeProviderRequest => "before_provider_request",
             Self::ProviderContribution => "provider_contribution",
             Self::AfterProviderResponse => "after_provider_response",
+            Self::ProviderRetry => "provider_retry",
             Self::ContinueAfterStop => "continue_after_stop",
             Self::UserPromptSubmit => "user_prompt_submit",
             Self::UserMessageEnvelope => "user_message_envelope",
             Self::PromptBuild => "prompt_build",
             Self::PostRecap => "post_recap",
+            Self::SubagentSpawned => "subagent_spawned",
+            Self::SubagentCompleted => "subagent_completed",
         }
     }
 }
@@ -546,7 +558,8 @@ impl<P> HookInput<P> {
         &self.payload
     }
 
-    fn map_payload(mut self, map: impl FnOnce(P) -> P) -> Self {
+    #[doc(hidden)]
+    pub fn map_payload(mut self, map: impl FnOnce(P) -> P) -> Self {
         self.payload = map(self.payload);
         self
     }
@@ -572,6 +585,7 @@ pub struct ContinueAfterStopPayload {
     assistant_text: Arc<str>,
     finish_reason: Arc<str>,
     continuations_this_turn: u32,
+    hook_continuations: Option<Arc<Mutex<HashMap<String, u32>>>>,
 }
 
 impl ContinueAfterStopPayload {
@@ -584,7 +598,14 @@ impl ContinueAfterStopPayload {
             assistant_text: Arc::from(assistant_text.into()),
             finish_reason: Arc::from(finish_reason.into()),
             continuations_this_turn,
+            hook_continuations: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_per_hook_continuations(mut self, counts: Arc<Mutex<HashMap<String, u32>>>) -> Self {
+        self.hook_continuations = Some(counts);
+        self
     }
 
     pub fn assistant_text(&self) -> &str {
@@ -597,6 +618,28 @@ impl ContinueAfterStopPayload {
 
     pub fn continuations_this_turn(&self) -> u32 {
         self.continuations_this_turn
+    }
+
+    #[doc(hidden)]
+    pub fn continuations_for_hook(&self, extension_id: &str) -> u32 {
+        self.hook_continuations
+            .as_ref()
+            .and_then(|counts| {
+                counts
+                    .lock()
+                    .ok()
+                    .map(|map| map.get(extension_id).copied().unwrap_or(0))
+            })
+            .unwrap_or(self.continuations_this_turn)
+    }
+
+    #[doc(hidden)]
+    pub fn record_hook_continuation(&self, extension_id: &str) {
+        if let Some(counts) = &self.hook_continuations
+            && let Ok(mut map) = counts.lock()
+        {
+            *map.entry(extension_id.to_owned()).or_insert(0) += 1;
+        }
     }
 }
 
@@ -654,6 +697,7 @@ pub struct PreToolUsePayload {
     tool_input: serde_json::Value,
     approval_mode: ApprovalMode,
     available_tools: Arc<[ToolDefinition]>,
+    planned_resources: Arc<[ResourceAccess]>,
 }
 
 impl PreToolUsePayload {
@@ -670,7 +714,13 @@ impl PreToolUsePayload {
             tool_input,
             approval_mode,
             available_tools: available_tools.into(),
+            planned_resources: Arc::from([]),
         }
+    }
+
+    pub fn with_planned_resources(mut self, resources: Vec<ResourceAccess>) -> Self {
+        self.planned_resources = resources.into();
+        self
     }
 
     pub fn call_id(&self) -> &ToolCallId {
@@ -691,6 +741,10 @@ impl PreToolUsePayload {
 
     pub fn available_tools(&self) -> &[ToolDefinition] {
         &self.available_tools
+    }
+
+    pub fn planned_resources(&self) -> &[ResourceAccess] {
+        &self.planned_resources
     }
 
     fn replace_tool_input(&mut self, tool_input: serde_json::Value) {
@@ -951,6 +1005,7 @@ pub type RuntimePostCompactContext = HookInput<PostCompactPayload>;
 pub struct LifecyclePayload {
     last_exchange: Option<ExchangeSummary>,
     mid_turn_user_messages_synced: u32,
+    metadata: Option<serde_json::Value>,
 }
 
 impl LifecyclePayload {
@@ -958,11 +1013,17 @@ impl LifecyclePayload {
         Self {
             last_exchange,
             mid_turn_user_messages_synced: 0,
+            metadata: None,
         }
     }
 
     pub fn for_step_start(mut self, mid_turn_user_messages_synced: u32) -> Self {
         self.mid_turn_user_messages_synced = mid_turn_user_messages_synced;
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
+        self.metadata = Some(metadata);
         self
     }
 
@@ -972,6 +1033,10 @@ impl LifecyclePayload {
 
     pub fn mid_turn_user_messages_synced(&self) -> u32 {
         self.mid_turn_user_messages_synced
+    }
+
+    pub fn metadata(&self) -> Option<&serde_json::Value> {
+        self.metadata.as_ref()
     }
 }
 
@@ -1131,6 +1196,14 @@ pub fn runtime_lifecycle_context(
         call,
         LifecyclePayload::new(last_exchange).for_step_start(mid_turn_user_messages_synced),
     )
+}
+
+#[doc(hidden)]
+pub fn runtime_lifecycle_context_with_metadata(
+    call: RuntimeHookCallContext,
+    metadata: serde_json::Value,
+) -> RuntimeLifecycleContext {
+    HookInput::new(call, LifecyclePayload::new(None).with_metadata(metadata))
 }
 
 #[doc(hidden)]

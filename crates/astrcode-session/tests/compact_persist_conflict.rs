@@ -18,6 +18,7 @@ use astrcode_storage::SessionStore;
 use tokio::sync::mpsc;
 
 mod common;
+use common::TestSessionBuilder;
 
 const VALID_COMPACT_SUMMARY: &str = r#"<summary>
 1. Primary Request and Intent:
@@ -197,10 +198,7 @@ impl LlmProvider for RaceOnCompactLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 1024,
-        }
+        ModelLimits::testing(1024)
     }
 }
 
@@ -215,18 +213,18 @@ async fn auto_compact_preserves_concurrent_tail_and_uses_summary() {
         race_message: "concurrent race during compact".into(),
     });
 
-    let (session, store, _, _) = common::spawn_session_with_context_and_services(
-        Arc::clone(&llm) as Arc<dyn LlmProvider>,
-        ContextSettings {
+    let harness = TestSessionBuilder::new(Arc::clone(&llm) as Arc<dyn LlmProvider>)
+        .context(ContextSettings {
             auto_compact_enabled: true,
             compact_threshold_percent: 0.0,
             predictive_compact_enabled: false,
             compact_max_retry_attempts: 1,
             ..Default::default()
-        },
-    )
-    .await;
-    let session = Arc::new(session);
+        })
+        .build()
+        .await;
+    let store = harness.store_port();
+    let session = Arc::new(harness.session.clone());
     *session_to_race.lock().unwrap() = Some(Arc::clone(&session));
     configure_system_prompt(&session).await;
     seed_history(&session, 3).await;
@@ -330,12 +328,12 @@ async fn compact_idle_session_preserves_tail_when_cursor_advances_during_llm() {
         compact_max_retry_attempts: 1,
         ..Default::default()
     };
-    let (session, store, _, _) = common::spawn_session_with_context_and_services(
-        Arc::clone(&race_llm) as Arc<dyn LlmProvider>,
-        context,
-    )
-    .await;
-    let session = Arc::new(session);
+    let harness = TestSessionBuilder::new(Arc::clone(&race_llm) as Arc<dyn LlmProvider>)
+        .context(context)
+        .build()
+        .await;
+    let store = harness.store_port();
+    let session = Arc::new(harness.session.clone());
     *session_to_race.lock().unwrap() = Some(Arc::clone(&session));
     configure_system_prompt(session.as_ref()).await;
     seed_history(session.as_ref(), 3).await;

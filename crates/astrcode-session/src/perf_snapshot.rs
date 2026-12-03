@@ -22,14 +22,34 @@ use parking_lot::Mutex;
 static LAST_EVENT_AT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 #[cfg(debug_assertions)]
+const MAX_TRACKED_SNAPSHOT_KEYS: usize = 4096;
+
+#[cfg(debug_assertions)]
 pub(crate) fn capture_event(source: &'static str, event: &Event) {
+    if !tracing::enabled!(target: "astrcode::dev_snapshot", tracing::Level::DEBUG) {
+        return;
+    }
     let now = Instant::now();
     let key = snapshot_key(event);
-    let since_previous_ms = LAST_EVENT_AT
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .insert(key, now)
-        .map(|previous| now.duration_since(previous).as_millis());
+    let is_turn_ended = matches!(
+        event.payload,
+        EventPayload::Durable(DurableEventPayload::TurnEnded { .. })
+    );
+    let since_previous_ms = {
+        let mut map = LAST_EVENT_AT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock();
+        if is_turn_ended {
+            map.remove(&key)
+                .map(|previous| now.duration_since(previous).as_millis())
+        } else {
+            if map.len() >= MAX_TRACKED_SNAPSHOT_KEYS && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, now)
+                .map(|previous| now.duration_since(previous).as_millis())
+        }
+    };
 
     tracing::debug!(
         target: "astrcode::dev_snapshot",

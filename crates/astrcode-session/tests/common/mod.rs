@@ -1,201 +1,261 @@
 // Each integration-test binary imports this shared module independently.
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
-use astrcode_context::{
-    ContextAssembler, ContextPrepareInput, PreparedContext, context_assembler::LlmContextAssembler,
-};
 use astrcode_core::{
     config::{
         AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings,
-        ProviderAuthScheme, ProviderWireFormat,
+        ProviderAuthScheme, ProviderWireFormat, SessionModelOverride,
     },
-    llm::LlmProvider,
-    runtime_ports::{NoopRuntimePorts, ToolCatalogProvider},
+    event::{Event, PersistedSystemPrompt},
+    llm::{LlmProvider, ModelProviderResolver},
+    runtime_ports::{NoopRuntimePorts, PromptContributor, ToolCatalogProvider, TurnHooks},
+    tool::SessionToolSelection,
     types::{SessionId, new_session_id},
 };
 use astrcode_session::{
-    Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices,
-    SessionRuntimeState,
+    Session, SessionCreateParams, SessionError, SessionEventObserver, SessionEventSink,
+    SessionExtensionPorts, SessionRuntimeServices, SessionRuntimeState,
 };
 use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
+use tokio::sync::mpsc;
 
-pub fn test_runtime_services(llm: Arc<dyn LlmProvider>) -> Arc<SessionRuntimeServices> {
-    test_runtime_services_with_context(llm, ContextSettings::default())
+pub struct ChannelObserver(mpsc::UnboundedSender<Arc<Event>>);
+
+impl ChannelObserver {
+    pub fn new(tx: mpsc::UnboundedSender<Arc<Event>>) -> Arc<Self> {
+        Arc::new(Self(tx))
+    }
 }
 
-pub fn test_runtime_services_with_context(
+impl SessionEventObserver for ChannelObserver {
+    fn publish(&self, event: Arc<Event>) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// Integration-test session harness owning a temporary working directory via RAII.
+pub struct TestSession {
+    pub session: Session,
+    pub store: Arc<InMemoryEventStore>,
+    pub services: Arc<SessionRuntimeServices>,
+    pub events_rx: Option<mpsc::UnboundedReceiver<Arc<Event>>>,
+    _working_dir: Option<tempfile::TempDir>,
+}
+
+impl TestSession {
+    pub fn store_port(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+}
+
+impl Deref for TestSession {
+    type Target = Session;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+pub struct TestSessionBuilder {
     llm: Arc<dyn LlmProvider>,
     context: ContextSettings,
-) -> Arc<SessionRuntimeServices> {
-    test_runtime_services_with_context_and_extensions(
-        llm,
-        context,
-        SessionExtensionPorts::default(),
-        None,
-    )
-}
-
-pub fn test_runtime_services_with_extensions(
-    llm: Arc<dyn LlmProvider>,
-    extension_ports: SessionExtensionPorts,
-) -> Arc<SessionRuntimeServices> {
-    test_runtime_services_with_context_and_extensions(
-        llm,
-        ContextSettings::default(),
-        extension_ports,
-        None,
-    )
-}
-
-pub fn test_runtime_services_with_tool_catalog(
-    llm: Arc<dyn LlmProvider>,
-    tool_catalog: Arc<dyn ToolCatalogProvider>,
-) -> Arc<SessionRuntimeServices> {
-    test_runtime_services_with_context_and_extensions(
-        llm,
-        ContextSettings::default(),
-        SessionExtensionPorts::default(),
-        Some(tool_catalog),
-    )
-}
-
-pub async fn spawn_session(llm: Arc<dyn LlmProvider>) -> Session {
-    spawn_session_with_context_and_services(llm, ContextSettings::default())
-        .await
-        .0
-}
-
-pub async fn spawn_session_with_store(
-    llm: Arc<dyn LlmProvider>,
-) -> (Session, Arc<dyn SessionStore>, SessionId) {
-    let (session, store, sid, _) =
-        spawn_session_with_context_and_services(llm, ContextSettings::default()).await;
-    (session, store, sid)
-}
-
-pub async fn spawn_session_with_services(
-    llm: Arc<dyn LlmProvider>,
-) -> (
-    Session,
-    Arc<dyn SessionStore>,
-    SessionId,
-    Arc<SessionRuntimeServices>,
-) {
-    spawn_session_with_context_and_services(llm, ContextSettings::default()).await
-}
-
-/// 与 [`spawn_session_with_context_and_services`] 相同,但使用真实的
-/// [`LlmContextAssembler`](按 token 阈值判定),而非测试用的恒真判定。
-pub async fn spawn_session_with_llm_assembler(
-    llm: Arc<dyn LlmProvider>,
-    context: ContextSettings,
-) -> (Session, Arc<dyn SessionStore>, SessionId) {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let context_assembler: Arc<dyn ContextAssembler> =
-        Arc::new(LlmContextAssembler::new(context.clone()));
-    let caps = Arc::new(SessionRuntimeServices::new_with_context_assembler(
-        llm,
-        effective_config(context),
-        SessionExtensionPorts::default(),
-        context_assembler,
-    ));
-    let sid = new_session_id();
-    let runtime = Arc::new(SessionRuntimeState::new(sid.clone(), store.clone()));
-    let working_dir = std::env::temp_dir().join(sid.as_str());
-    std::fs::create_dir_all(&working_dir).unwrap();
-    let session = Session::create_with_params(SessionCreateParams {
-        working_dir: working_dir.to_string_lossy().into_owned(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime,
-        runtime_services: caps,
-    })
-    .await
-    .unwrap();
-    (session, store, sid)
-}
-
-pub async fn spawn_session_with_context_and_services(
-    llm: Arc<dyn LlmProvider>,
-    context: ContextSettings,
-) -> (
-    Session,
-    Arc<dyn SessionStore>,
-    SessionId,
-    Arc<SessionRuntimeServices>,
-) {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let caps = test_runtime_services_with_context(llm, context);
-    let sid = new_session_id();
-    let runtime = Arc::new(SessionRuntimeState::new(sid.clone(), store.clone()));
-    let working_dir = std::env::temp_dir().join(sid.as_str());
-    std::fs::create_dir_all(&working_dir).unwrap();
-    let session = Session::create_with_params(SessionCreateParams {
-        working_dir: working_dir.to_string_lossy().into_owned(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime,
-        runtime_services: Arc::clone(&caps),
-    })
-    .await
-    .unwrap();
-    (session, store, sid, caps)
-}
-
-pub fn test_runtime_services_with_context_and_extensions(
-    llm: Arc<dyn LlmProvider>,
-    context: ContextSettings,
-    extension_ports: SessionExtensionPorts,
+    store: Option<Arc<InMemoryEventStore>>,
+    services: Option<Arc<SessionRuntimeServices>>,
+    provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     tool_catalog: Option<Arc<dyn ToolCatalogProvider>>,
-) -> Arc<SessionRuntimeServices> {
-    let context_assembler: Arc<dyn ContextAssembler> = Arc::new(TestContextAssembler {
-        settings: context.clone(),
-    });
-    let extension_ports = if let Some(tool_catalog) = tool_catalog {
-        let noop = Arc::new(NoopRuntimePorts);
-        SessionExtensionPorts::from_immutable_ports(tool_catalog, noop.clone(), noop.clone(), noop)
-    } else {
-        extension_ports
-    };
-    Arc::new(SessionRuntimeServices::new_with_context_assembler(
-        llm,
-        effective_config(context),
-        extension_ports,
-        context_assembler,
-    ))
+    prompt_contributor: Option<Arc<dyn PromptContributor>>,
+    turn_hooks: Option<Arc<dyn TurnHooks>>,
+    with_events: bool,
+    working_dir: Option<String>,
+    model_override: Option<SessionModelOverride>,
+    parent_session_id: Option<SessionId>,
+    tool_selection: Option<SessionToolSelection>,
+    extra_system_prompt: Option<String>,
+    initial_system_prompt: Option<PersistedSystemPrompt>,
 }
 
-struct TestContextAssembler {
-    settings: ContextSettings,
+impl TestSessionBuilder {
+    pub fn new(llm: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            llm,
+            context: ContextSettings::default(),
+            store: None,
+            services: None,
+            provider_resolver: None,
+            tool_catalog: None,
+            prompt_contributor: None,
+            turn_hooks: None,
+            with_events: false,
+            working_dir: None,
+            model_override: None,
+            parent_session_id: None,
+            tool_selection: None,
+            extra_system_prompt: None,
+            initial_system_prompt: None,
+        }
+    }
+
+    pub fn context(mut self, context: ContextSettings) -> Self {
+        self.context = context;
+        self
+    }
+
+    pub fn store(mut self, store: Arc<InMemoryEventStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn services(mut self, services: Arc<SessionRuntimeServices>) -> Self {
+        self.services = Some(services);
+        self
+    }
+
+    pub fn provider_resolver(mut self, resolver: Arc<dyn ModelProviderResolver>) -> Self {
+        self.provider_resolver = Some(resolver);
+        self
+    }
+
+    pub fn tool_catalog(mut self, tool_catalog: Arc<dyn ToolCatalogProvider>) -> Self {
+        self.tool_catalog = Some(tool_catalog);
+        self
+    }
+
+    pub fn prompt_contributor(mut self, prompt_contributor: Arc<dyn PromptContributor>) -> Self {
+        self.prompt_contributor = Some(prompt_contributor);
+        self
+    }
+
+    pub fn turn_hooks(mut self, turn_hooks: Arc<dyn TurnHooks>) -> Self {
+        self.turn_hooks = Some(turn_hooks);
+        self
+    }
+
+    pub fn with_event_channel(mut self) -> Self {
+        self.with_events = true;
+        self
+    }
+
+    pub fn working_dir(mut self, working_dir: impl Into<String>) -> Self {
+        self.working_dir = Some(working_dir.into());
+        self
+    }
+
+    pub fn model_override(mut self, model_override: SessionModelOverride) -> Self {
+        self.model_override = Some(model_override);
+        self
+    }
+
+    pub fn parent_session_id(mut self, parent_session_id: SessionId) -> Self {
+        self.parent_session_id = Some(parent_session_id);
+        self
+    }
+
+    pub fn tool_selection(mut self, tool_selection: SessionToolSelection) -> Self {
+        self.tool_selection = Some(tool_selection);
+        self
+    }
+
+    pub fn extra_system_prompt(mut self, extra: impl Into<String>) -> Self {
+        self.extra_system_prompt = Some(extra.into());
+        self
+    }
+
+    pub fn initial_system_prompt(mut self, prompt: PersistedSystemPrompt) -> Self {
+        self.initial_system_prompt = Some(prompt);
+        self
+    }
+
+    pub async fn try_build(self) -> Result<TestSession, SessionError> {
+        let store = self
+            .store
+            .unwrap_or_else(|| Arc::new(InMemoryEventStore::new()));
+        let services = match self.services {
+            Some(services) => services,
+            None => {
+                let extension_ports = if self.tool_catalog.is_some()
+                    || self.prompt_contributor.is_some()
+                    || self.turn_hooks.is_some()
+                {
+                    let noop = Arc::new(NoopRuntimePorts);
+                    SessionExtensionPorts::from_immutable_ports(
+                        self.tool_catalog.unwrap_or_else(|| noop.clone()),
+                        self.prompt_contributor.unwrap_or_else(|| noop.clone()),
+                        self.turn_hooks.unwrap_or_else(|| noop.clone()),
+                        noop,
+                    )
+                } else {
+                    SessionExtensionPorts::default()
+                };
+                let config = effective_config(self.context);
+                match self.provider_resolver {
+                    Some(resolver) => Arc::new(SessionRuntimeServices::new_with_resolver(
+                        self.llm,
+                        config,
+                        extension_ports,
+                        resolver,
+                    )),
+                    None => Arc::new(SessionRuntimeServices::new(
+                        self.llm,
+                        config,
+                        extension_ports,
+                    )),
+                }
+            },
+        };
+        let session_id = new_session_id();
+        let store_port: Arc<dyn SessionStore> = store.clone();
+        let (runtime, events_rx) = if self.with_events {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let sink = Arc::new(SessionEventSink::new(ChannelObserver::new(tx)));
+            (
+                Arc::new(SessionRuntimeState::new_with_event_sink(
+                    session_id, store_port, sink,
+                )),
+                Some(rx),
+            )
+        } else {
+            (
+                Arc::new(SessionRuntimeState::new(session_id, store_port)),
+                None,
+            )
+        };
+        let (working_dir, tempdir) = match self.working_dir {
+            Some(dir) => (dir, None),
+            None => {
+                let dir = tempfile::tempdir().expect("create test tempdir");
+                (dir.path().to_string_lossy().into_owned(), Some(dir))
+            },
+        };
+        let session = Session::create_with_params(SessionCreateParams {
+            working_dir,
+            model_id: "mock-model".into(),
+            model_override: self.model_override,
+            parent_session_id: self.parent_session_id,
+            tool_selection: self.tool_selection,
+            source_extension: None,
+            extra_system_prompt: self.extra_system_prompt,
+            initial_system_prompt: self.initial_system_prompt,
+            runtime,
+            runtime_services: Arc::clone(&services),
+        })
+        .await?;
+        Ok(TestSession {
+            session,
+            store,
+            services,
+            events_rx,
+            _working_dir: tempdir,
+        })
+    }
+
+    pub async fn build(self) -> TestSession {
+        self.try_build().await.expect("create test session")
+    }
 }
 
-impl ContextAssembler for TestContextAssembler {
-    fn settings(&self) -> &ContextSettings {
-        &self.settings
-    }
-
-    fn should_auto_compact(&self, input: &ContextPrepareInput<'_>) -> bool {
-        self.settings.auto_compact_enabled && !input.messages.is_empty()
-    }
-
-    fn prepare_messages(&self, input: ContextPrepareInput<'_>) -> PreparedContext {
-        LlmContextAssembler::new(self.settings.clone()).prepare_messages(input)
-    }
-}
-
-fn effective_config(context: ContextSettings) -> EffectiveConfig {
+pub fn effective_config(context: ContextSettings) -> EffectiveConfig {
     let llm = LlmSettings {
         provider_kind: "mock".into(),
         base_url: String::new(),

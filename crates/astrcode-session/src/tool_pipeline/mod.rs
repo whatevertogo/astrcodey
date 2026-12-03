@@ -25,7 +25,7 @@ pub(crate) struct ToolCalls {
     tool_registry: Arc<ToolRegistry>,
     extension_runner: Arc<dyn TurnHooks>,
     session: Session,
-    cancellation_token: CancellationToken,
+    tool_result_reader: Arc<dyn ToolResultArtifactReader>,
     max_parallel_tool_calls: usize,
 }
 
@@ -35,23 +35,21 @@ impl ToolCalls {
         tool_registry: Arc<ToolRegistry>,
         extension_runner: Arc<dyn TurnHooks>,
         session: Session,
-        cancellation_token: CancellationToken,
         max_parallel_tool_calls: usize,
     ) -> Self {
+        let tool_result_reader: Arc<dyn ToolResultArtifactReader> = Arc::new(session.clone());
         Self {
             turn,
             tool_registry,
             extension_runner,
             session,
-            cancellation_token,
+            tool_result_reader,
             max_parallel_tool_calls,
         }
     }
 
-    pub(crate) fn list_definitions_with_prompt_metadata(
-        &self,
-    ) -> Vec<crate::tool_registry::DefinitionWithPromptMetadata> {
-        self.tool_registry.list_definitions_with_prompt_metadata()
+    pub(crate) fn list_tool_snapshots(&self) -> Vec<crate::deferred_tools::ToolSnapshot> {
+        self.tool_registry.list_tool_snapshots()
     }
 
     pub(crate) fn shared(&self) -> &SharedTurnContext {
@@ -60,6 +58,10 @@ impl ToolCalls {
 
     pub(crate) fn shared_mut(&mut self) -> &mut SharedTurnContext {
         &mut self.turn.shared
+    }
+
+    pub(crate) fn cancellation_token(&self) -> &CancellationToken {
+        &self.turn.shared.cancellation_token
     }
 
     pub(crate) fn max_parallel_tool_calls(&self) -> usize {
@@ -74,10 +76,7 @@ impl ToolCalls {
         ToolCallRuntimeContext {
             turn: self.turn.clone(),
             tools,
-            tool_result_reader: Some(
-                Arc::new(self.session.clone()) as Arc<dyn ToolResultArtifactReader>
-            ),
-            cancellation_token: self.cancellation_token.clone(),
+            tool_result_reader: Some(Arc::clone(&self.tool_result_reader)),
         }
     }
 }

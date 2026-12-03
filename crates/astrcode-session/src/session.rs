@@ -21,7 +21,7 @@ use astrcode_storage::{
 
 use crate::{
     SessionEventPublishError, session_error::SessionError, session_runtime::SessionRuntimeState,
-    session_runtime_services::SessionRuntimeServices, session_state::SessionStateSource,
+    session_runtime_services::SessionRuntimeServices,
     turn_context::hook_call_context_for_read_model,
 };
 
@@ -50,7 +50,6 @@ pub struct SessionCreateParams {
 /// `Clone` 是廉价的 Arc clone，可以自由复制。
 #[derive(Clone)]
 pub struct Session {
-    pub(crate) state_source: SessionStateSource,
     pub(crate) runtime: Arc<SessionRuntimeState>,
     pub(crate) runtime_services: Arc<SessionRuntimeServices>,
 }
@@ -118,14 +117,10 @@ impl ToolResultArtifactReader for Session {
 
 impl Session {
     pub async fn read_model(&self) -> Result<Arc<SessionReadModel>, SessionError> {
-        Ok(self.state_source.read_model(self.id()).await?)
+        Ok(self.runtime.store().session_read_model(self.id()).await?)
     }
 
-    pub async fn latest_cursor(&self) -> Result<Option<Cursor>, SessionError> {
-        Ok(self.state_source.latest_cursor(self.id()).await?)
-    }
-
-    pub async fn write_compact_snapshot(
+    pub(crate) async fn write_compact_snapshot(
         &self,
         snapshot: CompactSnapshotInput,
     ) -> Result<Option<String>, SessionError> {
@@ -232,15 +227,23 @@ impl Session {
         .await
     }
 
-    /// 配置后续 turn 使用的模型。活跃 turn 保留已固定的不可变快照。
-    pub async fn configure_model(&self, model_id: String) -> Result<bool, SessionError> {
-        if self.read_model().await?.identity.model_id == model_id {
-            return Ok(false);
-        }
-
-        self.emit_durable(None, DurableEventPayload::ModelIdChanged { model_id })
+    pub async fn emit_lifecycle_with_metadata(
+        &self,
+        event: LifecycleEvent,
+        metadata: serde_json::Value,
+    ) -> Result<(), SessionError> {
+        let model = self.read_model().await?;
+        let ctx = astrcode_core::hooks::runtime_lifecycle_context_with_metadata(
+            hook_call_context_for_read_model(self.id(), &model, self.session_store_dir().await),
+            metadata,
+        );
+        self.runtime_services
+            .pin_extension_view()
+            .await?
+            .turn_hooks()
+            .emit_lifecycle(event, ctx)
             .await?;
-        Ok(true)
+        Ok(())
     }
 
     /// 配置或清除会话级模型覆写；活跃 turn 保留已固定的不可变快照。
@@ -271,9 +274,14 @@ impl Session {
         let parent_selection = match model.identity.parent.as_ref() {
             Some(parent) => {
                 let parent_session_id = &parent.session_id;
-                let parent_model = self.state_source.read_model(parent_session_id).await?;
-                self.effective_tool_selection(parent_session_id, &parent_model)
-                    .await?
+                let store = self.runtime.store().as_ref();
+                let parent_model = store.session_read_model(parent_session_id).await?;
+                crate::session_lifecycle::resolve_effective_tool_selection(
+                    store,
+                    parent_session_id,
+                    &parent_model,
+                )
+                .await?
             },
             None => None,
         };

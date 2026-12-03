@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
 use astrcode_core::hooks::{PostToolUseResult, runtime_post_tool_use_context};
 
@@ -23,67 +20,110 @@ use crate::{
     turn_stages::TurnState,
 };
 
-struct PendingToolCommit<'a> {
-    call: &'a PreparedToolInvocation,
-    outcome: ToolExecutionOutcome,
-}
-
 impl ToolCalls {
     /// 提交工具执行终态。
     ///
-    /// 对每个已执行的工具调用依次处理：
-    /// 1. 仅对正常完成的工具分发 `PostToolUse`。
-    /// 2. 发送唯一的 durable 完成、失败或取消事件。
-    /// 3. 将边界映射后的兼容结果写入 turn 输出聚合。
+    /// 逐条完成：校验发现工具 -> PostToolUse -> 大结果持久化 -> 去重终态登记 -> durable 落盘，
+    /// 保证同 step 重复调用直接复用已持久化摘要，且单条提交失败不会把已成功提交的前置调用回写为
+    /// Failed。
     pub(crate) async fn commit_tool_outcomes(
         &self,
         prepared: &[PreparedToolInvocation],
         mut outcomes: HashMap<usize, ToolExecutionOutcome>,
         uncommitted_calls: &mut HashSet<String>,
         state: &mut TurnState,
-        publisher: Arc<TurnEvents>,
+        publisher: &TurnEvents,
     ) -> Result<Vec<String>, TurnError> {
-        let mut pending = Vec::with_capacity(prepared.len());
+        let mut discovered_tools = Vec::new();
         for call in prepared {
-            // 不变式：每个 declared call 在 commit 前必有 outcome（execute 阶段保证）。
-            // 缺失说明编排层缺陷——debug 构建直接暴露，release 下兜底为 failed 结果。
-            let mut outcome = match outcomes.remove(&call.index) {
+            let outcome = match outcomes.remove(&call.index) {
                 Some(outcome) => outcome,
-                None => {
-                    debug_assert!(
-                        false,
-                        "declared tool call `{}` reached commit without an outcome",
-                        call.call_id
-                    );
-                    missing_tool_outcome(call)
-                },
+                None => missing_tool_outcome(call),
             };
-            self.validate_discovered_tools(call, &mut outcome);
-            self.apply_post_tool_use(call, &mut outcome).await?;
+            discovered_tools.extend(
+                self.commit_single_prepared_call(
+                    call,
+                    outcome,
+                    uncommitted_calls,
+                    state,
+                    publisher,
+                )
+                .await?,
+            );
+        }
+        Ok(discovered_tools)
+    }
 
-            if !matches!(&call.disposition, PreparedToolDisposition::ReuseSameStep) {
+    pub(super) async fn commit_single_prepared_call(
+        &self,
+        call: &PreparedToolInvocation,
+        mut outcome: ToolExecutionOutcome,
+        uncommitted_calls: &mut HashSet<String>,
+        state: &mut TurnState,
+        publisher: &TurnEvents,
+    ) -> Result<Vec<String>, TurnError> {
+        self.validate_discovered_tools(call, &mut outcome);
+        self.apply_post_tool_use(call, &mut outcome).await?;
+
+        if let ToolExecutionOutcome::Completed(result) = &mut outcome {
+            self.persist_large_tool_result(&call.name, &call.call_id, result)
+                .await?;
+        }
+
+        if !matches!(&call.disposition, PreparedToolDisposition::ReuseSameStep) {
+            if call.mode == astrcode_core::tool::ExecutionMode::Parallel {
                 state
                     .tool_deduplicator_mut()
                     .finalize_outcome(&call.call_id, &outcome);
-            }
-
-            pending.push(PendingToolCommit { call, outcome });
-        }
-
-        for item in &mut pending {
-            // 对于超过 inline 限制的工具结果，先持久化到磁盘并替换为摘要引用，再继续后续处理。
-            if let ToolExecutionOutcome::Completed(result) = &mut item.outcome {
-                self.persist_large_tool_result(&item.call.name, &item.call.call_id, result)
-                    .await?;
+            } else {
+                state
+                    .tool_deduplicator_mut()
+                    .record_step_call(&call.name, &call.tool_input);
             }
         }
-        let mut discovered_tools = Vec::new();
-        for item in pending {
-            if let ToolExecutionOutcome::Completed(result) = &item.outcome {
-                discovered_tools.extend(result.discovered_tool_names.clone());
+
+        let discovered_tools = match &outcome {
+            ToolExecutionOutcome::Completed(result) => result.discovered_tool_names.clone(),
+            _ => Vec::new(),
+        };
+        finish_tool_call(publisher, &call.call_id, &outcome).await?;
+        uncommitted_calls.remove(&call.call_id);
+
+        if !matches!(call.disposition, PreparedToolDisposition::ReuseSameStep) {
+            match &outcome {
+                ToolExecutionOutcome::Failed { error, .. } => {
+                    crate::turn_context::emit_lifecycle_best_effort(
+                        self.extension_runner.as_ref(),
+                        astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
+                        self.turn
+                            .shared
+                            .lifecycle_ctx_with_metadata(serde_json::json!({
+                                "callId": call.call_id,
+                                "toolName": call.name,
+                                "outcome": "failed",
+                                "error": error,
+                            })),
+                    )
+                    .await;
+                },
+                ToolExecutionOutcome::Cancelled { reason, .. } => {
+                    crate::turn_context::emit_lifecycle_best_effort(
+                        self.extension_runner.as_ref(),
+                        astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
+                        astrcode_core::hooks::runtime_lifecycle_context_with_metadata(
+                            self.turn.shared.cleanup_lifecycle_ctx().call().clone(),
+                            serde_json::json!({
+                                "callId": call.call_id,
+                                "toolName": call.name,
+                                "outcome": "cancelled",
+                                "error": reason,
+                            }),
+                        ),
+                    )
+                    .await;
+                },
+                ToolExecutionOutcome::Completed(_) => {},
             }
-            finish_tool_call(&publisher, &item.call.call_id, &item.outcome).await?;
-            uncommitted_calls.remove(&item.call.call_id);
         }
 
         Ok(discovered_tools)
@@ -155,16 +195,6 @@ impl ToolCalls {
         {
             return Ok(());
         }
-        self.persist_tool_result(tool_name, call_id, result).await
-    }
-
-    /// 将工具结果写入 session 存储并替换为摘要引用（含 preview 和 artifact ID）。
-    async fn persist_tool_result(
-        &self,
-        tool_name: &str,
-        call_id: &str,
-        result: &mut ToolResultCommit,
-    ) -> Result<(), TurnError> {
         let original_content = result.take_content_for_persistence();
         let preview = tool_result_preview(&original_content, TOOL_RESULT_PREVIEW_CHARS);
         let reference = self

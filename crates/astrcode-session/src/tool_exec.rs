@@ -57,7 +57,6 @@ impl TurnToolContext {
             session_id: session.id().clone(),
             turn_id: Some(scope.turn_id),
             working_dir: session_state.identity.working_dir.clone(),
-            model_id: model.selection.model.clone(),
             model_selection: model.selection,
             llm_provider: model.llm,
             session_store_dir: scope.session_store_dir,
@@ -68,7 +67,7 @@ impl TurnToolContext {
             approval_history,
             cancellation_token: scope.cancellation_token,
         };
-        let capabilities = ToolRuntimeCapabilities::from_session(session, &shared);
+        let capabilities = ToolRuntimeCapabilities::from_session(session);
         Self {
             shared,
             capabilities,
@@ -83,21 +82,13 @@ pub(crate) struct ToolRuntimeCapabilities {
     pub file_observation_store: Option<Arc<dyn FileObservationStore>>,
     /// 会话原子操作能力，供 agent 工具使用。
     pub session_ops: Option<Arc<dyn astrcode_core::tool::SessionOperations>>,
-    /// 当前会话 / turn 绑定的模型 id（注入 ToolCapabilities 前由 runner 按能力裁剪）。
-    pub model_id: Option<String>,
-    /// session 在存储层的真实目录路径。
-    pub session_store_dir: Option<std::path::PathBuf>,
 }
 
 impl ToolRuntimeCapabilities {
-    fn from_session(session: &Session, shared: &crate::turn_context::SharedTurnContext) -> Self {
-        let runtime = Arc::clone(&session.runtime);
-        let runtime_services = session.runtime_services();
+    fn from_session(session: &Session) -> Self {
         Self {
-            file_observation_store: Some(runtime.file_observation_store()),
-            session_ops: runtime_services.session_ops(),
-            session_store_dir: shared.session_store_dir.clone(),
-            model_id: (!shared.model_id.is_empty()).then(|| shared.model_id.clone()),
+            file_observation_store: Some(session.runtime.file_observation_store()),
+            session_ops: session.runtime_services().session_ops(),
         }
     }
 }
@@ -107,7 +98,6 @@ pub(crate) struct ToolCallRuntimeContext {
     pub turn: TurnToolContext,
     pub tools: Arc<[ToolDefinition]>,
     pub tool_result_reader: Option<Arc<dyn ToolResultArtifactReader>>,
-    pub cancellation_token: CancellationToken,
 }
 
 fn tool_failure_outcome(
@@ -185,21 +175,6 @@ fn tool_failure_outcome(
     }
 }
 
-/// 执行单个工具调用并保留完成、失败、取消三种终态。
-pub(crate) async fn execute_tool_call(
-    tool_registry: Arc<ToolRegistry>,
-    runtime: ToolCallRuntimeContext,
-    call: ExecutableToolInvocation,
-) -> (usize, ToolExecutionOutcome) {
-    if runtime.cancellation_token.is_cancelled() {
-        return (
-            call.index,
-            ToolExecutionOutcome::cancelled("tool execution cancelled", Some(0)),
-        );
-    }
-    execute_tool_call_blocking(tool_registry, runtime, call).await
-}
-
 fn tool_capabilities_from_runtime(
     turn: &TurnToolContext,
     tools: Arc<[astrcode_core::tool::ToolDefinition]>,
@@ -210,12 +185,12 @@ fn tool_capabilities_from_runtime(
     };
 
     let capabilities = &turn.capabilities;
+    let model_id = (!turn.shared.model_selection.model.is_empty())
+        .then(|| turn.shared.model_selection.model.clone());
     ToolCapabilities {
-        models: ToolModelAccess {
-            model_id: capabilities.model_id.clone(),
-        },
+        models: ToolModelAccess { model_id },
         paths: ToolSessionPaths {
-            store_dir: capabilities.session_store_dir.clone(),
+            store_dir: turn.shared.session_store_dir.clone(),
         },
         session: ToolSessionControl {
             ops: capabilities.session_ops.clone(),
@@ -231,12 +206,20 @@ fn tool_capabilities_from_runtime(
     }
 }
 
-/// 普通的阻塞式工具执行（原有逻辑）。
-async fn execute_tool_call_blocking(
+/// 执行单个工具调用并保留完成、失败、取消三种终态。
+pub(crate) async fn execute_tool_call(
     tool_registry: Arc<ToolRegistry>,
     runtime: ToolCallRuntimeContext,
     call: ExecutableToolInvocation,
 ) -> (usize, ToolExecutionOutcome) {
+    let cancellation_token = runtime.turn.shared.cancellation_token.clone();
+    if cancellation_token.is_cancelled() {
+        return (
+            call.index,
+            ToolExecutionOutcome::cancelled("tool execution cancelled", Some(0)),
+        );
+    }
+
     let started_at = Instant::now();
     let ExecutableToolInvocation {
         index,
@@ -249,8 +232,6 @@ async fn execute_tool_call_blocking(
         turn,
         tools,
         tool_result_reader,
-        cancellation_token,
-        ..
     } = runtime;
     let capabilities = tool_capabilities_from_runtime(&turn, tools, tool_result_reader);
     let mut tool_ctx = ToolExecutionContext::new(
@@ -459,7 +440,6 @@ mod tests {
                     session_id: SessionId::new("session-source"),
                     turn_id: Some(TurnId::new("turn-source")),
                     working_dir: "/workspace".into(),
-                    model_id: "model".into(),
                     model_selection: astrcode_core::config::ModelSelection::simple("model"),
                     llm_provider: Arc::new(NeverLlm::new("test does not call the LLM")),
                     session_store_dir: None,
@@ -473,13 +453,10 @@ mod tests {
                 capabilities: ToolRuntimeCapabilities {
                     file_observation_store: None,
                     session_ops: None,
-                    model_id: None,
-                    session_store_dir: None,
                 },
             },
             tools: Arc::from([definition]),
             tool_result_reader: None,
-            cancellation_token: CancellationToken::new(),
         };
 
         let (index, outcome) = execute_tool_call(

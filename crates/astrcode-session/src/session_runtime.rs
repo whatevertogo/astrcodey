@@ -323,22 +323,12 @@ impl SessionRuntimeState {
         }
     }
 
-    pub fn file_observation_store(&self) -> Arc<dyn FileObservationStore> {
+    pub(crate) fn file_observation_store(&self) -> Arc<dyn FileObservationStore> {
         Arc::clone(&self.file_observation_store)
     }
 
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
-    }
-
-    /// Builds a session-scoped event ingress for runtime-owned asynchronous consumers.
-    pub fn event_sender(&self, turn_id: Option<TurnId>) -> EventSender {
-        Self::event_sender_from_parts(
-            self.session_id.clone(),
-            Arc::clone(&self.store),
-            Arc::clone(&self.event_sink),
-            turn_id,
-        )
     }
 
     /// Builds event ingress without allocating a complete per-session runtime.

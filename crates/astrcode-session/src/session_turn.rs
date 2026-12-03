@@ -10,7 +10,6 @@ use astrcode_core::{
     llm::{LlmRole, TranscriptMessageOrigin},
     message_attachment::MessageAttachment,
     runtime_ports::TurnExtensionView,
-    tool::SessionToolSelection,
     types::*,
     user_input::UserInput,
 };
@@ -21,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     payload::{JSON_RPC_INTERNAL_ERROR, agent_run_completed_payload, turn_ended_payload},
-    runtime_stability::RuntimeStabilityBudget,
     session::Session,
     session_error::SessionError,
     session_runtime_services::RuntimeGenerationView,
@@ -32,30 +30,23 @@ use crate::{
 };
 
 impl Session {
-    fn turn_hook_call_context(
+    fn build_turn_hook_call_context(
         &self,
-        state: &SessionReadModel,
+        working_dir: &str,
+        selection: astrcode_core::config::ModelSelection,
+        llm: Arc<dyn astrcode_core::llm::LlmProvider>,
         session_store_dir: Option<PathBuf>,
         turn_id: &TurnId,
         cancellation: &CancellationToken,
-        runtime_generation: &RuntimeGenerationView,
     ) -> RuntimeHookCallContext {
-        let (main_llm, selection) = runtime_generation
-            .resolve_session_llm(&state.identity)
-            .unwrap_or_else(|_| {
-                (
-                    runtime_generation.llm_for_model_id(&state.identity.model_id),
-                    astrcode_core::config::ModelSelection::simple(state.identity.model_id.clone()),
-                )
-            });
         astrcode_core::hooks::RuntimeHookCallContext::new(
             self.id().to_string(),
-            state.identity.working_dir.clone(),
+            working_dir,
             selection,
             session_store_dir,
         )
         .with_turn_id(turn_id.to_string())
-        .with_llm_provider(main_llm)
+        .with_llm_provider(llm)
         .with_cancellation(cancellation.clone())
     }
 
@@ -82,47 +73,15 @@ impl Session {
         Ok(())
     }
 
-    async fn apply_user_message_envelope(
-        &self,
-        runtime_view: &TurnExtensionView,
-        text: String,
-        attachments: &[MessageAttachment],
-        call: RuntimeHookCallContext,
-    ) -> Result<String, TurnError> {
-        let original_text = text.clone();
-        let ctx = runtime_user_message_envelope_context(call, text, attachments.to_vec());
-        match runtime_view
-            .turn_hooks()
-            .emit_user_message_envelope(ctx)
-            .await?
-        {
-            UserMessageEnvelopeResult::Allow => Ok(original_text),
-            UserMessageEnvelopeResult::ReplaceText { text } => Ok(text),
-            UserMessageEnvelopeResult::AppendText { text } => {
-                let mut combined = original_text;
-                if !combined.is_empty() && !text.is_empty() {
-                    combined.push_str("\n\n");
-                }
-                combined.push_str(&text);
-                Ok(combined)
-            },
-            UserMessageEnvelopeResult::Block { reason } => Err(TurnError::InputBlocked { reason }),
-        }
-    }
-
     async fn prepare_turn_runner(
         &self,
         runtime_view: &TurnExtensionView,
         runtime_generation: RuntimeGenerationView,
         turn_id: &TurnId,
         cancellation_token: CancellationToken,
+        session_store_dir: Option<PathBuf>,
+        initial_state: Option<Arc<SessionReadModel>>,
     ) -> Result<TurnLoop, TurnError> {
-        let session_store_dir = self
-            .runtime
-            .store()
-            .session_store_dir(self.id())
-            .await
-            .map_err(SessionError::from)?;
         let approval_history = self.runtime.approval_history();
         let approval_history_path = session_store_dir
             .as_deref()
@@ -132,7 +91,10 @@ impl Session {
             .await
             .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
 
-        let mut pre_state = self.read_model().await?;
+        let mut pre_state = match initial_state {
+            Some(state) => state,
+            None => self.read_model().await?,
+        };
         let (llm, model_selection) = runtime_generation
             .resolve_session_llm(&pre_state.identity)
             .map_err(TurnError::ModelResolution)?;
@@ -146,30 +108,28 @@ impl Session {
             .await?;
             pre_state = self.read_model().await?;
         }
-        let working_dir = pre_state.identity.working_dir.clone();
         let (registry, tool_selection, prompt_changed) = if pre_state.system_prompt.source
             == astrcode_core::event::SystemPromptSource::Inherited
         {
-            let tool_selection = self.effective_tool_selection(self.id(), &pre_state).await?;
-            let tool_selection_ref: Option<&SessionToolSelection> = tool_selection.as_ref();
-            let mut stability = RuntimeStabilityBudget::new();
-            let tool_snapshot = self
-                .resolve_tool_registry_snapshot(
-                    runtime_view,
-                    &working_dir,
-                    tool_selection_ref,
-                    &mut stability,
-                )
+            let tool_selection = crate::session_lifecycle::resolve_effective_tool_selection(
+                self.runtime.store().as_ref(),
+                self.id(),
+                &pre_state,
+            )
+            .await?;
+            let registry = self
+                .tool_registry_snapshot_for_model(runtime_view, &pre_state)
                 .await?;
-            (tool_snapshot.registry, tool_selection, false)
+            (registry, tool_selection, false)
         } else {
             let stored_fingerprint = pre_state.system_prompt.fingerprint.clone();
-            let hook_call = self.turn_hook_call_context(
-                &pre_state,
+            let hook_call = self.build_turn_hook_call_context(
+                &pre_state.identity.working_dir,
+                model_selection.clone(),
+                Arc::clone(&llm),
                 session_store_dir.clone(),
                 turn_id,
                 &cancellation_token,
-                &runtime_generation,
             );
             let prepared = self
                 .prepare_runtime_snapshot(runtime_view, &pre_state, hook_call)
@@ -278,18 +238,39 @@ impl Session {
         let setup_cancellation = cancellation_token.clone().drop_guard();
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
+        let session_store_dir = self
+            .runtime
+            .store()
+            .session_store_dir(self.id())
+            .await
+            .map_err(SessionError::from)?;
         let UserInput { text, attachments } = input;
         let envelope_state = self.read_model().await?;
-        let envelope_call = self.turn_hook_call_context(
-            &envelope_state,
-            self.session_store_dir().await,
+        let (envelope_llm, envelope_selection) = runtime_generation
+            .resolve_session_llm(&envelope_state.identity)
+            .unwrap_or_else(|_| {
+                (
+                    runtime_generation.llm(),
+                    astrcode_core::config::ModelSelection::simple(
+                        envelope_state.identity.model_id.clone(),
+                    ),
+                )
+            });
+        let envelope_call = self.build_turn_hook_call_context(
+            &envelope_state.identity.working_dir,
+            envelope_selection,
+            envelope_llm,
+            session_store_dir.clone(),
             &turn_id,
             &cancellation_token,
-            &runtime_generation,
         );
-        let text = match self
-            .apply_user_message_envelope(&runtime_view, text, &attachments, envelope_call)
-            .await
+        let text = match apply_user_message_envelope(
+            runtime_view.turn_hooks(),
+            text,
+            &attachments,
+            envelope_call,
+        )
+        .await
         {
             Err(TurnError::InputBlocked { reason }) => {
                 if let Some(accepted_seq) = accepted_seq {
@@ -314,6 +295,8 @@ impl Session {
                 runtime_generation,
                 &turn_id,
                 cancellation_token.clone(),
+                session_store_dir,
+                None,
             )
             .await
         {
@@ -340,16 +323,31 @@ impl Session {
             .find(|message| message.origin.is_none() && message.message.role == LlmRole::User)
             .map(|message| message.message.joined_display_text("\n"))
             .unwrap_or_default();
+        let session_store_dir = self
+            .runtime
+            .store()
+            .session_store_dir(self.id())
+            .await
+            .map_err(SessionError::from)?;
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
-        let agent = self
+        let agent = match self
             .prepare_turn_runner(
                 &runtime_view,
                 runtime_generation,
                 &turn_id,
                 cancellation_token,
+                session_store_dir,
+                Some(state),
             )
-            .await?;
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                self.settle_failed_turn_setup(&turn_id, &error).await;
+                return Err(error);
+            },
+        };
         setup_cancellation.disarm();
         self.emit_live(Some(&turn_id), LiveEventPayload::AgentRunStarted);
         Ok(self.spawn_prepared_turn(agent, text, turn_id))
@@ -399,9 +397,40 @@ impl Session {
     }
 }
 
+pub(crate) async fn apply_user_message_envelope(
+    turn_hooks: &dyn astrcode_core::runtime_ports::TurnHooks,
+    text: String,
+    attachments: &[MessageAttachment],
+    call: RuntimeHookCallContext,
+) -> Result<String, TurnError> {
+    let original_text = text.clone();
+    let ctx = runtime_user_message_envelope_context(call, text, attachments.to_vec());
+    match turn_hooks.emit_user_message_envelope(ctx).await? {
+        UserMessageEnvelopeResult::Allow => Ok(original_text),
+        UserMessageEnvelopeResult::ReplaceText { text } => Ok(text),
+        UserMessageEnvelopeResult::AppendText { text } => {
+            let mut combined = original_text;
+            if !combined.is_empty() && !text.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(&text);
+            Ok(combined)
+        },
+        UserMessageEnvelopeResult::Block { reason } => Err(TurnError::InputBlocked { reason }),
+    }
+}
+
 pub async fn finalize_aborted_turn(
     session: &Session,
     turn_id: &TurnId,
+) -> Result<(), SessionError> {
+    finalize_aborted_turn_inner(session, turn_id, true).await
+}
+
+async fn finalize_aborted_turn_inner(
+    session: &Session,
+    turn_id: &TurnId,
+    emit_hooks: bool,
 ) -> Result<(), SessionError> {
     let state = session.read_model().await?;
     if state.execution.phase == Phase::Idle {
@@ -429,7 +458,24 @@ pub async fn finalize_aborted_turn(
             reason: "turn aborted".into(),
         },
     )
-    .await
+    .await?;
+    if emit_hooks {
+        for event in [
+            astrcode_core::hooks::LifecycleEvent::TurnAborted,
+            astrcode_core::hooks::LifecycleEvent::TurnEnd,
+        ] {
+            if let Err(error) = session.emit_lifecycle(event.clone()).await {
+                tracing::warn!(
+                    session_id = %session.id(),
+                    %turn_id,
+                    event = event.as_str(),
+                    %error,
+                    "aborted turn lifecycle hook failed"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn finalize_turn(
@@ -438,7 +484,8 @@ pub async fn finalize_turn(
     finalization: &TurnFinalization,
 ) -> Result<(), SessionError> {
     if matches!(finalization.reason, TurnEndReason::Cancelled { .. }) {
-        return finalize_aborted_turn(session, turn_id).await;
+        // TurnLoop::process_prompt 已用未取消的 cleanup token 分发过 TurnAborted 与 TurnEnd。
+        return finalize_aborted_turn_inner(session, turn_id, false).await;
     }
 
     let state = session.read_model().await?;
@@ -558,10 +605,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        SessionExtensionPorts, SessionRuntimeServices,
-        session::SessionCreateParams,
-        session_runtime::SessionRuntimeState,
-        test_support::{NoopContextAssembler, test_effective_config},
+        SessionExtensionPorts, SessionRuntimeServices, session::SessionCreateParams,
+        session_runtime::SessionRuntimeState, test_support::test_effective_config,
     };
 
     struct SwitchingRuntime {
@@ -709,7 +754,7 @@ mod tests {
                 },
                 ctx.call(),
             );
-            if event == LifecycleEvent::TurnStart {
+            if event == LifecycleEvent::UserPromptSubmit {
                 Err(RuntimePortError::Internal(
                     "stop before provider call".into(),
                 ))
@@ -757,13 +802,13 @@ mod tests {
         let main_llm: Arc<dyn astrcode_core::llm::LlmProvider> = Arc::new(TaggedLlm {
             max_input_tokens: 1,
         });
-        let runtime_services = Arc::new(SessionRuntimeServices::new_with_context_assembler(
+        let runtime_services = Arc::new(SessionRuntimeServices::new(
             main_llm,
-            test_effective_config(astrcode_core::config::ContextSettings::default()),
+            test_effective_config(astrcode_core::config::ContextSettings {
+                auto_compact_enabled: false,
+                ..Default::default()
+            }),
             SessionExtensionPorts::from_adapter(extension_runtime),
-            Arc::new(NoopContextAssembler::new(
-                astrcode_core::config::ContextSettings::default(),
-            )),
         ));
         state
             .runtime_services
@@ -830,13 +875,7 @@ mod tests {
 
         {
             let hook_calls = state.hook_calls.lock().unwrap();
-            for operation in [
-                "envelope",
-                "prompt",
-                "turn_start",
-                "prompt_submit",
-                "turn_end",
-            ] {
+            for operation in ["envelope", "prompt", "turn_start", "prompt_submit"] {
                 let call = hook_calls
                     .iter()
                     .find(|call| call.operation == operation)
@@ -847,6 +886,16 @@ mod tests {
                     "{operation} did not observe turn cancellation"
                 );
             }
+            // TurnEnd 使用独立清理 token，避免 turn 退出/中止时立刻取消 NonBlocking 清理扩展。
+            let turn_end_call = hook_calls
+                .iter()
+                .find(|call| call.operation == "turn_end")
+                .expect("missing turn_end hook context");
+            assert_eq!(turn_end_call.turn_id.as_deref(), Some(turn_id.as_str()));
+            assert!(
+                !turn_end_call.cancellation.is_cancelled(),
+                "turn_end must use a fresh cleanup token decoupled from turn exit cancellation"
+            );
         }
 
         state.calls.lock().unwrap().clear();

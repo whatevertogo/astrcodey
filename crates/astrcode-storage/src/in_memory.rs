@@ -42,6 +42,7 @@ pub struct InMemoryEventStore {
     sessions: Mutex<HashMap<SessionId, InMemorySession>>,
     fail_next_sync: AtomicBool,
     sync_count: AtomicUsize,
+    journal_observer: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 struct InMemorySession {
@@ -55,6 +56,20 @@ impl InMemoryEventStore {
     /// 创建新的空内存存储。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_journal_observer(
+        mut self,
+        observer: impl Fn(&'static str) + Send + Sync + 'static,
+    ) -> Self {
+        self.journal_observer = Some(Arc::new(observer));
+        self
+    }
+
+    fn observe_journal(&self, op: &'static str) {
+        if let Some(observer) = &self.journal_observer {
+            observer(op);
+        }
     }
 
     pub fn fail_next_sync(&self) {
@@ -295,6 +310,7 @@ impl SessionEventJournal for InMemoryEventStore {
         &self,
         events: Vec<DurableEvent>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.observe_journal("append");
         let session_id = events
             .first()
             .map(|event| event.session_id.clone())
@@ -310,7 +326,35 @@ impl SessionEventJournal for InMemoryEventStore {
         Ok(stored_events)
     }
 
+    async fn append_events_and_sync(
+        &self,
+        events: Vec<DurableEvent>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.observe_journal("append");
+        self.observe_journal("sync");
+        let session_id = events
+            .first()
+            .map(|event| event.session_id.clone())
+            .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))?;
+        let mut map = self.sessions.lock();
+        let session = map
+            .get_mut(&session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
+        let prepared = PreparedProjectionBatch::prepare(&session.projection, events)
+            .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
+        self.sync_count.fetch_add(1, Ordering::AcqRel);
+        if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected durable sync failure",
+            )));
+        }
+        let stored_events = prepared.apply_to_model(&mut session.projection);
+        session.events.extend(stored_events.iter().cloned());
+        Ok(stored_events)
+    }
+
     async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
+        self.observe_journal("sync");
         if !self.sessions.lock().contains_key(session_id) {
             return Err(StorageError::NotFound(session_id.clone()));
         }

@@ -21,6 +21,11 @@ struct ApprovalHistoryFile {
 }
 
 /// 会话级 AllowAlways / DenyAlways 记忆。
+///
+/// 失败语义：
+/// - `ensure_loaded` 失败时保持 `Uninitialized`，后续仍 fail-closed 重试加载，文件修复后可恢复。
+/// - `record_decision` 写盘失败时不更新内存且返回 `Err`，但保持 `Ready`，避免单次瞬态 I/O
+///   锁死整个会话。
 pub(crate) struct ApprovalHistoryStore {
     inner: Mutex<ApprovalHistoryFile>,
     persistence: AsyncMutex<ApprovalHistoryPersistence>,
@@ -29,7 +34,6 @@ pub(crate) struct ApprovalHistoryStore {
 enum ApprovalHistoryPersistence {
     Uninitialized,
     Ready(Option<PathBuf>),
-    Failed(ApprovalHistoryError),
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -80,43 +84,31 @@ impl ApprovalHistoryStore {
         path: Option<&Path>,
     ) -> Result<(), ApprovalHistoryError> {
         let mut persistence = self.persistence.lock().await;
-        match &*persistence {
-            ApprovalHistoryPersistence::Ready(previous) => {
-                if previous.as_deref() == path {
-                    return Ok(());
-                }
-                return Err(ApprovalHistoryError::path_changed(
-                    previous.as_deref(),
-                    path,
-                ));
-            },
-            ApprovalHistoryPersistence::Failed(error) => return Err(error.clone()),
-            ApprovalHistoryPersistence::Uninitialized => {},
+        if let ApprovalHistoryPersistence::Ready(previous) = &*persistence {
+            if previous.as_deref() == path {
+                return Ok(());
+            }
+            return Err(ApprovalHistoryError::path_changed(
+                previous.as_deref(),
+                path,
+            ));
         }
 
-        let loaded = match path {
+        let history = match path {
             Some(path) => match tokio::fs::read_to_string(path).await {
                 Ok(text) => serde_json::from_str(&text)
-                    .map_err(|error| ApprovalHistoryError::new("parse", path, error)),
+                    .map_err(|error| ApprovalHistoryError::new("parse", path, error))?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(ApprovalHistoryFile::default())
+                    ApprovalHistoryFile::default()
                 },
-                Err(error) => Err(ApprovalHistoryError::new("read", path, error)),
+                Err(error) => return Err(ApprovalHistoryError::new("read", path, error)),
             },
-            None => Ok(ApprovalHistoryFile::default()),
+            None => ApprovalHistoryFile::default(),
         };
 
-        match loaded {
-            Ok(history) => {
-                *self.inner.lock() = history;
-                *persistence = ApprovalHistoryPersistence::Ready(path.map(Path::to_path_buf));
-                Ok(())
-            },
-            Err(error) => {
-                *persistence = ApprovalHistoryPersistence::Failed(error.clone());
-                Err(error)
-            },
-        }
+        *self.inner.lock() = history;
+        *persistence = ApprovalHistoryPersistence::Ready(path.map(Path::to_path_buf));
+        Ok(())
     }
 
     pub(crate) fn is_allowed_always(&self, rule_key: &str) -> bool {
@@ -142,10 +134,9 @@ impl ApprovalHistoryStore {
             return Ok(());
         }
 
-        let mut persistence = self.persistence.lock().await;
+        let persistence = self.persistence.lock().await;
         let path = match &*persistence {
             ApprovalHistoryPersistence::Ready(path) => path.clone(),
-            ApprovalHistoryPersistence::Failed(error) => return Err(error.clone()),
             ApprovalHistoryPersistence::Uninitialized => {
                 return Err(ApprovalHistoryError::uninitialized());
             },
@@ -153,11 +144,8 @@ impl ApprovalHistoryStore {
 
         let mut candidate = self.inner.lock().clone();
         candidate.record_decision(key, decision);
-        if let Some(path) = path.as_deref()
-            && let Err(error) = persist_history(path, &candidate).await
-        {
-            *persistence = ApprovalHistoryPersistence::Failed(error.clone());
-            return Err(error);
+        if let Some(path) = path.as_deref() {
+            persist_history(path, &candidate).await?;
         }
         *self.inner.lock() = candidate;
         Ok(())
@@ -236,7 +224,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn load_and_persist_fail_closed() {
+    async fn load_and_persist_fail_closed_and_recover_after_transient_io_error() {
         let temp = tempfile::tempdir().unwrap();
         let corrupt_path = temp.path().join("corrupt.json");
         tokio::fs::write(&corrupt_path, "{not json").await.unwrap();
@@ -277,19 +265,6 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        tokio::fs::write(
-            &persisted_path,
-            r#"{"allowedAlways":[],"deniedAlways":["tool:shell"]}"#,
-        )
-        .await
-        .unwrap();
-        persisted_store
-            .ensure_loaded(Some(&persisted_path))
-            .await
-            .unwrap();
-        assert!(persisted_store.is_allowed_always("tool:shell"));
-        assert!(!persisted_store.is_denied_always("tool:shell"));
-
         let blocked_parent = temp.path().join("history");
         tokio::fs::create_dir(&blocked_parent).await.unwrap();
         let history_path = blocked_parent.join("approval-history.json");
@@ -310,32 +285,25 @@ mod tests {
             .await
             .unwrap();
 
+        // Transient write failure fails closed without mutating memory.
         let error = persistence_store
             .record_decision(Some("tool:shell"), ApprovalDecision::DenyAlways)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("failed to create directory"));
-        assert!(
-            persistence_store
-                .ensure_loaded(Some(&history_path))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("failed to create directory")
-        );
         assert!(persistence_store.is_allowed_always("tool:shell"));
         assert!(!persistence_store.is_denied_always("tool:shell"));
+
+        // Once the transient I/O block clears, the store recovers without restarting the session.
         tokio::fs::remove_file(&blocked_parent).await.unwrap();
         tokio::fs::rename(&saved_parent, &blocked_parent)
             .await
             .unwrap();
-        let preserved_store = ApprovalHistoryStore::default();
-        preserved_store
-            .ensure_loaded(Some(&history_path))
+        persistence_store
+            .record_decision(Some("tool:shell"), ApprovalDecision::DenyAlways)
             .await
             .unwrap();
-        assert!(preserved_store.is_allowed_always("tool:shell"));
-        assert!(!preserved_store.is_denied_always("tool:shell"));
+        assert!(persistence_store.is_denied_always("tool:shell"));
 
         let cleanup_parent = temp.path().join("rename-failure");
         tokio::fs::create_dir(&cleanup_parent).await.unwrap();

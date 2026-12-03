@@ -9,7 +9,7 @@ use astrcode_context::{
 use astrcode_core::{
     compaction::CompactStrategy,
     hooks::RuntimeHookCallContext,
-    llm::{LlmMessage, LlmProvider},
+    llm::{LlmMessage, LlmProvider, provider_visible_shared_messages},
     runtime_ports::TurnHooks,
     tool::ToolDefinition,
 };
@@ -25,7 +25,7 @@ use crate::{
 
 pub(crate) struct CompactionPlan {
     strategy: CompactStrategy,
-    use_llm: bool,
+    pre_tokens_hint: Option<usize>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -71,11 +71,12 @@ pub(crate) async fn plan_auto_compaction(
     let provider_input_tokens = if estimated_input_tokens >= gate_floor {
         let request_messages = snapshot.request_messages(snapshot.messages.clone());
         try_provider_input_tokens(
-            host.session,
+            host.hook_call.model(),
             host.llm,
             request_messages,
             tools,
             "compact_gate",
+            host.hook_call.cancellation(),
         )
         .await
     } else {
@@ -95,7 +96,7 @@ pub(crate) async fn plan_auto_compaction(
 
     Some(CompactionPlan {
         strategy: CompactStrategy::Auto,
-        use_llm: true,
+        pre_tokens_hint: provider_input_tokens,
     })
 }
 
@@ -128,15 +129,9 @@ pub(crate) async fn prepare_provider_history(
         state.all_tool_snapshots(),
         state.active_deferred_tools(),
     );
-    let messages = host
-        .context_assembler
-        .prepare_messages(ContextPrepareInput {
-            messages: &messages,
-            system_prompt: Some(&snapshot.system_prompt),
-            model_limits: host.llm.model_limits(),
-            provider_input_tokens: None,
-        })
-        .messages;
+    // 仅做 provider 可见消息规范化；不再调用 prepare_messages(..., None) 触发会被丢弃的全量 token
+    // 估算。
+    let messages = provider_visible_shared_messages(messages);
 
     Ok(PreparedProviderHistory { snapshot, messages })
 }
@@ -154,7 +149,7 @@ pub(crate) async fn run_reactive_compaction(
         snapshot.messages.clone(),
         CompactionPlan {
             strategy: CompactStrategy::ReactivePromptTooLong,
-            use_llm: true,
+            pre_tokens_hint: None,
         },
         tools,
         publisher,
@@ -173,17 +168,16 @@ async fn run_compaction(
     tools: &[ToolDefinition],
     publisher: &TurnEvents,
 ) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
-    let CompactionPlan { strategy, use_llm } = plan;
-    let breaker_attempt = if matches!(strategy, CompactStrategy::Auto) && use_llm {
+    let CompactionPlan {
+        strategy,
+        pre_tokens_hint,
+    } = plan;
+    let breaker_attempt = if matches!(strategy, CompactStrategy::Auto) {
         CompactAttemptPermit::acquire(host.breaker)
     } else {
         None
     };
-    let use_llm = if matches!(strategy, CompactStrategy::Auto) {
-        use_llm && breaker_attempt.is_some()
-    } else {
-        use_llm
-    };
+    let use_llm = !matches!(strategy, CompactStrategy::Auto) || breaker_attempt.is_some();
     let outcome = CompactionPipeline {
         session: host.session,
         llm: Arc::clone(host.llm),
@@ -194,12 +188,16 @@ async fn run_compaction(
         tools,
         strategy,
         use_llm,
+        pre_tokens_hint,
     }
     .run()
     .await;
 
     if let Some(attempt) = breaker_attempt {
         attempt.finish(outcome.llm_attempt());
+    }
+    if host.hook_call.cancellation().is_cancelled() {
+        return Err(TurnError::Aborted);
     }
     let outcome = match outcome {
         CompactionPipelineOutcome::Failed { error, .. }

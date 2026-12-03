@@ -5,7 +5,7 @@ use astrcode_core::{
     compaction::CompactStrategy,
     event::{
         AgentSessionOutcome, CompactionDetails, DurableEventPayload, LiveEventPayload,
-        PersistedSystemPrompt, SystemPromptSource, TranscriptRewriteReason, TurnEndReason,
+        TranscriptRewriteReason, TurnEndReason,
     },
     llm::TranscriptMessage,
     types::SessionId,
@@ -22,21 +22,6 @@ pub fn agent_run_completed_payload(reason: &TurnEndReason) -> LiveEventPayload {
     LiveEventPayload::AgentRunEnded {
         reason: reason.clone(),
     }
-}
-
-/// 构造 session 当前 system prompt 配置的持久事件载荷。
-pub(crate) fn system_prompt_configured_payload(
-    text: String,
-    fingerprint: String,
-    extra_system_prompt: Option<String>,
-    source: SystemPromptSource,
-) -> DurableEventPayload {
-    DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
-        text,
-        fingerprint,
-        extra_system_prompt,
-        source,
-    })
 }
 
 /// 构造 transcript 前缀重写事件；`source_seq` 之后的 tail 由 projection 保留。

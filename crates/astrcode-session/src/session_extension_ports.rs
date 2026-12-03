@@ -59,12 +59,6 @@ impl SessionExtensionPorts {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_turn_hooks(turn_hooks: Arc<dyn TurnHooks>) -> Self {
-        let noop = Arc::new(NoopRuntimePorts);
-        Self::from_immutable_ports(noop.clone(), noop.clone(), turn_hooks, noop)
-    }
-
     pub(crate) fn turn_extension_view(&self) -> TurnExtensionView {
         self.turn_view_provider.turn_extension_view()
     }

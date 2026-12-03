@@ -18,7 +18,6 @@ use crate::{
     session_error::SessionError,
     session_runtime::SessionRuntimeState,
     session_runtime_services::SessionRuntimeServices,
-    session_state::SessionStateSource,
 };
 
 impl Session {
@@ -28,22 +27,17 @@ impl Session {
     /// 实例会有不同的工具缓存与审批状态。生产路径通过 [`crate::SessionResourceStore`]
     /// 保证唯一；直接调用本入口的测试或嵌入方需维持相同约束。
     pub async fn create_with_params(mut params: SessionCreateParams) -> Result<Self, SessionError> {
-        let state_source = SessionStateSource::new(params.runtime.store().clone());
         params.tool_selection = resolve_initial_tool_selection(
-            &state_source,
+            params.runtime.store().as_ref(),
             params.parent_session_id.as_ref(),
             params.tool_selection.as_ref(),
         )
         .await?;
-        Self::create_persisted(params, state_source).await
+        Self::create_persisted(params).await
     }
 
-    async fn create_persisted(
-        params: SessionCreateParams,
-        state_source: SessionStateSource,
-    ) -> Result<Self, SessionError> {
+    async fn create_persisted(params: SessionCreateParams) -> Result<Self, SessionError> {
         let session = Self {
-            state_source,
             runtime: Arc::clone(&params.runtime),
             runtime_services: Arc::clone(&params.runtime_services),
         };
@@ -92,7 +86,6 @@ impl Session {
     ) -> Result<Self, SessionError> {
         runtime.store().open_session(runtime.session_id()).await?;
         Ok(Self {
-            state_source: SessionStateSource::new(runtime.store().clone()),
             runtime,
             runtime_services,
         })
@@ -100,16 +93,16 @@ impl Session {
 }
 
 async fn resolve_initial_tool_selection(
-    state_source: &SessionStateSource,
+    sessions: &dyn astrcode_storage::SessionReader,
     parent_session_id: Option<&SessionId>,
     requested: Option<&SessionToolSelection>,
 ) -> Result<Option<SessionToolSelection>, SessionError> {
     let Some(parent_session_id) = parent_session_id else {
         return Ok(SessionToolSelection::intersect(None, requested));
     };
-    let parent = state_source.read_model(parent_session_id).await?;
+    let parent = sessions.session_read_model(parent_session_id).await?;
     let parent_selection =
-        resolve_effective_tool_selection(state_source, parent_session_id, &parent).await?;
+        resolve_effective_tool_selection(sessions, parent_session_id, &parent).await?;
     Ok(SessionToolSelection::intersect(
         parent_selection.as_ref(),
         requested,
@@ -117,7 +110,7 @@ async fn resolve_initial_tool_selection(
 }
 
 pub(crate) async fn resolve_effective_tool_selection(
-    state_source: &SessionStateSource,
+    sessions: &dyn astrcode_storage::SessionReader,
     session_id: &SessionId,
     model: &SessionReadModel,
 ) -> Result<Option<SessionToolSelection>, SessionError> {
@@ -135,7 +128,7 @@ pub(crate) async fn resolve_effective_tool_selection(
                 session_id: parent_id,
             });
         }
-        let parent = state_source.read_model(&parent_id).await?;
+        let parent = sessions.session_read_model(&parent_id).await?;
         selection = SessionToolSelection::intersect(
             Some(&parent.identity.tool_selection),
             selection.as_ref(),
@@ -166,7 +159,7 @@ pub struct SpawnChildParams {
 impl Session {
     pub async fn spawn_child(&self, mut params: SpawnChildParams) -> Result<Self, SessionError> {
         params.tool_selection = resolve_initial_tool_selection(
-            &self.state_source,
+            self.runtime.store().as_ref(),
             Some(self.id()),
             params.tool_selection.as_ref(),
         )
@@ -238,21 +231,18 @@ impl Session {
         } = params;
         let child_runtime = self.child_runtime(&child_sid);
         let creation = child_runtime.begin_creation();
-        let child = match Session::create_persisted(
-            SessionCreateParams {
-                working_dir,
-                model_id,
-                model_override,
-                parent_session_id: Some(self.id().clone()),
-                tool_selection: tool_selection.clone(),
-                source_extension,
-                extra_system_prompt,
-                initial_system_prompt: None,
-                runtime: Arc::clone(&child_runtime),
-                runtime_services: Arc::clone(&self.runtime_services),
-            },
-            self.state_source.clone(),
-        )
+        let child = match Session::create_persisted(SessionCreateParams {
+            working_dir,
+            model_id,
+            model_override,
+            parent_session_id: Some(self.id().clone()),
+            tool_selection: tool_selection.clone(),
+            source_extension,
+            extra_system_prompt,
+            initial_system_prompt: None,
+            runtime: Arc::clone(&child_runtime),
+            runtime_services: Arc::clone(&self.runtime_services),
+        })
         .await
         {
             Ok(child) => child,
@@ -317,6 +307,23 @@ impl Session {
             return Err(error);
         }
         creation.commit();
+        if let Err(error) = self
+            .emit_lifecycle_with_metadata(
+                LifecycleEvent::SubagentSpawned,
+                serde_json::json!({
+                    "parentSessionId": self.id().as_str(),
+                    "childSessionId": child_sid.as_str(),
+                }),
+            )
+            .await
+        {
+            tracing::warn!(
+                parent_session_id = %self.id(),
+                child_session_id = %child_sid,
+                %error,
+                "SubagentSpawned lifecycle hook failed"
+            );
+        }
         Ok(child)
     }
 
@@ -411,7 +418,9 @@ impl Session {
             },
             Err(_) => compensation_errors.push("child shutdown hooks panicked".into()),
         }
-        if parent_link_settled && let Err(error) = child.discard_failed_creation().await {
+        if parent_link_settled
+            && let Err(error) = self.discard_failed_child_runtime(&child.runtime).await
+        {
             compensation_errors.push(error);
         }
 
@@ -424,10 +433,6 @@ impl Session {
                 "failed to fully compensate child session creation"
             );
         }
-    }
-
-    async fn discard_failed_creation(&self) -> Result<(), String> {
-        self.discard_failed_child_runtime(&self.runtime).await
     }
 
     /// 丢弃未提交成功的子会话 runtime（释放事件 lane + 删除持久化会话）。

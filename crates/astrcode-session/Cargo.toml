@@ -21,7 +21,7 @@ tokio = { workspace = true, features = [
     "fs",
     "sync",
     "time",
-    "rt-multi-thread",
+    "rt",
     "macros",
 ] }
 tokio-util = { workspace = true }

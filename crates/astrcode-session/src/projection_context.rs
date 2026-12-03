@@ -16,25 +16,40 @@ pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
             origin: entry.origin,
         })
         .collect();
-    let anchor = model.model_context.usage.as_ref().and_then(|usage| {
-        transcript
-            .get(..usage.covered_message_count)
-            .map(|prefix| (usage, provider_transcript_shared_messages(prefix.to_vec())))
+    let transcript_len = transcript.len();
+    let usage = model.model_context.usage.as_ref();
+    let covered_prefix = usage.and_then(|usage| {
+        if usage.covered_message_count == transcript_len {
+            // 常见稳态路径：usage 锚点覆盖整段 transcript，无需重复归一化与逐条深比较。
+            None
+        } else {
+            transcript
+                .get(..usage.covered_message_count)
+                .map(|prefix| provider_transcript_shared_messages(prefix.to_vec()))
+        }
     });
     let snapshot = ContextSnapshot::from_shared_transcript(
         model.stats.last_seq,
         model.system_prompt.text.clone(),
         transcript,
     );
-    let Some((usage, covered_prefix)) = anchor else {
+    let Some(usage) = usage else {
         return snapshot;
     };
-    // 归一化可能过滤或跨边界合并消息；只复用仍匹配的前缀，余下消息保守重估。
-    let covered_message_count = covered_prefix
-        .iter()
-        .zip(snapshot.messages.iter().map(Arc::as_ref))
-        .take_while(|(entry, message)| entry.message.as_ref() == *message)
-        .count();
+    let covered_message_count = if usage.covered_message_count == transcript_len {
+        snapshot.messages.len()
+    } else if let Some(covered_prefix) = covered_prefix {
+        // 归一化可能过滤或跨边界合并消息；先用 Arc::ptr_eq 快路径，再回退值比较。
+        covered_prefix
+            .iter()
+            .zip(snapshot.messages.iter())
+            .take_while(|(entry, message)| {
+                Arc::ptr_eq(&entry.message, message) || entry.message.as_ref() == message.as_ref()
+            })
+            .count()
+    } else {
+        return snapshot;
+    };
     snapshot.with_input_token_anchor(
         usage.context_tokens,
         usage.model_context_window,

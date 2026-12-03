@@ -18,9 +18,11 @@ use astrcode_core::{
     tool::ToolDefinition,
     types::new_turn_id,
 };
+use astrcode_storage::{SessionEventJournal, SessionReader};
 use tokio::sync::mpsc;
 
 mod common;
+use common::TestSessionBuilder;
 
 struct CountingLlm {
     count_calls: AtomicUsize,
@@ -78,10 +80,7 @@ impl LlmProvider for CountingLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 1024,
-        }
+        ModelLimits::testing(1024)
     }
 }
 
@@ -98,14 +97,13 @@ fn counting_llm(provider_count: Option<u64>) -> Arc<CountingLlm> {
 async fn disabled_auto_compact_never_calls_provider_count() {
     let llm = counting_llm(Some(10));
     let count_calls = Arc::clone(&llm);
-    let (session, _, _, _) = common::spawn_session_with_context_and_services(
-        llm,
-        ContextSettings {
+    let session = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
             auto_compact_enabled: false,
             ..Default::default()
-        },
-    )
-    .await;
+        })
+        .build()
+        .await;
 
     let result = session
         .submit("hello".into(), new_turn_id(), None)
@@ -122,14 +120,13 @@ async fn disabled_auto_compact_never_calls_provider_count() {
 async fn small_context_stays_below_the_provider_count_gate() {
     let llm = counting_llm(Some(190_000));
     let count_calls = Arc::clone(&llm);
-    let (session, _, _) = common::spawn_session_with_llm_assembler(
-        llm,
-        ContextSettings {
+    let session = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
             auto_compact_enabled: true,
             ..Default::default()
-        },
-    )
-    .await;
+        })
+        .build()
+        .await;
 
     let result = session
         .submit("hello".into(), new_turn_id(), None)
@@ -151,16 +148,15 @@ async fn near_threshold_context_pays_for_provider_count() {
     // 阈值压到地板级,一条短消息的本地估算即可越过 gate。
     let llm = counting_llm(Some(190_000));
     let count_calls = Arc::clone(&llm);
-    let (session, _, _) = common::spawn_session_with_llm_assembler(
-        llm,
-        ContextSettings {
+    let session = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
             auto_compact_enabled: true,
             compact_threshold_percent: 0.01,
             predictive_compact_enabled: false,
             ..Default::default()
-        },
-    )
-    .await;
+        })
+        .build()
+        .await;
 
     let result = session
         .submit("hello".into(), new_turn_id(), None)
@@ -184,14 +180,13 @@ async fn reasoning_only_length_retries_after_compaction() {
         provider_count: None,
         exhaust_second_request: true,
     });
-    let (session, store, session_id) = common::spawn_session_with_llm_assembler(
-        llm,
-        ContextSettings {
+    let session = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
             compact_keep_recent_turns: Some(0),
             ..Default::default()
-        },
-    )
-    .await;
+        })
+        .build()
+        .await;
 
     for prompt in ["first", "second"] {
         let result = session
@@ -204,22 +199,25 @@ async fn reasoning_only_length_retries_after_compaction() {
         assert_eq!(result.output.unwrap().text, "ok");
     }
 
-    let model = store.session_read_model(&session_id).await.unwrap();
+    let model = session
+        .store
+        .session_read_model(session.id())
+        .await
+        .unwrap();
     assert_eq!(model.model_context.compactions.len(), 1);
 }
 
 #[tokio::test]
 async fn auto_compact_keeps_usage_anchor_when_provider_count_is_unavailable() {
     let llm = counting_llm(None);
-    let (session, store, sid) = common::spawn_session_with_llm_assembler(
-        llm,
-        ContextSettings {
+    let session = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
             auto_compact_enabled: true,
             predictive_compact_enabled: false,
             ..Default::default()
-        },
-    )
-    .await;
+        })
+        .build()
+        .await;
     session
         .submit("old request".into(), new_turn_id(), None)
         .await
@@ -227,9 +225,10 @@ async fn auto_compact_keeps_usage_anchor_when_provider_count_is_unavailable() {
         .wait()
         .await
         .unwrap();
-    store
+    session
+        .store
         .append_events(vec![DurableEvent::session(
-            sid.clone(),
+            session.id().clone(),
             DurableEventPayload::TokenUsageRecorded {
                 usage: LlmTokenUsage {
                     input_tokens: Some(180_000),
@@ -251,7 +250,11 @@ async fn auto_compact_keeps_usage_anchor_when_provider_count_is_unavailable() {
         .await
         .unwrap();
     assert!(result.output.is_ok(), "{:?}", result.output);
-    let model = store.session_read_model(&sid).await.unwrap();
+    let model = session
+        .store
+        .session_read_model(session.id())
+        .await
+        .unwrap();
     assert!(matches!(
         model.model_context.compactions.as_slice(),
         [compact] if compact.strategy == astrcode_core::compaction::CompactStrategy::Auto

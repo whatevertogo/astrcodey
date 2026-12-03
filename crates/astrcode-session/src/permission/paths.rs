@@ -1,14 +1,29 @@
-//! 从工具参数 JSON 提取可能的路径字符串。
+//! 从工具参数 JSON 与 `ToolPlan` 提取并归一化路径。
 
 use std::path::{Path, PathBuf};
 
+use astrcode_core::{
+    hostpaths::{normalize_lexical_path, resolve_path},
+    tool::access::ResourceAccess,
+};
 use globset::GlobSet;
 
-/// 常见工具参数字段名。
+/// 常见工具参数字段名（当工具未在 `ToolPlan` 声明 `ResourceAccess::File` 时的兜底）。
 const PATH_KEYS: &[&str] = &["path", "file", "filePath", "target", "directory", "dir"];
 
-pub(super) fn extract_tool_paths(input: &serde_json::Value) -> Vec<PathBuf> {
+/// 合并 `ToolPlan` 声明的 `ResourceAccess::File` 与参数 JSON 中的路径字段，去重返回。
+pub(super) fn extract_permission_paths(
+    input: &serde_json::Value,
+    resource_accesses: &[ResourceAccess],
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    for access in resource_accesses {
+        if let ResourceAccess::File { path, .. } = access
+            && !path.is_empty()
+        {
+            paths.push(PathBuf::from(path));
+        }
+    }
     collect_paths(input, &mut paths);
     paths.sort();
     paths.dedup();
@@ -49,34 +64,51 @@ fn push_path_value(value: &serde_json::Value, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 将路径转为相对 working_dir 的字符串用于 glob 匹配。
+/// 将路径做词法归一化并尽量转为相对 `working_dir` 的 `/` 分隔字符串，供 glob 与规则键使用。
 pub(super) fn path_for_matching(path: &Path, working_dir: &Path) -> String {
-    path.strip_prefix(working_dir)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    let normalized_root = normalize_lexical_path(working_dir);
+    let normalized_resolved = normalize_lexical_path(&resolve_path(working_dir, path));
+    let matched = normalized_resolved
+        .strip_prefix(&normalized_root)
+        .unwrap_or(&normalized_resolved);
+    let rendered = matched.to_string_lossy().replace('\\', "/");
+    rendered.trim_start_matches("./").to_string()
 }
 
-/// 路径命中 glob 的两种形式：相对 working_dir 的 rel，或原始路径字符串。
-///
-/// configured.rs 与 sensitive_file_ask.rs 共用同一匹配语义；git_path_ask 刻意不用
-/// glob（对 rel 做字符串前缀/包含匹配），语义不同，故不收敛到这里。
+/// 路径命中 glob：同时检查归一化后的相对路径与完整路径。
 pub(super) fn path_matches_glob(path: &Path, working_dir: &Path, globset: &GlobSet) -> bool {
     let rel = path_for_matching(path, working_dir);
-    globset.is_match(&rel) || globset.is_match(path.to_string_lossy().as_ref())
+    let full = normalize_lexical_path(&resolve_path(working_dir, path))
+        .to_string_lossy()
+        .replace('\\', "/");
+    globset.is_match(&rel) || globset.is_match(&full)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::extract_tool_paths;
+    use astrcode_core::tool::access::ResourceAccess;
+
+    use super::{extract_permission_paths, path_for_matching};
 
     #[test]
-    fn extracts_nonempty_path_fields() {
+    fn extracts_plan_and_argument_paths_and_normalizes_for_matching() {
+        let paths = extract_permission_paths(
+            &serde_json::json!({"path": "src/main.rs"}),
+            &[ResourceAccess::write_file(".env")],
+        );
         assert_eq!(
-            extract_tool_paths(&serde_json::json!({"path": "src/main.rs"})),
-            vec![PathBuf::from("src/main.rs")]
+            paths,
+            vec![PathBuf::from(".env"), PathBuf::from("src/main.rs")]
+        );
+        assert_eq!(
+            path_for_matching(Path::new("./src/../.env"), Path::new("/project")),
+            ".env"
+        );
+        assert_eq!(
+            path_for_matching(Path::new("/project/sub/./.env"), Path::new("/project")),
+            "sub/.env"
         );
     }
 }

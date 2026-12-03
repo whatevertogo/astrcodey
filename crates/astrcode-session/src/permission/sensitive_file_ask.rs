@@ -1,183 +1,233 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::BTreeSet;
+
+use astrcode_core::hostpaths::{
+    has_sensitive_path_component, pattern_explicitly_targets_sensitive_path,
+};
+use globset::GlobBuilder;
 
 use super::{
-    PermissionContext, PermissionPolicy, PolicyDecision,
-    paths::{extract_tool_paths, path_for_matching, path_matches_glob},
+    PermissionContext, PermissionPolicy, PermissionRequirement, PolicyDecision,
+    paths::path_for_matching,
 };
 
-// astrcode-extensions::host_router::workspace::is_sensitive_component
-// 有对应的组件匹配定义,修改时需同步。
-const SENSITIVE_PATTERNS: &[&str] = &[
+/// 代表性敏感路径探针，用于识别通过通配符混淆（如 `**/.npmr?`、`**/.en?`、`**/.*`）
+/// 仅瞄准敏感文件的搜索模式，同时避免把 `**/*.rs`、`*.ts`、`**/*` 等常规搜索误判为敏感。
+const SENSITIVE_PROBE_PATHS: &[&str] = &[
     ".env",
-    ".env.*",
-    "**/.ssh/**",
-    "**/.git/**",
-    "**/.aws/**",
-    "**/.azure/**",
-    "**/.gcloud/**",
-    "**/.gitconfig",
-    "**/.npmrc",
-    "**/credentials*",
-    "**/secret*",
-    "**/*.pem",
-    "**/*.key",
-    "**/id_rsa*",
-    "**/id_ed25519*",
+    ".env.local",
+    "sub/.env",
+    "sub/.env.production",
+    ".git/config",
+    "sub/.git/HEAD",
+    ".ssh/id_rsa",
+    "sub/.ssh/id_ed25519",
+    ".aws/credentials",
+    ".azure/config",
+    ".gcloud/credentials.json",
+    ".gitconfig",
+    ".npmrc",
+    "sub/.npmrc",
+    "credentials.json",
+    "sub/credentials.yaml",
+    "secret.yaml",
+    "sub/secret_token.txt",
+    "cert.pem",
+    "sub/server.key",
+    "id_rsa",
+    "id_ed25519",
 ];
 
-pub(super) struct SensitiveFileAskPolicy {
-    globset: Option<GlobSet>,
-}
+const BENIGN_PROBE_PATHS: &[&str] = &["src/lib.rs", "README.md", "package.json", "sub/main.txt"];
 
-impl Default for SensitiveFileAskPolicy {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SensitiveFileAskPolicy {
-    pub(super) fn new() -> Self {
-        let globset = build_sensitive_globset().map_err(|error| {
-            tracing::error!(%error, "failed to build sensitive file policy");
-            error
-        });
-        Self {
-            globset: globset.ok(),
-        }
-    }
-}
-
-pub(super) fn build_sensitive_globset() -> Result<GlobSet, globset::Error> {
-    let mut builder = GlobSetBuilder::new();
-    for pattern in SENSITIVE_PATTERNS {
-        builder.add(Glob::new(pattern)?);
-    }
-    builder.build()
-}
+pub(super) struct SensitiveFileAskPolicy;
 
 impl PermissionPolicy for SensitiveFileAskPolicy {
     fn evaluate(&self, ctx: &PermissionContext<'_>) -> PolicyDecision {
-        for path in extract_tool_paths(ctx.tool_input) {
-            // globset 构建失败时退化为全部路径敏感（fail-closed）。
-            let is_sensitive = self
-                .globset
-                .as_ref()
-                .is_none_or(|globset| path_matches_glob(&path, ctx.working_dir, globset));
-            if is_sensitive {
-                let rel = path_for_matching(&path, ctx.working_dir);
-                return PolicyDecision::Ask {
-                    prompt: if self.globset.is_some() {
-                        format!("Access sensitive path `{}`?", path.display())
-                    } else {
-                        format!(
-                            "Sensitive-file policy is unavailable; allow access to `{}`?",
-                            path.display()
-                        )
-                    },
-                    rule_key: Some(format!("sensitive:{rel}")),
-                };
+        let mut requirements = Vec::new();
+        let mut seen_keys = BTreeSet::new();
+
+        for path in ctx.paths() {
+            let rel = path_for_matching(path, ctx.working_dir);
+            if has_sensitive_path_component(path)
+                || has_sensitive_path_component(std::path::Path::new(&rel))
+            {
+                let key = format!("sensitive:{}", rel.to_ascii_lowercase());
+                if seen_keys.insert(key.clone()) {
+                    requirements.push(PermissionRequirement {
+                        prompt: format!("Access sensitive path `{}`?", path.display()),
+                        rule_key: Some(key),
+                    });
+                }
             }
         }
-        if let Some(pattern) = sensitive_search_pattern(ctx, self.globset.as_ref()) {
-            return PolicyDecision::Ask {
-                prompt: format!("Search sensitive path pattern `{pattern}`?"),
-                rule_key: Some(format!("sensitive:{pattern}")),
-            };
+
+        if let Some(pattern) = sensitive_search_pattern(ctx) {
+            let key = format!("sensitive:{}", pattern.to_ascii_lowercase());
+            if seen_keys.insert(key.clone()) {
+                requirements.push(PermissionRequirement {
+                    prompt: format!("Search sensitive path pattern `{pattern}`?"),
+                    rule_key: Some(key),
+                });
+            }
         }
-        PolicyDecision::Pass
+
+        if requirements.is_empty() {
+            PolicyDecision::Pass
+        } else {
+            PolicyDecision::Ask(requirements)
+        }
     }
 }
 
-fn sensitive_search_pattern<'a>(
-    ctx: &'a PermissionContext<'_>,
-    globset: Option<&GlobSet>,
-) -> Option<&'a str> {
+pub(super) fn glob_pattern_targets_sensitive(pattern: &str) -> bool {
+    if pattern_explicitly_targets_sensitive_path(pattern) {
+        return true;
+    }
+    let Ok(glob) = GlobBuilder::new(pattern).case_insensitive(true).build() else {
+        // 非法 glob 保守 fail-closed。
+        return true;
+    };
+    let matcher = glob.compile_matcher();
+    let hits_sensitive = SENSITIVE_PROBE_PATHS
+        .iter()
+        .any(|probe| matcher.is_match(probe));
+    if !hits_sensitive {
+        return false;
+    }
+    // 像 `**/*` 或 `*` 这类宽泛代码搜索会命中常规源码文件，且 workspace host router
+    // 在未显式点名敏感路径时会自动跳过敏感目录，不应每次触发审批弹窗。
+    !BENIGN_PROBE_PATHS
+        .iter()
+        .any(|probe| matcher.is_match(probe))
+}
+
+fn sensitive_search_pattern<'a>(ctx: &'a PermissionContext<'_>) -> Option<&'a str> {
     let field = match ctx.tool_name {
         "grep" => "glob",
         "glob" => "pattern",
         _ => return None,
     };
     let pattern = ctx.tool_input.get(field)?.as_str()?.trim();
-    (!pattern.is_empty()
-        && globset
-            .is_none_or(|globset| has_unescaped_glob_meta(pattern) || globset.is_match(pattern)))
-    .then_some(pattern)
-}
-
-fn has_unescaped_glob_meta(pattern: &str) -> bool {
-    let mut escaped = false;
-    for character in pattern.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' => escaped = true,
-            '*' | '?' | '[' | '{' => return true,
-            _ => {},
-        }
-    }
-    false
+    (!pattern.is_empty() && glob_pattern_targets_sensitive(pattern)).then_some(pattern)
 }
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::permission::ApprovalMode;
+    use std::path::Path;
+
+    use astrcode_core::{permission::ApprovalMode, tool::access::ResourceAccess};
 
     use super::*;
 
     #[test]
-    fn env_file_triggers_ask() {
-        let policy = SensitiveFileAskPolicy::new();
-        let input = serde_json::json!({"path": ".env"});
-        let ctx = PermissionContext {
-            tool_name: "read",
-            tool_input: &input,
-            working_dir: std::path::Path::new("/project"),
-            resource_accesses: &[],
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
-        assert!(matches!(policy.evaluate(&ctx), PolicyDecision::Ask { .. }));
-    }
-
-    #[test]
-    fn vcs_and_provider_config_paths_trigger_ask() {
-        let policy = SensitiveFileAskPolicy::new();
+    fn normalized_case_insensitive_and_plan_sensitive_paths_trigger_ask() {
         for path in [
+            ".env",
+            "./.env",
+            "sub/.env",
+            "src/../.env",
+            ".ENV",
             ".git/HEAD",
-            "sub/.git/config",
+            "sub/.GIT/config",
             ".aws/credentials",
             "sub/.azure/config",
             ".gcloud/application_default_credentials.json",
             ".gitconfig",
             "sub/.npmrc",
+            "keys/server.KEY",
         ] {
             let input = serde_json::json!({"path": path});
-            let ctx = PermissionContext {
-                tool_name: "read",
-                tool_input: &input,
-                working_dir: std::path::Path::new("/project"),
-                resource_accesses: &[],
-                approval_mode: ApprovalMode::Manual,
-                tool_selection: None,
-            };
+            let ctx = PermissionContext::new(
+                "read",
+                &input,
+                Path::new("/project"),
+                &[],
+                ApprovalMode::Manual,
+                None,
+            );
             assert!(
-                matches!(policy.evaluate(&ctx), PolicyDecision::Ask { .. }),
+                matches!(
+                    SensitiveFileAskPolicy.evaluate(&ctx),
+                    PolicyDecision::Ask(_)
+                ),
                 "path {path} should trigger ask"
+            );
+        }
+
+        // `patch` only declares target paths via ToolPlan (`ResourceAccess::File`).
+        let patch_input = serde_json::json!({"patch": "--- a/.env\n+++ b/.env"});
+        let resources = [ResourceAccess::write_file(".env")];
+        let patch_ctx = PermissionContext::new(
+            "patch",
+            &patch_input,
+            Path::new("/project"),
+            &resources,
+            ApprovalMode::Manual,
+            None,
+        );
+        assert!(matches!(
+            SensitiveFileAskPolicy.evaluate(&patch_ctx),
+            PolicyDecision::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn git_dotfile_siblings_are_not_false_positives() {
+        for path in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".github/workflows/ci.yml",
+            "src/lib.rs",
+        ] {
+            let input = serde_json::json!({"path": path});
+            let ctx = PermissionContext::new(
+                "read",
+                &input,
+                Path::new("/project"),
+                &[],
+                ApprovalMode::Manual,
+                None,
+            );
+            assert_eq!(
+                SensitiveFileAskPolicy.evaluate(&ctx),
+                PolicyDecision::Pass,
+                "path {path} should not trigger sensitive ask"
             );
         }
     }
 
     #[test]
-    fn search_patterns_targeting_sensitive_files_trigger_ask() {
-        let policy = SensitiveFileAskPolicy::new();
+    fn multi_path_call_emits_distinct_requirement_per_sensitive_path() {
+        let input = serde_json::json!({"paths": [".env", ".ssh/id_rsa"]});
+        let ctx = PermissionContext::new(
+            "read",
+            &input,
+            Path::new("/project"),
+            &[],
+            ApprovalMode::Manual,
+            None,
+        );
+        let PolicyDecision::Ask(reqs) = SensitiveFileAskPolicy.evaluate(&ctx) else {
+            panic!("expected ask for both sensitive paths");
+        };
+        assert_eq!(reqs.len(), 2);
+    }
+
+    #[test]
+    fn search_patterns_flag_sensitive_targets_without_nagging_normal_globs() {
         for (tool_name, field, glob, should_ask) in [
             ("grep", "glob", "**/.npmrc", true),
             ("grep", "glob", ".aws/**", true),
             ("grep", "glob", "**/*.pem", true),
             ("grep", "glob", "**/.npmr?", true),
+            ("grep", "glob", "**/.en?", true),
+            ("grep", "glob", "**/.*", true),
             ("grep", "glob", "src/lib.rs", false),
+            ("grep", "glob", "*.rs", false),
+            ("glob", "pattern", "**/*.rs", false),
+            ("glob", "pattern", "src/**/*.ts", false),
+            ("glob", "pattern", "**/*", false),
             ("glob", "pattern", "**/.env", true),
         ] {
             let mut input = serde_json::json!({"path": "."});
@@ -185,16 +235,19 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .insert(field.into(), serde_json::json!(glob));
-            let ctx = PermissionContext {
+            let ctx = PermissionContext::new(
                 tool_name,
-                tool_input: &input,
-                working_dir: std::path::Path::new("/project"),
-                resource_accesses: &[],
-                approval_mode: ApprovalMode::Manual,
-                tool_selection: None,
-            };
+                &input,
+                Path::new("/project"),
+                &[],
+                ApprovalMode::Manual,
+                None,
+            );
             assert_eq!(
-                matches!(policy.evaluate(&ctx), PolicyDecision::Ask { .. }),
+                matches!(
+                    SensitiveFileAskPolicy.evaluate(&ctx),
+                    PolicyDecision::Ask(_)
+                ),
                 should_ask,
                 "unexpected decision for {tool_name} pattern {glob}"
             );

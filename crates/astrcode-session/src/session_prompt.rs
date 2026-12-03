@@ -1,23 +1,33 @@
-//! Session prompt and tool registry service.
+//! Session prompt 与工具表快照装配服务。
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
+use astrcode_context::prompt_engine::{
+    ExtensionPromptBlock, ExtensionSection, PromptEngine, SystemPromptInput, load_prompt_files,
+};
 use astrcode_core::{
     config::ModelSelection,
-    event::SystemPromptSource,
-    hooks::RuntimeHookCallContext,
-    runtime_ports::{ToolCatalogMode, ToolCatalogScope, TurnExtensionView},
-    tool::SessionToolSelection,
+    event::{DurableEventPayload, SystemPromptSource, system_prompt_fingerprint},
+    hooks::{RuntimeHookCallContext, runtime_prompt_build_context},
+    runtime_ports::{
+        PromptContributor, RuntimePortError, ToolCatalogMode, ToolCatalogProvider,
+        ToolCatalogScope, TurnExtensionView,
+    },
+    shell::resolve_shell,
+    tool::{SessionToolSelection, ToolPromptMetadata},
     types::*,
 };
 use astrcode_session_projection::SessionReadModel;
 
 use crate::{
     ToolRegistry,
-    payload::system_prompt_configured_payload,
     runtime_stability::{RuntimeStabilityBudget, retry_runtime_snapshot},
     session::Session,
     session_error::SessionError,
+    session_lifecycle::resolve_effective_tool_selection,
 };
 
 fn normalize_extra_system_prompt(extra_system_prompt: Option<&str>) -> Option<String> {
@@ -39,123 +49,33 @@ pub(crate) struct PreparedRuntimeSnapshot {
     pub(crate) tool_selection: Option<SessionToolSelection>,
 }
 
-pub(crate) struct ResolvedToolRegistrySnapshot {
-    pub(crate) registry: Arc<ToolRegistry>,
-    pub(crate) catalog_revision: u64,
+struct ResolvedToolRegistrySnapshot {
+    registry: Arc<ToolRegistry>,
+    catalog_revision: u64,
 }
 
 impl Session {
-    pub(crate) async fn tool_registry_snapshot_for_view(
+    pub(crate) async fn tool_registry_snapshot_for_model(
         &self,
         runtime_view: &TurnExtensionView,
-        working_dir: &str,
+        model: &SessionReadModel,
     ) -> Result<Arc<ToolRegistry>, SessionError> {
-        let model = self.read_model().await?;
-        let tool_selection = self.effective_tool_selection(self.id(), &model).await?;
+        let tool_selection =
+            resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), model)
+                .await?;
         let mut stability = RuntimeStabilityBudget::new();
-        Ok(self
-            .resolve_tool_registry_snapshot(
-                runtime_view,
-                working_dir,
-                tool_selection.as_ref(),
-                &mut stability,
-            )
-            .await?
-            .registry)
-    }
-
-    pub(crate) async fn resolve_tool_registry_snapshot(
-        &self,
-        runtime_view: &TurnExtensionView,
-        working_dir: &str,
-        tool_selection: Option<&SessionToolSelection>,
-        stability: &mut RuntimeStabilityBudget,
-    ) -> Result<ResolvedToolRegistrySnapshot, SessionError> {
         let scope = ToolCatalogScope {
-            working_dir: working_dir.to_owned(),
+            working_dir: model.identity.working_dir.clone(),
             mode: ToolCatalogMode::WithDiscovery,
         };
-        self.resolve_tool_registry_snapshot_for_scope(
+        Ok(resolve_tool_registry_snapshot(
             runtime_view,
             scope,
-            tool_selection,
-            stability,
+            tool_selection.as_ref(),
+            &mut stability,
         )
-        .await
-    }
-
-    async fn resolve_tool_registry_snapshot_for_scope(
-        &self,
-        runtime_view: &TurnExtensionView,
-        scope: ToolCatalogScope,
-        tool_selection: Option<&SessionToolSelection>,
-        stability: &mut RuntimeStabilityBudget,
-    ) -> Result<ResolvedToolRegistrySnapshot, SessionError> {
-        loop {
-            let built =
-                crate::session_setup::build_base_tool_registry(runtime_view.tool_catalog(), &scope)
-                    .await?;
-            let catalog_revision = runtime_view.tool_catalog().revision();
-            if built.revision == catalog_revision {
-                let registry = tool_selection
-                    .map(|selection| built.registry.filtered(selection))
-                    .unwrap_or(built.registry);
-                return Ok(ResolvedToolRegistrySnapshot {
-                    registry: Arc::new(registry),
-                    catalog_revision,
-                });
-            }
-            retry_runtime_snapshot(stability).await?;
-        }
-    }
-
-    /// 在 runtime 稳定窗口内解析工具表快照并构建 system prompt；runtime 变更时重试。
-    ///
-    /// 返回的 prompt 与 tool_snapshot 来自同一稳定窗口，调用方按需组装各自的返回类型。
-    async fn build_stable_system_prompt(
-        &self,
-        runtime_view: &TurnExtensionView,
-        hook_call: RuntimeHookCallContext,
-        resolved_extra: Option<&str>,
-        is_subagent: bool,
-        tool_selection: Option<&SessionToolSelection>,
-        catalog_mode: ToolCatalogMode,
-    ) -> Result<(PreparedSystemPrompt, ResolvedToolRegistrySnapshot), SessionError> {
-        let scope = ToolCatalogScope {
-            working_dir: hook_call.working_dir().to_string_lossy().into_owned(),
-            mode: catalog_mode,
-        };
-        let mut stability = RuntimeStabilityBudget::new();
-        loop {
-            let tool_snapshot = self
-                .resolve_tool_registry_snapshot_for_scope(
-                    runtime_view,
-                    scope.clone(),
-                    tool_selection,
-                    &mut stability,
-                )
-                .await?;
-            let (text, fingerprint) = self
-                .build_system_prompt(
-                    runtime_view,
-                    hook_call.clone(),
-                    resolved_extra,
-                    is_subagent,
-                    tool_snapshot.registry.as_ref(),
-                )
-                .await?;
-            if runtime_view.tool_catalog().revision() == tool_snapshot.catalog_revision {
-                return Ok((
-                    PreparedSystemPrompt {
-                        text,
-                        fingerprint,
-                        resolved_extra: resolved_extra.map(str::to_owned),
-                    },
-                    tool_snapshot,
-                ));
-            }
-            retry_runtime_snapshot(&mut stability).await?;
-        }
+        .await?
+        .registry)
     }
 
     pub(crate) async fn prepare_initial_system_prompt(
@@ -180,16 +100,15 @@ impl Session {
             ModelSelection::simple(model_id),
             planned_store_dir,
         );
-        let (prompt, _tool_snapshot) = self
-            .build_stable_system_prompt(
-                &runtime_view,
-                hook_call,
-                resolved_extra.as_deref(),
-                parent_session_id.is_some(),
-                tool_selection,
-                ToolCatalogMode::RegisteredOnly,
-            )
-            .await?;
+        let (prompt, _tool_snapshot) = build_stable_system_prompt(
+            &runtime_view,
+            hook_call,
+            resolved_extra.as_deref(),
+            parent_session_id.is_some(),
+            tool_selection,
+            ToolCatalogMode::RegisteredOnly,
+        )
+        .await?;
         Ok(astrcode_core::event::PersistedSystemPrompt {
             text: prompt.text,
             fingerprint: prompt.fingerprint,
@@ -206,35 +125,23 @@ impl Session {
     ) -> Result<PreparedRuntimeSnapshot, SessionError> {
         let resolved_extra = state.system_prompt.extra.clone();
         let is_subagent = state.identity.parent.is_some();
-        let tool_selection = self.effective_tool_selection(self.id(), state).await?;
-        let (prompt, tool_snapshot) = self
-            .build_stable_system_prompt(
-                runtime_view,
-                hook_call,
-                resolved_extra.as_deref(),
-                is_subagent,
-                tool_selection.as_ref(),
-                ToolCatalogMode::WithDiscovery,
-            )
-            .await?;
+        let tool_selection =
+            resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), state)
+                .await?;
+        let (prompt, tool_snapshot) = build_stable_system_prompt(
+            runtime_view,
+            hook_call,
+            resolved_extra.as_deref(),
+            is_subagent,
+            tool_selection.as_ref(),
+            ToolCatalogMode::WithDiscovery,
+        )
+        .await?;
         Ok(PreparedRuntimeSnapshot {
             registry: tool_snapshot.registry,
             prompt,
             tool_selection,
         })
-    }
-
-    pub(crate) async fn effective_tool_selection(
-        &self,
-        session_id: &SessionId,
-        model: &SessionReadModel,
-    ) -> Result<Option<SessionToolSelection>, SessionError> {
-        crate::session_lifecycle::resolve_effective_tool_selection(
-            &self.state_source,
-            session_id,
-            model,
-        )
-        .await
     }
 
     pub(crate) async fn persist_system_prompt(
@@ -248,44 +155,184 @@ impl Session {
 
         self.emit_durable(
             None,
-            system_prompt_configured_payload(
-                prepared.text,
-                prepared.fingerprint,
-                prepared.resolved_extra,
-                SystemPromptSource::Native,
+            DurableEventPayload::SystemPromptConfigured(
+                astrcode_core::event::PersistedSystemPrompt {
+                    text: prepared.text,
+                    fingerprint: prepared.fingerprint,
+                    extra_system_prompt: prepared.resolved_extra,
+                    source: SystemPromptSource::Native,
+                },
             ),
         )
         .await?;
         Ok(true)
     }
+}
 
-    async fn build_system_prompt(
-        &self,
-        runtime_view: &TurnExtensionView,
-        hook_call: RuntimeHookCallContext,
-        resolved_extra: Option<&str>,
-        is_subagent: bool,
-        tool_registry: &ToolRegistry,
-    ) -> Result<(String, String), SessionError> {
-        let tools_with_meta = tool_registry.list_definitions_with_prompt_metadata();
-        let tools: Vec<_> = tools_with_meta
-            .iter()
-            .map(|tool| tool.definition.clone())
-            .collect();
-        let tool_prompt_metadata = tools_with_meta
-            .into_iter()
-            .filter_map(|tool| tool.prompt_metadata.map(|m| (tool.definition.name, m)))
-            .collect();
-        Ok(crate::session_setup::build_system_prompt_snapshot(
-            crate::session_setup::SystemPromptSnapshotInput {
-                prompt_contributor: runtime_view.prompt_contributor(),
-                call: hook_call,
-                tools: &tools,
-                extra_system_prompt: resolved_extra,
-                tool_prompt_metadata,
-                include_agents_rules: !is_subagent,
-            },
-        )
-        .await?)
+async fn resolve_tool_registry_snapshot(
+    runtime_view: &TurnExtensionView,
+    scope: ToolCatalogScope,
+    tool_selection: Option<&SessionToolSelection>,
+    stability: &mut RuntimeStabilityBudget,
+) -> Result<ResolvedToolRegistrySnapshot, SessionError> {
+    loop {
+        let (registry, revision) =
+            build_base_tool_registry(runtime_view.tool_catalog(), &scope).await?;
+        let catalog_revision = runtime_view.tool_catalog().revision();
+        if revision == catalog_revision {
+            let registry = tool_selection
+                .map(|selection| registry.filtered(selection))
+                .unwrap_or(registry);
+            return Ok(ResolvedToolRegistrySnapshot {
+                registry: Arc::new(registry),
+                catalog_revision,
+            });
+        }
+        retry_runtime_snapshot(stability).await?;
     }
+}
+
+/// 在 runtime 稳定窗口内解析工具表快照并构建 system prompt；runtime 变更时重试。
+async fn build_stable_system_prompt(
+    runtime_view: &TurnExtensionView,
+    hook_call: RuntimeHookCallContext,
+    resolved_extra: Option<&str>,
+    is_subagent: bool,
+    tool_selection: Option<&SessionToolSelection>,
+    catalog_mode: ToolCatalogMode,
+) -> Result<(PreparedSystemPrompt, ResolvedToolRegistrySnapshot), SessionError> {
+    let scope = ToolCatalogScope {
+        working_dir: hook_call.working_dir().to_string_lossy().into_owned(),
+        mode: catalog_mode,
+    };
+    let mut stability = RuntimeStabilityBudget::new();
+    loop {
+        let tool_snapshot = resolve_tool_registry_snapshot(
+            runtime_view,
+            scope.clone(),
+            tool_selection,
+            &mut stability,
+        )
+        .await?;
+        let (text, fingerprint) = build_system_prompt(
+            runtime_view.prompt_contributor(),
+            hook_call.clone(),
+            resolved_extra,
+            is_subagent,
+            tool_snapshot.registry.as_ref(),
+        )
+        .await?;
+        if runtime_view.tool_catalog().revision() == tool_snapshot.catalog_revision {
+            return Ok((
+                PreparedSystemPrompt {
+                    text,
+                    fingerprint,
+                    resolved_extra: resolved_extra.map(str::to_owned),
+                },
+                tool_snapshot,
+            ));
+        }
+        retry_runtime_snapshot(&mut stability).await?;
+    }
+}
+
+async fn build_base_tool_registry(
+    tool_catalog: &dyn ToolCatalogProvider,
+    scope: &ToolCatalogScope,
+) -> Result<(ToolRegistry, u64), RuntimePortError> {
+    let mut tool_registry = ToolRegistry::new();
+    let catalog = tool_catalog.tool_catalog(scope).await?;
+    for diagnostic in &catalog.diagnostics {
+        tracing::warn!(
+            working_dir = scope.working_dir,
+            source = diagnostic.source,
+            message = diagnostic.message,
+            "tool catalog diagnostic"
+        );
+    }
+    for tool in catalog.tools {
+        tool_registry
+            .register(tool)
+            .map_err(|error| RuntimePortError::Internal(error.to_string()))?;
+    }
+    Ok((tool_registry, catalog.revision))
+}
+
+async fn build_system_prompt(
+    prompt_contributor: &dyn PromptContributor,
+    hook_call: RuntimeHookCallContext,
+    resolved_extra: Option<&str>,
+    is_subagent: bool,
+    tool_registry: &ToolRegistry,
+) -> Result<(String, String), SessionError> {
+    let working_dir = hook_call.working_dir().to_string_lossy().into_owned();
+    let snapshots = tool_registry.list_tool_snapshots();
+    let mut tools = Vec::with_capacity(snapshots.len());
+    let mut tool_prompt_metadata: HashMap<String, ToolPromptMetadata> = HashMap::new();
+    for snapshot in snapshots {
+        if let Some(metadata) = snapshot.prompt_metadata {
+            tool_prompt_metadata.insert(snapshot.definition.name.clone(), metadata);
+        }
+        tools.push(snapshot.definition);
+    }
+
+    let prompt_ctx = runtime_prompt_build_context(hook_call, tools.clone());
+    let contributions = prompt_contributor
+        .collect_prompt_contributions(prompt_ctx)
+        .await?;
+
+    let mut extension_blocks = Vec::new();
+    let sections = [
+        (
+            contributions.system_prompts,
+            ExtensionSection::PlatformInstructions,
+        ),
+        (
+            contributions.additional_instructions,
+            ExtensionSection::AdditionalInstructions,
+        ),
+        (contributions.skills, ExtensionSection::Skills),
+        (contributions.agents, ExtensionSection::Agents),
+    ];
+    for (contents, section) in sections {
+        extension_blocks.extend(
+            contents
+                .into_iter()
+                .map(|content| ExtensionPromptBlock { section, content }),
+        );
+    }
+
+    let prompt_files = load_prompt_files(&working_dir, !is_subagent).await;
+    let prompt_input = SystemPromptInput {
+        working_dir,
+        os: std::env::consts::OS.into(),
+        shell: resolve_shell().name,
+        gh_cli_available: is_gh_cli_available(),
+        identity: prompt_files.identity,
+        user_rules: prompt_files.user_rules,
+        project_rules: prompt_files.project_rules,
+        tools: &tools,
+        tool_prompt_metadata,
+        extension_blocks,
+        extra_instructions: resolved_extra.map(str::to_owned),
+    };
+
+    let system_prompt = PromptEngine.assemble(&prompt_input);
+    let fingerprint = system_prompt_fingerprint(&system_prompt);
+    Ok((system_prompt, fingerprint))
+}
+
+fn is_gh_cli_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let names: &[&str] = if cfg!(windows) {
+            &["gh.exe", "gh"]
+        } else {
+            &["gh"]
+        };
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+        })
+    })
 }

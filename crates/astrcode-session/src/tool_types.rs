@@ -105,15 +105,6 @@ pub(crate) struct ToolResultCommit {
 }
 
 impl ToolResultCommit {
-    #[cfg(test)]
-    pub(crate) fn completed(result: ToolResult) -> Self {
-        Self {
-            result,
-            discovered_tool_names: Vec::new(),
-            artifact_state: ToolResultArtifactState::Inline,
-        }
-    }
-
     pub(crate) fn from_execution_result(result: ToolExecutionResult) -> Self {
         let (result, discovered_tool_names) = result.into_parts();
         Self {
@@ -238,7 +229,8 @@ mod tests {
 
     #[test]
     fn replace_content_resets_persisted_artifact_state_to_inline() {
-        let mut commit = ToolResultCommit::completed(ToolResult::success("initial"));
+        let mut commit =
+            ToolResultCommit::from_execution_result(ToolResult::success("initial").into());
         commit.mark_persisted(
             &ToolResultArtifactRef {
                 artifact_id: "artifact-1".into(),

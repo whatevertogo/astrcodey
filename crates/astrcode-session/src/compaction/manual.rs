@@ -1,13 +1,15 @@
 //! Idle session 的 manual compact 入口。
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::compaction::CompactStrategy;
 
 use super::pipeline::{CompactionPipeline, CompactionPipelineOutcome};
 use crate::{
-    SessionError, projection_context::context_snapshot, session::Session,
-    turn_context::hook_call_context_for_read_model,
+    SessionError,
+    deferred_tools::{ToolSnapshot, provider_visible_tools},
+    projection_context::context_snapshot,
+    session::Session,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,17 +27,27 @@ pub async fn compact_manual_session(
     let (runtime_generation, runtime_view) = runtime_services.pin_turn_generation().await?;
     let extension_runner = runtime_view.turn_hooks_arc();
     let state = session.read_model().await?;
-    let hook_call =
-        hook_call_context_for_read_model(session.id(), &state, session.session_store_dir().await);
+    let (llm, selection) = runtime_generation
+        .resolve_session_llm(&state.identity)
+        .map_err(SessionError::ModelResolution)?;
+    let hook_call = astrcode_core::hooks::RuntimeHookCallContext::new(
+        session.id().to_string(),
+        state.identity.working_dir.clone(),
+        selection,
+        session.session_store_dir().await,
+    )
+    .with_llm_provider(Arc::clone(&llm));
     let pre_hook_messages = context_snapshot(&state).messages;
     let tool_registry = session
-        .tool_registry_snapshot_for_view(&runtime_view, &state.identity.working_dir)
+        .tool_registry_snapshot_for_model(&runtime_view, &state)
         .await?;
-    let tools = tool_registry.list_definitions();
+    let snapshots = tool_registry.list_tool_snapshots();
+    let visible = provider_visible_tools(&snapshots, &HashSet::new());
+    let tools = ToolSnapshot::definitions(&visible);
 
     let outcome = CompactionPipeline {
         session,
-        llm: runtime_generation.llm(),
+        llm,
         context_assembler: Arc::clone(runtime_generation.context_assembler()),
         extension_runner: extension_runner.as_ref(),
         hook_call,
@@ -43,6 +55,7 @@ pub async fn compact_manual_session(
         tools: &tools,
         strategy: CompactStrategy::Manual { keep_recent_turns },
         use_llm: true,
+        pre_tokens_hint: None,
     }
     .run()
     .await;

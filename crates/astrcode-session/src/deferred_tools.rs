@@ -39,13 +39,29 @@ pub(crate) fn append_deferred_tools_reminder(
     tools: &[ToolSnapshot],
     active_deferred_tools: &HashSet<String>,
 ) {
+    let available_gates: HashSet<&str> = tools
+        .iter()
+        .filter_map(|tool| {
+            tool.prompt_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.deferred_discovery_gate.as_deref())
+        })
+        .collect();
+    if available_gates.is_empty() {
+        return;
+    }
     let deferred = tools
         .iter()
-        .filter(|tool| is_deferred_tool(tool))
+        .filter(|tool| {
+            tool.prompt_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.deferred_discovery_group.as_deref())
+                .is_some_and(|group| available_gates.contains(group))
+        })
         .filter(|tool| !active_deferred_tools.contains(&tool.definition.name))
         .map(|tool| tool.definition.name.as_str())
         .collect::<Vec<_>>();
-    if deferred.is_empty() || !tools.iter().any(is_deferred_gate) {
+    if deferred.is_empty() {
         return;
     }
 
@@ -125,12 +141,11 @@ fn visible_tool_names_hint(visible_tools: &[ToolDefinition]) -> String {
 pub(crate) fn unavailable_tool_guidance(
     requested: &str,
     visible_tools: &[ToolDefinition],
-    registered_tools: &[ToolDefinition],
+    is_registered: bool,
 ) -> String {
-    let registered = registered_tools.iter().any(|tool| tool.name == requested);
     let visible = tool_is_visible(visible_tools, requested);
 
-    if registered && !visible {
+    if is_registered && !visible {
         return format!(
             "Tool `{requested}` is registered but not loaded for this turn yet. For external MCP \
              tools, call `tool_search_tool` with a keyword from the tool name, then call the \
@@ -138,7 +153,9 @@ pub(crate) fn unavailable_tool_guidance(
         );
     }
 
-    if let Some(alias) = suggest_tool_alias(requested) {
+    if let Some(alias) = suggest_tool_alias(requested)
+        && tool_is_visible(visible_tools, alias)
+    {
         return format!(
             "Tool `{requested}` does not exist in this session. Use `{alias}` instead and read \
              its schema from the provider tool list."
@@ -282,17 +299,19 @@ mod tests {
         assert_eq!(suggest_tool_alias("read_file"), Some("read"));
         assert_eq!(suggest_tool_alias("shell"), None);
 
-        let legacy = unavailable_tool_guidance("find", &visible, &visible);
+        let legacy = unavailable_tool_guidance("find", &visible, false);
         assert!(legacy.contains("glob"));
         assert!(!legacy.contains("not loaded for this turn"));
 
-        let mut registered = visible.clone();
-        registered.push(def("mcp__demo__search"));
-        let deferred = unavailable_tool_guidance("mcp__demo__search", &visible, &registered);
+        // Do not suggest an alias that is itself hidden from this restricted session.
+        let hidden_alias = unavailable_tool_guidance("write_file", &visible, false);
+        assert!(!hidden_alias.contains("Use `write` instead"));
+
+        let deferred = unavailable_tool_guidance("mcp__demo__search", &visible, true);
         assert!(deferred.contains("tool_search_tool"));
         assert!(deferred.contains("not loaded for this turn"));
 
-        let unknown = unavailable_tool_guidance("missing_tool", &visible, &visible);
+        let unknown = unavailable_tool_guidance("missing_tool", &visible, false);
         assert!(unknown.contains("Available tools"));
         assert!(unknown.contains("glob"));
     }

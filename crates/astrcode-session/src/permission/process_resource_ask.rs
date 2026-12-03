@@ -43,10 +43,7 @@ impl PermissionPolicy for ProcessResourceAskPolicy {
             ),
             None => format!("Allow tool `{}` to control a process?", ctx.tool_name),
         };
-        PolicyDecision::Ask {
-            prompt,
-            rule_key: Some(rule_key(ctx.tool_name)),
-        }
+        PolicyDecision::ask(prompt, Some(rule_key(ctx.tool_name)))
     }
 }
 
@@ -73,31 +70,27 @@ fn evaluate_shell(ctx: &PermissionContext<'_>) -> PolicyDecision {
         Some(command) => format!("Allow tool `shell` to run a process?\n{command}"),
         None => "Allow tool `shell` to control a process?".into(),
     };
-    PolicyDecision::Ask {
-        prompt,
-        rule_key: command.and_then(shell_command::granular_rule_key),
-    }
+    PolicyDecision::ask(prompt, command.and_then(shell_command::granular_rule_key))
 }
 
 fn evaluate_shell_poll(ctx: &PermissionContext<'_>) -> PolicyDecision {
-    let kill = ctx
+    let action = ctx
         .tool_input
-        .get("kill")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+        .get("action")
+        .and_then(serde_json::Value::as_str);
     let has_stdin = ctx
         .tool_input
         .get("stdin")
         .and_then(serde_json::Value::as_str)
         .is_some();
-    let close_stdin = ctx
-        .tool_input
-        .get("closeStdin")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
 
-    // Pure output polling reads an already-authorized session handle and does not mutate state.
-    if !kill && !has_stdin && !close_stdin {
+    let is_kill = action == Some("kill");
+    let is_close_stdin = action == Some("close_stdin");
+    let is_unknown_action =
+        action.is_some_and(|action| !matches!(action, "poll" | "close_stdin" | "kill"));
+
+    // 仅当纯输出轮询（未指定 action 或 action == "poll"，且未写入 stdin）时免审批。
+    if !is_kill && !is_close_stdin && !has_stdin && !is_unknown_action {
         return PolicyDecision::Pass;
     }
 
@@ -106,15 +99,31 @@ fn evaluate_shell_poll(ctx: &PermissionContext<'_>) -> PolicyDecision {
         .get("shellId")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("process");
-    let prompt = if kill {
-        format!("Allow tool `shell_poll` to terminate process `{shell_id}`?")
+    let (prompt, key) = if is_kill {
+        (
+            format!("Allow tool `shell_poll` to terminate process `{shell_id}`?"),
+            Some(rule_key(ctx.tool_name)),
+        )
+    } else if is_close_stdin && !has_stdin {
+        (
+            format!("Allow tool `shell_poll` to close stdin of process `{shell_id}`?"),
+            Some(rule_key(ctx.tool_name)),
+        )
+    } else if has_stdin {
+        (
+            format!("Allow tool `shell_poll` to send input to process `{shell_id}`?"),
+            Some(rule_key(ctx.tool_name)),
+        )
     } else {
-        format!("Allow tool `shell_poll` to send input to process `{shell_id}`?")
+        (
+            format!(
+                "Allow tool `shell_poll` to run action `{}` on process `{shell_id}`?",
+                action.unwrap_or("unknown")
+            ),
+            None,
+        )
     };
-    PolicyDecision::Ask {
-        prompt,
-        rule_key: Some(rule_key(ctx.tool_name)),
-    }
+    PolicyDecision::ask(prompt, key)
 }
 
 #[cfg(test)]
@@ -131,17 +140,17 @@ mod tests {
         let input = serde_json::json!({"command": "cargo test"});
         let process = [ResourceAccess::host(HostResource::Process)];
         for tool_name in ["shell", "run_tests"] {
-            let ctx = PermissionContext {
+            let ctx = PermissionContext::new(
                 tool_name,
-                tool_input: &input,
-                working_dir: std::path::Path::new("/tmp"),
-                resource_accesses: &process,
-                approval_mode: ApprovalMode::Manual,
-                tool_selection: None,
-            };
+                &input,
+                std::path::Path::new("/tmp"),
+                &process,
+                ApprovalMode::Manual,
+                None,
+            );
             assert!(matches!(
                 ProcessResourceAskPolicy.evaluate(&ctx),
-                PolicyDecision::Ask { .. }
+                PolicyDecision::Ask(_)
             ));
         }
         assert_eq!(rule_key("shell_poll"), rule_key("shell"));
@@ -153,85 +162,108 @@ mod tests {
         let process = [ResourceAccess::host(HostResource::Process)];
 
         let readonly_input = serde_json::json!({"command": "git status"});
-        let readonly_ctx = PermissionContext {
-            tool_name: "shell",
-            tool_input: &readonly_input,
-            working_dir: dir.path(),
-            resource_accesses: &process,
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
+        let readonly_ctx = PermissionContext::new(
+            "shell",
+            &readonly_input,
+            dir.path(),
+            &process,
+            ApprovalMode::Manual,
+            None,
+        );
         assert_eq!(
             ProcessResourceAskPolicy.evaluate(&readonly_ctx),
             PolicyDecision::Pass
         );
 
         let cargo_input = serde_json::json!({"command": "cargo test -p astrcode-core"});
-        let cargo_ctx = PermissionContext {
-            tool_name: "shell",
-            tool_input: &cargo_input,
-            working_dir: dir.path(),
-            resource_accesses: &process,
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
+        let cargo_ctx = PermissionContext::new(
+            "shell",
+            &cargo_input,
+            dir.path(),
+            &process,
+            ApprovalMode::Manual,
+            None,
+        );
         assert!(matches!(
             ProcessResourceAskPolicy.evaluate(&cargo_ctx),
-            PolicyDecision::Ask {
-                rule_key: Some(ref key),
-                ..
-            } if key == "shell-cmd:cargo test"
+            PolicyDecision::Ask(ref reqs)
+                if reqs.len() == 1 && reqs[0].rule_key.as_deref() == Some("shell-cmd:cargo test")
         ));
 
         let rm_input = serde_json::json!({"command": "rm -rf target"});
-        let rm_ctx = PermissionContext {
-            tool_name: "shell",
-            tool_input: &rm_input,
-            working_dir: dir.path(),
-            resource_accesses: &process,
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
+        let rm_ctx = PermissionContext::new(
+            "shell",
+            &rm_input,
+            dir.path(),
+            &process,
+            ApprovalMode::Manual,
+            None,
+        );
         assert!(matches!(
             ProcessResourceAskPolicy.evaluate(&rm_ctx),
-            PolicyDecision::Ask { rule_key: None, .. }
+            PolicyDecision::Ask(ref reqs) if reqs.len() == 1 && reqs[0].rule_key.is_none()
         ));
     }
 
     #[test]
-    fn shell_poll_passes_pure_reads_and_asks_for_kill_or_stdin() {
+    fn shell_poll_passes_pure_reads_and_asks_for_kill_close_stdin_or_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let process = [ResourceAccess::host(HostResource::Process)];
 
-        let poll_input = serde_json::json!({"shellId": "process-1", "blockUntilMs": 5000});
-        let poll_ctx = PermissionContext {
-            tool_name: "shell_poll",
-            tool_input: &poll_input,
-            working_dir: dir.path(),
-            resource_accesses: &process,
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
-        assert_eq!(
-            ProcessResourceAskPolicy.evaluate(&poll_ctx),
-            PolicyDecision::Pass
-        );
+        for pure_poll in [
+            serde_json::json!({"shellId": "process-1", "blockUntilMs": 5000}),
+            serde_json::json!({"shellId": "process-1", "action": "poll"}),
+        ] {
+            let ctx = PermissionContext::new(
+                "shell_poll",
+                &pure_poll,
+                dir.path(),
+                &process,
+                ApprovalMode::Manual,
+                None,
+            );
+            assert_eq!(
+                ProcessResourceAskPolicy.evaluate(&ctx),
+                PolicyDecision::Pass
+            );
+        }
 
-        let kill_input = serde_json::json!({"shellId": "process-1", "kill": true});
-        let kill_ctx = PermissionContext {
-            tool_name: "shell_poll",
-            tool_input: &kill_input,
-            working_dir: dir.path(),
-            resource_accesses: &process,
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
+        for mutating in [
+            serde_json::json!({"shellId": "process-1", "action": "kill"}),
+            serde_json::json!({"shellId": "process-1", "action": "close_stdin"}),
+            serde_json::json!({"shellId": "process-1", "stdin": "y\n"}),
+        ] {
+            let ctx = PermissionContext::new(
+                "shell_poll",
+                &mutating,
+                dir.path(),
+                &process,
+                ApprovalMode::Manual,
+                None,
+            );
+            assert!(
+                matches!(
+                    ProcessResourceAskPolicy.evaluate(&ctx),
+                    PolicyDecision::Ask(ref reqs)
+                        if reqs.len() == 1
+                            && reqs[0].rule_key.as_deref() == Some("process-resource:shell")
+                ),
+                "expected ask for mutating shell_poll: {mutating}"
+            );
+        }
+
+        let unknown = serde_json::json!({"shellId": "process-1", "action": "unexpected"});
+        let unknown_ctx = PermissionContext::new(
+            "shell_poll",
+            &unknown,
+            dir.path(),
+            &process,
+            ApprovalMode::Manual,
+            None,
+        );
         assert!(matches!(
-            ProcessResourceAskPolicy.evaluate(&kill_ctx),
-            PolicyDecision::Ask {
-                rule_key: Some(ref key),
-                ..
-            } if key == "process-resource:shell"
+            ProcessResourceAskPolicy.evaluate(&unknown_ctx),
+            PolicyDecision::Ask(ref reqs) if reqs.len() == 1 && reqs[0].rule_key.is_none()
         ));
     }
 }

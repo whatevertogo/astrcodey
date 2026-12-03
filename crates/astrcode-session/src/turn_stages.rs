@@ -1,6 +1,9 @@
 //! Turn pipeline stage state shared by the turn runner.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
 use astrcode_core::{
     hooks::ProviderRequestId,
@@ -97,10 +100,6 @@ impl TurnTranscript {
         self.output_text.push_str(text);
     }
 
-    pub(crate) fn final_text(&self) -> &str {
-        &self.output_text
-    }
-
     pub(crate) fn set_final_text(&mut self, text: String) {
         self.output_text = text;
     }
@@ -125,6 +124,7 @@ pub(crate) struct TurnState {
     transcript: TurnTranscript,
     reactive_compact_used: bool,
     continue_after_stop_count: u32,
+    continue_after_stop_by_hook: Arc<Mutex<HashMap<String, u32>>>,
     /// 最近一个 step 的 provider `input_tokens` 与连续相同计数(frozen 视图检测)。
     last_step_input_tokens: Option<u64>,
     same_input_tokens_streak: u32,
@@ -139,17 +139,7 @@ pub(crate) struct TurnState {
 }
 
 impl TurnState {
-    pub(crate) fn new(
-        all_tools: Vec<crate::tool_registry::DefinitionWithPromptMetadata>,
-        active_step: Option<&ActiveStepView>,
-    ) -> Self {
-        let all_tools = all_tools
-            .into_iter()
-            .map(|tool| ToolSnapshot {
-                definition: tool.definition,
-                prompt_metadata: tool.prompt_metadata,
-            })
-            .collect::<Vec<_>>();
+    pub(crate) fn new(all_tools: Vec<ToolSnapshot>, active_step: Option<&ActiveStepView>) -> Self {
         let active_deferred_tools = HashSet::new();
         let (visible_tool_defs, tools_token_estimate) =
             build_visible_tool_defs(&all_tools, &active_deferred_tools);
@@ -158,6 +148,7 @@ impl TurnState {
             transcript: TurnTranscript::default(),
             reactive_compact_used: false,
             continue_after_stop_count: 0,
+            continue_after_stop_by_hook: Arc::new(Mutex::new(HashMap::new())),
             last_step_input_tokens: None,
             same_input_tokens_streak: 0,
             active_deferred_tools,
@@ -200,6 +191,10 @@ impl TurnState {
         self.continue_after_stop_count
     }
 
+    pub(crate) fn continue_after_stop_by_hook(&self) -> Arc<Mutex<HashMap<String, u32>>> {
+        Arc::clone(&self.continue_after_stop_by_hook)
+    }
+
     pub(crate) fn record_continue_after_stop(&mut self) {
         self.continue_after_stop_count = self.continue_after_stop_count.saturating_add(1);
     }
@@ -217,10 +212,6 @@ impl TurnState {
 
     pub(crate) fn append_final_text(&mut self, text: &str) {
         self.transcript.append_final_text(text);
-    }
-
-    pub(crate) fn final_text(&self) -> &str {
-        self.transcript.final_text()
     }
 
     pub(crate) fn set_final_text(&mut self, text: String) {

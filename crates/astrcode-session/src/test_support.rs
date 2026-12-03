@@ -1,8 +1,5 @@
 use std::sync::Arc;
 
-use astrcode_context::{
-    ContextAssembler, ContextPrepareInput, PreparedContext, context_assembler::LlmContextAssembler,
-};
 use astrcode_core::{
     config::{
         AgentSettings, ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings,
@@ -79,31 +76,6 @@ pub(crate) fn test_effective_config(context: ContextSettings) -> EffectiveConfig
     }
 }
 
-/// 不触发 auto-compact 的 context assembler 桩。
-pub(crate) struct NoopContextAssembler {
-    settings: ContextSettings,
-}
-
-impl NoopContextAssembler {
-    pub(crate) fn new(settings: ContextSettings) -> Self {
-        Self { settings }
-    }
-}
-
-impl ContextAssembler for NoopContextAssembler {
-    fn settings(&self) -> &ContextSettings {
-        &self.settings
-    }
-
-    fn should_auto_compact(&self, _input: &ContextPrepareInput<'_>) -> bool {
-        false
-    }
-
-    fn prepare_messages(&self, input: ContextPrepareInput<'_>) -> PreparedContext {
-        LlmContextAssembler::new(self.settings.clone()).prepare_messages(input)
-    }
-}
-
 /// 事件观察者桩：转发到 mpsc 通道供断言。
 pub(crate) struct ChannelObserver(mpsc::UnboundedSender<Arc<Event>>);
 
@@ -129,10 +101,19 @@ pub(crate) fn test_runtime_services_with_hooks(
     turn_hooks: Arc<dyn TurnHooks>,
 ) -> Arc<crate::SessionRuntimeServices> {
     let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not call the LLM"));
-    Arc::new(crate::SessionRuntimeServices::new_with_context_assembler(
+    let noop = Arc::new(NoopRuntimePorts);
+    let context = ContextSettings {
+        auto_compact_enabled: false,
+        ..ContextSettings::default()
+    };
+    Arc::new(crate::SessionRuntimeServices::new(
         llm,
-        test_effective_config(ContextSettings::default()),
-        crate::SessionExtensionPorts::with_turn_hooks(turn_hooks),
-        Arc::new(NoopContextAssembler::new(ContextSettings::default())),
+        test_effective_config(context),
+        crate::SessionExtensionPorts::from_immutable_ports(
+            noop.clone(),
+            noop.clone(),
+            turn_hooks,
+            noop,
+        ),
     ))
 }

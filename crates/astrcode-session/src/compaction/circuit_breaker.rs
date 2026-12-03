@@ -128,16 +128,23 @@ impl CompactCircuitBreaker {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::time::{Duration, Instant};
 
     use astrcode_context::compaction::LlmCompactAttempt;
     use parking_lot::Mutex;
 
     use super::{CircuitState, CompactAttemptPermit, CompactCircuitBreaker};
 
+    fn expire_cooldown(breaker: &mut CompactCircuitBreaker) {
+        let CircuitState::Open { until } = &mut breaker.state else {
+            panic!("breaker must be cooling down");
+        };
+        *until = Instant::now();
+    }
+
     #[test]
     fn breaker_enforces_threshold_cooldown_and_single_half_open_probe() {
-        let mut breaker = CompactCircuitBreaker::new(2, Duration::from_millis(5));
+        let mut breaker = CompactCircuitBreaker::new(2, Duration::from_secs(60));
 
         assert!(breaker.should_attempt());
         breaker.finish_attempt(LlmCompactAttempt::Failed);
@@ -145,7 +152,7 @@ mod tests {
         breaker.finish_attempt(LlmCompactAttempt::Failed);
         assert!(!breaker.should_attempt());
 
-        thread::sleep(Duration::from_millis(10));
+        expire_cooldown(&mut breaker);
         assert!(breaker.should_attempt());
         assert!(!breaker.should_attempt());
 
@@ -155,26 +162,26 @@ mod tests {
 
     #[test]
     fn failed_half_open_probe_must_be_finished_before_another_probe() {
-        let mut breaker = CompactCircuitBreaker::new(1, Duration::from_millis(5));
+        let mut breaker = CompactCircuitBreaker::new(1, Duration::from_secs(60));
 
         breaker.finish_attempt(LlmCompactAttempt::Failed);
         assert!(!breaker.should_attempt());
 
-        thread::sleep(Duration::from_millis(10));
+        expire_cooldown(&mut breaker);
         assert!(breaker.should_attempt());
         assert!(!breaker.should_attempt());
 
         breaker.finish_attempt(LlmCompactAttempt::Failed);
         assert!(!breaker.should_attempt());
 
-        thread::sleep(Duration::from_millis(10));
+        expire_cooldown(&mut breaker);
         assert!(breaker.should_attempt());
         assert!(!breaker.should_attempt());
     }
 
     #[test]
     fn skipped_probe_does_not_reset_failures_or_close_half_open_state() {
-        let mut breaker = CompactCircuitBreaker::new(2, Duration::from_millis(5));
+        let mut breaker = CompactCircuitBreaker::new(2, Duration::from_secs(60));
 
         assert!(breaker.should_attempt());
         breaker.finish_attempt(LlmCompactAttempt::Failed);
@@ -190,7 +197,7 @@ mod tests {
             "preserved failure must still open the breaker"
         );
 
-        thread::sleep(Duration::from_millis(10));
+        expire_cooldown(&mut breaker);
         assert!(breaker.should_attempt());
         breaker.finish_attempt(LlmCompactAttempt::NotAttempted);
         assert!(
@@ -207,21 +214,13 @@ mod tests {
             .finish(LlmCompactAttempt::Failed);
         assert!(CompactAttemptPermit::acquire(&breaker).is_none());
 
-        let expire_cooldown = || {
-            let mut breaker = breaker.lock();
-            let CircuitState::Open { until } = &mut breaker.state else {
-                panic!("breaker must be cooling down");
-            };
-            *until = std::time::Instant::now();
-        };
-
-        expire_cooldown();
+        expire_cooldown(&mut breaker.lock());
         let abandoned_probe = CompactAttemptPermit::acquire(&breaker).unwrap();
         assert!(CompactAttemptPermit::acquire(&breaker).is_none());
         drop(abandoned_probe);
         assert!(CompactAttemptPermit::acquire(&breaker).is_none());
 
-        expire_cooldown();
+        expire_cooldown(&mut breaker.lock());
         CompactAttemptPermit::acquire(&breaker)
             .unwrap()
             .finish(LlmCompactAttempt::Succeeded);

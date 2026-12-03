@@ -2,7 +2,7 @@ use std::path::Path;
 
 use astrcode_core::{
     hooks::{PreToolUseAdmission, runtime_pre_tool_use_context},
-    permission::ApprovalSource,
+    permission::{ApprovalMode, ApprovalSource},
     tool::{ExecutionMode, ToolDefinition, ToolPlanningContext, access::ToolPlan},
 };
 
@@ -11,7 +11,6 @@ use crate::{
     deferred_tools::{tool_is_visible, unavailable_tool_guidance},
     permission::{PermissionContext, PermissionResolution},
     tool_deduplicator::{SameStepCheck, ToolCallDeduplicator},
-    tool_json_repair::parse_and_repair_json,
     tool_types::{
         PreparedToolApproval, PreparedToolDisposition, PreparedToolInvocation, StreamedToolCall,
         ToolBatch,
@@ -22,7 +21,8 @@ use crate::{
 };
 
 impl ToolCalls {
-    /// 准备单个工具调用：JSON 解析、可见性检查、PreToolUse 钩子、权限链、去重。
+    /// 准备单个工具调用：JSON 解析、可见性检查、参数规范化、只读并行去重、资源规划、PreToolUse
+    /// 与权限链。
     async fn prepare_single_tool_call(
         &self,
         tc: &StreamedToolCall,
@@ -37,7 +37,7 @@ impl ToolCalls {
 
         if !tool_is_visible(tools, &tc.name) {
             let guidance =
-                unavailable_tool_guidance(&tc.name, tools, &self.tool_registry.list_definitions());
+                unavailable_tool_guidance(&tc.name, tools, self.tool_registry.contains(&tc.name));
             return Ok(PreparedToolInvocation {
                 index,
                 call_id: tc.call_id.clone(),
@@ -67,8 +67,9 @@ impl ToolCalls {
             .transform_tool_input(transform_ctx)
             .await?;
         let mut disposition = PreparedToolDisposition::Execute;
-
         let mut plan = ToolPlan::default();
+        let declared_mode = self.tool_registry.execution_mode(&tc.name);
+
         if let Err(error) = self
             .tool_registry
             .normalize_final_arguments(&tc.name, &mut tool_input)
@@ -76,71 +77,85 @@ impl ToolCalls {
             disposition = PreparedToolDisposition::Rejected {
                 error: format!("failed to normalize final tool arguments: {error}"),
             };
+        } else if declared_mode == ExecutionMode::Parallel
+            && deduplicator.check_same_step(&tc.call_id, &tc.name, &tool_input)
+                == SameStepCheck::Duplicate
+        {
+            // 同 step 仅对幂等并行只读工具复用 Primary 结果，且跳过重复 PreToolUse / plan / 审批，
+            // 保证 PreToolUse 与 PostToolUse 严格成对，也不误跳有副作用的串行工具（shell/write
+            // 等）。
+            disposition = PreparedToolDisposition::ReuseSameStep;
         } else {
-            let admission_ctx = runtime_pre_tool_use_context(
-                call,
-                tc.call_id.clone().into(),
-                tc.name.clone(),
-                tool_input.clone(),
-                self.turn.shared.approval_mode,
-                tools.to_vec(),
-            );
             match self
-                .extension_runner
-                .emit_pre_tool_use(admission_ctx)
-                .await?
+                .tool_registry
+                .plan(
+                    &tc.name,
+                    &tool_input,
+                    &tool_planning_context(
+                        &self.turn.shared,
+                        &tc.call_id,
+                        self.cancellation_token().clone(),
+                    ),
+                )
+                .await
             {
-                PreToolUseAdmission::Allow => {},
-                PreToolUseAdmission::Block { reason } => {
-                    disposition = PreparedToolDisposition::Rejected {
-                        error: format!("Tool execution blocked by hook: {reason}"),
-                    };
+                Ok(planned) => plan = planned,
+                Err(_) if self.cancellation_token().is_cancelled() => {
+                    return Err(TurnError::Aborted);
                 },
-                PreToolUseAdmission::Ask { requirements } => {
-                    for requirement in requirements {
-                        match requirement.rule_key.as_deref() {
-                            Some(key)
-                                if self.turn.shared.approval_history.is_denied_always(key) =>
-                            {
-                                disposition = PreparedToolDisposition::Rejected {
-                                    error: format!(
-                                        "Denied by session approval memory for extension rule \
-                                         `{key}`"
-                                    ),
-                                };
-                                break;
-                            },
-                            Some(key)
-                                if self.turn.shared.approval_history.is_allowed_always(key) => {},
-                            _ => approvals.push(PreparedToolApproval {
-                                prompt: requirement.prompt,
-                                rule_key: requirement.rule_key,
-                                source: ApprovalSource::Extension,
-                            }),
-                        }
-                    }
+                Err(error) => {
+                    disposition = PreparedToolDisposition::Rejected {
+                        error: format!("failed to plan tool resources: {error}"),
+                    };
                 },
             }
 
             if matches!(disposition, PreparedToolDisposition::Execute) {
+                let admission_ctx = runtime_pre_tool_use_context(
+                    call,
+                    tc.call_id.clone().into(),
+                    tc.name.clone(),
+                    tool_input.clone(),
+                    self.turn.shared.approval_mode,
+                    tools.to_vec(),
+                )
+                .map_payload(|payload| payload.with_planned_resources(plan.resources().to_vec()));
                 match self
-                    .tool_registry
-                    .plan(
-                        &tc.name,
-                        &tool_input,
-                        &tool_planning_context(
-                            &self.turn.shared,
-                            &tc.call_id,
-                            self.cancellation_token.clone(),
-                        ),
-                    )
-                    .await
+                    .extension_runner
+                    .emit_pre_tool_use(admission_ctx)
+                    .await?
                 {
-                    Ok(planned) => plan = planned,
-                    Err(error) => {
+                    PreToolUseAdmission::Allow => {},
+                    PreToolUseAdmission::Block { reason } => {
                         disposition = PreparedToolDisposition::Rejected {
-                            error: format!("failed to plan tool resources: {error}"),
+                            error: format!("Tool execution blocked by hook: {reason}"),
                         };
+                    },
+                    PreToolUseAdmission::Ask { requirements } => {
+                        for requirement in requirements {
+                            match requirement.rule_key.as_deref() {
+                                Some(key)
+                                    if self.turn.shared.approval_history.is_denied_always(key) =>
+                                {
+                                    disposition = PreparedToolDisposition::Rejected {
+                                        error: format!(
+                                            "Denied by session approval memory for extension rule \
+                                             `{key}`"
+                                        ),
+                                    };
+                                    break;
+                                },
+                                Some(key)
+                                    if self.turn.shared.approval_history.is_allowed_always(key) => {
+                                },
+                                _ if self.turn.shared.approval_mode == ApprovalMode::Yolo => {},
+                                _ => approvals.push(PreparedToolApproval {
+                                    prompt: requirement.prompt,
+                                    rule_key: requirement.rule_key,
+                                    source: ApprovalSource::Extension,
+                                }),
+                            }
+                        }
                     },
                 }
             }
@@ -153,16 +168,8 @@ impl ToolCalls {
             );
         }
 
-        let same_step = deduplicator.check_same_step(&tc.call_id, &tc.name, &tool_input);
-        // 同 step 内相同 (toolName, args) 的调用只有一种结果，重复调用一律复用 Primary
-        // 的最终结果——即使本调用已被拒绝或待审批（同一输入下其拒绝/审批结果与
-        // Primary 一致），避免对同一调用重复发出拒绝/审批事件。这是刻意的去重语义。
-        if same_step == SameStepCheck::Duplicate {
-            disposition = PreparedToolDisposition::ReuseSameStep;
-        }
-
         let mode = match &disposition {
-            PreparedToolDisposition::Execute => self.tool_registry.execution_mode(&tc.name),
+            PreparedToolDisposition::Execute => declared_mode,
             PreparedToolDisposition::Rejected { .. }
             | PreparedToolDisposition::ReuseSameStep
             | PreparedToolDisposition::AwaitApprovals(_) => ExecutionMode::Sequential,
@@ -226,18 +233,48 @@ impl ToolCalls {
         tool_input: &serde_json::Value,
         plan: &ToolPlan,
     ) -> PermissionResolution {
-        let ctx = PermissionContext {
+        let ctx = PermissionContext::new(
             tool_name,
             tool_input,
-            working_dir: Path::new(&self.turn.shared.working_dir),
-            resource_accesses: plan.resources(),
-            approval_mode: self.turn.shared.approval_mode,
-            tool_selection: self.turn.shared.tool_selection.as_ref(),
-        };
+            Path::new(&self.turn.shared.working_dir),
+            plan.resources(),
+            self.turn.shared.approval_mode,
+            self.turn.shared.tool_selection.as_ref(),
+        );
         self.turn
             .shared
             .permission_chain
             .decide(&ctx, &self.turn.shared.approval_history)
+    }
+}
+
+fn parse_and_repair_json(
+    arguments: &str,
+    tool_name: &str,
+) -> serde_json::Result<serde_json::Value> {
+    match serde_json::from_str(arguments) {
+        Ok(value) => Ok(value),
+        Err(original_error) => {
+            tracing::warn!(
+                tool = %tool_name,
+                arguments_len = arguments.len(),
+                "Failed to parse tool call arguments, attempting repair"
+            );
+            match astrcode_core::tool::parse_tool_arguments(arguments) {
+                Ok(value) => {
+                    tracing::debug!(tool = %tool_name, "Successfully repaired tool call arguments");
+                    Ok(value)
+                },
+                Err(_) => {
+                    tracing::error!(
+                        tool = %tool_name,
+                        error = %original_error,
+                        "Tool call argument repair failed"
+                    );
+                    Err(original_error)
+                },
+            }
+        },
     }
 }
 
@@ -482,7 +519,7 @@ mod tests {
         let visible_tools = registry.list_definitions();
         let cancellation = CancellationToken::new();
         let state = session.read_model().await.unwrap();
-        let runtime_generation = runtime_services.pin_runtime_generation();
+        let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
         let (llm, model_selection) = runtime_generation
             .resolve_session_llm(&state.identity)
             .unwrap();
@@ -504,7 +541,7 @@ mod tests {
         turn.shared.permission_chain = Arc::new(PermissionChain::new(vec![Box::new(
             RecordingPermission(Arc::clone(&observations)),
         )]));
-        let calls = ToolCalls::new(turn, Arc::clone(&registry), hooks, session, cancellation, 1);
+        let calls = ToolCalls::new(turn, Arc::clone(&registry), hooks, session, 1);
         let tool_call = StreamedToolCall {
             provider_call_id: "call-canonical".to_owned(),
             call_id: "call-canonical".into(),

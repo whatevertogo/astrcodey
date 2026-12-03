@@ -12,22 +12,20 @@ use astrcode_core::{
     },
     llm::{LlmError, LlmEvent, LlmProvider, ModelLimits, testing::NeverLlm},
     runtime_ports::{
-        NoopRuntimePorts, PromptContributor, RuntimePortError, ToolCatalogProvider,
-        ToolCatalogScope, ToolCatalogSnapshot, TurnHooks,
+        PromptContributor, RuntimePortError, ToolCatalogProvider, ToolCatalogScope,
+        ToolCatalogSnapshot, TurnHooks,
     },
     tool::{
         SessionToolSelection, Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolOrigin,
     },
-    types::{SessionId, ToolCallId, new_session_id, new_turn_id},
+    types::{SessionId, ToolCallId, new_turn_id},
 };
-use astrcode_session::{
-    Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices,
-    SessionRuntimeState,
-};
-use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
+use astrcode_session::{Session, SessionRuntimeState};
+use astrcode_storage::{EventReader, SessionStore, in_memory::InMemoryEventStore};
 use tokio::sync::mpsc;
 
 mod common;
+use common::TestSessionBuilder;
 
 #[derive(Default)]
 struct RecordingToolsLlm {
@@ -133,43 +131,29 @@ impl LlmProvider for RecordingToolsLlm {
     }
 
     fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200_000,
-            max_output_tokens: 4096,
-        }
+        ModelLimits::testing(4096)
     }
 }
 
-fn test_caps() -> Arc<SessionRuntimeServices> {
-    let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not run a turn"));
-    common::test_runtime_services(llm)
+fn never_llm() -> Arc<dyn LlmProvider> {
+    Arc::new(NeverLlm::new("test does not run a turn"))
 }
 
-fn runtime(session_id: SessionId, store: &Arc<dyn SessionStore>) -> Arc<SessionRuntimeState> {
-    Arc::new(SessionRuntimeState::new(session_id, store.clone()))
+fn runtime(session_id: SessionId, store: Arc<InMemoryEventStore>) -> Arc<SessionRuntimeState> {
+    let store_port: Arc<dyn SessionStore> = store;
+    Arc::new(SessionRuntimeState::new(session_id, store_port))
 }
 
 #[tokio::test]
 async fn reopen_restores_native_extra_system_prompt() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let caps = test_caps();
-    let sid = new_session_id();
-
-    let runtime_a = runtime(sid.clone(), &store);
-    let session_a = Session::create_with_params(SessionCreateParams {
-        working_dir: ".".into(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: Some("child agent body".into()),
-        initial_system_prompt: None,
-        runtime: Arc::clone(&runtime_a),
-        runtime_services: Arc::clone(&caps),
-    })
-    .await
-    .unwrap();
+    let session_a = TestSessionBuilder::new(never_llm())
+        .working_dir(".")
+        .extra_system_prompt("child agent body")
+        .build()
+        .await;
+    let sid = session_a.id().clone();
+    let store = Arc::clone(&session_a.store);
+    let caps = Arc::clone(&session_a.services);
 
     let state_after_first = session_a.read_model().await.unwrap();
     assert_eq!(
@@ -177,13 +161,9 @@ async fn reopen_restores_native_extra_system_prompt() {
         Some("child agent body"),
     );
 
-    // 模拟跨进程重启：丢弃 runtime_a，开新 runtime + Session 实例
+    // 模拟跨进程重启：丢弃 session_a，开新 runtime + Session 实例
     drop(session_a);
-    drop(runtime_a);
-    let runtime_b = runtime(sid.clone(), &store);
-    let session_b = Session::open(Arc::clone(&runtime_b), Arc::clone(&caps))
-        .await
-        .unwrap();
+    let session_b = Session::open(runtime(sid, store), caps).await.unwrap();
     let state_after_second = session_b.read_model().await.unwrap();
     assert_eq!(
         state_after_second.system_prompt.extra.as_deref(),
@@ -194,45 +174,24 @@ async fn reopen_restores_native_extra_system_prompt() {
 
 #[tokio::test]
 async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
     let llm = Arc::new(RecordingToolsLlm::default());
     let provider: Arc<dyn LlmProvider> = llm.clone();
-    let caps =
-        common::test_runtime_services_with_tool_catalog(provider, Arc::new(ReadWriteToolCatalog));
-    let parent_selection = SessionToolSelection::Only {
-        names: vec!["write".into(), "read".into()],
-    };
-    let parent_id = new_session_id();
-    let parent = Session::create_with_params(SessionCreateParams {
-        working_dir: ".".into(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: Some(parent_selection),
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime: runtime(parent_id, &store),
-        runtime_services: Arc::clone(&caps),
-    })
-    .await
-    .unwrap();
+    let parent = TestSessionBuilder::new(provider)
+        .working_dir(".")
+        .tool_catalog(Arc::new(ReadWriteToolCatalog))
+        .tool_selection(SessionToolSelection::Only {
+            names: vec!["write".into(), "read".into()],
+        })
+        .build()
+        .await;
 
-    let direct_child_id = new_session_id();
-    let direct_child = Session::create_with_params(SessionCreateParams {
-        working_dir: ".".into(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: Some(parent.id().clone()),
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime: runtime(direct_child_id, &store),
-        runtime_services: Arc::clone(&caps),
-    })
-    .await
-    .unwrap();
+    let direct_child = TestSessionBuilder::new(never_llm())
+        .working_dir(".")
+        .store(Arc::clone(&parent.store))
+        .services(Arc::clone(&parent.services))
+        .parent_session_id(parent.id().clone())
+        .build()
+        .await;
     assert_eq!(
         direct_child
             .read_model()
@@ -284,9 +243,12 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
 
     let child_id = child.id().clone();
     drop(child);
-    let reopened = Session::open(runtime(child_id, &store), caps)
-        .await
-        .unwrap();
+    let reopened = Session::open(
+        runtime(child_id, Arc::clone(&parent.store)),
+        Arc::clone(&parent.services),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened.read_model().await.unwrap().identity.tool_selection,
         SessionToolSelection::Only {
@@ -320,34 +282,12 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
 
 #[tokio::test]
 async fn parent_and_spawned_child_each_emit_session_start_once() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not run a turn"));
     let hooks = Arc::new(RecordingLifecycleHooks(AtomicUsize::new(0)));
-    let noop = Arc::new(NoopRuntimePorts);
-    let caps = common::test_runtime_services_with_extensions(
-        llm,
-        SessionExtensionPorts::from_immutable_ports(
-            noop.clone(),
-            noop.clone(),
-            hooks.clone(),
-            noop,
-        ),
-    );
-    let parent_id = new_session_id();
-    let parent = Session::create_with_params(SessionCreateParams {
-        working_dir: ".".into(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime: runtime(parent_id, &store),
-        runtime_services: Arc::clone(&caps),
-    })
-    .await
-    .unwrap();
+    let parent = TestSessionBuilder::new(never_llm())
+        .working_dir(".")
+        .turn_hooks(hooks.clone())
+        .build()
+        .await;
 
     parent
         .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
@@ -381,32 +321,13 @@ async fn parent_and_spawned_child_each_emit_session_start_once() {
 
 #[tokio::test]
 async fn prompt_failure_does_not_create_session() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not run a turn"));
-    let noop = Arc::new(NoopRuntimePorts);
-    let caps = common::test_runtime_services_with_extensions(
-        Arc::clone(&llm),
-        SessionExtensionPorts::from_immutable_ports(
-            noop.clone(),
-            Arc::new(FailingPromptContributor),
-            noop.clone(),
-            noop,
-        ),
-    );
-    let session_id = new_session_id();
-    let error = match Session::create_with_params(SessionCreateParams {
-        working_dir: ".".into(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime: runtime(session_id, &store),
-        runtime_services: caps,
-    })
-    .await
+    let store = Arc::new(InMemoryEventStore::new());
+    let error = match TestSessionBuilder::new(never_llm())
+        .working_dir(".")
+        .store(Arc::clone(&store))
+        .prompt_contributor(Arc::new(FailingPromptContributor))
+        .try_build()
+        .await
     {
         Ok(_) => panic!("prompt contribution failure must reject session creation"),
         Err(error) => error,
@@ -417,39 +338,37 @@ async fn prompt_failure_does_not_create_session() {
 
 #[tokio::test]
 async fn inherited_initial_prompt_survives_initialization_and_reopen() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm::new("test does not run a turn"));
-    let caps = common::test_runtime_services(Arc::clone(&llm));
-    let session_id = new_session_id();
     let inherited = PersistedSystemPrompt {
         text: "[Identity]\n  inherited".into(),
         fingerprint: "inherited-fingerprint".into(),
         extra_system_prompt: Some("child body".into()),
         source: SystemPromptSource::Inherited,
     };
-    let session = Session::create_with_params(SessionCreateParams {
-        working_dir: ".".into(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: Some(inherited.clone()),
-        runtime: runtime(session_id.clone(), &store),
-        runtime_services: Arc::clone(&caps),
-    })
-    .await
-    .unwrap();
+    let session = TestSessionBuilder::new(never_llm())
+        .working_dir(".")
+        .initial_system_prompt(inherited.clone())
+        .build()
+        .await;
 
-    assert_eq!(store.replay_events(&session_id).await.unwrap().len(), 1);
+    assert_eq!(
+        session
+            .store
+            .replay_events(session.id())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let model = session.read_model().await.unwrap();
     assert_eq!(model.system_prompt.text, inherited.text);
     assert_eq!(model.system_prompt.source, SystemPromptSource::Inherited);
 
-    let reopened = Session::open(runtime(session_id, &store), caps)
-        .await
-        .unwrap();
+    let reopened = Session::open(
+        runtime(session.id().clone(), Arc::clone(&session.store)),
+        Arc::clone(&session.services),
+    )
+    .await
+    .unwrap();
     let reopened_model = reopened.read_model().await.unwrap();
     assert_eq!(
         reopened_model.system_prompt.extra.as_deref(),

@@ -23,6 +23,8 @@ pub enum SessionError {
     ParentCycle { session_id: SessionId },
     #[error("session creation task failed: {0}")]
     CreationTask(String),
+    #[error("session model resolution failed: {0}")]
+    ModelResolution(String),
     #[error("turn {turn_id} cannot complete with unsettled tool calls: {call_ids:?}")]
     UnsettledToolCalls {
         turn_id: TurnId,

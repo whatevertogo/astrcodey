@@ -1,27 +1,20 @@
 //! Tool Gate 权限策略与链组装。
 
 mod configured;
-mod default_read_approve;
-mod fallback_allow;
-mod git_cwd_write_approve;
-mod git_path_ask;
-mod opaque_resource_ask;
 mod paths;
+mod policies;
 mod process_resource_ask;
 mod runtime;
 mod sensitive_file_ask;
 mod session_approval_history;
-mod session_tool_selection;
 mod shell_command;
-mod yolo_mode_approve;
 
 use std::{path::Path, sync::Arc};
 
 use astrcode_core::config::{EffectiveConfig, defaults::extension_data_dir};
-#[cfg(test)]
-pub(crate) use runtime::PermissionRequirement;
 pub(crate) use runtime::{
-    PermissionChain, PermissionContext, PermissionPolicy, PermissionResolution, PolicyDecision,
+    PermissionChain, PermissionContext, PermissionPolicy, PermissionRequirement,
+    PermissionResolution, PolicyDecision,
 };
 pub(crate) use session_approval_history::ApprovalHistoryStore;
 
@@ -29,18 +22,18 @@ pub(crate) use session_approval_history::ApprovalHistoryStore;
 ///
 /// 链构造约定（工具管线唯一入口，经 `TurnToolContext::for_turn`）：
 /// - vector 声明顺序是策略优先级的唯一事实来源。
-/// - Yolo 全覆盖由链保证：`yolo_mode_approve` 先于一切 Ask 策略恒 Allow，各 Ask 策略不再自行判
+/// - Yolo 全覆盖由链保证：`YoloModeApprovePolicy` 先于一切 Ask 策略恒 Allow，各 Ask 策略不再自行判
 ///   Yolo。
-/// - 链以显式 `fallback_allow` 收尾：链本身不做隐式拒绝； `PermissionChain::decide` 的全 Pass →
-///   Deny 分支仅兜底无终态策略的链 （如 lifecycle 空链）。
+/// - 链以显式 `FallbackAllowPolicy` 收尾：链本身不做隐式拒绝；`PermissionChain::decide` 的全 Pass →
+///   Deny 分支仅兜底无终态策略的链。
 pub(crate) fn build_default_chain(effective: &EffectiveConfig) -> Arc<PermissionChain> {
     let policies: Vec<Box<dyn PermissionPolicy>> = vec![
         Box::new(configured::ConfiguredPolicy::new(
             &effective.permissions.deny,
             configured::ConfiguredEffect::Deny,
         )),
-        Box::new(session_tool_selection::SessionToolSelectionPolicy),
-        Box::new(yolo_mode_approve::YoloModeApprovePolicy),
+        Box::new(policies::SessionToolSelectionPolicy),
+        Box::new(policies::YoloModeApprovePolicy),
         Box::new(configured::ConfiguredPolicy::new(
             &effective.permissions.allow,
             configured::ConfiguredEffect::Allow,
@@ -49,13 +42,10 @@ pub(crate) fn build_default_chain(effective: &EffectiveConfig) -> Arc<Permission
             &effective.permissions.ask,
             configured::ConfiguredEffect::Ask,
         )),
-        Box::new(sensitive_file_ask::SensitiveFileAskPolicy::new()),
-        Box::new(git_path_ask::GitPathAskPolicy),
+        Box::new(sensitive_file_ask::SensitiveFileAskPolicy),
         Box::new(process_resource_ask::ProcessResourceAskPolicy),
-        Box::new(opaque_resource_ask::OpaqueResourceAskPolicy),
-        Box::new(default_read_approve::DefaultReadApprovePolicy),
-        Box::new(git_cwd_write_approve::GitCwdWriteApprovePolicy),
-        Box::new(fallback_allow::FallbackAllowPolicy),
+        Box::new(policies::OpaqueResourceAskPolicy),
+        Box::new(policies::FallbackAllowPolicy),
     ];
 
     Arc::new(PermissionChain::new(policies))
@@ -106,14 +96,14 @@ mod tests {
             ),
             astrcode_core::tool::access::ResourceAccess::Opaque,
         ];
-        let ctx = PermissionContext {
-            tool_name: "external_tool",
-            tool_input: &input,
-            working_dir: std::path::Path::new("/project"),
-            resource_accesses: &resources,
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
+        let ctx = PermissionContext::new(
+            "external_tool",
+            &input,
+            Path::new("/project"),
+            &resources,
+            ApprovalMode::Manual,
+            None,
+        );
         let decision = chain.decide(&ctx, &history);
         let PermissionResolution::Ask { requirements } = decision else {
             panic!("both independent resources must require approval");
@@ -131,22 +121,42 @@ mod tests {
     }
 
     #[test]
-    fn yolo_skips_shell_ask() {
-        let effective = test_effective(ApprovalMode::Yolo);
+    fn git_config_only_prompts_once_and_yolo_skips_shell_ask() {
+        let effective = test_effective(ApprovalMode::Manual);
         let history = Arc::new(ApprovalHistoryStore::default());
         let chain = build_default_chain(&effective);
-        let input = serde_json::json!({"command": "ls"});
-        let ctx = PermissionContext {
-            tool_name: "shell",
-            tool_input: &input,
-            working_dir: std::path::Path::new("/project"),
-            resource_accesses: &[astrcode_core::tool::access::ResourceAccess::host(
-                astrcode_core::tool::access::HostResource::Process,
-            )],
-            approval_mode: ApprovalMode::Yolo,
-            tool_selection: None,
+        let git_input = serde_json::json!({"path": ".git/config"});
+        let git_ctx = PermissionContext::new(
+            "read",
+            &git_input,
+            Path::new("/project"),
+            &[],
+            ApprovalMode::Manual,
+            None,
+        );
+        let PermissionResolution::Ask { requirements } = chain.decide(&git_ctx, &history) else {
+            panic!("expected single ask for .git/config");
         };
-        assert_eq!(chain.decide(&ctx, &history), PermissionResolution::Allow);
+        assert_eq!(requirements.len(), 1);
+
+        let yolo_effective = test_effective(ApprovalMode::Yolo);
+        let yolo_chain = build_default_chain(&yolo_effective);
+        let input = serde_json::json!({"command": "rm -rf target"});
+        let resources = [astrcode_core::tool::access::ResourceAccess::host(
+            astrcode_core::tool::access::HostResource::Process,
+        )];
+        let ctx = PermissionContext::new(
+            "shell",
+            &input,
+            Path::new("/project"),
+            &resources,
+            ApprovalMode::Yolo,
+            None,
+        );
+        assert_eq!(
+            yolo_chain.decide(&ctx, &history),
+            PermissionResolution::Allow
+        );
     }
 
     #[test]
@@ -155,14 +165,14 @@ mod tests {
         let history = Arc::new(ApprovalHistoryStore::default());
         let chain = build_default_chain(&effective);
         let input = serde_json::json!({"query": "test"});
-        let ctx = PermissionContext {
-            tool_name: "web_search",
-            tool_input: &input,
-            working_dir: std::path::Path::new("/project"),
-            resource_accesses: &[],
-            approval_mode: ApprovalMode::Manual,
-            tool_selection: None,
-        };
+        let ctx = PermissionContext::new(
+            "web_search",
+            &input,
+            Path::new("/project"),
+            &[],
+            ApprovalMode::Manual,
+            None,
+        );
         assert_eq!(chain.decide(&ctx, &history), PermissionResolution::Allow);
     }
 }
