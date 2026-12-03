@@ -233,6 +233,8 @@ let response = HostClient::extension_http().dispatch_public(
 ).await?;
 ```
 
+`ExtensionHttpRoute::authenticated(...)` is dispatched under `/api/extensions/<extension-id>/*` and is covered by the HTTP server's `Authorization: Bearer` check whenever a token is configured. `ExtensionHttpRoute::public(...)` is dispatched on the separate public HTTP ingress and does not inherit that check, including on remote listeners; do not expose privileged operations through a public route. The `PublicHttp` / `AuthenticatedHttp` capability declarations control registration and admission, not request authentication by themselves.
+
 `max_output_tokens` 必须大于 0；Host 把它作为本次 provider request 的上限，provider 仍会将其
 限制在模型配置的最大输出内。这是模型生成预算，不是 tool result 的字节截断参数。
 

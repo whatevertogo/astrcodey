@@ -515,6 +515,20 @@ Stable sections (Identity, System, Task Guidelines) come first to leverage promp
 | **Web** | `cd frontend && npm run dev` | Browser-based chat interface connected to the server via SSE |
 | **Desktop** | `cd frontend && npm run tauri:dev` | Tauri desktop app (auto-launches server as sidecar) |
 
+The HTTP server defaults to loopback and remains unauthenticated for local development. A non-loopback listener requires `ASTRCODE_HTTP_TOKEN`; set it through the process environment (never a CLI argument or `run.json`) before starting the server. Management API routes and authenticated extension routes require `Authorization: Bearer <token>`. Public extension routes are intentionally unauthenticated, and CORS is not an authentication mechanism; expose only routes that are safe for public callers.
+
+```bash
+export ASTRCODE_HTTP_TOKEN="$(openssl rand -hex 32)"
+cargo run -- server --addr 0.0.0.0:3847
+```
+
+On Windows PowerShell, generate and set the token before launch:
+
+```powershell
+$env:ASTRCODE_HTTP_TOKEN = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+cargo run -- server --addr 0.0.0.0:3847
+```
+
 ### TUI Reference
 
 **Keyboard Shortcuts:**
