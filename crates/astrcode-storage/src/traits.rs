@@ -9,7 +9,7 @@ use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CompactSnapshotInput, SessionCatalog, StorageError, ToolResultArtifactInput,
+    CompactSnapshotInput, SessionCatalog, SessionQuery, StorageError, ToolResultArtifactInput,
     ToolResultArtifactRef,
 };
 
@@ -472,6 +472,23 @@ pub trait SessionReader: Send + Sync {
     /// to show roots only. Lineage and administrative APIs need this complete view.
     async fn list_all_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError> {
         self.list_session_summaries().await
+    }
+
+    /// Queries active session summaries with optional full-text search, structured filters,
+    /// `updated_at DESC, session_id ASC` ordering, and pagination.
+    async fn query_session_summaries(
+        &self,
+        query: &SessionQuery,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        let mut summaries = if query.includes_subagents() {
+            self.list_all_session_summaries().await?
+        } else {
+            self.list_session_summaries().await?
+        };
+        summaries.retain(|summary| {
+            query.matches_summary(summary, summary.parent_session_id.is_none(), "")
+        });
+        Ok(query.sort_and_paginate(summaries))
     }
 }
 

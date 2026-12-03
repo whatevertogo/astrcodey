@@ -4,11 +4,13 @@
 //! `~/.astrcode/projects/<project>/sessions/<session>/`
 //!
 //! 模块划分:
-//! - `projection`:事件日志同步维护的读模型缓存
+//! - `projection`:事件日志同步维护的读模型缓存与原子提交点
 //! - `owner_lease`:跨进程会话目录所有权租约
 //! - `durability`:fsync 结果不确定时的 sticky 状态机
 //! - `consumer_state`:durable event consumer 状态的读写
 //! - `dir_scan`:项目/会话目录扫描与路径布局
+//! - `log_stamp`:跨平台日志文件印记
+//! - `session_index`:可重建的 SQLite WAL 摘要/路径/FTS5 索引层
 //! - `reader` / `journal` / `store` / `artifacts`:各 trait 端口实现
 
 mod artifacts;
@@ -16,11 +18,12 @@ mod consumer_state;
 mod dir_scan;
 mod durability;
 mod journal;
+pub(crate) mod log_stamp;
 mod owner_lease;
 mod projection;
 mod reader;
 mod session_id;
-pub(crate) mod settled_session;
+pub(crate) mod session_index;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -37,7 +40,11 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 
 use self::{
-    owner_lease::SessionOwnerLease, projection::SessionVisibility, session_id::validate_session_id,
+    log_stamp::LogStamp,
+    owner_lease::SessionOwnerLease,
+    projection::SessionVisibility,
+    session_id::validate_session_id,
+    session_index::{IndexedSessionUpsert, SessionIndex, extract_search_text_from_model},
 };
 use crate::{
     StorageError,
@@ -68,17 +75,19 @@ fn append_session_id(events: &[DurableEvent]) -> Result<SessionId, StorageError>
 /// 管理按项目组织的会话事件日志，目录结构为：
 /// `~/.astrcode/projects/<project>/sessions/<session>/`
 ///
-/// 内存中缓存已打开的会话元数据，避免频繁的磁盘 I/O。
+/// JSONL 为唯一事实源（SSOT），SQLite WAL 索引（`.astrcode-session-index.sqlite3`）
+/// 作为可重建派生层加速摘要枚举、路径定位与全文搜索。
 pub struct FileSystemSessionRepository {
     owner: Arc<()>,
     /// 已打开的会话元数据缓存，按会话 ID 索引
     sessions: RwLock<HashMap<SessionId, Arc<SessionMeta>>>,
-    /// 冷会话摘要缓存:按会话 ID 缓存目录、日志印记与摘要,避免列表重复扫描。
-    cold_summaries:
-        RwLock<HashMap<SessionId, (PathBuf, settled_session::LogStamp, SessionSummary)>>,
-    /// 冷打开按会话串行:磁盘打开与 projection 恢复太贵,并发准入时不得重复执行。
+    /// 冷会话摘要内存缓存:按会话 ID 缓存目录、日志印记与摘要,避免列表重复查询。
+    cold_summaries: RwLock<HashMap<SessionId, (PathBuf, LogStamp, SessionSummary)>>,
+    /// 冷打开与删除/回收按会话串行，避免重复磁盘恢复或删除窗口期重开目录。
     /// 条目按本会话数有界,不主动回收。
     open_lanes: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// 可重建的 SQLite WAL 会话索引层。
+    index: Arc<SessionIndex>,
     /// 所有项目目录的父目录：`~/.astrcode/projects/`
     projects_base: PathBuf,
 }
@@ -99,8 +108,8 @@ struct SessionMeta {
     dir: PathBuf,
     /// 对外可见状态：读模型快照、已发布日志水印与 sticky durability 状态在同一原子提交点推进。
     visibility: Arc<SessionVisibility>,
-    /// 最近已落盘的 `settled-session.json` 对应 seq,避免重复覆盖同一摘要。
-    last_settled_seq: Arc<Mutex<Option<u64>>>,
+    /// 最近已同步至 SQLite 索引的 `(seq, settled)` 状态，避免重复写入同一版本。
+    last_indexed_state: Arc<Mutex<Option<(u64, bool)>>>,
     /// 串行化 durable consumer 状态，避免慢订阅者阻塞事件日志提交。
     consumer_state_lane: Semaphore,
 }
@@ -111,10 +120,11 @@ impl SessionMeta {
         owner_lease: SessionOwnerLease,
         log: EventLog,
         projection: SessionReadModel,
-        settled_recorded: bool,
+        indexed_on_open: bool,
     ) -> Self {
         let canonical_dir = owner_lease.canonical_dir().to_path_buf();
-        let last_settled_seq = settled_recorded.then_some(projection.stats.last_seq);
+        let settled = !projection.needs_startup_repair();
+        let last_indexed_state = indexed_on_open.then_some((projection.stats.last_seq, settled));
         let published = log.published();
         Self {
             owner_lease: Mutex::new(Some(owner_lease)),
@@ -122,7 +132,7 @@ impl SessionMeta {
             log,
             dir,
             visibility: Arc::new(SessionVisibility::new(projection, published)),
-            last_settled_seq: Arc::new(Mutex::new(last_settled_seq)),
+            last_indexed_state: Arc::new(Mutex::new(last_indexed_state)),
             consumer_state_lane: Semaphore::new(1),
         }
     }
@@ -155,56 +165,64 @@ impl SessionMeta {
         Ok(handle)
     }
 
-    pub(super) fn record_settled_if_clean_blocking(
+    /// 在已刷盘状态下同步更新 SQLite 会话索引（在持有 `WriteHandle` 的阻塞任务内直接调用）。
+    pub(super) fn record_index_if_clean_blocking(
+        index: &SessionIndex,
         dir: &Path,
-        log_path: &Path,
-        last_settled_seq: &Mutex<Option<u64>>,
+        last_indexed_state: &Mutex<Option<(u64, bool)>>,
         model: &SessionReadModel,
         log_next_seq: u64,
-        known_stamp: Option<settled_session::LogStamp>,
+        known_stamp: Option<LogStamp>,
     ) {
-        if model.needs_startup_repair() {
+        let last_seq = model.stats.last_seq;
+        if last_seq.checked_add(1) != Some(log_next_seq) {
             return;
         }
-        let settled_seq = model.stats.last_seq;
-        if settled_seq.checked_add(1) != Some(log_next_seq) {
+        let settled = !model.needs_startup_repair();
+        if *last_indexed_state.lock() == Some((last_seq, settled)) {
             return;
         }
-        if *last_settled_seq.lock() == Some(settled_seq) {
+        let Some(stamp) = known_stamp.or_else(|| {
+            let log_path =
+                FileSystemSessionRepository::event_log_path(dir, &model.identity.session_id);
+            LogStamp::read(&log_path)
+        }) else {
             return;
-        }
-        if settled_session::record_blocking(dir, log_path, model.to_summary(), known_stamp) {
-            *last_settled_seq.lock() = Some(settled_seq);
+        };
+        let entry = IndexedSessionUpsert {
+            session_dir: dir.to_path_buf(),
+            settled,
+            stamp,
+            summary: model.to_summary(),
+            search_text: extract_search_text_from_model(model),
+        };
+        if index.upsert_session(&entry) {
+            *last_indexed_state.lock() = Some((last_seq, settled));
         }
     }
 
-    pub(super) async fn record_settled_if_clean(
+    pub(super) async fn record_index_if_clean(
         &self,
-        known_stamp: Option<settled_session::LogStamp>,
+        index: &Arc<SessionIndex>,
+        known_stamp: Option<LogStamp>,
     ) {
-        let projection = self.visibility.snapshot();
-        if projection.needs_startup_repair() {
-            return;
-        }
-        let settled_seq = projection.stats.last_seq;
-        if settled_seq.checked_add(1) != Some(self.log.published().next_seq) {
-            return;
-        }
-        if *self.last_settled_seq.lock() == Some(settled_seq) {
-            return;
-        }
-        let log_path =
-            FileSystemSessionRepository::event_log_path(&self.dir, &projection.identity.session_id);
-        if settled_session::record_current(
-            &self.dir,
-            log_path,
-            projection.to_summary(),
-            known_stamp,
-        )
-        .await
-        {
-            *self.last_settled_seq.lock() = Some(settled_seq);
-        }
+        let model = self.visibility.snapshot();
+        let log_next_seq = self.log.published().next_seq;
+        let index = Arc::clone(index);
+        let dir = self.dir.clone();
+        let last_indexed_state = Arc::clone(&self.last_indexed_state);
+        let _ = crate::durable_write::spawn_blocking_storage("session index write", move || {
+            Self::record_index_if_clean_blocking(
+                &index,
+                &dir,
+                &last_indexed_state,
+                &model,
+                log_next_seq,
+                known_stamp,
+            );
+            Ok(())
+        })
+        .await;
     }
 
     /// 排空并释放会话目录下的所有 OS 文件句柄（写句柄、活跃读句柄、owner lease 锁文件）。
@@ -245,11 +263,13 @@ impl FileSystemSessionRepository {
                 projects_base.display()
             );
         }
+        let index = Arc::new(SessionIndex::new(&projects_base));
         Self {
             owner: Arc::new(()),
             sessions: RwLock::new(HashMap::new()),
             cold_summaries: RwLock::new(HashMap::new()),
             open_lanes: Mutex::new(HashMap::new()),
+            index,
             projects_base,
         }
     }
@@ -310,14 +330,35 @@ impl FileSystemSessionRepository {
         let dir = self.existing_session_dir(session_id).await?;
         let owner_lease = SessionOwnerLease::acquire(&dir, &self.owner).await?;
         let log_path = Self::event_log_path(&dir, session_id);
-        let (log, projection, settled_recorded) =
-            EventLog::open_with_projection(dir.clone(), log_path, session_id.clone()).await?;
+        let index = Arc::clone(&self.index);
+        let dir_for_index = dir.clone();
+        let (log, projection, indexed_on_open) = EventLog::open_with_projection_and_hook(
+            log_path,
+            session_id.clone(),
+            move |model, stamp| {
+                let settled = !model.needs_startup_repair();
+                index.upsert_if_stale_with(
+                    &model.identity.session_id,
+                    &dir_for_index,
+                    settled,
+                    &stamp,
+                    || IndexedSessionUpsert {
+                        session_dir: dir_for_index.clone(),
+                        settled,
+                        stamp: stamp.clone(),
+                        summary: model.to_summary(),
+                        search_text: extract_search_text_from_model(model),
+                    },
+                )
+            },
+        )
+        .await?;
         let opened = Arc::new(SessionMeta::new(
             dir,
             owner_lease,
             log,
             projection,
-            settled_recorded,
+            indexed_on_open,
         ));
 
         let result = {

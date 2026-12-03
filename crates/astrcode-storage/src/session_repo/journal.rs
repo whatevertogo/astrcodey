@@ -54,7 +54,7 @@ impl SessionEventJournal for FileSystemSessionRepository {
             .map_err(invalid_event)?;
 
         let meta = SessionMeta::new(dir, owner_lease, log, projection, false);
-        meta.record_settled_if_clean(stamp).await;
+        meta.record_index_if_clean(&self.index, stamp).await;
         self.sessions
             .write()
             .insert(session_id.clone(), Arc::new(meta));
@@ -101,7 +101,8 @@ impl SessionEventJournal for FileSystemSessionRepository {
             .map(|event| event.seq)
             .ok_or_else(crate::error::short_batch_result)?;
         let visibility = Arc::clone(&meta.visibility);
-        let last_settled_seq = Arc::clone(&meta.last_settled_seq);
+        let index = Arc::clone(&self.index);
+        let last_indexed_state = Arc::clone(&meta.last_indexed_state);
         let dir = meta.dir.clone();
 
         // 在单次阻塞任务中持有 WriteHandle 完成 append → fsync → 提交/sticky 登记，
@@ -113,10 +114,10 @@ impl SessionEventJournal for FileSystemSessionRepository {
                 Ok(stamp) => {
                     handle.record_offsets(&pending_offsets);
                     let (stored, model) = visibility.commit_batch(prepared, watermark, &handle);
-                    SessionMeta::record_settled_if_clean_blocking(
+                    SessionMeta::record_index_if_clean_blocking(
+                        &index,
                         &dir,
-                        handle.path(),
-                        &last_settled_seq,
+                        &last_indexed_state,
                         &model,
                         watermark.next_seq,
                         stamp,
@@ -142,7 +143,8 @@ impl SessionEventJournal for FileSystemSessionRepository {
         let meta = self.get_or_open_meta(session_id).await?;
         let mut handle = meta.acquire_confirmed_write_handle(session_id).await?;
         let visibility = Arc::clone(&meta.visibility);
-        let last_settled_seq = Arc::clone(&meta.last_settled_seq);
+        let index = Arc::clone(&self.index);
+        let last_indexed_state = Arc::clone(&meta.last_indexed_state);
         let dir = meta.dir.clone();
         let session_id = session_id.clone();
 
@@ -164,10 +166,10 @@ impl SessionEventJournal for FileSystemSessionRepository {
                 },
             };
             let model = visibility.snapshot();
-            SessionMeta::record_settled_if_clean_blocking(
+            SessionMeta::record_index_if_clean_blocking(
+                &index,
                 &dir,
-                handle.path(),
-                &last_settled_seq,
+                &last_indexed_state,
                 &model,
                 log_next_seq,
                 stamp,
@@ -185,7 +187,8 @@ impl SessionEventJournal for FileSystemSessionRepository {
         let meta = self.get_or_open_meta(session_id).await?;
         let mut handle = meta.log.acquire_write_handle().await?;
         let visibility = Arc::clone(&meta.visibility);
-        let last_settled_seq = Arc::clone(&meta.last_settled_seq);
+        let index = Arc::clone(&self.index);
+        let last_indexed_state = Arc::clone(&meta.last_indexed_state);
         let dir = meta.dir.clone();
         let session_id = session_id.clone();
 
@@ -233,10 +236,10 @@ impl SessionEventJournal for FileSystemSessionRepository {
             handle.record_offsets(&pending_offsets);
             let (stored, model) =
                 visibility.confirm_uncertain(expected_through_seq, log_next_seq, &handle)?;
-            SessionMeta::record_settled_if_clean_blocking(
+            SessionMeta::record_index_if_clean_blocking(
+                &index,
                 &dir,
-                handle.path(),
-                &last_settled_seq,
+                &last_indexed_state,
                 &model,
                 log_next_seq,
                 stamp,

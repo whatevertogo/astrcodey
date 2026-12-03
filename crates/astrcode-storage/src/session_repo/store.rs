@@ -153,12 +153,25 @@ impl SessionStore for FileSystemSessionRepository {
         if let Some(dir) = self.find_session_dir(session_id).await {
             self.evict_cached_sessions_under(&dir).await;
             tokio::fs::remove_dir_all(&dir).await?;
+            let index = Arc::clone(&self.index);
+            let _ = spawn_blocking_storage("session index remove", move || {
+                index.remove_under_dir(&dir);
+                Ok(())
+            })
+            .await;
         } else {
             let removed = self.sessions.write().remove(session_id);
             self.cold_summaries.write().remove(session_id);
             if let Some(meta) = removed {
                 meta.close_for_removal().await;
             }
+            let index = Arc::clone(&self.index);
+            let session_id = session_id.clone();
+            let _ = spawn_blocking_storage("session index remove", move || {
+                index.remove_sessions(std::slice::from_ref(&session_id));
+                Ok(())
+            })
+            .await;
         }
         Ok(())
     }
@@ -194,11 +207,23 @@ impl SessionStore for FileSystemSessionRepository {
                 .ok_or_else(|| StorageError::InvalidId("unexpected session dir path".into()))?;
             let dest = recycled.join(dir_name);
             tokio::fs::rename(&dir, &dest).await?;
+            let index = Arc::clone(&self.index);
+            let _ = spawn_blocking_storage("session index recycle", move || {
+                index.move_subtree(&dir, &dest, true);
+                Ok(())
+            })
+            .await;
             return Ok(());
         }
 
         // 非子 session 或非标准目录结构，回退到删除
         tokio::fs::remove_dir_all(&dir).await?;
+        let index = Arc::clone(&self.index);
+        let _ = spawn_blocking_storage("session index remove", move || {
+            index.remove_under_dir(&dir);
+            Ok(())
+        })
+        .await;
         Ok(())
     }
 
@@ -233,6 +258,12 @@ impl SessionStore for FileSystemSessionRepository {
         let dest = dest_parent.join(session_id.as_str());
 
         tokio::fs::rename(&recycled_path, &dest).await?;
+        let index = Arc::clone(&self.index);
+        let _ = spawn_blocking_storage("session index restore", move || {
+            index.move_subtree(&recycled_path, &dest, false);
+            Ok(())
+        })
+        .await;
 
         Ok(())
     }

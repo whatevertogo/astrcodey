@@ -1,7 +1,7 @@
 //! 读端口实现:[`EventReader`] 与 [`SessionReader`]。
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -16,11 +16,15 @@ use astrcode_core::{
 use astrcode_session_projection::{SessionReadModel, SessionSummary, replay};
 
 use super::{
-    FileSystemSessionRepository, corrupt_projection, settled_session, validate_storage_session_id,
+    FileSystemSessionRepository, SessionMeta, corrupt_projection,
+    dir_scan::is_subagent_dir,
+    log_stamp::LogStamp,
+    session_index::{ColdQueryPlan, IndexedSessionUpsert, extract_search_text_from_model},
+    validate_storage_session_id,
 };
 use crate::{
-    EventReader, SessionCatalog, SessionReader, StorageError, event_log::EventLog,
-    traits::parse_cursor,
+    EventReader, SessionCatalog, SessionQuery, SessionReader, StorageError,
+    durable_write::spawn_blocking_storage, event_log::EventLog, traits::parse_cursor,
 };
 
 /// 冷会话摘要读取的并发上限:每次读取伴随一次 fsync,并发不能无界。
@@ -204,15 +208,29 @@ impl SessionReader for FileSystemSessionRepository {
             .await?
             .into_iter()
             .collect::<Vec<_>>();
+        if locations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index = Arc::clone(&self.index);
+        let indexed = Arc::new(
+            spawn_blocking_storage("session index read", move || {
+                Ok(index.load_active_entries(true))
+            })
+            .await?,
+        );
         let outputs = run_bounded_blocking_workers(
             locations,
             SUMMARY_READ_CONCURRENCY,
             "startup session inspection",
-            |(id, dir)| {
+            move |(id, dir)| {
+                let Some(entry) = indexed.get(id) else {
+                    return Ok(Some(id.clone()));
+                };
+                if !entry.settled || entry.session_dir != *dir {
+                    return Ok(Some(id.clone()));
+                }
                 let log_path = FileSystemSessionRepository::event_log_path(dir, id);
-                Ok(settled_session::read_with_stamp(dir, &log_path, id, None)
-                    .is_none()
-                    .then(|| id.clone()))
+                Ok((LogStamp::read(&log_path).as_ref() != Some(&entry.stamp)).then(|| id.clone()))
             },
         )
         .await?;
@@ -223,22 +241,160 @@ impl SessionReader for FileSystemSessionRepository {
 
     async fn list_session_catalog(&self) -> Result<SessionCatalog, StorageError> {
         let locations = self.list_root_session_locations().await?;
-        self.catalog_for_locations(locations).await
+        self.catalog_for_locations(locations, true).await
     }
 
     async fn list_all_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError> {
         let locations = self.list_all_session_locations().await?;
-        Ok(self.catalog_for_locations(locations).await?.summaries)
+        Ok(self
+            .catalog_for_locations(locations, false)
+            .await?
+            .summaries)
+    }
+
+    async fn query_session_summaries(
+        &self,
+        query: &SessionQuery,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        let root_only = !query.includes_subagents();
+        let locations = if root_only {
+            self.list_root_session_locations().await?
+        } else {
+            self.list_all_session_locations().await?
+        };
+        let catalog = self
+            .catalog_for_locations(locations.clone(), root_only)
+            .await?;
+        let valid_active_ids: HashSet<SessionId> = catalog
+            .summaries
+            .iter()
+            .map(|summary| summary.session_id.clone())
+            .collect();
+
+        // 热会话可能包含尚未 sync 落盘的缓冲追加事件，统一用内存读模型快照叠加过滤。
+        let open_metas: Vec<Arc<SessionMeta>> = {
+            let sessions = self.sessions.read();
+            valid_active_ids
+                .iter()
+                .filter_map(|id| sessions.get(id).cloned())
+                .collect()
+        };
+        let mut exclude_ids = HashSet::with_capacity(open_metas.len());
+        let mut hot_matches = Vec::new();
+        for meta in open_metas {
+            let model = meta.visibility.snapshot();
+            let summary = model.to_summary();
+            exclude_ids.insert(summary.session_id.clone());
+            let search_text = extract_search_text_from_model(&model);
+            if query.matches_summary(&summary, !is_subagent_dir(&meta.dir), &search_text) {
+                hot_matches.push(summary);
+            }
+        }
+
+        let cold_ids = valid_active_ids
+            .iter()
+            .filter(|id| !exclude_ids.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let fetch_limit = query.limit.map(|limit| {
+            limit
+                .saturating_add(query.offset)
+                .saturating_add(hot_matches.len())
+        });
+
+        let index = Arc::clone(&self.index);
+        let query_for_plan = query.clone();
+        let exclude_for_plan = exclude_ids.clone();
+        let plan = spawn_blocking_storage("session index query", move || {
+            Ok(index.reconcile_or_query_cold_summaries(
+                &valid_active_ids,
+                &cold_ids,
+                root_only,
+                &query_for_plan,
+                &exclude_for_plan,
+                fetch_limit,
+            ))
+        })
+        .await?;
+
+        let cold_results = match plan {
+            Some(ColdQueryPlan::Ready(results)) => Some(results),
+            Some(ColdQueryPlan::NeedsBackfill(missing_cold_ids)) => {
+                // 典型触发：热缓存命中期间外部清理/损坏了索引文件，按需从 JSONL 补齐缺失行。
+                let missing_inputs = missing_cold_ids
+                    .into_iter()
+                    .filter_map(|id| locations.get(&id).cloned().map(|dir| (id, dir)))
+                    .collect::<Vec<_>>();
+                let upserts = run_bounded_blocking_workers(
+                    missing_inputs,
+                    SUMMARY_READ_CONCURRENCY,
+                    "session index backfill",
+                    |(session_id, session_dir)| {
+                        let log_path =
+                            FileSystemSessionRepository::event_log_path(session_dir, session_id);
+                        match EventLog::read_summary_with_stamp(&log_path, session_id.clone()) {
+                            Ok(Some((Some(stamp), summary, search_text))) => {
+                                Ok(Some(IndexedSessionUpsert {
+                                    session_dir: session_dir.clone(),
+                                    settled: false,
+                                    stamp,
+                                    summary,
+                                    search_text,
+                                }))
+                            },
+                            Ok(_)
+                            | Err(
+                                StorageError::UnsupportedEventFormat { .. }
+                                | StorageError::CorruptLog(_)
+                                | StorageError::Serialization(_),
+                            ) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    },
+                )
+                .await?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                let index = Arc::clone(&self.index);
+                let query_for_retry = query.clone();
+                spawn_blocking_storage("session index backfill query", move || {
+                    if !upserts.is_empty() {
+                        index.upsert_batch(&upserts);
+                    }
+                    Ok(index.query_cold_summaries(&query_for_retry, &exclude_ids, fetch_limit))
+                })
+                .await?
+            },
+            None => None,
+        };
+
+        let Some(mut merged) = cold_results else {
+            return Ok(fallback_filter_summaries(
+                catalog.summaries,
+                &locations,
+                query,
+            ));
+        };
+        merged.extend(hot_matches);
+        Ok(query.sort_and_paginate(merged))
     }
 }
 
 enum ColdSummaryOutcome {
     Hit(SessionSummary),
-    Loaded {
+    Indexed {
         session_id: SessionId,
         dir: PathBuf,
-        stamp: Option<settled_session::LogStamp>,
+        stamp: LogStamp,
         summary: SessionSummary,
+    },
+    Scanned {
+        session_id: SessionId,
+        dir: PathBuf,
+        stamp: Option<LogStamp>,
+        summary: SessionSummary,
+        search_text: String,
     },
     Missing(SessionId),
     Unsupported(SessionId),
@@ -268,11 +424,13 @@ impl FileSystemSessionRepository {
     async fn catalog_for_locations(
         &self,
         locations: BTreeMap<SessionId, PathBuf>,
+        root_only: bool,
     ) -> Result<SessionCatalog, StorageError> {
         let mut catalog = SessionCatalog {
             summaries: Vec::with_capacity(locations.len()),
             ..SessionCatalog::default()
         };
+        let active_ids: HashSet<SessionId> = locations.keys().cloned().collect();
         let (open_metas, cold_candidates) = {
             let sessions = self.sessions.read();
             let mut open_metas = Vec::new();
@@ -293,56 +451,76 @@ impl FileSystemSessionRepository {
         }
 
         if !cold_candidates.is_empty() {
-            let cold_inputs = {
+            let (cold_inputs, has_memory_miss) = {
                 let cache = self.cold_summaries.read();
-                cold_candidates
+                let mut has_miss = false;
+                let inputs = cold_candidates
                     .into_iter()
                     .map(|(session_id, session_dir)| {
                         let cached = cache.get(&session_id).and_then(|(dir, stamp, summary)| {
                             (dir == &session_dir).then(|| (stamp.clone(), summary.clone()))
                         });
+                        if cached.is_none() {
+                            has_miss = true;
+                        }
                         (session_id, session_dir, cached)
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (inputs, has_miss)
             };
 
+            let indexed_map = if has_memory_miss {
+                let index = Arc::clone(&self.index);
+                Arc::new(
+                    spawn_blocking_storage("session index read", move || {
+                        Ok(index.load_active_entries(root_only))
+                    })
+                    .await?,
+                )
+            } else {
+                Arc::new(HashMap::new())
+            };
+
+            let indexed_for_workers = Arc::clone(&indexed_map);
             let outcomes = run_bounded_blocking_workers(
                 cold_inputs,
                 SUMMARY_READ_CONCURRENCY,
                 "session summary",
-                |(session_id, session_dir, cached)| {
+                move |(session_id, session_dir, cached)| {
                     let log_path =
                         FileSystemSessionRepository::event_log_path(session_dir, session_id);
-                    let current_stamp = settled_session::LogStamp::read(&log_path);
+                    let current_stamp = LogStamp::read(&log_path);
                     if let (Some((cached_stamp, summary)), Some(current)) =
                         (cached.as_ref(), current_stamp.as_ref())
                         && cached_stamp == current
                     {
                         return Ok(ColdSummaryOutcome::Hit(summary.clone()));
                     }
-                    if let Some((stamp, summary)) = settled_session::read_with_stamp(
-                        session_dir,
-                        &log_path,
-                        session_id,
-                        current_stamp.as_ref(),
-                    ) {
-                        return Ok(ColdSummaryOutcome::Loaded {
+                    if let (Some(entry), Some(current)) =
+                        (indexed_for_workers.get(session_id), current_stamp.as_ref())
+                        && entry.session_dir == *session_dir
+                        && &entry.stamp == current
+                    {
+                        return Ok(ColdSummaryOutcome::Indexed {
                             session_id: session_id.clone(),
                             dir: session_dir.clone(),
-                            stamp: Some(stamp),
-                            summary,
+                            stamp: entry.stamp.clone(),
+                            summary: entry.summary.clone(),
                         });
                     }
                     // 解码失败(旧格式或损坏的日志)只跳过该会话并告警:列表边界必须隔离
                     // 单会话失败,不能让一个坏日志拖垮整个枚举;直接打开该会话仍按严格解码失败。
                     // IO/durability 错误必须传播:跳过会把未确认的写入伪装成会话不存在。
                     match EventLog::read_summary_with_stamp(&log_path, session_id.clone()) {
-                        Ok(Some((stamp, summary))) => Ok(ColdSummaryOutcome::Loaded {
-                            session_id: session_id.clone(),
-                            dir: session_dir.clone(),
-                            stamp,
-                            summary,
-                        }),
+                        Ok(Some((stamp, summary, search_text))) => {
+                            Ok(ColdSummaryOutcome::Scanned {
+                                session_id: session_id.clone(),
+                                dir: session_dir.clone(),
+                                stamp,
+                                summary,
+                                search_text,
+                            })
+                        },
                         Ok(None) => Ok(ColdSummaryOutcome::Missing(session_id.clone())),
                         Err(error @ StorageError::UnsupportedEventFormat { .. }) => {
                             tracing::warn!(
@@ -366,35 +544,85 @@ impl FileSystemSessionRepository {
             )
             .await?;
 
-            let mut cache = self.cold_summaries.write();
-            for outcome in outcomes {
-                match outcome {
-                    ColdSummaryOutcome::Hit(summary) => catalog.summaries.push(summary),
-                    ColdSummaryOutcome::Loaded {
-                        session_id,
-                        dir,
-                        stamp,
-                        summary,
-                    } => {
-                        if let Some(stamp) = stamp {
+            let mut to_upsert = Vec::new();
+            let mut to_prune = if has_memory_miss {
+                indexed_map
+                    .keys()
+                    .filter(|id| !active_ids.contains(*id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+
+            {
+                let mut cache = self.cold_summaries.write();
+                for outcome in outcomes {
+                    match outcome {
+                        ColdSummaryOutcome::Hit(summary) => catalog.summaries.push(summary),
+                        ColdSummaryOutcome::Indexed {
+                            session_id,
+                            dir,
+                            stamp,
+                            summary,
+                        } => {
                             cache.insert(session_id, (dir, stamp, summary.clone()));
-                        } else {
+                            catalog.summaries.push(summary);
+                        },
+                        ColdSummaryOutcome::Scanned {
+                            session_id,
+                            dir,
+                            stamp,
+                            summary,
+                            search_text,
+                        } => {
+                            if let Some(stamp) = stamp {
+                                cache.insert(
+                                    session_id,
+                                    (dir.clone(), stamp.clone(), summary.clone()),
+                                );
+                                to_upsert.push(IndexedSessionUpsert {
+                                    session_dir: dir,
+                                    settled: false,
+                                    stamp,
+                                    summary: summary.clone(),
+                                    search_text,
+                                });
+                            } else {
+                                cache.remove(&session_id);
+                            }
+                            catalog.summaries.push(summary);
+                        },
+                        ColdSummaryOutcome::Missing(session_id) => {
                             cache.remove(&session_id);
-                        }
-                        catalog.summaries.push(summary);
-                    },
-                    ColdSummaryOutcome::Missing(session_id) => {
-                        cache.remove(&session_id);
-                    },
-                    ColdSummaryOutcome::Unsupported(session_id) => {
-                        cache.remove(&session_id);
-                        catalog.unsupported_log_count += 1;
-                    },
-                    ColdSummaryOutcome::Corrupt(session_id) => {
-                        cache.remove(&session_id);
-                        catalog.corrupt_log_count += 1;
-                    },
+                            to_prune.push(session_id);
+                        },
+                        ColdSummaryOutcome::Unsupported(session_id) => {
+                            cache.remove(&session_id);
+                            to_prune.push(session_id);
+                            catalog.unsupported_log_count += 1;
+                        },
+                        ColdSummaryOutcome::Corrupt(session_id) => {
+                            cache.remove(&session_id);
+                            to_prune.push(session_id);
+                            catalog.corrupt_log_count += 1;
+                        },
+                    }
                 }
+            }
+
+            if !to_upsert.is_empty() || !to_prune.is_empty() {
+                let index = Arc::clone(&self.index);
+                let _ = spawn_blocking_storage("session index sync", move || {
+                    if !to_upsert.is_empty() {
+                        index.upsert_batch(&to_upsert);
+                    }
+                    if !to_prune.is_empty() {
+                        index.remove_sessions(&to_prune);
+                    }
+                    Ok(())
+                })
+                .await;
             }
         }
 
@@ -403,6 +631,24 @@ impl FileSystemSessionRepository {
             .sort_by(|left, right| left.session_id.cmp(&right.session_id));
         Ok(catalog)
     }
+}
+
+fn fallback_filter_summaries(
+    summaries: Vec<SessionSummary>,
+    locations: &BTreeMap<SessionId, PathBuf>,
+    query: &SessionQuery,
+) -> Vec<SessionSummary> {
+    let filtered = summaries
+        .into_iter()
+        .filter(|summary| {
+            let is_root = locations
+                .get(&summary.session_id)
+                .map(|dir| !is_subagent_dir(dir))
+                .unwrap_or_else(|| summary.parent_session_id.is_none());
+            query.matches_summary(summary, is_root, "")
+        })
+        .collect();
+    query.sort_and_paginate(filtered)
 }
 
 /// 在至多 `worker_limit` 个并发阻塞 worker 上执行无序批处理工作，保持冷读取并发受控。

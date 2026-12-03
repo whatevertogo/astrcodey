@@ -10,7 +10,7 @@ use tokio::time::{Duration, timeout};
 
 use super::{
     EventLog, find_event_end, open_and_sync_existing_log, open_reverse_scan, parse_event_line,
-    read_summary_from_file, replay_events_at_path,
+    read_summary_and_search_text_from_file, replay_events_at_path,
 };
 use crate::{
     StorageError,
@@ -70,10 +70,9 @@ async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contra
     assert_eq!(log.replay_all().await.unwrap().len(), 2);
     drop(log);
 
-    let (log, model, _) =
-        EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id.clone())
-            .await
-            .unwrap();
+    let (log, model, _) = EventLog::open_with_projection(path.clone(), session_id.clone())
+        .await
+        .unwrap();
     assert_eq!(model.stats.event_count, 2);
     assert_eq!(log.replay_all().await.unwrap().len(), 2);
     let assistant = append_one(
@@ -221,10 +220,9 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
         None
     );
     drop(file);
-    let (large_log, _, _) =
-        EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id.clone())
-            .await
-            .unwrap();
+    let (large_log, _, _) = EventLog::open_with_projection(path.clone(), session_id.clone())
+        .await
+        .unwrap();
     assert_eq!(
         large_log.replay_before_limited(Some(900), 7).await.unwrap(),
         records[893..900]
@@ -491,8 +489,13 @@ fn cold_reads_stop_at_the_length_confirmed_before_a_concurrent_append() {
 
     let replay = replay_events_at_path(&path, Some(confirmed_len), None, None).unwrap();
     let mut summary_file = std::fs::File::open(&path).unwrap();
-    let summary =
-        read_summary_from_file(&mut summary_file, &path, session_id, Some(confirmed_len)).unwrap();
+    let (summary, _) = read_summary_and_search_text_from_file(
+        &mut summary_file,
+        &path,
+        session_id,
+        Some(confirmed_len),
+    )
+    .unwrap();
     assert_eq!(replay.len(), 1);
     assert_eq!(summary.latest_cursor.to_string(), "0");
     assert!(summary.first_user_message.is_none());
@@ -551,7 +554,7 @@ async fn incompatible_logs_are_classified_before_tail_recovery() {
         std::fs::write(&path, &bytes).unwrap();
 
         assert!(matches!(
-            EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id.clone()).await,
+            EventLog::open_with_projection(path.clone(), session_id.clone()).await,
             Err(StorageError::UnsupportedEventFormat { found, line: 1, .. }) if found == version
         ));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -577,10 +580,9 @@ async fn incompatible_logs_are_classified_before_tail_recovery() {
     let mut bytes = committed.as_bytes().to_vec();
     bytes.extend_from_slice(incomplete_tail);
     std::fs::write(&path, &bytes).unwrap();
-    let (log, model, _) =
-        EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id)
-            .await
-            .unwrap();
+    let (log, model, _) = EventLog::open_with_projection(path.clone(), session_id)
+        .await
+        .unwrap();
     assert_eq!(model.stats.event_count, 1);
     assert_eq!(log.replay_all().await.unwrap().len(), 1);
     assert_eq!(std::fs::read(&path).unwrap(), committed.as_bytes());
@@ -793,10 +795,9 @@ async fn swmr_reads_never_block_on_active_write_handle_and_hide_uncommitted_byte
     assert_eq!(log.replay_all().await.unwrap().len(), 4);
 
     // 冷打开后也不应长期占用写句柄。
-    let (reopened, _, _) =
-        EventLog::open_with_projection(dir.path().to_path_buf(), path, session_id)
-            .await
-            .unwrap();
+    let (reopened, _, _) = EventLog::open_with_projection(path, session_id)
+        .await
+        .unwrap();
     assert!(
         !reopened
             .acquire_write_handle()

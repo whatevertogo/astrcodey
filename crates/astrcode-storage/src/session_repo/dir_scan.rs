@@ -14,7 +14,7 @@ use super::{FileSystemSessionRepository, validate_storage_session_id};
 use crate::{SessionPathResolver, StorageError, durable_write::spawn_blocking_storage};
 
 /// 判断目录是否位于 subagents 子树下。
-fn is_subagent_dir(dir: &Path) -> bool {
+pub(super) fn is_subagent_dir(dir: &Path) -> bool {
     dir.ancestors()
         .any(|a| a.file_name().is_some_and(|n| n == "subagents"))
 }
@@ -58,16 +58,25 @@ impl FileSystemSessionRepository {
     /// 扫描 projects_base 下所有项目目录，返回其 sessions 子目录列表。
     /// 在所有项目目录中查找指定会话的目录。
     ///
-    /// 先检查 flat 位置（根 session），再递归搜索 `subagents/` 子目录树。
+    /// 优先查内存缓存，再查 SQLite 路径提示并二次校验磁盘目录，最后回退到磁盘扫描。
     pub(super) async fn find_session_dir(&self, id: &SessionId) -> Option<PathBuf> {
         if let Some(meta) = self.sessions.read().get(id).cloned() {
             return Some(meta.dir.clone());
         }
 
         let projects_base = self.projects_base.clone();
+        let index = std::sync::Arc::clone(&self.index);
         let id = id.clone();
-        match tokio::task::spawn_blocking(move || find_session_dir_blocking(&projects_base, &id))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            if let Some(hint) = index.lookup_dir(&id, false)
+                && hint.starts_with(&projects_base)
+                && hint.is_dir()
+            {
+                return Some(hint);
+            }
+            find_session_dir_blocking(&projects_base, &id)
+        })
+        .await
         {
             Ok(found) => found,
             Err(error) => {
@@ -115,8 +124,15 @@ impl FileSystemSessionRepository {
     /// 在所有项目的 subagents/.recycled/{extension}/ 目录中搜索指定 session。
     pub(super) async fn find_recycled_session_dir(&self, id: &SessionId) -> Option<PathBuf> {
         let projects_base = self.projects_base.clone();
+        let index = std::sync::Arc::clone(&self.index);
         let id = id.clone();
         match tokio::task::spawn_blocking(move || {
+            if let Some(hint) = index.lookup_dir(&id, true)
+                && hint.starts_with(&projects_base)
+                && hint.is_dir()
+            {
+                return Some(hint);
+            }
             find_recycled_session_dir_blocking(&projects_base, &id)
         })
         .await

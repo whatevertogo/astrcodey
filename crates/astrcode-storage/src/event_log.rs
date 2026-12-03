@@ -27,7 +27,7 @@ use serde::Deserialize;
 use crate::{
     StorageError,
     durable_write::spawn_blocking_storage,
-    session_repo::settled_session::{self, LogStamp},
+    session_repo::{log_stamp::LogStamp, session_index::SearchTextCollector},
 };
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -971,22 +971,25 @@ fn tool_settlements_after_via_index(
     Ok(Some(settlements))
 }
 
-fn read_summary_from_file(
+fn read_summary_and_search_text_from_file(
     file: &mut File,
     path: &Path,
     session_id: SessionId,
     max_bytes: Option<u64>,
-) -> Result<SessionSummary, StorageError> {
+) -> Result<(SessionSummary, String), StorageError> {
     let mut projection = SessionSummaryProjection::new(session_id);
+    let mut search_text = SearchTextCollector::default();
     scan_events_from_file(file, path, max_bytes, |event| {
+        search_text.observe(&event.payload);
         projection
             .apply(&event)
             .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))?;
         Ok(true)
     })?;
-    projection
+    let summary = projection
         .into_summary()
-        .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))
+        .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))?;
+    Ok((summary, search_text.finish()))
 }
 
 // ── Write-side state & SWMR coordination ──────────────────────────────────────
@@ -1155,7 +1158,7 @@ fn set_file_change_time_mode(file: &File, change_time: i64) -> bool {
     }
 }
 
-/// 抑制 NTFS 在已刷盘句柄关闭时自动刷新 `ChangeTime`,避免刚写入的 `settled-session.json` 印记在
+/// 抑制 NTFS 在已刷盘句柄关闭时自动刷新 `ChangeTime`,避免刚写入 SQLite 索引的印记在
 /// `CloseHandle` 后失效。
 #[cfg(windows)]
 fn freeze_change_time_after_sync(file: &File) -> bool {
@@ -1419,10 +1422,6 @@ impl WriteHandle {
             .ok_or_else(|| writer_closed_error(&self.shared.path))
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.shared.path
-    }
-
     pub(crate) fn next_seq(&self) -> Result<u64, StorageError> {
         Ok(self.writer_ref()?.next_seq)
     }
@@ -1592,9 +1591,9 @@ fn finish_open_writer_state(
 }
 
 fn open_with_projection_at_path(
-    dir: PathBuf,
     path: PathBuf,
     expected_session_id: SessionId,
+    on_verified_stamp: impl FnOnce(&SessionReadModel, LogStamp) -> bool,
 ) -> Result<(WriterState, SparseOffsetIndex, SessionReadModel, bool), StorageError> {
     let (mut file, confirmed_len) = open_and_sync_existing_log(&path)?;
     let stamp_before = LogStamp::from_file(&file, Some(confirmed_len));
@@ -1612,19 +1611,15 @@ fn open_with_projection_at_path(
     let saw_incomplete_tail = scan.saw_incomplete_tail;
     let (state, stamp_after) = finish_open_writer_state(file, path, confirmed_len, scan)?;
 
-    let settled_recorded = if !model.needs_startup_repair() {
-        if let Some(stamp) = stamp_after
-            && (saw_incomplete_tail || stamp_before.as_ref() == Some(&stamp))
-        {
-            settled_session::write_if_stale_blocking(&dir, stamp, model.to_summary())
-        } else {
-            false
-        }
+    let indexed = if let Some(stamp) = stamp_after
+        && (saw_incomplete_tail || stamp_before.as_ref() == Some(&stamp))
+    {
+        on_verified_stamp(&model, stamp)
     } else {
         false
     };
 
-    Ok((state, offsets, model, settled_recorded))
+    Ok((state, offsets, model, indexed))
 }
 
 #[cfg(test)]
@@ -1660,18 +1655,25 @@ impl EventLog {
         ))
     }
 
-    /// 单句柄冷打开现有事件日志并流式构建 `SessionReadModel`，完成后即回收写句柄。
+    /// 单句柄冷打开现有事件日志并流式构建 `SessionReadModel`，校验印记后调用回调并回收写句柄。
+    pub(crate) async fn open_with_projection_and_hook(
+        path: PathBuf,
+        expected_session_id: SessionId,
+        on_verified_stamp: impl FnOnce(&SessionReadModel, LogStamp) -> bool + Send + 'static,
+    ) -> Result<(Self, SessionReadModel, bool), StorageError> {
+        let (state, offsets, model, indexed) = spawn_blocking_storage("event log", move || {
+            open_with_projection_at_path(path, expected_session_id, on_verified_stamp)
+        })
+        .await?;
+        Ok((Self::from_parts(state, offsets), model, indexed))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn open_with_projection(
-        dir: PathBuf,
         path: PathBuf,
         expected_session_id: SessionId,
     ) -> Result<(Self, SessionReadModel, bool), StorageError> {
-        let (state, offsets, model, settled_recorded) =
-            spawn_blocking_storage("event log", move || {
-                open_with_projection_at_path(dir, path, expected_session_id)
-            })
-            .await?;
-        Ok((Self::from_parts(state, offsets), model, settled_recorded))
+        Self::open_with_projection_and_hook(path, expected_session_id, |_, _| false).await
     }
 
     pub(crate) async fn replay_read_only_range(
@@ -2000,19 +2002,24 @@ impl EventLog {
             .insert(path);
     }
 
-    /// 直接从事件日志同步生成会话摘要及其同步后的文件印记。
+    /// 直接从事件日志同步生成会话摘要、可搜索摘录及其同步后的文件印记。
     pub(crate) fn read_summary_with_stamp(
         path: &Path,
         session_id: SessionId,
-    ) -> Result<Option<(Option<LogStamp>, SessionSummary)>, StorageError> {
+    ) -> Result<Option<(Option<LogStamp>, SessionSummary, String)>, StorageError> {
         let (mut file, confirmed_len) = match open_and_sync_existing_log(path) {
             Ok(opened) => opened,
             Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         let stamp = LogStamp::from_file(&file, Some(confirmed_len));
-        let summary = read_summary_from_file(&mut file, path, session_id, Some(confirmed_len))?;
-        Ok(Some((stamp, summary)))
+        let (summary, search_text) = read_summary_and_search_text_from_file(
+            &mut file,
+            path,
+            session_id,
+            Some(confirmed_len),
+        )?;
+        Ok(Some((stamp, summary, search_text)))
     }
 }
 

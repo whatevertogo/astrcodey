@@ -25,5 +25,6 @@ pub use traits::{
     SessionEventJournal, SessionPathResolver, SessionReader, SessionStore, ToolResultArtifactStore,
 };
 pub use types::{
-    CompactSnapshotInput, SessionCatalog, ToolResultArtifactInput, ToolResultArtifactRef,
+    CompactSnapshotInput, SessionCatalog, SessionQuery, ToolResultArtifactInput,
+    ToolResultArtifactRef,
 };

@@ -14,8 +14,8 @@ use tempfile::tempdir;
 use super::{FileSystemSessionRepository, consumer_state::event_consumer_state_path};
 use crate::{
     CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
-    EventConsumerFailureOutcome, EventReader, SessionEventJournal, SessionReader, SessionStore,
-    StorageError, ToolResultArtifactInput, ToolResultArtifactStore,
+    EventConsumerFailureOutcome, EventReader, SessionEventJournal, SessionQuery, SessionReader,
+    SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactStore,
     event_log::EventLog,
     test_support::{started_event, user_event},
 };
@@ -577,7 +577,7 @@ async fn filesystem_repository_cold_and_hot_summaries_are_equivalent() {
 fn rewrite_preserving_len_and_mtime(path: &std::path::Path, from: &str, to: &str) {
     let metadata = std::fs::metadata(path).unwrap();
     let original_modified = metadata.modified().unwrap();
-    let before_stamp = super::settled_session::LogStamp::read(path);
+    let before_stamp = super::log_stamp::LogStamp::read(path);
     let rewritten = std::fs::read_to_string(path).unwrap().replace(from, to);
     assert_eq!(rewritten.len() as u64, metadata.len());
 
@@ -592,7 +592,7 @@ fn rewrite_preserving_len_and_mtime(path: &std::path::Path, from: &str, to: &str
             .unwrap()
             .set_modified(original_modified)
             .unwrap();
-        if super::settled_session::LogStamp::read(path) != before_stamp
+        if super::log_stamp::LogStamp::read(path) != before_stamp
             || std::time::Instant::now() >= deadline
         {
             break;
@@ -629,7 +629,7 @@ async fn settled_history_skips_startup_replay_until_its_cache_or_log_changes() {
     .unwrap();
     let session_dir = repo.find_session_dir(&settled).await.unwrap();
     let log_path = FileSystemSessionRepository::event_log_path(&session_dir, &settled);
-    let cache_path = session_dir.join(super::settled_session::FILE_NAME);
+    let index_path = repo.index.db_path().to_path_buf();
     let expected = repo.list_session_summaries().await.unwrap();
     drop(repo);
 
@@ -656,16 +656,19 @@ async fn settled_history_skips_startup_replay_until_its_cache_or_log_changes() {
         Err(StorageError::Io(_))
     ));
 
-    let corrupted_summary = std::fs::read_to_string(&cache_path)
-        .unwrap()
-        .replace("old-model", "bad-model");
-    std::fs::write(&cache_path, corrupted_summary).unwrap();
+    // 破坏 SQLite 索引后，启动检查应自动重建并要求重检全部会话；重新打开会话后自动修复索引。
+    reopened.index.close_connection();
+    std::fs::write(&index_path, b"corrupted sqlite index payload").unwrap();
     assert_eq!(
         reopened.sessions_to_inspect_on_startup().await.unwrap(),
         both
     );
     assert_eq!(reopened.list_session_summaries().await.unwrap(), expected);
     reopened.session_read_model(&settled).await.unwrap();
+    assert_eq!(
+        reopened.sessions_to_inspect_on_startup().await.unwrap(),
+        vec![unfinished.clone()]
+    );
     drop(reopened);
 
     // Restoring the original mtime and length cannot make rewritten bytes match the cache.
@@ -845,7 +848,6 @@ async fn cold_summary_cache_serves_hits_and_invalidates_after_rewrite_or_evictio
     .unwrap();
     let session_dir = repo.find_session_dir(&session_id).await.unwrap();
     let log_path = FileSystemSessionRepository::event_log_path(&session_dir, &session_id);
-    let cache_path = session_dir.join(super::settled_session::FILE_NAME);
     drop(repo);
 
     let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
@@ -853,9 +855,11 @@ async fn cold_summary_cache_serves_hits_and_invalidates_after_rewrite_or_evictio
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].model_id, "old-model");
 
-    // Remove the on-disk cache and fail raw log opens: the summary list must still hit the
-    // in-memory stamp cache.
-    std::fs::remove_file(&cache_path).unwrap();
+    // Remove the on-disk SQLite index and fail raw log opens: the summary list must still hit the
+    // in-memory stamp cache without touching SQLite or the JSONL log.
+    let index_path = reopened.index.db_path().to_path_buf();
+    reopened.index.close_connection();
+    std::fs::remove_file(&index_path).unwrap();
     EventLog::fail_next_open_sync_for_testing(log_path.clone());
     assert_eq!(reopened.list_session_summaries().await.unwrap(), first);
     assert!(matches!(
@@ -1034,4 +1038,371 @@ async fn concurrent_swmr_reads_writes_and_delete_stay_consistent() {
     for reader in readers {
         reader.await.unwrap();
     }
+}
+
+fn started_event_with(
+    session_id: &SessionId,
+    working_dir: &str,
+    model_id: &str,
+    parent: Option<&SessionId>,
+    source_extension: Option<&str>,
+) -> DurableEvent {
+    let mut event = started_event(session_id);
+    let DurableEventPayload::SessionStarted(started) = &mut event.payload else {
+        unreachable!("fixture must be SessionStarted");
+    };
+    started.working_dir = working_dir.into();
+    started.model_id = model_id.into();
+    started.parent = parent.map(|parent_id| ParentSessionRef {
+        session_id: parent_id.clone(),
+    });
+    started.source_extension = source_extension.map(str::to_owned);
+    event
+}
+
+#[tokio::test]
+async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
+    let dir = tempdir().unwrap();
+    let root_a = SessionId::new("query-root-a");
+    let root_b = SessionId::new("query-root-b");
+    let child_a = SessionId::new("query-child-a");
+    let hot_live = SessionId::new("query-hot-live");
+
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event_with(
+        &root_a,
+        "/repo-alpha",
+        "claude-opus",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.append_events_and_sync(vec![
+        user_event(&root_a, "设计 SQLite 索引方案"),
+        user_event(
+            &root_a,
+            "后续补充：支持 FTS5 trigram 中文检索与 foo:bar (baz) 语法安全",
+        ),
+    ])
+    .await
+    .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    repo.create_session(started_event_with(
+        &root_b,
+        "/repo-beta",
+        "gpt-5",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.append_events_and_sync(vec![
+        user_event(&root_b, "修复 windows 句柄释放问题"),
+        DurableEvent::turn(
+            root_b.clone(),
+            TurnId::new("turn-b"),
+            DurableEventPayload::TurnStarted,
+        ),
+    ])
+    .await
+    .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    repo.create_session(started_event_with(
+        &child_a,
+        "/repo-alpha",
+        "claude-opus",
+        Some(&root_a),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+    repo.append_events_and_sync(vec![user_event(&child_a, "子任务验证 SQLite 全文检索")])
+        .await
+        .unwrap();
+    drop(repo);
+
+    // 重开后 root_a / root_b / child_a 处于冷状态（由 SQLite 提供索引查询），
+    // 再新建 hot_live 并只做未刷盘缓冲追加，验证热会话内存叠加。
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    reopened
+        .create_session(started_event_with(
+            &hot_live,
+            "/repo-alpha",
+            "claude-opus",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    reopened
+        .append_event(user_event(
+            &hot_live,
+            "尚未刷盘的热会话关键字 hotkeyword 索引",
+        ))
+        .await
+        .unwrap();
+
+    let ids = |items: Vec<astrcode_session_projection::SessionSummary>| -> Vec<SessionId> {
+        items
+            .into_iter()
+            .map(|summary| summary.session_id)
+            .collect()
+    };
+
+    // 1. 中文 >=3 字符 trigram FTS5 命中非首条消息正文（search_text）
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                text: Some("中文检索".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![root_a.clone()]
+    );
+
+    // 2. 2 字符中文短词回退（<3 字符不走 trigram，仍准确匹配）
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                text: Some("句柄".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![root_b.clone()]
+    );
+
+    // 3. 中英文大小写不敏感 + 多词 AND + 默认排除子会话
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                text: Some("SQLITE 索引".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![root_a.clone()]
+    );
+
+    // 4. include_subagents = true 包含子会话
+    let with_subagents = ids(reopened
+        .query_session_summaries(&SessionQuery {
+            text: Some("sqlite".into()),
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap());
+    assert_eq!(with_subagents, vec![child_a.clone(), root_a.clone()]);
+
+    // 5. 按 parent_session_id 筛选子会话（即使未显式置 include_subagents）
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                parent_session_id: Some(Some(root_a.clone())),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![child_a.clone()]
+    );
+
+    // 6. 结构化过滤（working_dir / model_id / phase / root-only）
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                working_dir: Some("/repo-alpha".into()),
+                parent_session_id: Some(None),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![hot_live.clone(), root_a.clone()]
+    );
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                model_id: Some("gpt-5".into()),
+                phase: Some(Phase::Thinking),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![root_b.clone()]
+    );
+
+    // 7. FTS5 特殊符号输入安全（不触发 syntax error）
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                text: Some("foo:bar (baz)".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![root_a.clone()]
+    );
+    assert!(
+        reopened
+            .query_session_summaries(&SessionQuery {
+                text: Some("OR * NOT \"unclosed".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 8. 未刷盘热会话内存叠加命中
+    assert_eq!(
+        ids(reopened
+            .query_session_summaries(&SessionQuery {
+                text: Some("hotkeyword 索引".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![hot_live.clone()]
+    );
+
+    // 9. updated_at DESC, session_id ASC 排序与 offset/limit 分页
+    let all_roots = ids(reopened
+        .query_session_summaries(&SessionQuery::default())
+        .await
+        .unwrap());
+    assert_eq!(
+        all_roots,
+        vec![hot_live.clone(), root_b.clone(), root_a.clone()]
+    );
+    for (offset, expected_id) in all_roots.iter().enumerate() {
+        let page = ids(reopened
+            .query_session_summaries(&SessionQuery {
+                offset,
+                limit: Some(1),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap());
+        assert_eq!(page, vec![expected_id.clone()]);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
+    let dir = tempdir().unwrap();
+    let root_id = SessionId::new("rebuild-root");
+    let child_id = SessionId::new("rebuild-child");
+
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event_with(
+        &root_id,
+        "/workspace",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.append_events_and_sync(vec![user_event(&root_id, "根会话索引重建测试")])
+        .await
+        .unwrap();
+    repo.create_session(started_event_with(
+        &child_id,
+        "/workspace",
+        "model-a",
+        Some(&root_id),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+    repo.append_events_and_sync(vec![user_event(&child_id, "子会话索引重建测试")])
+        .await
+        .unwrap();
+    let index_path = repo.index.db_path().to_path_buf();
+    drop(repo);
+
+    // 场景 A：schema user_version 不匹配时自动重建并从 JSONL 补齐索引。
+    {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 999;").unwrap();
+    }
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let hits = reopened
+        .query_session_summaries(&SessionQuery {
+            text: Some("重建测试".into()),
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+
+    // 场景 B：cold_summaries 已预热时外部删除 SQLite 文件，查询仍应检测缺失并从 JSONL 自愈。
+    let _ = reopened.list_all_session_summaries().await.unwrap();
+    reopened.index.close_connection();
+    std::fs::remove_file(&index_path).unwrap();
+    let healed = reopened
+        .query_session_summaries(&SessionQuery {
+            text: Some("根会话索引".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(healed.len(), 1);
+    assert_eq!(healed[0].session_id, root_id);
+
+    // 场景 C：recycle / restore / delete 同步维护索引状态。
+    reopened.recycle_session(&child_id).await.unwrap();
+    let after_recycle = reopened
+        .query_session_summaries(&SessionQuery {
+            text: Some("重建测试".into()),
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        after_recycle
+            .iter()
+            .map(|summary| &summary.session_id)
+            .collect::<Vec<_>>(),
+        vec![&root_id]
+    );
+    assert_eq!(
+        reopened
+            .recycled_session_read_model(&child_id)
+            .await
+            .unwrap()
+            .identity
+            .session_id,
+        child_id
+    );
+
+    reopened.restore_session(&child_id).await.unwrap();
+    let after_restore = reopened
+        .query_session_summaries(&SessionQuery {
+            text: Some("重建测试".into()),
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_restore.len(), 2);
+
+    reopened.delete_session(&root_id).await.unwrap();
+    assert!(
+        reopened
+            .query_session_summaries(&SessionQuery {
+                include_subagents: true,
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
