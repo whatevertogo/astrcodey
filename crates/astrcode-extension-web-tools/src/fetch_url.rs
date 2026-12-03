@@ -111,7 +111,7 @@ pub(crate) async fn run_fetch_url(
 
     let cached = cache.lock().get(&cache_key);
     if let Some(entry) = cached {
-        let final_url = entry.final_url.clone();
+        let final_url = entry.final_url;
         let final_url_parsed = Url::parse(&final_url).ok();
         let result = finalize_result(FinalizeInput {
             prompt: &args.prompt,
