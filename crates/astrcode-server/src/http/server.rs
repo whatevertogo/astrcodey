@@ -9,15 +9,17 @@ use std::{
 use astrcode_protocol::http::RunInfoDto;
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::{Method, header},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderValue, Method, Request, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{any, delete, get, post, put},
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::{
     HttpState,
-    auth::collect_allowed_origins,
+    auth::{HttpAuth, collect_allowed_origins},
     conversation_timeline::EventLogConversationTimeline,
     routes::{
         config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
@@ -38,14 +40,31 @@ pub enum HttpServerError {
     /// I/O error during server operation.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// Invalid HTTP authentication configuration.
+    #[error("invalid HTTP authentication configuration")]
+    Authentication,
+    /// A non-loopback listener cannot start without authentication.
+    #[error("ASTRCODE_HTTP_TOKEN is required when listening on a non-loopback address")]
+    MissingAuthToken,
 }
 
 /// Build an axum router for the HTTP/SSE API.
 pub fn router(server_app: Arc<ServerApp>) -> Result<Router, HttpServerError> {
-    Ok(router_parts(server_app))
+    let auth = HttpAuth::from_environment().map_err(|_| HttpServerError::Authentication)?;
+    Ok(router_parts(server_app, auth))
 }
 
-fn router_parts(server_app: Arc<ServerApp>) -> Router {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn router_with_token(
+    server_app: Arc<ServerApp>,
+    token: Option<&str>,
+) -> Result<Router, HttpServerError> {
+    let auth = HttpAuth::with_token(token.map(str::to_owned))
+        .map_err(|_| HttpServerError::Authentication)?;
+    Ok(router_parts(server_app, auth))
+}
+
+fn router_parts(server_app: Arc<ServerApp>, auth: HttpAuth) -> Router {
     let conversation_timeline = Arc::new(EventLogConversationTimeline::new(Arc::clone(
         server_app.runtime().event_store(),
     )));
@@ -187,7 +206,8 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route("/api/models/current", get(models::get_current_model))
         .route("/api/models", get(models::list_models))
         .route("/api/models/test", post(models::test_model))
-        .route("/api/shutdown", post(lifecycle::shutdown));
+        .route("/api/shutdown", post(lifecycle::shutdown))
+        .layer(middleware::from_fn_with_state(auth, require_bearer_token));
 
     let public_extension_http = Router::new()
         .fallback(extensions::dispatch_public_http)
@@ -201,29 +221,51 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .with_state(state)
 }
 
-/// Convenience wrapper: build router and run until graceful shutdown.
+async fn require_bearer_token(
+    State(auth): State<HttpAuth>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if auth.allows(request.headers()) {
+        return next.run(request).await;
+    }
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+fn validate_listener_auth(
+    addr: std::net::SocketAddr,
+    auth: &HttpAuth,
+) -> Result<(), HttpServerError> {
+    if !addr.ip().is_loopback() && !auth.is_enabled() {
+        return Err(HttpServerError::MissingAuthToken);
+    }
+    Ok(())
+}
+
+/// Convenience wrapper: build an axum router and run until graceful shutdown.
 pub async fn run_http_server(
     server_app: Arc<ServerApp>,
     addr: std::net::SocketAddr,
 ) -> Result<(), HttpServerError> {
-    if !addr.ip().is_loopback() {
-        tracing::warn!(
-            %addr,
-            "HTTP server has no authentication and is binding to a non-loopback address"
-        );
-    }
+    let auth = HttpAuth::from_environment().map_err(|_| HttpServerError::Authentication)?;
+    validate_listener_auth(addr, &auth)?;
+
     server_app.initialize().await;
     let shutdown_token = server_app.runtime().shutdown_token().clone();
-    let app = router(Arc::clone(&server_app))?;
+    let app = router_parts(Arc::clone(&server_app), auth);
 
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
-        tracing::error!("failed to bind HTTP server at {addr}: {error}");
+        tracing::error!(%addr, error = %error, "failed to bind HTTP server");
         HttpServerError::Io(error)
     })?;
     let local_addr = listener.local_addr()?;
     let local_port = local_addr.port();
     write_run_info(local_port);
-    tracing::info!("HTTP server ready at http://{local_addr}");
+    tracing::info!(%local_addr, "HTTP server ready");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_token.cancelled().await;
@@ -307,9 +349,10 @@ mod tests {
     use astrcode_protocol::http::RunInfoDto;
 
     use super::{
-        RUN_INFO_TEMPFILE_PREFIX, remove_run_info_if_current_at, replace_run_info,
-        write_run_info_at,
+        HttpAuth, HttpServerError, RUN_INFO_TEMPFILE_PREFIX,
+        remove_run_info_if_current_at, replace_run_info, validate_listener_auth, write_run_info_at,
     };
+    use crate::http::auth::HttpAuthError;
 
     #[test]
     fn run_info_is_replaced_completely_and_removed_only_by_current_server() {
@@ -354,5 +397,33 @@ mod tests {
 
         remove_run_info_if_current_at(&path, 2222);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn non_loopback_listener_requires_authentication() {
+        let no_auth = HttpAuth::with_token(None).unwrap();
+        assert!(validate_listener_auth("127.0.0.1:3847".parse().unwrap(), &no_auth).is_ok());
+        assert!(validate_listener_auth("[::1]:3847".parse().unwrap(), &no_auth).is_ok());
+        assert!(matches!(
+            validate_listener_auth("0.0.0.0:3847".parse().unwrap(), &no_auth),
+            Err(HttpServerError::MissingAuthToken)
+        ));
+        assert!(matches!(
+            validate_listener_auth("[::]:3847".parse().unwrap(), &no_auth),
+            Err(HttpServerError::MissingAuthToken)
+        ));
+
+        let with_auth = HttpAuth::with_token(Some("test-token".into())).unwrap();
+        assert!(validate_listener_auth("0.0.0.0:3847".parse().unwrap(), &with_auth).is_ok());
+    }
+
+    #[test]
+    fn configured_http_tokens_must_be_valid_bearer_credentials() {
+        for invalid in ["", "  ", "with spaces", "\n"] {
+            assert!(matches!(
+                HttpAuth::with_token(Some(invalid.into())),
+                Err(HttpAuthError::InvalidToken)
+            ));
+        }
     }
 }

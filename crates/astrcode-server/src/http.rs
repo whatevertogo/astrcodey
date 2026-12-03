@@ -23,6 +23,8 @@ mod server;
 mod stream;
 
 pub use server::{HttpServerError, router, run_http_server};
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use server::router_with_token;
 
 /// HTTP router shared state.
 #[derive(Clone)]

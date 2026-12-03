@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportFeature {
+    /// The transport admits extensions requiring authenticated HTTP; the HTTP gateway separately
+    /// enforces authentication on requests to protected routes.
     AuthenticatedHttp,
 }
 

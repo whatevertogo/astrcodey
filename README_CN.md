@@ -515,6 +515,20 @@ Identity → System → Task Guidelines → Communication → Environment
 | **Web** | `cd frontend && npm run dev` | 浏览器聊天界面，通过 SSE 连接后端 |
 | **Desktop** | `cd frontend && npm run tauri:dev` | Tauri 桌面应用（自动启动 server 作为 sidecar） |
 
+HTTP 服务器默认只监听 loopback，本地开发仍可不配置鉴权。监听非 loopback 地址时必须先通过进程环境变量设置 `ASTRCODE_HTTP_TOKEN`，否则服务会拒绝启动。管理 API 与 authenticated 扩展路由要求 `Authorization: Bearer <token>`。Public 扩展路由按设计不要求 token；CORS 不是鉴权机制，远程部署时应确保这些路由只提供适合公开访问的功能。token 仅从环境变量读取，不要放进命令行参数或 `run.json`。
+
+```bash
+export ASTRCODE_HTTP_TOKEN="$(openssl rand -hex 32)"
+cargo run -- server --addr 0.0.0.0:3847
+```
+
+Windows PowerShell 示例：
+
+```powershell
+$env:ASTRCODE_HTTP_TOKEN = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+cargo run -- server --addr 0.0.0.0:3847
+```
+
 ### TUI 参考
 
 **键盘快捷键：**

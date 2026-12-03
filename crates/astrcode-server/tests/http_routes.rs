@@ -40,11 +40,10 @@ use astrcode_protocol::{
 };
 use astrcode_server::{
     bootstrap::{ServerApp, ServerRuntime},
-    http::router as app_router,
     test_support::{
         ChildSessionCoordinator, ConfigManager, MAX_PROMPT_TEXT_BYTES, SessionManager,
         TurnRegistry, TurnScheduler, assemble_server_runtime, router_with_event_bus,
-        session_started_event_for_test,
+        router_with_http_token, session_started_event_for_test,
     },
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
@@ -64,7 +63,7 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 fn router(runtime: Arc<ServerRuntime>) -> Result<Router, astrcode_server::http::HttpServerError> {
-    app_router(ServerApp::new(runtime))
+    router_with_http_token(ServerApp::new(runtime), None)
 }
 
 struct HttpRoutesExtension;
@@ -209,12 +208,11 @@ fn summary_llm() -> ScriptedLlm {
 }
 
 #[tokio::test]
-async fn http_routes_do_not_require_auth_token() {
+async fn loopback_http_routes_remain_unauthenticated_without_a_token() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();
 
-    let no_auth = app
-        .clone()
+    let response = app
         .oneshot(
             Request::builder()
                 .method(Method::GET)
@@ -224,7 +222,43 @@ async fn http_routes_do_not_require_auth_token() {
         )
         .await
         .unwrap();
-    assert_eq!(no_auth.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn management_api_requires_a_valid_bearer_token_when_configured() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router_with_http_token(ServerApp::new(runtime), Some("test-http-token")).unwrap();
+
+    for authorization in [None, Some("Bearer wrong-token")] {
+        let mut request = Request::builder().method(Method::GET).uri("/api/sessions");
+        if let Some(authorization) = authorization {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE),
+            Some(&"Bearer".parse().unwrap())
+        );
+    }
+
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions")
+                .header(header::AUTHORIZATION, "Bearer test-http-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -381,8 +415,13 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
     )
     .await;
     let app = router(Arc::clone(&runtime)).unwrap();
+    let authenticated_app = router_with_http_token(
+        ServerApp::new(Arc::clone(&runtime)),
+        Some("test-http-token"),
+    )
+    .unwrap();
 
-    let public = app
+    let public = authenticated_app
         .clone()
         .oneshot(
             Request::builder()
@@ -397,7 +436,7 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
     assert_eq!(public.status(), StatusCode::CREATED);
 
     let protected_path = "/api/extensions/http-routes-test/protected-probe/8";
-    let no_auth = app
+    let no_auth = authenticated_app
         .clone()
         .oneshot(
             Request::builder()
@@ -409,14 +448,28 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
         )
         .await
         .unwrap();
-    assert_eq!(no_auth.status(), StatusCode::CREATED);
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
 
-    let authorized = app
+    let wrong_auth = authenticated_app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri(protected_path)
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::from(r#"{"source":"authenticated"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = authenticated_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(protected_path)
+                .header(header::AUTHORIZATION, "Bearer test-http-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"source":"authenticated"}"#))
                 .unwrap(),
@@ -424,7 +477,6 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
         .await
         .unwrap();
     assert_eq!(authorized.status(), StatusCode::CREATED);
-
     let invalid_json = app
         .clone()
         .oneshot(

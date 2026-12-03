@@ -43,6 +43,7 @@ tower-http = { workspace = true }
 uuid = { workspace = true }
 agent-client-protocol = { workspace = true }
 tempfile = { workspace = true }
+subtle = { workspace = true }
 
 [[test]]
 name = "http_routes"

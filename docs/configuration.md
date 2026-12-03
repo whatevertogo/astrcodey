@@ -502,6 +502,21 @@ allowAllPrivate = true
 
 > **无头通道审批提示**：AstrCode HTTP `server` 模式下 `runtime.approvalMode` 默认为 `"manual"`；当前通道扩展尚未桥接交互式工具审批弹窗，在通道中使用写入/Shell 等工具建议配合 `permissions.allow` 规则或按需调整 `approvalMode`。
 
+#### HTTP server 远程监听与鉴权
+
+`astrcode server` 和独立 `astrcode-http-server` 默认监听 `127.0.0.1:3847`。本地 loopback 开发（包括 Tauri sidecar）可以不设置 token，保持现有调用方式。
+
+监听非 loopback 地址（例如 `--addr 0.0.0.0:3847` 或设置 `ASTRCODE_HTTP_ADDR=0.0.0.0:3847`）时，必须在启动进程前设置非空的 `ASTRCODE_HTTP_TOKEN`；缺失或格式无效时服务会在初始化和 bind 之前失败关闭。服务只从环境变量读取 secret，不支持把 token 写进 CLI 参数、`config.toml` 或 `run.json`。示例：
+
+```bash
+export ASTRCODE_HTTP_TOKEN="$(openssl rand -hex 32)"
+cargo run -- server --addr 0.0.0.0:3847
+```
+
+设置 token 后，管理 API（`/api/*` 的已注册管理路由）及 `/api/extensions/<id>/*` authenticated 扩展路由均要求 `Authorization: Bearer <token>`。未提供或校验失败会返回 `401 Unauthorized`。扩展的 `AuthenticatedHttp` capability/`TransportFeature::AuthenticatedHttp` 是扩展能力接入门控；实际请求仍由 HTTP server 校验 Bearer token。
+
+扩展 `.public()` 路由由独立的 public HTTP ingress 分发，不要求此 token，即使监听远程地址也一样。不要将敏感操作注册为 public 路由。CORS 只约束浏览器跨域访问，不能替代认证或防止非浏览器客户端访问。
+
 #### 后端 HTTP API（配置与运行时管理）
 
 除编辑 `config.toml` 外，`astrcode-server` 与 `astrcode-channels` 暴露了一组同构 HTTP API 供前端或管理界面调用：
