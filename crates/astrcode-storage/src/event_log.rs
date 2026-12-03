@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -19,10 +19,9 @@ use astrcode_core::{
     types::{SessionId, ToolCallId, utf8_prefix},
 };
 use astrcode_session_projection::{
-    PreparedProjectionBatch, SessionReadModel, SessionReadModelProjection, SessionSummary,
-    SessionSummaryProjection,
+    SessionReadModel, SessionReadModelProjection, SessionSummary, SessionSummaryProjection,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::Deserialize;
 
 use crate::{
@@ -393,6 +392,7 @@ fn replay_events_at_path(
 fn replay_range_via_index(
     path: &Path,
     session_id: &SessionId,
+    max_bytes: u64,
     anchor_seq: u64,
     anchor_offset: u64,
     after_seq: u64,
@@ -401,20 +401,21 @@ fn replay_range_via_index(
     if max_events == Some(0) {
         return Ok(Some(Vec::new()));
     }
-    let file = File::open(path).map_err(|error| {
+    let mut file = File::open(path).map_err(|error| {
         StorageError::Io(std::io::Error::new(
             error.kind(),
             enhance_open_error(path, error),
         ))
     })?;
     let file_len = file.metadata().map_err(StorageError::Io)?.len();
-    if anchor_offset >= file_len {
+    let scan_end = max_bytes.min(file_len);
+    if anchor_offset >= scan_end {
         return Ok(None);
     }
-    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-    reader
-        .seek(SeekFrom::Start(anchor_offset))
+    file.seek(SeekFrom::Start(anchor_offset))
         .map_err(StorageError::Io)?;
+    let mut reader =
+        BufReader::with_capacity(READ_BUFFER_BYTES, (&file).take(scan_end - anchor_offset));
 
     let mut line = Vec::new();
     let mut expected_seq = anchor_seq;
@@ -593,6 +594,7 @@ fn find_event_end_via_index(
 
 fn replay_events_before_at_path(
     path: &Path,
+    max_bytes: Option<u64>,
     before_seq: Option<u64>,
     max_events: usize,
     seek_session: Option<&SessionId>,
@@ -601,7 +603,7 @@ fn replay_events_before_at_path(
     if max_events == 0 {
         return Ok(Vec::new());
     }
-    let (mut file, committed_end) = open_reverse_scan(path)?;
+    let (mut file, committed_end) = open_reverse_scan(path, max_bytes)?;
 
     if let Some((before, session_id)) = before_seq.zip(seek_session) {
         let cursor_end = match indexed_anchor {
@@ -708,7 +710,7 @@ fn find_event_end(
     Ok(None)
 }
 
-fn open_reverse_scan(path: &Path) -> Result<(File, u64), StorageError> {
+fn open_reverse_scan(path: &Path, max_bytes: Option<u64>) -> Result<(File, u64), StorageError> {
     let mut file = File::open(path).map_err(|error| {
         StorageError::Io(std::io::Error::new(
             error.kind(),
@@ -716,7 +718,8 @@ fn open_reverse_scan(path: &Path) -> Result<(File, u64), StorageError> {
         ))
     })?;
     let file_len = file.metadata()?.len();
-    let end = previous_line_end(&mut file, 0, file_len)?.unwrap_or(0);
+    let scan_limit = max_bytes.map_or(file_len, |limit| limit.min(file_len));
+    let end = previous_line_end(&mut file, 0, scan_limit)?.unwrap_or(0);
     Ok((file, end))
 }
 
@@ -831,25 +834,27 @@ fn previous_line_end(
 fn tool_settlements_after_via_index(
     path: &Path,
     session_id: &SessionId,
+    max_bytes: u64,
     anchor_seq: u64,
     anchor_offset: u64,
     after_seq: u64,
     call_ids: &mut HashSet<ToolCallId>,
 ) -> Result<Option<Vec<StoredEvent>>, StorageError> {
-    let file = File::open(path).map_err(|error| {
+    let mut file = File::open(path).map_err(|error| {
         StorageError::Io(std::io::Error::new(
             error.kind(),
             enhance_open_error(path, error),
         ))
     })?;
     let file_len = file.metadata().map_err(StorageError::Io)?.len();
-    if anchor_offset >= file_len {
+    let scan_end = max_bytes.min(file_len);
+    if anchor_offset >= scan_end {
         return Ok(None);
     }
-    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-    reader
-        .seek(SeekFrom::Start(anchor_offset))
+    file.seek(SeekFrom::Start(anchor_offset))
         .map_err(StorageError::Io)?;
+    let mut reader =
+        BufReader::with_capacity(READ_BUFFER_BYTES, (&file).take(scan_end - anchor_offset));
 
     let mut line = Vec::new();
     let mut expected_seq = anchor_seq;
@@ -984,15 +989,107 @@ fn read_summary_from_file(
         .map_err(|error| StorageError::CorruptLog(format!("{}: {error}", path.display())))
 }
 
-// ── Write-side state ──────────────────────────────────────────────────────────
+// ── Write-side state & SWMR coordination ──────────────────────────────────────
 
 #[cfg(test)]
 static FAIL_NEXT_OPEN_SYNC_PATHS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 > = std::sync::OnceLock::new();
 
+/// 对外已发布（不可变）日志前缀的水印快照。
+///
+/// 不变式：磁盘上 `[0, committed_len)` 区间严格包含 `0..next_seq` 完整 `\n` 结尾的
+/// JSONL 记录；写操作只会在 `>= committed_len` 处追加或回滚，绝不修改已发布前缀。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedWatermark {
+    pub(crate) next_seq: u64,
+    pub(crate) committed_len: u64,
+}
+
+/// 无锁活跃读句柄计数与关闭排空栅栏。
+///
+/// 不变式：
+/// - 最高位 (`CLOSING`) 置位后拒绝新读者；
+/// - 低位记录当前持有只读 `File` 句柄的活跃读者数量；
+/// - 读路径与写路径完全无锁互斥，`close_and_drain` 仅在删除/回收会话前排空活跃读句柄。
+struct ReaderGate {
+    state: AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+struct ActiveReaderGuard {
+    gate: Arc<ReaderGate>,
+}
+
+impl ReaderGate {
+    const CLOSING: usize = 1 << (usize::BITS - 1);
+    const COUNT_MASK: usize = !Self::CLOSING;
+
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn try_enter(self: &Arc<Self>) -> Option<ActiveReaderGuard> {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            if (current & Self::CLOSING) != 0 {
+                return None;
+            }
+            let next = current.checked_add(1)?;
+            if (next & Self::CLOSING) != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(ActiveReaderGuard {
+                        gate: Arc::clone(self),
+                    });
+                },
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn begin_close(&self) {
+        self.state.fetch_or(Self::CLOSING, Ordering::SeqCst);
+    }
+
+    async fn close_and_drain(&self) {
+        self.begin_close();
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if (self.state.load(Ordering::SeqCst) & Self::COUNT_MASK) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ActiveReaderGuard {
+    fn drop(&mut self) {
+        let prev = self.gate.state.fetch_sub(1, Ordering::SeqCst);
+        if (prev & ReaderGate::CLOSING) != 0 && (prev & ReaderGate::COUNT_MASK) == 1 {
+            self.gate.drained.notify_waiters();
+        }
+    }
+}
+
 struct WriterState {
-    writer: File,
+    /// 按需打开的 OS 写句柄：冷打开后为 `None`；热写入及连续 `append_events_and_sync`
+    /// 期间复用以避免 Windows 频繁开关句柄开销；在 `sync_durable_events` / `retry_uncertain_sync`
+    /// / `close` 结清时立刻回收关闭。
+    writer: Option<File>,
     session_id: SessionId,
     next_seq: u64,
     committed_len: u64,
@@ -1004,6 +1101,35 @@ struct WriterState {
     change_time_frozen: bool,
     #[cfg(any(test, feature = "testing"))]
     fail_next_sync: bool,
+}
+
+impl Drop for WriterState {
+    fn drop(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(file) = self.writer.take() else {
+            return;
+        };
+        let path = std::mem::take(&mut self.path);
+        let flush = move || {
+            if let Err(error) = file.sync_all() {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "failed to flush event log on drop"
+                );
+            } else {
+                #[cfg(windows)]
+                let _ = freeze_change_time_after_sync(&file);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(flush);
+        } else {
+            flush();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1041,7 +1167,57 @@ fn unfreeze_change_time_before_write(file: &File) {
     let _ = set_file_change_time_mode(file, -2);
 }
 
+/// 在已刷盘状态下采集文件印记并立刻关闭回收 OS 写句柄。
+fn capture_stamp_and_close(file: File, path: &Path, committed_len: u64) -> Option<LogStamp> {
+    #[cfg(windows)]
+    {
+        let frozen = freeze_change_time_after_sync(&file);
+        let stamp = LogStamp::from_file(&file, Some(committed_len));
+        drop(file);
+        if frozen { stamp } else { LogStamp::read(path) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        let stamp = LogStamp::from_file(&file, Some(committed_len));
+        drop(file);
+        stamp
+    }
+}
+
 impl WriterState {
+    fn ensure_open(&mut self) -> Result<&mut File, StorageError> {
+        if let Some(ref mut file) = self.writer {
+            return Ok(file);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|error| {
+                StorageError::Io(std::io::Error::new(
+                    error.kind(),
+                    enhance_open_error(&self.path, error),
+                ))
+            })?;
+        let actual_len = file.metadata().map_err(StorageError::Io)?.len();
+        if actual_len != self.committed_len {
+            return Err(StorageError::CorruptLog(format!(
+                "event log '{}' length changed externally: expected {} bytes, found {} bytes",
+                self.path.display(),
+                self.committed_len,
+                actual_len,
+            )));
+        }
+        file.seek(SeekFrom::Start(self.committed_len))
+            .map_err(StorageError::Io)?;
+        #[cfg(windows)]
+        {
+            self.change_time_frozen = false;
+        }
+        Ok(self.writer.insert(file))
+    }
+
     fn append_stored_batch(
         &mut self,
         events: &[StoredEvent],
@@ -1109,14 +1285,20 @@ impl WriterState {
             ))));
         }
 
+        let committed_len = self.committed_len;
         #[cfg(windows)]
-        if self.change_time_frozen {
-            unfreeze_change_time_before_write(&self.writer);
+        let need_unfreeze = self.change_time_frozen;
+        let file = self.ensure_open()?;
+        #[cfg(windows)]
+        if need_unfreeze {
+            unfreeze_change_time_before_write(file);
+        }
+        let write_result = file.write_all(encoded);
+        #[cfg(windows)]
+        if need_unfreeze {
             self.change_time_frozen = false;
         }
-
-        let committed_len = self.committed_len;
-        if let Err(write_error) = self.writer.write_all(encoded) {
+        if let Err(write_error) = write_result {
             if let Err(rollback_error) = self.rollback_partial_write(committed_len) {
                 let reason = format!(
                     "write failed: {write_error}; rollback to {committed_len} bytes failed: \
@@ -1141,15 +1323,31 @@ impl WriterState {
     }
 
     fn rollback_partial_write(&mut self, committed_len: u64) -> std::io::Result<()> {
-        self.writer.set_len(committed_len)?;
-        self.writer.seek(SeekFrom::Start(committed_len))?;
+        if let Some(file) = self.writer.as_mut() {
+            file.set_len(committed_len)?;
+            file.seek(SeekFrom::Start(committed_len))?;
+        }
+        if !self.dirty {
+            self.writer = None;
+            #[cfg(windows)]
+            {
+                self.change_time_frozen = false;
+            }
+        }
         self.committed_len = committed_len;
         Ok(())
     }
 
-    fn flush_and_sync(&mut self) -> Result<(), StorageError> {
+    fn flush_and_sync(&mut self, reclaim_handle: bool) -> Result<Option<LogStamp>, StorageError> {
         if !self.dirty {
-            return Ok(());
+            if reclaim_handle {
+                self.writer = None;
+                #[cfg(windows)]
+                {
+                    self.change_time_frozen = false;
+                }
+            }
+            return Ok(None);
         }
         #[cfg(any(test, feature = "testing"))]
         if std::mem::take(&mut self.fail_next_sync) {
@@ -1157,26 +1355,123 @@ impl WriterState {
                 "injected fsync failure",
             )));
         }
-        self.writer.sync_all().map_err(|e| {
-            StorageError::Io(std::io::Error::new(
-                e.kind(),
-                enhance_sync_error(&self.path, e),
-            ))
+        let path = self.path.clone();
+        self.ensure_open()?.sync_all().map_err(|e| {
+            StorageError::Io(std::io::Error::new(e.kind(), enhance_sync_error(&path, e)))
         })?;
-        #[cfg(windows)]
-        {
-            self.change_time_frozen = freeze_change_time_after_sync(&self.writer);
-        }
+        let stamp = if reclaim_handle {
+            #[cfg(windows)]
+            {
+                self.change_time_frozen = false;
+            }
+            self.writer
+                .take()
+                .and_then(|file| capture_stamp_and_close(file, &self.path, self.committed_len))
+        } else if let Some(file) = self.writer.as_ref() {
+            #[cfg(windows)]
+            {
+                self.change_time_frozen = freeze_change_time_after_sync(file);
+            }
+            LogStamp::from_file(file, Some(self.committed_len))
+        } else {
+            None
+        };
         self.dirty = false;
-        Ok(())
+        Ok(stamp)
     }
 }
 
-// ── EventLog ──────────────────────────────────────────────────────────────────
+// ── EventLog & WriteHandle ────────────────────────────────────────────────────
 
-pub(crate) enum AppendAndSyncError {
-    Append(StorageError),
-    Sync(StorageError),
+fn writer_closed_error(path: &Path) -> StorageError {
+    StorageError::Io(std::io::Error::other(format!(
+        "event log '{}' writer is closed",
+        path.display()
+    )))
+}
+
+struct EventLogShared {
+    path: PathBuf,
+    published: RwLock<PublishedWatermark>,
+    offsets: RwLock<SparseOffsetIndex>,
+}
+
+/// 单写者独占 RAII 写句柄。
+///
+/// 同一会话任意时刻至多存在一个 `WriteHandle`，可直接移入 `spawn_blocking`：
+/// 即使外层 async Future 被取消，写句柄仍会保持独占直到本次写入/刷盘/状态收敛完成并
+/// `Drop` 回收后，下一个写者才能进入；所有读路径无需等待此句柄。
+pub(crate) struct WriteHandle {
+    guard: tokio::sync::OwnedMutexGuard<Option<WriterState>>,
+    shared: Arc<EventLogShared>,
+}
+
+impl WriteHandle {
+    fn writer_ref(&self) -> Result<&WriterState, StorageError> {
+        self.guard
+            .as_ref()
+            .ok_or_else(|| writer_closed_error(&self.shared.path))
+    }
+
+    fn writer_mut(&mut self) -> Result<&mut WriterState, StorageError> {
+        self.guard
+            .as_mut()
+            .ok_or_else(|| writer_closed_error(&self.shared.path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.shared.path
+    }
+
+    pub(crate) fn next_seq(&self) -> Result<u64, StorageError> {
+        Ok(self.writer_ref()?.next_seq)
+    }
+
+    pub(crate) fn current_watermark(&self) -> Result<PublishedWatermark, StorageError> {
+        let writer = self.writer_ref()?;
+        Ok(PublishedWatermark {
+            next_seq: writer.next_seq,
+            committed_len: writer.committed_len,
+        })
+    }
+
+    pub(crate) fn append_stored_batch(
+        &mut self,
+        events: &[StoredEvent],
+    ) -> Result<Vec<(u64, u64)>, StorageError> {
+        self.writer_mut()?.append_stored_batch(events)
+    }
+
+    /// 刷盘并保持底层写句柄热复用（适用于连续 `append_events_and_sync` 热路径）。
+    pub(crate) fn flush_and_sync(&mut self) -> Result<Option<LogStamp>, StorageError> {
+        self.writer_mut()?.flush_and_sync(false)
+    }
+
+    /// 刷盘并立刻关闭回收底层 OS 写句柄（适用于回合结清、会话释放或故障恢复后）。
+    pub(crate) fn flush_sync_and_reclaim(&mut self) -> Result<Option<LogStamp>, StorageError> {
+        self.writer_mut()?.flush_and_sync(true)
+    }
+
+    pub(crate) fn record_offsets(&self, pending_offsets: &[(u64, u64)]) {
+        record_offsets(&self.shared.offsets, pending_offsets);
+    }
+
+    pub(crate) fn publish_watermark(&self, watermark: PublishedWatermark) {
+        *self.shared.published.write() = watermark;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn fail_next_sync(&mut self) -> Result<(), StorageError> {
+        self.writer_mut()?.fail_next_sync = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_open_writer_file(&self) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(|writer| writer.writer.is_some())
+    }
 }
 
 fn create_at_path(
@@ -1209,13 +1504,13 @@ fn create_at_path(
     writer.sync_all().map_err(|e| {
         StorageError::Io(std::io::Error::new(e.kind(), enhance_sync_error(&path, e)))
     })?;
+    let committed_len = encoded.len() as u64;
     #[cfg(windows)]
     let change_time_frozen = freeze_change_time_after_sync(&writer);
-    let committed_len = encoded.len() as u64;
     let stamp = LogStamp::from_file(&writer, Some(committed_len));
     Ok((
         WriterState {
-            writer,
+            writer: Some(writer),
             session_id,
             next_seq: 1,
             committed_len,
@@ -1262,42 +1557,38 @@ fn open_and_sync_existing_log(path: &Path) -> Result<(File, u64), StorageError> 
 }
 
 fn finish_open_writer_state(
-    mut file: File,
+    file: File,
     path: PathBuf,
     confirmed_len: u64,
     scan: ScanResult,
-) -> Result<WriterState, StorageError> {
-    #[cfg(windows)]
-    let mut change_time_frozen = false;
+) -> Result<(WriterState, Option<LogStamp>), StorageError> {
     if scan.saw_incomplete_tail {
         file.set_len(scan.committed_end).map_err(StorageError::Io)?;
         file.sync_all().map_err(StorageError::Io)?;
-        #[cfg(windows)]
-        {
-            change_time_frozen = freeze_change_time_after_sync(&file);
-        }
         tracing::warn!(
             path = %path.display(),
             discarded_bytes = confirmed_len.saturating_sub(scan.committed_end),
             "discarded incomplete trailing event log record"
         );
     }
-    file.seek(SeekFrom::Start(scan.committed_end))
-        .map_err(StorageError::Io)?;
-    Ok(WriterState {
-        writer: file,
-        session_id: scan.session_id,
-        next_seq: scan.next_seq,
-        committed_len: scan.committed_end,
-        path,
-        dirty: false,
-        poisoned: None,
-        encode_buf: Vec::new(),
-        #[cfg(windows)]
-        change_time_frozen,
-        #[cfg(any(test, feature = "testing"))]
-        fail_next_sync: false,
-    })
+    let stamp_after = capture_stamp_and_close(file, &path, scan.committed_end);
+    Ok((
+        WriterState {
+            writer: None,
+            session_id: scan.session_id,
+            next_seq: scan.next_seq,
+            committed_len: scan.committed_end,
+            path,
+            dirty: false,
+            poisoned: None,
+            encode_buf: Vec::new(),
+            #[cfg(windows)]
+            change_time_frozen: false,
+            #[cfg(any(test, feature = "testing"))]
+            fail_next_sync: false,
+        },
+        stamp_after,
+    ))
 }
 
 fn open_with_projection_at_path(
@@ -1319,11 +1610,9 @@ fn open_with_projection_at_path(
         .map_err(|error| StorageError::CorruptLog(error.to_string()))?;
     let offsets = std::mem::replace(&mut scan.offsets, SparseOffsetIndex::new());
     let saw_incomplete_tail = scan.saw_incomplete_tail;
-    let committed_end = scan.committed_end;
-    let state = finish_open_writer_state(file, path, confirmed_len, scan)?;
+    let (state, stamp_after) = finish_open_writer_state(file, path, confirmed_len, scan)?;
 
     let settled_recorded = if !model.needs_startup_repair() {
-        let stamp_after = LogStamp::from_file(&state.writer, Some(committed_end));
         if let Some(stamp) = stamp_after
             && (saw_incomplete_tail || stamp_before.as_ref() == Some(&stamp))
         {
@@ -1347,51 +1636,12 @@ fn take_fail_next_open_sync(path: &Path) -> bool {
         .remove(path)
 }
 
-/// 追加式 JSONL 事件日志，无空闲后台任务，仅在写路径使用阻塞线程池。
+/// 追加式 JSONL 事件日志（SWMR 模型：读端按发布水印无锁并发，写端由独占 `WriteHandle` 串行）。
 pub(crate) struct EventLog {
-    path: Arc<PathBuf>,
     session_id: SessionId,
-    write_lane: tokio::sync::Mutex<()>,
-    state: Arc<Mutex<Option<WriterState>>>,
-    next_seq: Arc<AtomicU64>,
-    offsets: Arc<RwLock<SparseOffsetIndex>>,
-}
-
-impl Drop for EventLog {
-    fn drop(&mut self) {
-        let taken = {
-            let mut guard = self.state.lock();
-            match guard.as_ref() {
-                None => None,
-                Some(writer) if !writer.dirty => {
-                    drop(guard.take());
-                    None
-                },
-                Some(_) => guard.take(),
-            }
-        };
-        let Some(mut writer) = taken else {
-            return;
-        };
-        let path = Arc::clone(&self.path);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                if let Err(error) = writer.flush_and_sync() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %error,
-                        "failed to flush event log on drop"
-                    );
-                }
-            });
-        } else if let Err(error) = writer.flush_and_sync() {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "failed to flush event log on drop"
-            );
-        }
-    }
+    writer: Arc<tokio::sync::Mutex<Option<WriterState>>>,
+    shared: Arc<EventLogShared>,
+    readers: Arc<ReaderGate>,
 }
 
 impl EventLog {
@@ -1410,7 +1660,7 @@ impl EventLog {
         ))
     }
 
-    /// 单句柄冷打开现有事件日志并流式构建 `SessionReadModel`。
+    /// 单句柄冷打开现有事件日志并流式构建 `SessionReadModel`，完成后即回收写句柄。
     pub(crate) async fn open_with_projection(
         dir: PathBuf,
         path: PathBuf,
@@ -1437,143 +1687,107 @@ impl EventLog {
     }
 
     fn from_parts(state: WriterState, offsets: SparseOffsetIndex) -> Self {
-        let path = Arc::new(state.path.clone());
         let session_id = state.session_id.clone();
-        let next_seq = Arc::new(AtomicU64::new(state.next_seq));
+        let watermark = PublishedWatermark {
+            next_seq: state.next_seq,
+            committed_len: state.committed_len,
+        };
+        let shared = Arc::new(EventLogShared {
+            path: state.path.clone(),
+            published: RwLock::new(watermark),
+            offsets: RwLock::new(offsets),
+        });
         Self {
-            path,
             session_id,
-            write_lane: tokio::sync::Mutex::new(()),
-            state: Arc::new(Mutex::new(Some(state))),
-            next_seq,
-            offsets: Arc::new(RwLock::new(offsets)),
+            writer: Arc::new(tokio::sync::Mutex::new(Some(state))),
+            shared,
+            readers: Arc::new(ReaderGate::new()),
         }
     }
 
-    async fn with_writer_state<R>(
+    fn enter_reader(&self) -> Result<ActiveReaderGuard, StorageError> {
+        self.readers
+            .try_enter()
+            .ok_or_else(|| StorageError::NotFound(self.session_id.clone()))
+    }
+
+    /// 获取独占写句柄；直到前一个 `WriteHandle` 被 Drop 回收后才会返回。
+    pub(crate) async fn acquire_write_handle(&self) -> Result<WriteHandle, StorageError> {
+        let guard = Arc::clone(&self.writer).lock_owned().await;
+        if guard.is_none() {
+            return Err(writer_closed_error(&self.shared.path));
+        }
+        Ok(WriteHandle {
+            guard,
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
+    pub(crate) fn published(&self) -> PublishedWatermark {
+        *self.shared.published.read()
+    }
+
+    /// 从头重放给定已发布水印内的全部事件。
+    pub(crate) async fn replay_all_at(
         &self,
-        op: impl FnOnce(
-            &mut WriterState,
-            &AtomicU64,
-            &RwLock<SparseOffsetIndex>,
-        ) -> Result<R, StorageError>
-        + Send
-        + 'static,
-    ) -> Result<R, StorageError>
-    where
-        R: Send + 'static,
-    {
-        let _write_guard = self.write_lane.lock().await;
-        let state = Arc::clone(&self.state);
-        let next_seq = Arc::clone(&self.next_seq);
-        let offsets = Arc::clone(&self.offsets);
-        let path = Arc::clone(&self.path);
+        watermark: PublishedWatermark,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let reader_guard = self.enter_reader()?;
+        let path = self.shared.path.clone();
         spawn_blocking_storage("event log", move || {
-            let mut guard = state.lock();
-            let Some(writer) = guard.as_mut() else {
-                return Err(StorageError::Io(std::io::Error::other(format!(
-                    "event log '{}' writer is closed",
-                    path.display()
-                ))));
-            };
-            op(writer, &next_seq, &offsets)
+            let _reader_guard = reader_guard;
+            replay_events_at_path(&path, Some(watermark.committed_len), None, None)
         })
         .await
     }
 
-    /// 追加已通过 projection 校验的事件批次，不重建或克隆载荷。
-    pub(crate) async fn append_prepared_batch(
+    /// 从头重放给定已发布水印内最多 `max_events` 条事件。
+    pub(crate) async fn replay_from_start_limited_at(
         &self,
-        batch: PreparedProjectionBatch,
-    ) -> Result<PreparedProjectionBatch, StorageError> {
-        self.with_writer_state(move |writer, next_seq, offsets| {
-            let pending_offsets = writer.append_stored_batch(batch.events())?;
-            next_seq.store(writer.next_seq, Ordering::Release);
-            record_offsets(offsets, &pending_offsets);
-            Ok(batch)
-        })
-        .await
-    }
-
-    /// 在单次阻塞任务中完成追加、挂起 marker 登记和 fsync，保持取消安全。
-    pub(crate) async fn append_prepared_batch_and_sync(
-        &self,
-        batch: PreparedProjectionBatch,
-        on_appended: impl FnOnce(PreparedProjectionBatch) + Send + 'static,
-    ) -> Result<(), AppendAndSyncError> {
-        let _write_guard = self.write_lane.lock().await;
-        let state = Arc::clone(&self.state);
-        let next_seq = Arc::clone(&self.next_seq);
-        let offsets = Arc::clone(&self.offsets);
-        let path = Arc::clone(&self.path);
-        spawn_blocking_storage("event log", move || {
-            let mut guard = state.lock();
-            let Some(writer) = guard.as_mut() else {
-                return Ok(Err(AppendAndSyncError::Append(StorageError::Io(
-                    std::io::Error::other(format!(
-                        "event log '{}' writer is closed",
-                        path.display()
-                    )),
-                ))));
-            };
-            let pending_offsets = match writer.append_stored_batch(batch.events()) {
-                Ok(pending_offsets) => pending_offsets,
-                Err(error) => return Ok(Err(AppendAndSyncError::Append(error))),
-            };
-            next_seq.store(writer.next_seq, Ordering::Release);
-            record_offsets(&offsets, &pending_offsets);
-            on_appended(batch);
-            if let Err(error) = writer.flush_and_sync() {
-                return Ok(Err(AppendAndSyncError::Sync(error)));
-            }
-            Ok(Ok(()))
-        })
-        .await
-        .map_err(AppendAndSyncError::Append)?
-    }
-
-    /// 从头重放全部事件。
-    pub(crate) async fn replay_all(&self) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = (*self.path).clone();
-        spawn_blocking_storage("event log", move || {
-            replay_events_at_path(&path, None, None, None)
-        })
-        .await
-    }
-
-    /// 从头重放最多 `max_events` 条事件。
-    pub(crate) async fn replay_from_start_limited(
-        &self,
+        watermark: PublishedWatermark,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = (*self.path).clone();
+        let reader_guard = self.enter_reader()?;
+        if max_events == 0 {
+            return Ok(Vec::new());
+        }
+        let path = self.shared.path.clone();
         spawn_blocking_storage("event log", move || {
-            replay_events_at_path(&path, None, None, Some(max_events))
+            let _reader_guard = reader_guard;
+            replay_events_at_path(&path, Some(watermark.committed_len), None, Some(max_events))
         })
         .await
     }
 
-    /// 重放位于可选排他上界之前的最新事件。
-    ///
-    /// 调用方在读锁保护下确保日志自打开校验后不会被并发追加。
-    pub(crate) async fn replay_before_limited(
+    /// 重放给定已发布水印内、位于可选排他上界之前的最新事件。
+    pub(crate) async fn replay_before_limited_at(
         &self,
+        watermark: PublishedWatermark,
         before_seq: Option<u64>,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = (*self.path).clone();
-        let latest_seq = self.count().saturating_sub(1);
+        let reader_guard = self.enter_reader()?;
+        if max_events == 0 || before_seq == Some(0) || watermark.next_seq == 0 {
+            return Ok(Vec::new());
+        }
+        let path = self.shared.path.clone();
+        let latest_seq = watermark.next_seq - 1;
         let seek_session = before_seq
-            .is_some_and(|before| latest_seq.saturating_sub(before) > max_events.max(64) as u64)
+            .is_some_and(|before| {
+                before <= latest_seq
+                    && latest_seq.saturating_sub(before) > max_events.max(64) as u64
+            })
             .then(|| self.session_id.clone());
         let indexed_anchor = if seek_session.is_some() {
-            before_seq.and_then(|before| self.offsets.read().floor_offset(before))
+            before_seq.and_then(|before| self.shared.offsets.read().floor_offset(before))
         } else {
             None
         };
         spawn_blocking_storage("event log", move || {
+            let _reader_guard = reader_guard;
             replay_events_before_at_path(
                 &path,
+                Some(watermark.committed_len),
                 before_seq,
                 max_events,
                 seek_session.as_ref(),
@@ -1583,19 +1797,30 @@ impl EventLog {
         .await
     }
 
-    pub(crate) async fn tool_settlements_after(
+    pub(crate) async fn tool_settlements_after_at(
         &self,
+        watermark: PublishedWatermark,
         after_seq: u64,
         mut call_ids: HashSet<ToolCallId>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = (*self.path).clone();
+        let reader_guard = self.enter_reader()?;
+        if call_ids.is_empty() || watermark.next_seq == 0 || after_seq >= watermark.next_seq - 1 {
+            return Ok(Vec::new());
+        }
+        let path = self.shared.path.clone();
         let session_id = self.session_id.clone();
-        let anchor = self.offsets.read().floor_offset(after_seq);
+        let anchor = self
+            .shared
+            .offsets
+            .read()
+            .floor_offset(after_seq.min(watermark.next_seq - 1));
         spawn_blocking_storage("event log", move || {
+            let _reader_guard = reader_guard;
             if let Some((anchor_seq, anchor_offset)) = anchor
                 && let Some(settlements) = tool_settlements_after_via_index(
                     &path,
                     &session_id,
+                    watermark.committed_len,
                     anchor_seq,
                     anchor_offset,
                     after_seq,
@@ -1606,7 +1831,8 @@ impl EventLog {
             }
 
             let mut settlements = Vec::new();
-            let (mut file, committed_end) = open_reverse_scan(&path)?;
+            let (mut file, committed_end) =
+                open_reverse_scan(&path, Some(watermark.committed_len))?;
             scan_events_reverse(&mut file, &path, committed_end, |event| {
                 if event.seq <= after_seq {
                     return false;
@@ -1623,86 +1849,71 @@ impl EventLog {
         .await
     }
 
-    /// 重放 `seq` 之后的所有事件。
-    pub(crate) async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
-        let path = (*self.path).clone();
-        let session_id = self.session_id.clone();
-        let anchor = self
-            .count()
-            .checked_sub(1)
-            .and_then(|latest_seq| self.offsets.read().floor_offset(seq.min(latest_seq)));
-        spawn_blocking_storage("event log", move || {
-            if let Some((anchor_seq, anchor_offset)) = anchor
-                && let Some(events) = replay_range_via_index(
-                    &path,
-                    &session_id,
-                    anchor_seq,
-                    anchor_offset,
-                    seq,
-                    None,
-                )?
-            {
-                return Ok(events);
-            }
-            replay_events_at_path(&path, None, Some(seq), None)
-        })
-        .await
+    /// 重放给定已发布水印内 `seq` 之后的所有事件。
+    pub(crate) async fn replay_after_at(
+        &self,
+        watermark: PublishedWatermark,
+        seq: u64,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_after_range_at(watermark, seq, None).await
     }
 
-    /// 重放 `seq` 之后最多 `max_events` 条事件。
-    pub(crate) async fn replay_after_limited(
+    /// 重放给定已发布水印内 `seq` 之后最多 `max_events` 条事件。
+    pub(crate) async fn replay_after_limited_at(
         &self,
+        watermark: PublishedWatermark,
         seq: u64,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        if max_events == 0 {
+        self.replay_after_range_at(watermark, seq, Some(max_events))
+            .await
+    }
+
+    async fn replay_after_range_at(
+        &self,
+        watermark: PublishedWatermark,
+        seq: u64,
+        max_events: Option<usize>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let reader_guard = self.enter_reader()?;
+        if max_events == Some(0) || watermark.next_seq == 0 || seq >= watermark.next_seq - 1 {
             return Ok(Vec::new());
         }
-
-        let path = (*self.path).clone();
+        let path = self.shared.path.clone();
         let session_id = self.session_id.clone();
         let anchor = self
-            .count()
-            .checked_sub(1)
-            .and_then(|latest_seq| self.offsets.read().floor_offset(seq.min(latest_seq)));
+            .shared
+            .offsets
+            .read()
+            .floor_offset(seq.min(watermark.next_seq - 1));
         spawn_blocking_storage("event log", move || {
+            let _reader_guard = reader_guard;
             if let Some((anchor_seq, anchor_offset)) = anchor
                 && let Some(events) = replay_range_via_index(
                     &path,
                     &session_id,
+                    watermark.committed_len,
                     anchor_seq,
                     anchor_offset,
                     seq,
-                    Some(max_events),
+                    max_events,
                 )?
             {
                 return Ok(events);
             }
-
-            replay_events_at_path(&path, None, Some(seq), Some(max_events))
+            replay_events_at_path(&path, Some(watermark.committed_len), Some(seq), max_events)
         })
         .await
     }
 
-    /// 无锁读取事件总数。
-    pub(crate) fn count(&self) -> u64 {
-        self.next_seq.load(Ordering::Acquire)
-    }
-
-    /// 若存在未同步写入则执行 fsync。
-    pub(crate) async fn force_sync(&self) -> Result<(), StorageError> {
-        self.with_writer_state(|writer, _, _| writer.flush_and_sync())
-            .await
-    }
-
-    /// 刷盘并同步关闭底层文件句柄。
+    /// 停止接纳新读者、刷盘关闭写句柄并排空全部活跃读句柄。
     pub(crate) async fn close(&self) {
-        let _write_guard = self.write_lane.lock().await;
-        let state = Arc::clone(&self.state);
-        let path = Arc::clone(&self.path);
+        self.readers.begin_close();
+        let mut guard = Arc::clone(&self.writer).lock_owned().await;
+        let shared = Arc::clone(&self.shared);
         if let Err(error) = spawn_blocking_storage("event log close", move || {
-            if let Some(mut writer) = state.lock().take() {
-                let result = writer.flush_and_sync();
+            if let Some(mut writer) = guard.take() {
+                let result = writer.flush_and_sync(true);
                 drop(writer);
                 result?;
             }
@@ -1711,20 +1922,73 @@ impl EventLog {
         .await
         {
             tracing::warn!(
-                path = %path.display(),
+                path = %shared.path.display(),
                 %error,
                 "failed to flush event log on writer close"
             );
         }
+        self.readers.close_and_drain().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replay_all(&self) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_all_at(self.published()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replay_before_limited(
+        &self,
+        before_seq: Option<u64>,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_before_limited_at(self.published(), before_seq, max_events)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn tool_settlements_after(
+        &self,
+        after_seq: u64,
+        call_ids: HashSet<ToolCallId>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.tool_settlements_after_at(self.published(), after_seq, call_ids)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_after_at(self.published(), seq).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replay_after_limited(
+        &self,
+        seq: u64,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_after_limited_at(self.published(), seq, max_events)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> u64 {
+        self.published().next_seq
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn force_sync(&self) -> Result<(), StorageError> {
+        let mut handle = self.acquire_write_handle().await?;
+        spawn_blocking_storage("event log", move || {
+            handle.flush_sync_and_reclaim()?;
+            Ok(())
+        })
+        .await
     }
 
     #[cfg(any(test, feature = "testing"))]
     pub(crate) async fn fail_next_sync(&self) -> Result<(), StorageError> {
-        self.with_writer_state(|writer, _, _| {
-            writer.fail_next_sync = true;
-            Ok(())
-        })
-        .await
+        let mut handle = self.acquire_write_handle().await?;
+        handle.fail_next_sync()
     }
 
     #[cfg(test)]

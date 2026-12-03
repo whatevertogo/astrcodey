@@ -10,16 +10,13 @@ use astrcode_session_projection::replay;
 
 use super::{
     FileSystemSessionRepository, SessionMeta, append_session_id,
-    durability::{
-        self, FSYNC_CONFIRMATION_PENDING, UncertainDurability, ensure_log_positioned_for,
-    },
+    durability::{self, UncertainDurability, ensure_log_positioned_for},
     invalid_event,
     owner_lease::SessionOwnerLease,
     validate_storage_session_id,
 };
 use crate::{
-    SessionEventJournal, StorageError,
-    event_log::{AppendAndSyncError, EventLog},
+    SessionEventJournal, StorageError, durable_write::spawn_blocking_storage, event_log::EventLog,
 };
 
 #[async_trait::async_trait]
@@ -72,12 +69,20 @@ impl SessionEventJournal for FileSystemSessionRepository {
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let session_id = append_session_id(&events)?;
         let meta = self.get_or_open_meta(&session_id).await?;
-        let _commit = meta.acquire_confirmed_write_lane(&session_id).await?;
-        let prepared = meta.projection.prepare_batch(events)?;
-        ensure_log_positioned_for(&meta, &prepared)?;
-        let committed = meta.log.append_prepared_batch(prepared).await?;
-        let stored = meta.projection.apply_committed(committed);
-        Ok(stored)
+        let mut handle = meta.acquire_confirmed_write_handle(&session_id).await?;
+        let prepared = meta.visibility.prepare_batch(events)?;
+        ensure_log_positioned_for(handle.next_seq()?, &prepared)?;
+        let visibility = Arc::clone(&meta.visibility);
+
+        // WriteHandle 移入阻塞任务，直到落盘与可见性提交完成并 Drop 回收后下一个写者才可进入。
+        spawn_blocking_storage("event log", move || {
+            let pending_offsets = handle.append_stored_batch(prepared.events())?;
+            let watermark = handle.current_watermark()?;
+            handle.record_offsets(&pending_offsets);
+            let (stored, _) = visibility.commit_batch(prepared, watermark, &handle);
+            Ok(stored)
+        })
+        .await
     }
 
     async fn append_events_and_sync(
@@ -86,69 +91,90 @@ impl SessionEventJournal for FileSystemSessionRepository {
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let session_id = append_session_id(&events)?;
         let meta = self.get_or_open_meta(&session_id).await?;
-        let _commit = meta.acquire_confirmed_write_lane(&session_id).await?;
-        let prepared = meta.projection.prepare_batch(events)?;
-        ensure_log_positioned_for(&meta, &prepared)?;
+        let mut handle = meta.acquire_confirmed_write_handle(&session_id).await?;
+        let prepared = meta.visibility.prepare_batch(events)?;
+        ensure_log_positioned_for(handle.next_seq()?, &prepared)?;
 
         let through_seq = prepared
             .events()
             .last()
             .map(|event| event.seq)
             .ok_or_else(crate::error::short_batch_result)?;
-        let uncertain = Arc::clone(&meta.uncertain_durability);
-        // 只在 append 成功后登记 marker:append 失败意味着没有字节被提交
-        // (EventLog 会回滚部分写入),无需 durability marker。commit lane 由
-        // 本次调用全程持有,marker 的登记与确认不会被其他写者插入。
-        if let Err(error) = meta
-            .log
-            .append_prepared_batch_and_sync(prepared, move |committed| {
-                *uncertain.lock() = Some(UncertainDurability::PendingProjection {
-                    batch: committed,
-                    through_seq,
-                    reason: FSYNC_CONFIRMATION_PENDING.into(),
-                });
-            })
-            .await
-        {
-            return Err(match error {
-                AppendAndSyncError::Append(error) => error,
-                AppendAndSyncError::Sync(error) => {
-                    durability::fail_uncertain(&meta, &session_id, through_seq, error.to_string())
-                },
-            });
-        }
+        let visibility = Arc::clone(&meta.visibility);
+        let last_settled_seq = Arc::clone(&meta.last_settled_seq);
+        let dir = meta.dir.clone();
 
-        let stored = durability::apply_confirmed_projection(&meta, through_seq)?;
-        meta.record_settled_if_clean(None).await;
-        Ok(stored)
+        // 在单次阻塞任务中持有 WriteHandle 完成 append → fsync → 提交/sticky 登记，
+        // 期间已发布水印不变，读端无锁看到 fsync 之前的稳定前缀，且外层 Future 取消安全。
+        spawn_blocking_storage("event log", move || {
+            let pending_offsets = handle.append_stored_batch(prepared.events())?;
+            let watermark = handle.current_watermark()?;
+            match handle.flush_and_sync() {
+                Ok(stamp) => {
+                    handle.record_offsets(&pending_offsets);
+                    let (stored, model) = visibility.commit_batch(prepared, watermark, &handle);
+                    SessionMeta::record_settled_if_clean_blocking(
+                        &dir,
+                        handle.path(),
+                        &last_settled_seq,
+                        &model,
+                        watermark.next_seq,
+                        stamp,
+                    );
+                    Ok(stored)
+                },
+                Err(error) => Err(visibility.record_uncertain(
+                    &session_id,
+                    UncertainDurability::PendingProjection {
+                        batch: prepared,
+                        pending_offsets,
+                        committed_len: watermark.committed_len,
+                        through_seq,
+                        reason: error.to_string(),
+                    },
+                )),
+            }
+        })
+        .await
     }
 
     async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_write_lane(session_id).await?;
-        let next_seq = meta.log.count();
-        let through_seq = next_seq.checked_sub(1).ok_or_else(|| {
-            StorageError::CorruptLog("created session has an empty event log".into())
-        })?;
-        durability::set_uncertain(
-            &meta,
-            UncertainDurability::Published {
-                through_seq,
-                reason: FSYNC_CONFIRMATION_PENDING.into(),
-            },
-        );
+        let mut handle = meta.acquire_confirmed_write_handle(session_id).await?;
+        let visibility = Arc::clone(&meta.visibility);
+        let last_settled_seq = Arc::clone(&meta.last_settled_seq);
+        let dir = meta.dir.clone();
+        let session_id = session_id.clone();
 
-        if let Err(error) = meta.log.force_sync().await {
-            return Err(durability::fail_uncertain(
-                &meta,
-                session_id,
-                through_seq,
-                error.to_string(),
-            ));
-        }
-        durability::take_uncertain(&meta, through_seq)?;
-        meta.record_settled_if_clean(None).await;
-        Ok(())
+        spawn_blocking_storage("event log", move || {
+            let log_next_seq = handle.next_seq()?;
+            let through_seq = log_next_seq.checked_sub(1).ok_or_else(|| {
+                StorageError::CorruptLog("created session has an empty event log".into())
+            })?;
+            let stamp = match handle.flush_sync_and_reclaim() {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    return Err(visibility.record_uncertain(
+                        &session_id,
+                        UncertainDurability::Published {
+                            through_seq,
+                            reason: error.to_string(),
+                        },
+                    ));
+                },
+            };
+            let model = visibility.snapshot();
+            SessionMeta::record_settled_if_clean_blocking(
+                &dir,
+                handle.path(),
+                &last_settled_seq,
+                &model,
+                log_next_seq,
+                stamp,
+            );
+            Ok(())
+        })
+        .await
     }
 
     async fn retry_uncertain_sync(
@@ -157,46 +183,67 @@ impl SessionEventJournal for FileSystemSessionRepository {
         expected_through_seq: u64,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_write_commit_lane().await;
-        match durability::pending_through_seq(&meta) {
-            Some(actual_through_seq) => {
-                if actual_through_seq != expected_through_seq {
-                    return Err(durability::uncertain_seq_mismatch(
+        let mut handle = meta.log.acquire_write_handle().await?;
+        let visibility = Arc::clone(&meta.visibility);
+        let last_settled_seq = Arc::clone(&meta.last_settled_seq);
+        let dir = meta.dir.clone();
+        let session_id = session_id.clone();
+
+        spawn_blocking_storage("event log", move || {
+            match visibility.pending_through_seq() {
+                Some(actual_through_seq) => {
+                    if actual_through_seq != expected_through_seq {
+                        return Err(durability::uncertain_seq_mismatch(
+                            expected_through_seq,
+                            actual_through_seq,
+                        ));
+                    }
+                },
+                None => {
+                    let log_next_seq = handle.next_seq()?;
+                    let projection = visibility.snapshot();
+                    let expected_next_seq = expected_through_seq
+                        .checked_add(1)
+                        .ok_or_else(durability::sequence_overflow)?;
+                    if log_next_seq == expected_next_seq
+                        && projection.stats.last_seq == expected_through_seq
+                    {
+                        return Ok(Vec::new());
+                    }
+                    return Err(StorageError::InvalidEvent(format!(
+                        "session {session_id} has no pending durability confirmation for seq \
+                         {expected_through_seq}"
+                    )));
+                },
+            }
+
+            let stamp = match handle.flush_sync_and_reclaim() {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    return Err(visibility.update_uncertain_reason(
+                        &session_id,
                         expected_through_seq,
-                        actual_through_seq,
+                        error.to_string(),
                     ));
-                }
-            },
-            None => {
-                let log_next_seq = meta.log.count();
-                let projection = meta.projection.snapshot();
-                let expected_next_seq = expected_through_seq
-                    .checked_add(1)
-                    .ok_or_else(durability::sequence_overflow)?;
-                if log_next_seq == expected_next_seq
-                    && projection.stats.last_seq == expected_through_seq
-                {
-                    return Ok(Vec::new());
-                }
-                return Err(StorageError::InvalidEvent(format!(
-                    "session {session_id} has no pending durability confirmation for seq \
-                     {expected_through_seq}"
-                )));
-            },
-        }
+                },
+            };
 
-        if let Err(error) = meta.log.force_sync().await {
-            return Err(durability::fail_uncertain(
-                &meta,
-                session_id,
-                expected_through_seq,
-                error.to_string(),
-            ));
-        }
-
-        let stored = durability::apply_confirmed_projection(&meta, expected_through_seq)?;
-        meta.record_settled_if_clean(None).await;
-        Ok(stored)
+            let log_next_seq = handle.next_seq()?;
+            let pending_offsets = visibility.pending_offsets_for(expected_through_seq);
+            handle.record_offsets(&pending_offsets);
+            let (stored, model) =
+                visibility.confirm_uncertain(expected_through_seq, log_next_seq, &handle)?;
+            SessionMeta::record_settled_if_clean_blocking(
+                &dir,
+                handle.path(),
+                &last_settled_seq,
+                &model,
+                log_next_seq,
+                stamp,
+            );
+            Ok(stored)
+        })
+        .await
     }
 
     async fn ensure_no_uncertain_durability(
@@ -204,7 +251,6 @@ impl SessionEventJournal for FileSystemSessionRepository {
         session_id: &SessionId,
     ) -> Result<(), StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
-        Ok(())
+        meta.ensure_no_uncertain_durability(session_id)
     }
 }

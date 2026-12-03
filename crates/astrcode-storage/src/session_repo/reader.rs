@@ -33,13 +33,13 @@ impl EventReader for FileSystemSessionRepository {
         session_id: &SessionId,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
-        meta.log.replay_all().await
+        let watermark = meta.confirmed_watermark(session_id)?;
+        meta.log.replay_all_at(watermark).await
     }
 
     async fn latest_cursor(&self, session_id: &SessionId) -> Result<Option<Cursor>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let cursor = meta.projection.snapshot().cursor();
+        let cursor = meta.visibility.snapshot().cursor();
         Ok(Some(cursor))
     }
 
@@ -49,9 +49,9 @@ impl EventReader for FileSystemSessionRepository {
         cursor: &Cursor,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
+        let watermark = meta.confirmed_watermark(session_id)?;
         let seq = parse_cursor(cursor)?;
-        meta.log.replay_after(seq).await
+        meta.log.replay_after_at(watermark, seq).await
     }
 
     async fn replay_from_limited(
@@ -61,9 +61,11 @@ impl EventReader for FileSystemSessionRepository {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
+        let watermark = meta.confirmed_watermark(session_id)?;
         let seq = parse_cursor(cursor)?;
-        meta.log.replay_after_limited(seq, max_events).await
+        meta.log
+            .replay_after_limited_at(watermark, seq, max_events)
+            .await
     }
 
     async fn replay_from_start_limited(
@@ -72,8 +74,10 @@ impl EventReader for FileSystemSessionRepository {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
-        meta.log.replay_from_start_limited(max_events).await
+        let watermark = meta.confirmed_watermark(session_id)?;
+        meta.log
+            .replay_from_start_limited_at(watermark, max_events)
+            .await
     }
 
     async fn replay_before_limited(
@@ -83,9 +87,11 @@ impl EventReader for FileSystemSessionRepository {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
+        let watermark = meta.confirmed_watermark(session_id)?;
         let before_seq = before.map(parse_cursor).transpose()?;
-        meta.log.replay_before_limited(before_seq, max_events).await
+        meta.log
+            .replay_before_limited_at(watermark, before_seq, max_events)
+            .await
     }
 
     async fn tool_settlements_after(
@@ -98,8 +104,10 @@ impl EventReader for FileSystemSessionRepository {
             return Ok(Vec::new());
         }
         let meta = self.get_or_open_meta(session_id).await?;
-        let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
-        meta.log.tool_settlements_after(after_seq, call_ids).await
+        let watermark = meta.confirmed_watermark(session_id)?;
+        meta.log
+            .tool_settlements_after_at(watermark, after_seq, call_ids)
+            .await
     }
 
     async fn replay_events_active_or_recycled(
@@ -174,7 +182,7 @@ impl SessionReader for FileSystemSessionRepository {
         session_id: &SessionId,
     ) -> Result<Arc<SessionReadModel>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        Ok(meta.projection.snapshot())
+        Ok(meta.visibility.snapshot())
     }
 
     async fn recycled_session_read_model(
@@ -281,7 +289,7 @@ impl FileSystemSessionRepository {
         for meta in open_metas {
             catalog
                 .summaries
-                .push(meta.projection.snapshot().to_summary());
+                .push(meta.visibility.snapshot().to_summary());
         }
 
         if !cold_candidates.is_empty() {

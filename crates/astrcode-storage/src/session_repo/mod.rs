@@ -37,10 +37,12 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 
 use self::{
-    durability::UncertainDurability, owner_lease::SessionOwnerLease, projection::SessionProjection,
-    session_id::validate_session_id,
+    owner_lease::SessionOwnerLease, projection::SessionVisibility, session_id::validate_session_id,
 };
-use crate::{StorageError, event_log::EventLog};
+use crate::{
+    StorageError,
+    event_log::{EventLog, PublishedWatermark, WriteHandle},
+};
 
 fn validate_storage_session_id(id: &SessionId) -> Result<(), StorageError> {
     validate_session_id(id.as_str()).map_err(|error| StorageError::InvalidId(error.to_string()))
@@ -87,26 +89,18 @@ struct SessionMeta {
     ///
     /// 当前文件系统仓库刻意采用单 repository owner 模型：同一 repository 可复用
     /// 已持有的 owner lease，其他 repository 或进程会收到明确错误。
-    owner_lease: SessionOwnerLease,
-    /// 事件日志实例，负责追加式写入和重放
+    /// 使用 `Option` 包装，确保删除/回收目录前可显式释放锁句柄，即使仍有 `Arc<SessionMeta>` 存活。
+    owner_lease: Mutex<Option<SessionOwnerLease>>,
+    /// `owner_lease` 初始化时缓存的规范会话目录，供只读路径无锁访问。
+    canonical_dir: PathBuf,
+    /// 事件日志实例（SWMR：读端按发布水印无锁并发，写端由独占 `WriteHandle` 串行）。
     log: EventLog,
     /// 当前会话所在目录。
     dir: PathBuf,
-    /// 从事件日志同步维护的 projection 实例（本进程内由 `append_events` 增量更新）。
-    ///
-    /// reducer 规则归 `astrcode-session-projection`；storage 只拥有这个可重建缓存的实例。
-    projection: SessionProjection,
-    /// 串行化 journal commit 与 projection 更新；读路径可并发持读锁与写路径互斥。
-    ///
-    /// 这是进程内 storage 一致性边界；OS owner lease 只处理跨进程目录所有权。
-    commit_lane: tokio::sync::RwLock<()>,
-    /// 一次 fsync 返回模糊失败后的 sticky 状态。
-    ///
-    /// `PendingProjection` 持有已写入 EventLog 但尚未对读模型可见的精确批次；
-    /// `Published` 表示普通 buffered append 早已可见，但后续 fsync 的结果不确定。
-    uncertain_durability: Arc<Mutex<Option<UncertainDurability>>>,
+    /// 对外可见状态：读模型快照、已发布日志水印与 sticky durability 状态在同一原子提交点推进。
+    visibility: Arc<SessionVisibility>,
     /// 最近已落盘的 `settled-session.json` 对应 seq,避免重复覆盖同一摘要。
-    last_settled_seq: Mutex<Option<u64>>,
+    last_settled_seq: Arc<Mutex<Option<u64>>>,
     /// 串行化 durable consumer 状态，避免慢订阅者阻塞事件日志提交。
     consumer_state_lane: Semaphore,
 }
@@ -119,49 +113,68 @@ impl SessionMeta {
         projection: SessionReadModel,
         settled_recorded: bool,
     ) -> Self {
+        let canonical_dir = owner_lease.canonical_dir().to_path_buf();
         let last_settled_seq = settled_recorded.then_some(projection.stats.last_seq);
+        let published = log.published();
         Self {
-            owner_lease,
+            owner_lease: Mutex::new(Some(owner_lease)),
+            canonical_dir,
             log,
             dir,
-            projection: SessionProjection::new(projection),
-            commit_lane: tokio::sync::RwLock::new(()),
-            uncertain_durability: Arc::new(Mutex::new(None)),
-            last_settled_seq: Mutex::new(last_settled_seq),
+            visibility: Arc::new(SessionVisibility::new(projection, published)),
+            last_settled_seq: Arc::new(Mutex::new(last_settled_seq)),
             consumer_state_lane: Semaphore::new(1),
         }
     }
 
     pub(super) fn canonical_dir(&self) -> &Path {
-        self.owner_lease.canonical_dir()
+        &self.canonical_dir
     }
 
-    pub(super) async fn acquire_write_commit_lane(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.commit_lane.write().await
-    }
-
-    pub(super) async fn acquire_confirmed_write_lane(
+    pub(super) fn confirmed_watermark(
         &self,
         session_id: &SessionId,
-    ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, StorageError> {
-        let guard = self.acquire_write_commit_lane().await;
-        self.ensure_no_uncertain_durability(session_id)?;
-        Ok(guard)
+    ) -> Result<PublishedWatermark, StorageError> {
+        self.visibility.confirmed_watermark(session_id)
     }
 
-    pub(super) async fn acquire_confirmed_read_lane(
+    pub(super) fn ensure_no_uncertain_durability(
         &self,
         session_id: &SessionId,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, StorageError> {
-        let guard = self.commit_lane.read().await;
-        self.ensure_no_uncertain_durability(session_id)?;
-        Ok(guard)
+    ) -> Result<(), StorageError> {
+        self.visibility.ensure_no_uncertain_durability(session_id)
     }
 
-    fn ensure_no_uncertain_durability(&self, session_id: &SessionId) -> Result<(), StorageError> {
-        match self.uncertain_durability.lock().as_ref() {
-            Some(uncertain) => Err(uncertain.error(session_id)),
-            None => Ok(()),
+    /// 获取会话独占写句柄并在句柄保护下校验无未决 durability 错误。
+    pub(super) async fn acquire_confirmed_write_handle(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<WriteHandle, StorageError> {
+        let handle = self.log.acquire_write_handle().await?;
+        self.visibility.ensure_no_uncertain_durability(session_id)?;
+        Ok(handle)
+    }
+
+    pub(super) fn record_settled_if_clean_blocking(
+        dir: &Path,
+        log_path: &Path,
+        last_settled_seq: &Mutex<Option<u64>>,
+        model: &SessionReadModel,
+        log_next_seq: u64,
+        known_stamp: Option<settled_session::LogStamp>,
+    ) {
+        if model.needs_startup_repair() {
+            return;
+        }
+        let settled_seq = model.stats.last_seq;
+        if settled_seq.checked_add(1) != Some(log_next_seq) {
+            return;
+        }
+        if *last_settled_seq.lock() == Some(settled_seq) {
+            return;
+        }
+        if settled_session::record_blocking(dir, log_path, model.to_summary(), known_stamp) {
+            *last_settled_seq.lock() = Some(settled_seq);
         }
     }
 
@@ -169,12 +182,12 @@ impl SessionMeta {
         &self,
         known_stamp: Option<settled_session::LogStamp>,
     ) {
-        let projection = self.projection.snapshot();
+        let projection = self.visibility.snapshot();
         if projection.needs_startup_repair() {
             return;
         }
         let settled_seq = projection.stats.last_seq;
-        if settled_seq.checked_add(1) != Some(self.log.count()) {
+        if settled_seq.checked_add(1) != Some(self.log.published().next_seq) {
             return;
         }
         if *self.last_settled_seq.lock() == Some(settled_seq) {
@@ -191,6 +204,22 @@ impl SessionMeta {
         .await
         {
             *self.last_settled_seq.lock() = Some(settled_seq);
+        }
+    }
+
+    /// 排空并释放会话目录下的所有 OS 文件句柄（写句柄、活跃读句柄、owner lease 锁文件）。
+    pub(super) async fn close_for_removal(&self) {
+        self.log.close().await;
+        let lease = self.owner_lease.lock().take();
+        if let Some(lease) = lease {
+            let _ = crate::durable_write::spawn_blocking_storage(
+                "session owner lease close",
+                move || {
+                    drop(lease);
+                    Ok(())
+                },
+            )
+            .await;
         }
     }
 }
@@ -242,6 +271,17 @@ impl FileSystemSessionRepository {
         session_dir.join(format!("session-{id}.jsonl"))
     }
 
+    pub(super) fn session_lifecycle_lane(
+        &self,
+        session_id: &SessionId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.open_lanes
+            .lock()
+            .entry(session_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// 获取或打开会话元数据。
     ///
     /// 如果会话已在内存中则直接返回缓存；否则从磁盘打开事件日志，
@@ -256,12 +296,7 @@ impl FileSystemSessionRepository {
             return Ok(meta);
         }
 
-        let lane = self
-            .open_lanes
-            .lock()
-            .entry(session_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lane = self.session_lifecycle_lane(session_id);
         let _permit = lane.lock().await;
 
         // 拿到 lane 后再查一次:前一个 opener 可能已经完成了插入。

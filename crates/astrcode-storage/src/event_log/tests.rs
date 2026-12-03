@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use astrcode_core::{
     event::{
         DurableEvent, DurableEventPayload, EVENT_FORMAT_VERSION, StoredEvent, ToolCallOutcome,
@@ -12,10 +10,11 @@ use tokio::time::{Duration, timeout};
 
 use super::{
     EventLog, find_event_end, open_and_sync_existing_log, open_reverse_scan, parse_event_line,
-    read_summary_from_file, record_offsets, replay_events_at_path,
+    read_summary_from_file, replay_events_at_path,
 };
 use crate::{
     StorageError,
+    durable_write::spawn_blocking_storage,
     test_support::{started_event, user_event},
 };
 
@@ -28,18 +27,20 @@ async fn append_batch(
             "event log batch cannot be empty".into(),
         ));
     }
-    log.with_writer_state(move |writer, next_seq, offsets| {
+    let mut handle = log.acquire_write_handle().await?;
+    spawn_blocking_storage("event log", move || {
         let mut stored_events = Vec::with_capacity(events.len());
-        let mut seq = writer.next_seq;
+        let mut seq = handle.next_seq()?;
         for event in events {
             stored_events.push(StoredEvent::new(seq, event));
             seq = seq.checked_add(1).ok_or_else(|| {
                 StorageError::CorruptLog("session event sequence overflow".into())
             })?;
         }
-        let pending_offsets = writer.append_stored_batch(&stored_events)?;
-        next_seq.store(writer.next_seq, Ordering::Release);
-        record_offsets(offsets, &pending_offsets);
+        let pending_offsets = handle.append_stored_batch(&stored_events)?;
+        let watermark = handle.current_watermark()?;
+        handle.record_offsets(&pending_offsets);
+        handle.publish_watermark(watermark);
         Ok(stored_events)
     })
     .await
@@ -179,7 +180,7 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
         .take(cursor_seq + 1)
         .map(|line| line.len() as u64)
         .sum();
-    let (mut file, end) = open_reverse_scan(&path).unwrap();
+    let (mut file, end) = open_reverse_scan(&path, None).unwrap();
     assert_eq!(
         find_event_end(&mut file, end, &session_id, cursor_seq as u64).unwrap(),
         Some(expected_end)
@@ -214,20 +215,25 @@ async fn event_log_seeks_deep_pages_at_record_boundaries() {
     let large = StoredEvent::new(650, user_event(&session_id, &"x".repeat(1024 * 1024)));
     let original = std::mem::replace(&mut records[650], large);
     write_records(&records);
-    let (mut file, end) = open_reverse_scan(&path).unwrap();
+    let (mut file, end) = open_reverse_scan(&path, None).unwrap();
     assert_eq!(
         find_event_end(&mut file, end, &session_id, 900).unwrap(),
         None
     );
     drop(file);
+    let (large_log, _, _) =
+        EventLog::open_with_projection(dir.path().to_path_buf(), path.clone(), session_id.clone())
+            .await
+            .unwrap();
     assert_eq!(
-        log.replay_before_limited(Some(900), 7).await.unwrap(),
+        large_log.replay_before_limited(Some(900), 7).await.unwrap(),
         records[893..900]
     );
+    drop(large_log);
 
     // Preserve the normal validation when the fetched range crosses a replaced record.
     records[650] = original;
-    records[649] = StoredEvent::new(649, user_event(&SessionId::new("other-session"), "wrong"));
+    records[649] = StoredEvent::new(649, user_event(&SessionId::new("other"), "x"));
     write_records(&records);
     assert!(matches!(
         log.replay_before_limited(Some(650), 1).await,
@@ -282,7 +288,7 @@ async fn event_log_replays_recent_and_older_cursors_in_forward_order() {
     }
 
     // A tail at the expected sequence must still belong to the open session.
-    let wrong = StoredEvent::new(4, user_event(&SessionId::new("other-session"), "wrong"));
+    let wrong = StoredEvent::new(4, user_event(&SessionId::new("other"), "x"));
     let mut bytes = Vec::new();
     for record in std::iter::once(&started)
         .chain(&events[..3])
@@ -638,7 +644,7 @@ async fn sparse_index_accelerates_forward_replays_and_falls_back_on_rewritten_lo
     // Shift byte offsets before seq 128 so cached offsets miss and must fall back cleanly.
     let original_10 = std::mem::replace(
         &mut records[10],
-        StoredEvent::new(10, user_event(&session_id, "much-longer-shifted-payload")),
+        StoredEvent::new(10, user_event(&session_id, "x")),
     );
     write_records(&records);
     assert_eq!(log.replay_after(128).await.unwrap(), records[129..]);
@@ -651,13 +657,202 @@ async fn sparse_index_accelerates_forward_replays_and_falls_back_on_rewritten_lo
 
     // Restore prior byte offsets and tamper after anchor 128 so indexed validation catches it.
     records[10] = original_10;
-    records[129] = StoredEvent::new(
-        129,
-        user_event(&SessionId::new("other-session"), "tampered"),
-    );
+    records[129] = StoredEvent::new(129, user_event(&SessionId::new("other"), "x"));
     write_records(&records);
     assert!(matches!(
         log.replay_after(128).await,
         Err(StorageError::CorruptLog(_))
     ));
+}
+
+#[tokio::test]
+async fn swmr_reads_never_block_on_active_write_handle_and_hide_uncommitted_bytes() {
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("swmr.jsonl");
+    let session_id = SessionId::new("swmr-session");
+    let (log, _, _) = EventLog::create(path.clone(), started_event(&session_id))
+        .await
+        .unwrap();
+    let log = Arc::new(log);
+
+    // 新建会话保持热写句柄供紧随其后的首轮事件复用。
+    assert!(
+        log.acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+
+    append_batch(
+        &log,
+        vec![
+            user_event(&session_id, "committed"),
+            DurableEvent::session(
+                session_id.clone(),
+                DurableEventPayload::ToolCallRequested {
+                    provider_call_id: "call-uncommitted".into(),
+                    call_id: "call-uncommitted".into(),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    // 存在未刷盘缓冲写入时保持写句柄打开，刷盘结清后立即回收。
+    assert!(
+        log.acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+    log.force_sync().await.unwrap();
+    assert!(
+        !log.acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+
+    // 模拟正在执行写盘/fsync：持有独占 WriteHandle 并写入尚未发布水印的记录。
+    let mut write_handle = log.acquire_write_handle().await.unwrap();
+    let uncommitted = StoredEvent::new(
+        3,
+        DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::ToolCallSettled {
+                call_id: "call-uncommitted".into(),
+                outcome: ToolCallOutcome::Completed,
+                result: ToolResult::success("pending"),
+            },
+        ),
+    );
+    let pending_offsets = write_handle
+        .append_stored_batch(std::slice::from_ref(&uncommitted))
+        .unwrap();
+    let next_watermark = write_handle.current_watermark().unwrap();
+
+    // 下一个写者必须等待当前 WriteHandle Drop 回收后才能进入。
+    let next_writer_log = Arc::clone(&log);
+    let next_writer = tokio::spawn(async move {
+        let handle = next_writer_log.acquire_write_handle().await.unwrap();
+        handle.next_seq().unwrap()
+    });
+    tokio::task::yield_now().await;
+    assert!(!next_writer.is_finished());
+
+    // 与此同时，全部读路径无锁直接返回已发布前缀，既不被写句柄阻塞，也看不到未提交字节。
+    let all = timeout(Duration::from_secs(2), log.replay_all())
+        .await
+        .expect("replay_all must not block on active write handle")
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let after = timeout(Duration::from_secs(2), log.replay_after(0))
+        .await
+        .expect("replay_after must not block on active write handle")
+        .unwrap();
+    assert_eq!(
+        after.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let before = timeout(Duration::from_secs(2), log.replay_before_limited(None, 10))
+        .await
+        .expect("replay_before_limited must not block on active write handle")
+        .unwrap();
+    assert_eq!(
+        before.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let settlements = timeout(
+        Duration::from_secs(2),
+        log.tool_settlements_after(0, ["call-uncommitted".into()].into_iter().collect()),
+    )
+    .await
+    .expect("tool_settlements_after must not block on active write handle")
+    .unwrap();
+    assert!(settlements.is_empty());
+
+    // 提交水印并 Drop 回收 WriteHandle：下一个写者立刻唤醒，读者也立刻可见 seq=3。
+    write_handle.flush_sync_and_reclaim().unwrap();
+    assert!(!write_handle.has_open_writer_file());
+    write_handle.record_offsets(&pending_offsets);
+    write_handle.publish_watermark(next_watermark);
+    drop(write_handle);
+
+    let observed_seq = timeout(Duration::from_secs(2), next_writer)
+        .await
+        .expect("next writer must acquire handle immediately after previous handle drops")
+        .unwrap();
+    assert_eq!(observed_seq, 4);
+    assert_eq!(log.replay_all().await.unwrap().len(), 4);
+
+    // 冷打开后也不应长期占用写句柄。
+    let (reopened, _, _) =
+        EventLog::open_with_projection(dir.path().to_path_buf(), path, session_id)
+            .await
+            .unwrap();
+    assert!(
+        !reopened
+            .acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+}
+
+#[tokio::test]
+async fn writes_never_block_on_active_readers_and_close_drains_reader_handles() {
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("reader-drain.jsonl");
+    let session_id = SessionId::new("reader-drain");
+    let (log, _, _) = EventLog::create(path, started_event(&session_id))
+        .await
+        .unwrap();
+    let log = Arc::new(log);
+
+    let active_reader = log.enter_reader().unwrap();
+
+    // 活跃读者存在期间，写路径与刷盘完全不受阻塞。
+    timeout(
+        Duration::from_secs(2),
+        append_one(&log, user_event(&session_id, "during-read")),
+    )
+    .await
+    .expect("write must not block on active reader")
+    .unwrap();
+    timeout(Duration::from_secs(2), log.force_sync())
+        .await
+        .expect("sync must not block on active reader")
+        .unwrap();
+
+    // close 立即拒绝新读者，并等待已有活跃读句柄 Drop 回收后才返回。
+    let closing_log = Arc::clone(&log);
+    let close_task = tokio::spawn(async move {
+        closing_log.close().await;
+    });
+    for _ in 0..32 {
+        if matches!(log.replay_all().await, Err(StorageError::NotFound(_))) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        log.replay_all().await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(!close_task.is_finished());
+
+    drop(active_reader);
+    timeout(Duration::from_secs(2), close_task)
+        .await
+        .expect("close must complete once active reader handles are reclaimed")
+        .unwrap();
 }

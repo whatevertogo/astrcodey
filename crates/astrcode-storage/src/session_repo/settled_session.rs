@@ -80,7 +80,7 @@ impl LogStamp {
     }
 
     #[cfg(unix)]
-    pub(super) fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
         Self::from_metadata(&fs::metadata(path).ok()?, None)
     }
 
@@ -126,7 +126,7 @@ impl LogStamp {
     }
 
     #[cfg(windows)]
-    pub(super) fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
         let file = fs::File::open(path).ok()?;
         Self::from_file(&file, None)
     }
@@ -137,7 +137,7 @@ impl LogStamp {
     }
 
     #[cfg(not(any(unix, windows)))]
-    pub(super) fn read(_path: &Path) -> Option<Self> {
+    pub(crate) fn read(_path: &Path) -> Option<Self> {
         None
     }
 }
@@ -194,6 +194,24 @@ pub(crate) fn write_if_stale_blocking(dir: &Path, log: LogStamp, summary: Sessio
     }
 }
 
+pub(super) fn record_blocking(
+    dir: &Path,
+    log_path: &Path,
+    summary: SessionSummary,
+    known_stamp: Option<LogStamp>,
+) -> bool {
+    let Some(stamp) = known_stamp.or_else(|| LogStamp::read(log_path)) else {
+        return false;
+    };
+    match write_settled_session(dir, stamp, summary, false) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "could not record settled session");
+            false
+        },
+    }
+}
+
 pub(super) async fn record_current(
     dir: &Path,
     log_path: PathBuf,
@@ -202,11 +220,7 @@ pub(super) async fn record_current(
 ) -> bool {
     let dir = dir.to_path_buf();
     let result = spawn_blocking_storage("settled session write", move || {
-        let Some(stamp) = known_stamp.or_else(|| LogStamp::read(&log_path)) else {
-            return Ok(false);
-        };
-        write_settled_session(&dir, stamp, summary, false)?;
-        Ok(true)
+        Ok(record_blocking(&dir, &log_path, summary, known_stamp))
     })
     .await;
     match result {

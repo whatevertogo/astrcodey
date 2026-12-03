@@ -574,6 +574,34 @@ async fn filesystem_repository_cold_and_hot_summaries_are_equivalent() {
 }
 
 #[cfg(any(unix, windows))]
+fn rewrite_preserving_len_and_mtime(path: &std::path::Path, from: &str, to: &str) {
+    let metadata = std::fs::metadata(path).unwrap();
+    let original_modified = metadata.modified().unwrap();
+    let before_stamp = super::settled_session::LogStamp::read(path);
+    let rewritten = std::fs::read_to_string(path).unwrap().replace(from, to);
+    assert_eq!(rewritten.len() as u64, metadata.len());
+
+    // Windows NTFS `ChangeTime` 跟随约 15.625ms 的内核时钟节拍推进，
+    // 若测试在同一节拍内完成改写则需等到下一个节拍再复写。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        std::fs::write(path, &rewritten).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(original_modified)
+            .unwrap();
+        if super::settled_session::LogStamp::read(path) != before_stamp
+            || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn settled_history_skips_startup_replay_until_its_cache_or_log_changes() {
     let dir = tempdir().unwrap();
@@ -641,18 +669,7 @@ async fn settled_history_skips_startup_replay_until_its_cache_or_log_changes() {
     drop(reopened);
 
     // Restoring the original mtime and length cannot make rewritten bytes match the cache.
-    let metadata = std::fs::metadata(&log_path).unwrap();
-    let rewritten = std::fs::read_to_string(&log_path)
-        .unwrap()
-        .replace("old-model", "new-model");
-    assert_eq!(rewritten.len() as u64, metadata.len());
-    std::fs::write(&log_path, rewritten).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&log_path)
-        .unwrap()
-        .set_modified(metadata.modified().unwrap())
-        .unwrap();
+    rewrite_preserving_len_and_mtime(&log_path, "old-model", "new-model");
     let reopened = new_repo();
     assert_eq!(
         reopened.sessions_to_inspect_on_startup().await.unwrap(),
@@ -848,18 +865,7 @@ async fn cold_summary_cache_serves_hits_and_invalidates_after_rewrite_or_evictio
 
     // Rewriting the log with identical length and mtime must still invalidate cold_summaries via
     // ChangeTime/ctime.
-    let metadata = std::fs::metadata(&log_path).unwrap();
-    let rewritten = std::fs::read_to_string(&log_path)
-        .unwrap()
-        .replace("old-model", "new-model");
-    assert_eq!(rewritten.len() as u64, metadata.len());
-    std::fs::write(&log_path, rewritten).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&log_path)
-        .unwrap()
-        .set_modified(metadata.modified().unwrap())
-        .unwrap();
+    rewrite_preserving_len_and_mtime(&log_path, "old-model", "new-model");
 
     let updated = reopened.list_session_summaries().await.unwrap();
     assert_eq!(updated[0].model_id, "new-model");
@@ -924,4 +930,108 @@ async fn write_compact_snapshot_streams_valid_metadata_and_message_jsonl() {
         lines[2]["message"],
         serde_json::json!(LlmMessage::assistant("second"))
     );
+}
+
+#[tokio::test]
+async fn concurrent_swmr_reads_writes_and_delete_stay_consistent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let session_id = SessionId::new("swmr-concurrent");
+    let repo = Arc::new(FileSystemSessionRepository::with_projects_base(
+        dir.path().into(),
+    ));
+    repo.create_session(started_event(&session_id))
+        .await
+        .unwrap();
+
+    // 验证 fsync 失败期间保留 OS 写句柄供 retry_uncertain_sync 复用，确认后立刻回收。
+    let meta = repo.get_or_open_meta(&session_id).await.unwrap();
+    repo.sync_durable_events(&session_id).await.unwrap();
+    assert!(
+        !meta
+            .log
+            .acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+    meta.log.fail_next_sync().await.unwrap();
+    let err = repo
+        .append_events_and_sync(vec![user_event(&session_id, "uncertain")])
+        .await
+        .unwrap_err();
+    let pending_seq = err.uncertain_through_seq().unwrap();
+    assert!(
+        meta.log
+            .acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+    repo.retry_uncertain_sync(&session_id, pending_seq)
+        .await
+        .unwrap();
+    assert!(
+        !meta
+            .log
+            .acquire_write_handle()
+            .await
+            .unwrap()
+            .has_open_writer_file()
+    );
+    drop(meta);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let repo = Arc::clone(&repo);
+        let session_id = session_id.clone();
+        let stop = Arc::clone(&stop);
+        readers.push(tokio::spawn(async move {
+            let mut last_seen = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                match repo.replay_events(&session_id).await {
+                    Ok(events) => {
+                        assert!(events.len() >= last_seen);
+                        for (index, event) in events.iter().enumerate() {
+                            assert_eq!(event.seq, index as u64);
+                        }
+                        last_seen = events.len();
+                    },
+                    Err(StorageError::NotFound(_)) => break,
+                    Err(error) => panic!("unexpected concurrent replay error: {error}"),
+                }
+                match repo.replay_before_limited(&session_id, None, 8).await {
+                    Ok(page) => {
+                        for pair in page.windows(2) {
+                            assert_eq!(pair[0].seq + 1, pair[1].seq);
+                        }
+                    },
+                    Err(StorageError::NotFound(_)) => break,
+                    Err(error) => panic!("unexpected concurrent reverse replay error: {error}"),
+                }
+            }
+        }));
+    }
+
+    for index in 0..32 {
+        let event = user_event(&session_id, &format!("msg-{index}"));
+        if index % 8 == 7 {
+            repo.append_events_and_sync(vec![event]).await.unwrap();
+        } else {
+            repo.append_event(event).await.unwrap();
+        }
+    }
+    repo.sync_durable_events(&session_id).await.unwrap();
+
+    // 在读者仍在并发扫盘时删除会话：close_for_removal 必须安全排空活跃读句柄与 lease。
+    let session_dir = repo.find_session_dir(&session_id).await.unwrap();
+    repo.delete_session(&session_id).await.unwrap();
+    assert!(!session_dir.exists());
+
+    stop.store(true, Ordering::Release);
+    for reader in readers {
+        reader.await.unwrap();
+    }
 }

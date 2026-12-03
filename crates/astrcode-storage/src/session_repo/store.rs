@@ -60,7 +60,7 @@ impl FileSystemSessionRepository {
             .write()
             .retain(|_, (session_dir, _, _)| !session_dir.starts_with(dir));
         for meta in evicted {
-            meta.log.close().await;
+            meta.close_for_removal().await;
         }
     }
 }
@@ -147,6 +147,8 @@ impl SessionStore for FileSystemSessionRepository {
 
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         validate_storage_session_id(session_id)?;
+        let lane = self.session_lifecycle_lane(session_id);
+        let _permit = lane.lock().await;
 
         if let Some(dir) = self.find_session_dir(session_id).await {
             self.evict_cached_sessions_under(&dir).await;
@@ -155,7 +157,7 @@ impl SessionStore for FileSystemSessionRepository {
             let removed = self.sessions.write().remove(session_id);
             self.cold_summaries.write().remove(session_id);
             if let Some(meta) = removed {
-                meta.log.close().await;
+                meta.close_for_removal().await;
             }
         }
         Ok(())
@@ -163,6 +165,8 @@ impl SessionStore for FileSystemSessionRepository {
 
     async fn recycle_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         validate_storage_session_id(session_id)?;
+        let lane = self.session_lifecycle_lane(session_id);
+        let _permit = lane.lock().await;
 
         let dir = self
             .find_session_dir(session_id)
@@ -200,6 +204,8 @@ impl SessionStore for FileSystemSessionRepository {
 
     async fn restore_session(&self, session_id: &SessionId) -> Result<(), StorageError> {
         validate_storage_session_id(session_id)?;
+        let lane = self.session_lifecycle_lane(session_id);
+        let _permit = lane.lock().await;
 
         // 在所有 .recycled/{extension}/{session_id} 目录中搜索
         let recycled_path = self
@@ -237,9 +243,7 @@ impl SessionStore for FileSystemSessionRepository {
         snapshot: CompactSnapshotInput,
     ) -> Result<Option<String>, StorageError> {
         let meta = self.get_or_open_meta(session_id).await?;
-        {
-            let _commit = meta.acquire_confirmed_read_lane(session_id).await?;
-        }
+        meta.ensure_no_uncertain_durability(session_id)?;
 
         let dir = meta.dir.join("compact-snapshots");
         let session_id = session_id.clone();

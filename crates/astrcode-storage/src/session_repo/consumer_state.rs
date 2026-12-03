@@ -149,10 +149,7 @@ impl SessionMeta {
         let _consumer_permit = self.consumer_state_lane.acquire().await.map_err(|_| {
             StorageError::Io(std::io::Error::other("event consumer state lane closed"))
         })?;
-        let event_count = {
-            let _commit_guard = self.acquire_confirmed_read_lane(session_id).await?;
-            self.log.count()
-        };
+        let event_count = self.confirmed_watermark(session_id)?.next_seq;
         if let Some((noun, seq)) = seq_bound {
             validate_consumer_seq_bound(noun, seq, event_count)?;
         }
