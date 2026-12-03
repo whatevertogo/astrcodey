@@ -600,7 +600,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 
 - sidecar 模式运行 `astrcode-http-server`，动态选择本地端口。
 - 前端通过 HTTP API + SSE 与后端通信，并使用 `tauri-plugin-http` 绕过平台 webview 网络栈差异。
-- 用 `fs2` 文件锁和 instance info 管理单实例。
+- 用标准库文件锁（`std::fs::File::try_lock`）和 instance info 管理单实例。
 
 依赖边界：workspace 内仅依赖 `astrcode-infra`（不启用 `log` feature）解析 `~/.astrcode` 数据目录与单实例锁路径；通过 sidecar 进程和 HTTP 协议与后端交互。
 

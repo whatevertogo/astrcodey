@@ -10,7 +10,6 @@ import type {
   ConfigReloadResponseDto,
   DeleteProjectResponseDto,
   ExtensionListResponseDto,
-  ExtensionReloadResponseDto,
   FetchProfileModelsResponseDto,
   ForkSessionRequest,
   ModelListResponseDto,
@@ -482,10 +481,6 @@ export async function listExtensions(): Promise<
 > {
   const response = await request<ExtensionListResponseDto>('/api/extensions')
   return response.extensions
-}
-
-export async function reloadExtensions(): Promise<ExtensionReloadResponseDto> {
-  return request('/api/extensions/reload', { method: 'POST' })
 }
 
 export async function setExtensionEnabled(

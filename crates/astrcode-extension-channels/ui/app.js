@@ -3,6 +3,10 @@
 
   var STATUS_POLL_MS = 5000;
   var astrcode = window.astrcode;
+  var ui = astrcode.ui;
+  var el = ui.el;
+  var makeBadge = ui.badge;
+  var makeSwitch = ui.switch;
 
   var state = {
     config: null,
@@ -22,90 +26,6 @@
 
   var pollTimer = null;
   var copyTimer = null;
-
-  function el(tag, attrs) {
-    var node = document.createElement(tag);
-    if (attrs) {
-      var keys = Object.keys(attrs);
-      for (var i = 0; i < keys.length; i += 1) {
-        var key = keys[i];
-        var val = attrs[key];
-        if (val == null || val === false) continue;
-        if (key === 'className') {
-          node.className = val;
-        } else if (key === 'text') {
-          node.textContent = String(val);
-        } else if (key === 'style' && typeof val === 'object') {
-          Object.assign(node.style, val);
-        } else if (key.indexOf('on') === 0 && typeof val === 'function') {
-          node.addEventListener(key.slice(2).toLowerCase(), val);
-        } else if (key === 'checked') {
-          node.checked = Boolean(val);
-        } else if (key === 'value') {
-          node.value = String(val);
-        } else if (key === 'disabled') {
-          node.disabled = Boolean(val);
-        } else if (key === 'title') {
-          node.title = String(val);
-        } else if (key === 'type' || key === 'placeholder' || key === 'min' || key === 'max' || key === 'ariaLabel') {
-          node.setAttribute(key === 'ariaLabel' ? 'aria-label' : key, String(val));
-        } else if (key.indexOf('data-') === 0) {
-          node.setAttribute(key, String(val));
-        }
-      }
-    }
-    for (var j = 2; j < arguments.length; j += 1) {
-      var child = arguments[j];
-      if (child == null || child === false) continue;
-      if (Array.isArray(child)) {
-        for (var k = 0; k < child.length; k += 1) {
-          appendChildSafe(node, child[k]);
-        }
-      } else {
-        appendChildSafe(node, child);
-      }
-    }
-    return node;
-  }
-
-  function appendChildSafe(parent, child) {
-    if (child == null || child === false) return;
-    if (typeof child === 'string' || typeof child === 'number') {
-      parent.appendChild(document.createTextNode(String(child)));
-    } else {
-      parent.appendChild(child);
-    }
-  }
-
-  function makeBadge(text, variant, dot, pulse) {
-    var cls = 'astr-badge';
-    if (variant && variant !== 'neutral') {
-      cls += ' astr-badge-' + variant;
-    }
-    return el(
-      'span',
-      { className: cls },
-      dot ? el('span', { className: 'astr-dot' + (pulse ? ' astr-dot-pulse' : '') }) : null,
-      text
-    );
-  }
-
-  function makeSwitch(checked, onToggle, disabled, ariaLabel) {
-    return el(
-      'button',
-      {
-        type: 'button',
-        className: 'astr-switch',
-        'data-checked': checked ? 'true' : 'false',
-        disabled: Boolean(disabled),
-        ariaLabel: ariaLabel || '开关',
-        onClick: function () {
-          if (!disabled && onToggle) onToggle(!checked);
-        },
-      },
-      el('span', { className: 'astr-switch-thumb' })
-    );
-  }
 
   function formatHostPort(host, port) {
     var clean = String(host || '127.0.0.1').trim().replace(/^\[+/, '').replace(/\]+$/, '');
@@ -1504,9 +1424,7 @@
     while (root.firstChild) root.removeChild(root.firstChild);
 
     if (state.loading && !state.config) {
-      root.appendChild(
-        el('div', { className: 'astr-card', style: { textAlign: 'center', padding: '48px 20px' } }, el('span', { className: 'astr-muted', text: '正在加载消息平台配置与运行状态...' }))
-      );
+      root.appendChild(ui.loadingCard('正在加载消息平台配置与运行状态...'));
       return;
     }
 

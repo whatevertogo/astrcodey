@@ -1249,7 +1249,12 @@ fn sha256_file(path: &Path) -> Result<String, EvalError> {
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for &byte in digest.as_slice() {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    Ok(hex)
 }
 
 pub(crate) fn prediction(instance_id: String, model_patch: String) -> SweBenchPrediction {

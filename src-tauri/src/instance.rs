@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -11,7 +11,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -73,9 +72,13 @@ impl InstanceCoordinator {
             .open(&lock_path)
             .with_context(|| format!("打开实例锁失败: {}", lock_path.display()))?;
 
-        match lock_file.try_lock_exclusive() {
+        match lock_file.try_lock() {
             Ok(()) => Self::start_primary(lock_file).map(InstanceBootstrap::Primary),
-            Err(e)
+            Err(TryLockError::WouldBlock) => {
+                Self::notify_existing()?;
+                Ok(InstanceBootstrap::ActivatedExisting)
+            },
+            Err(TryLockError::Error(e))
                 if matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::PermissionDenied
@@ -84,7 +87,9 @@ impl InstanceCoordinator {
                 Self::notify_existing()?;
                 Ok(InstanceBootstrap::ActivatedExisting)
             },
-            Err(e) => Err(e).with_context(|| format!("获取实例锁失败: {}", lock_path.display())),
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("获取实例锁失败: {}", lock_path.display()))
+            },
         }
     }
 

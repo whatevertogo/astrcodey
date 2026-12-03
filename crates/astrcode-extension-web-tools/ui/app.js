@@ -2,6 +2,8 @@
   'use strict';
 
   var astrcode = window.astrcode;
+  var ui = astrcode.ui;
+  var el = ui.el;
 
   var PROVIDER_OPTIONS = [
     {
@@ -136,65 +138,6 @@
     feedback: null,
   };
 
-  function el(tag, attrs) {
-    var node = document.createElement(tag);
-    if (attrs) {
-      var keys = Object.keys(attrs);
-      for (var i = 0; i < keys.length; i += 1) {
-        var key = keys[i];
-        var val = attrs[key];
-        if (val == null || val === false) continue;
-        if (key === 'className') {
-          node.className = val;
-        } else if (key === 'text') {
-          node.textContent = String(val);
-        } else if (key === 'style' && typeof val === 'object') {
-          Object.assign(node.style, val);
-        } else if (key.indexOf('on') === 0 && typeof val === 'function') {
-          node.addEventListener(key.slice(2).toLowerCase(), val);
-        } else if (key === 'checked') {
-          node.checked = Boolean(val);
-        } else if (key === 'value') {
-          node.value = String(val);
-        } else if (key === 'disabled') {
-          node.disabled = Boolean(val);
-        } else if (
-          key === 'type' ||
-          key === 'name' ||
-          key === 'placeholder' ||
-          key === 'min' ||
-          key === 'max' ||
-          key === 'autocomplete'
-        ) {
-          node.setAttribute(key, String(val));
-        } else if (key.indexOf('data-') === 0) {
-          node.setAttribute(key, String(val));
-        }
-      }
-    }
-    for (var j = 2; j < arguments.length; j += 1) {
-      var child = arguments[j];
-      if (child == null || child === false) continue;
-      if (Array.isArray(child)) {
-        for (var k = 0; k < child.length; k += 1) {
-          appendChildSafe(node, child[k]);
-        }
-      } else {
-        appendChildSafe(node, child);
-      }
-    }
-    return node;
-  }
-
-  function appendChildSafe(parent, child) {
-    if (child == null || child === false) return;
-    if (typeof child === 'string' || typeof child === 'number') {
-      parent.appendChild(document.createTextNode(String(child)));
-    } else {
-      parent.appendChild(child);
-    }
-  }
-
   function updateForm(patch) {
     Object.assign(state.form, patch);
     state.feedback = null;
@@ -219,7 +162,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: '加载网络搜索配置失败：' + (err && err.message ? err.message : String(err)),
+        message: '加载网络搜索配置失败：' + ui.formatError(err),
       };
     } finally {
       state.loading = false;
@@ -235,7 +178,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
       render();
       return;
@@ -259,7 +202,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
     } finally {
       state.busyAction = null;
@@ -280,7 +223,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
     } finally {
       state.busyAction = null;
@@ -293,21 +236,8 @@
     var keyMeta = API_KEY_META[provider] || null;
     var keyReady = keyMeta ? Boolean(state.config && state.config[keyMeta.hasKeyField]) : true;
     var statusBadge = keyMeta
-      ? el(
-          'span',
-          {
-            className:
-              'astr-badge ' + (keyReady ? 'astr-badge-success' : 'astr-badge-warning'),
-          },
-          el('span', { className: 'astr-dot' }),
-          keyReady ? '密钥已就绪' : '未配置密钥'
-        )
-      : el(
-          'span',
-          { className: 'astr-badge astr-badge-success' },
-          el('span', { className: 'astr-dot' }),
-          '免密钥可用'
-        );
+      ? ui.badge(keyReady ? '密钥已就绪' : '未配置密钥', keyReady ? 'success' : 'warning', true)
+      : ui.badge('免密钥可用', 'success', true);
 
     return el(
       'div',
@@ -322,10 +252,7 @@
             'div',
             { className: 'astr-row astr-wrap' },
             el('h1', { className: 'astr-title', text: '网络搜索' }),
-            el('span', {
-              className: 'astr-badge astr-badge-accent',
-              text: activeProviderLabel(provider),
-            }),
+            ui.badge(activeProviderLabel(provider), 'accent'),
             statusBadge
           ),
           el('p', {
@@ -361,14 +288,14 @@
         },
         el(
           'div',
-          { className: 'ws-meta' },
+          { className: 'astr-panel-meta' },
           el(
             'div',
             { className: 'astr-row astr-wrap' },
-            el('span', { className: 'ws-row-title', text: option.label }),
-            el('span', { className: 'astr-badge', text: option.badge })
+            el('span', { className: 'astr-panel-title', text: option.label }),
+            ui.badge(option.badge)
           ),
-          el('div', { className: 'ws-row-hint', text: option.hint })
+          el('div', { className: 'astr-panel-hint', text: option.hint })
         ),
         el('input', {
           type: 'radio',
@@ -393,11 +320,7 @@
     var cleared = Boolean(state.form[keyMeta.clearField]);
     var hasSavedKey = Boolean(state.config && state.config[keyMeta.hasKeyField]) && !cleared;
     var badgeText = hasSavedKey ? '已就绪' : cleared ? '待清除' : '未配置';
-    var badgeVariant = hasSavedKey
-      ? 'astr-badge-success'
-      : cleared
-        ? 'astr-badge-warning'
-        : '';
+    var badgeVariant = hasSavedKey ? 'success' : cleared ? 'warning' : 'neutral';
 
     return el(
       'div',
@@ -407,21 +330,18 @@
         { className: 'astr-panel-row' },
         el(
           'div',
-          { className: 'ws-meta' },
+          { className: 'astr-panel-meta' },
           el(
             'div',
             { className: 'astr-row astr-wrap' },
             el('span', {
-              className: 'ws-row-title',
+              className: 'astr-panel-title',
               text: keyMeta.providerLabel + ' API Key',
             }),
-            el('span', {
-              className: ('astr-badge ' + badgeVariant).trim(),
-              text: badgeText,
-            })
+            ui.badge(badgeText, badgeVariant)
           ),
           el('div', {
-            className: 'ws-row-hint',
+            className: 'astr-panel-hint',
             text: hasSavedKey
               ? '已配置（显式密钥优先于环境变量，已保存的密钥不会回显）'
               : '直接填写密钥，或留空使用下方的环境变量',
@@ -429,11 +349,11 @@
         ),
         el(
           'div',
-          { className: 'ws-key-controls' },
+          { className: 'astr-row-controls' },
           el('input', {
             type: 'password',
             autocomplete: 'off',
-            className: 'astr-input ws-input-key',
+            className: 'astr-input astr-input-wide',
             value: state.form[keyMeta.apiKeyField],
             disabled: busy,
             placeholder: hasSavedKey ? '已配置，留空保留' : '输入 API Key',
@@ -468,16 +388,16 @@
         { className: 'astr-panel-row' },
         el(
           'div',
-          { className: 'ws-meta' },
-          el('div', { className: 'ws-row-title', text: '环境变量名' }),
+          { className: 'astr-panel-meta' },
+          el('div', { className: 'astr-panel-title', text: '环境变量名' }),
           el('div', {
-            className: 'ws-row-hint',
+            className: 'astr-panel-hint',
             text: '当未设置内联 API Key 时，从该环境变量读取密钥',
           })
         ),
         el('input', {
           type: 'text',
-          className: 'astr-input ws-input-key',
+          className: 'astr-input astr-input-wide',
           value: state.form[keyMeta.envField],
           disabled: busy,
           placeholder: keyMeta.defaultEnvPlaceholder,
@@ -502,10 +422,10 @@
         { className: 'astr-panel-row' },
         el(
           'div',
-          { className: 'ws-meta' },
-          el('div', { className: 'ws-row-title', text: '默认返回条数' }),
+          { className: 'astr-panel-meta' },
+          el('div', { className: 'astr-panel-title', text: '默认返回条数' }),
           el('div', {
-            className: 'ws-row-hint',
+            className: 'astr-panel-hint',
             text: '单次搜索未显式指定 maxResults 时的默认结果数量（1–20）',
           })
         ),
@@ -513,7 +433,7 @@
           type: 'number',
           min: 1,
           max: 20,
-          className: 'astr-input ws-input-narrow',
+          className: 'astr-input astr-input-narrow',
           value: state.form.defaultMaxResults,
           disabled: busy,
           onInput: function (event) {
@@ -527,17 +447,17 @@
         { className: 'astr-panel-row' },
         el(
           'div',
-          { className: 'ws-meta' },
-          el('div', { className: 'ws-row-title', text: '请求超时（秒）' }),
+          { className: 'astr-panel-meta' },
+          el('div', { className: 'astr-panel-title', text: '请求超时（秒）' }),
           el('div', {
-            className: 'ws-row-hint',
+            className: 'astr-panel-hint',
             text: '网页搜索请求的超时时间',
           })
         ),
         el('input', {
           type: 'number',
           min: 1,
-          className: 'astr-input ws-input-narrow',
+          className: 'astr-input astr-input-narrow',
           value: state.form.requestTimeoutSecs,
           disabled: busy,
           onInput: function (event) {
@@ -571,33 +491,13 @@
     );
   }
 
-  function renderFeedback() {
-    if (!state.feedback) return null;
-    var variant =
-      state.feedback.kind === 'error'
-        ? 'astr-alert-error'
-        : state.feedback.kind === 'warning'
-          ? 'astr-alert-warning'
-          : 'astr-alert-success';
-    return el('div', {
-      className: 'astr-alert ' + variant,
-      text: state.feedback.message,
-    });
-  }
-
   function render() {
     var root = document.getElementById('app');
     if (!root) return;
     root.textContent = '';
 
     if (state.loading) {
-      root.appendChild(
-        el(
-          'div',
-          { className: 'astr-card', style: { textAlign: 'center', padding: '48px 20px' } },
-          el('span', { className: 'astr-muted', text: '正在加载网络搜索配置...' })
-        )
-      );
+      root.appendChild(ui.loadingCard('正在加载网络搜索配置...'));
       return;
     }
 
@@ -607,7 +507,7 @@
     var apiKeyPanel = renderApiKeyPanel(busy);
     if (apiKeyPanel) root.appendChild(apiKeyPanel);
     root.appendChild(renderBehaviorPanel(busy));
-    var feedback = renderFeedback();
+    var feedback = ui.alert(state.feedback);
     if (feedback) root.appendChild(feedback);
   }
 

@@ -13,7 +13,6 @@ use std::{
 use astrcode_extension_sdk::extension::ExtensionTasks;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use parking_lot::Mutex as ParkingMutex;
-use sha2::{Digest as _, Sha256};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
@@ -210,13 +209,14 @@ pub(crate) struct HandshakeMeta {
 }
 
 pub(crate) fn tokens_equal(expected: &str, actual: &str) -> bool {
-    let left = Sha256::digest(expected.as_bytes());
-    let right = Sha256::digest(actual.as_bytes());
+    let left = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
+    let right = ring::digest::digest(&ring::digest::SHA256, actual.as_bytes());
     let diff = left
+        .as_ref()
         .iter()
-        .zip(right.iter())
+        .zip(right.as_ref().iter())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn normalize_ws_path(path: &str) -> &str {

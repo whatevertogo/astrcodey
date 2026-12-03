@@ -2,6 +2,8 @@
   'use strict';
 
   var astrcode = window.astrcode;
+  var ui = astrcode.ui;
+  var el = ui.el;
 
   var DEFAULTS = {
     maxContexts: 10,
@@ -133,78 +135,6 @@
     feedback: null,
   };
 
-  function el(tag, attrs) {
-    var node = document.createElement(tag);
-    if (attrs) {
-      var keys = Object.keys(attrs);
-      for (var i = 0; i < keys.length; i += 1) {
-        var key = keys[i];
-        var val = attrs[key];
-        if (val == null || val === false) continue;
-        if (key === 'className') {
-          node.className = val;
-        } else if (key === 'text') {
-          node.textContent = String(val);
-        } else if (key === 'style' && typeof val === 'object') {
-          Object.assign(node.style, val);
-        } else if (key.indexOf('on') === 0 && typeof val === 'function') {
-          node.addEventListener(key.slice(2).toLowerCase(), val);
-        } else if (key === 'value') {
-          node.value = String(val);
-        } else if (key === 'disabled') {
-          node.disabled = Boolean(val);
-        } else if (
-          key === 'type' ||
-          key === 'role' ||
-          key === 'aria-checked' ||
-          key === 'min' ||
-          key === 'max' ||
-          key === 'step' ||
-          key.indexOf('data-') === 0
-        ) {
-          node.setAttribute(key, String(val));
-        }
-      }
-    }
-    for (var j = 2; j < arguments.length; j += 1) {
-      var child = arguments[j];
-      if (child == null || child === false) continue;
-      if (Array.isArray(child)) {
-        for (var k = 0; k < child.length; k += 1) {
-          appendChildSafe(node, child[k]);
-        }
-      } else {
-        appendChildSafe(node, child);
-      }
-    }
-    return node;
-  }
-
-  function appendChildSafe(parent, child) {
-    if (child == null || child === false) return;
-    if (typeof child === 'string' || typeof child === 'number') {
-      parent.appendChild(document.createTextNode(String(child)));
-    } else {
-      parent.appendChild(child);
-    }
-  }
-
-  function renderSwitch(checked, disabled, onToggle) {
-    return el(
-      'button',
-      {
-        type: 'button',
-        role: 'switch',
-        'aria-checked': checked ? 'true' : 'false',
-        'data-checked': checked ? 'true' : 'false',
-        className: 'astr-switch',
-        disabled: disabled,
-        onClick: onToggle,
-      },
-      el('span', { className: 'astr-switch-thumb' })
-    );
-  }
-
   function renderSwitchRow(title, hint, field, busy) {
     var checked = Boolean(state.form[field]);
     return el(
@@ -212,15 +142,20 @@
       { className: 'astr-panel-row' },
       el(
         'div',
-        { className: 'mem-meta' },
-        el('div', { className: 'mem-row-title', text: title }),
-        el('div', { className: 'mem-row-hint', text: hint })
+        { className: 'astr-panel-meta' },
+        el('div', { className: 'astr-panel-title', text: title }),
+        el('div', { className: 'astr-panel-hint', text: hint })
       ),
-      renderSwitch(checked, busy, function () {
-        state.form[field] = !state.form[field];
-        state.feedback = null;
-        render();
-      })
+      ui.switch(
+        checked,
+        function (next) {
+          state.form[field] = next;
+          state.feedback = null;
+          render();
+        },
+        busy,
+        title
+      )
     );
   }
 
@@ -230,16 +165,16 @@
       { className: 'astr-panel-row' },
       el(
         'div',
-        { className: 'mem-meta' },
-        el('div', { className: 'mem-row-title', text: title }),
-        el('div', { className: 'mem-row-hint', text: hint })
+        { className: 'astr-panel-meta' },
+        el('div', { className: 'astr-panel-title', text: title }),
+        el('div', { className: 'astr-panel-hint', text: hint })
       ),
       el('input', {
         type: 'number',
         min: opts.min,
         max: opts.max,
         step: opts.step,
-        className: 'astr-input mem-input-narrow',
+        className: 'astr-input astr-input-narrow',
         value: state.form[field],
         disabled: busy,
         onInput: function (event) {
@@ -261,7 +196,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: '加载持久化记忆配置失败：' + (err && err.message ? err.message : String(err)),
+        message: '加载持久化记忆配置失败：' + ui.formatError(err),
       };
     } finally {
       state.loading = false;
@@ -277,7 +212,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
       render();
       return;
@@ -301,7 +236,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
     } finally {
       state.busyAction = null;
@@ -322,7 +257,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
     } finally {
       state.busyAction = null;
@@ -358,23 +293,9 @@
             'div',
             { className: 'astr-row astr-wrap' },
             el('h1', { className: 'astr-title', text: '持久化记忆' }),
-            el(
-              'span',
-              {
-                className:
-                  'astr-badge ' + (enabled ? 'astr-badge-success' : 'astr-badge-warning'),
-              },
-              el('span', { className: 'astr-dot' }),
-              enabled ? '已启用' : '已停用'
-            ),
-            el('span', {
-              className: 'astr-badge',
-              text: autoExtract ? '自动提取：开' : '自动提取：关',
-            }),
-            el('span', {
-              className: 'astr-badge',
-              text: perTurn ? '每轮注入：开' : '每轮注入：关',
-            })
+            ui.badge(enabled ? '已启用' : '已停用', enabled ? 'success' : 'warning', true),
+            ui.badge(autoExtract ? '自动提取：开' : '自动提取：关'),
+            ui.badge(perTurn ? '每轮注入：开' : '每轮注入：关')
           ),
           el('p', {
             className: 'astr-subtitle',
@@ -404,10 +325,10 @@
       { className: 'astr-panel' },
       el(
         'div',
-        { className: 'mem-section-head' },
-        el('div', { className: 'mem-section-title', text: '启用状态与自动提取' }),
+        { className: 'astr-panel-head' },
+        el('div', { className: 'astr-panel-head-title', text: '启用状态与自动提取' }),
         el('div', {
-          className: 'mem-section-desc',
+          className: 'astr-panel-head-desc',
           text: '控制记忆插件开关及从历史会话中自动整理记忆的频率与保留上限',
         })
       ),
@@ -469,10 +390,10 @@
       { className: 'astr-panel' },
       el(
         'div',
-        { className: 'mem-section-head' },
-        el('div', { className: 'mem-section-title', text: '每轮项目记忆召回与注入' }),
+        { className: 'astr-panel-head' },
+        el('div', { className: 'astr-panel-head-title', text: '每轮项目记忆召回与注入' }),
         el('div', {
-          className: 'mem-section-desc',
+          className: 'astr-panel-head-desc',
           text: '在 TurnEnd 对当前对话做相关性排序，并在下一轮首次模型请求时注入最相关的项目记忆',
         })
       ),
@@ -542,33 +463,13 @@
     );
   }
 
-  function renderFeedback() {
-    if (!state.feedback) return null;
-    var variant =
-      state.feedback.kind === 'error'
-        ? 'astr-alert-error'
-        : state.feedback.kind === 'warning'
-          ? 'astr-alert-warning'
-          : 'astr-alert-success';
-    return el('div', {
-      className: 'astr-alert ' + variant,
-      text: state.feedback.message,
-    });
-  }
-
   function render() {
     var root = document.getElementById('app');
     if (!root) return;
     root.textContent = '';
 
     if (state.loading) {
-      root.appendChild(
-        el(
-          'div',
-          { className: 'astr-card', style: { textAlign: 'center', padding: '48px 20px' } },
-          el('span', { className: 'astr-muted', text: '正在加载持久化记忆配置...' })
-        )
-      );
+      root.appendChild(ui.loadingCard('正在加载持久化记忆配置...'));
       return;
     }
 
@@ -576,7 +477,7 @@
     root.appendChild(renderHeader());
     root.appendChild(renderExtractionPanel(busy));
     root.appendChild(renderRecallPanel(busy));
-    var feedback = renderFeedback();
+    var feedback = ui.alert(state.feedback);
     if (feedback) root.appendChild(feedback);
   }
 

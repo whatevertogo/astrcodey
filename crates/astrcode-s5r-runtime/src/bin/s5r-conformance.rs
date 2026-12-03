@@ -116,14 +116,17 @@ async fn run_behavior_suite_with_child(
     let stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
     let transport = StdioFrameTransport::new(stdin, stdout);
-    let supported = BTreeSet::from([
+    let required = BTreeSet::from([
         FeatureName::nested_invoke_v1(),
         FeatureName::model_stream_v1(),
         FeatureName::custom_event_v1(),
     ]);
+    let mut supported = required.clone();
+    supported.insert(FeatureName::extension_services_v1());
+    supported.insert(FeatureName::config_api_v1());
     let mut initialization = HostInitialization::new("conformance-initialize", extension_id);
-    initialization.supported_features = supported.clone();
-    initialization.required_features = supported;
+    initialization.supported_features = supported;
+    initialization.required_features = required;
     initialization.host_operations = vec![CONFORMANCE_HOST_ECHO.into()];
     let (peer, _worker, _manifest) = Peer::new(
         transport,

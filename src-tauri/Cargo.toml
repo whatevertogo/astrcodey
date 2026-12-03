@@ -14,9 +14,7 @@ tauri-plugin-http = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-fs2 = { workspace = true }
 getrandom = { workspace = true }
-portpicker = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread"] }
 tracing = { workspace = true }

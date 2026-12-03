@@ -20,8 +20,6 @@ import type {
   CreateDirectoryResponseDto,
   CreateSessionResponseDto,
   CurrentModelResponseDto,
-  DirectoryEntryDto,
-  DirectoryRootDto,
   ExtensionStateDto,
   FetchProfileModelsResponseDto,
   KeybindingDto,
@@ -54,7 +52,6 @@ import type {
   UpsertProfileRequest,
   UpsertProfileResponseDto,
   WorkbenchViewDto,
-  WorkbenchViewSurfaceDto,
 } from './generated'
 
 export {
@@ -346,12 +343,9 @@ export type ModelTestResult = ModelTestResponseDto
 
 // ── Filesystem ──
 
-export type DirectoryEntry = DirectoryEntryDto
-export type DirectoryRoot = DirectoryRootDto
 export type ListDirectoriesResponse = ListDirectoriesResponseDto
 export type CreateDirectoryResponse = CreateDirectoryResponseDto
 
 // ── Extension Workbench ──
 
 export type WorkbenchViewInfo = WorkbenchViewDto
-export type WorkbenchViewSurface = WorkbenchViewSurfaceDto
