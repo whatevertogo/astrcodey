@@ -20,7 +20,7 @@ use astrcode_session::{
     SessionRuntimeServices, SessionRuntimeState, emit_lifecycle_for_read_model,
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
-use astrcode_storage::{SessionCatalog, SessionStore, StorageError};
+use astrcode_storage::{SessionCatalog, SessionQuery, SessionStore, StorageError};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -375,6 +375,16 @@ impl SessionManager {
     pub async fn list_catalog(&self) -> Result<SessionCatalog, SessionManagerError> {
         self.event_store
             .list_session_catalog()
+            .await
+            .map_err(SessionManagerError::from)
+    }
+
+    pub async fn query_catalog(
+        &self,
+        query: &SessionQuery,
+    ) -> Result<SessionCatalog, SessionManagerError> {
+        self.event_store
+            .query_session_catalog(query)
             .await
             .map_err(SessionManagerError::from)
     }

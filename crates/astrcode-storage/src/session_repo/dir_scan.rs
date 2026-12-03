@@ -55,7 +55,6 @@ impl FileSystemSessionRepository {
             .join(id.as_str())
     }
 
-    /// 扫描 projects_base 下所有项目目录，返回其 sessions 子目录列表。
     /// 在所有项目目录中查找指定会话的目录。
     ///
     /// 优先查内存缓存，再查 SQLite 路径提示并二次校验磁盘目录，最后回退到磁盘扫描。

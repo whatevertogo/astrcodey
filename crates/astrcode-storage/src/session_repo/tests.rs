@@ -1145,9 +1145,22 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
         ))
         .await
         .unwrap();
+    // 超过 8 KiB 冷索引上限的尾部热消息，验证热会话直接匹配完整内存读模型。
+    reopened
+        .append_event(user_event(&hot_live, &"padding ".repeat(1_200)))
+        .await
+        .unwrap();
+    reopened
+        .append_event(user_event(
+            &hot_live,
+            "尾部深处关键词 deep_tail_live_marker",
+        ))
+        .await
+        .unwrap();
 
-    let ids = |items: Vec<astrcode_session_projection::SessionSummary>| -> Vec<SessionId> {
-        items
+    let ids = |catalog: crate::SessionCatalog| -> Vec<SessionId> {
+        catalog
+            .summaries
             .into_iter()
             .map(|summary| summary.session_id)
             .collect()
@@ -1156,7 +1169,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     // 1. 中文 >=3 字符 trigram FTS5 命中非首条消息正文（search_text）
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 text: Some("中文检索".into()),
                 ..SessionQuery::default()
             })
@@ -1168,7 +1181,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     // 2. 2 字符中文短词回退（<3 字符不走 trigram，仍准确匹配）
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 text: Some("句柄".into()),
                 ..SessionQuery::default()
             })
@@ -1180,7 +1193,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     // 3. 中英文大小写不敏感 + 多词 AND + 默认排除子会话
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 text: Some("SQLITE 索引".into()),
                 ..SessionQuery::default()
             })
@@ -1191,7 +1204,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
 
     // 4. include_subagents = true 包含子会话
     let with_subagents = ids(reopened
-        .query_session_summaries(&SessionQuery {
+        .query_session_catalog(&SessionQuery {
             text: Some("sqlite".into()),
             include_subagents: true,
             ..SessionQuery::default()
@@ -1203,7 +1216,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     // 5. 按 parent_session_id 筛选子会话（即使未显式置 include_subagents）
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 parent_session_id: Some(Some(root_a.clone())),
                 ..SessionQuery::default()
             })
@@ -1215,7 +1228,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     // 6. 结构化过滤（working_dir / model_id / phase / root-only）
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 working_dir: Some("/repo-alpha".into()),
                 parent_session_id: Some(None),
                 ..SessionQuery::default()
@@ -1226,7 +1239,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     );
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 model_id: Some("gpt-5".into()),
                 phase: Some(Phase::Thinking),
                 ..SessionQuery::default()
@@ -1239,7 +1252,7 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     // 7. FTS5 特殊符号输入安全（不触发 syntax error）
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 text: Some("foo:bar (baz)".into()),
                 ..SessionQuery::default()
             })
@@ -1249,19 +1262,20 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
     );
     assert!(
         reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 text: Some("OR * NOT \"unclosed".into()),
                 ..SessionQuery::default()
             })
             .await
             .unwrap()
+            .summaries
             .is_empty()
     );
 
-    // 8. 未刷盘热会话内存叠加命中
+    // 8. 未刷盘热会话内存叠加命中（含超过 8 KiB 的尾部深处关键词）
     assert_eq!(
         ids(reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 text: Some("hotkeyword 索引".into()),
                 ..SessionQuery::default()
             })
@@ -1269,27 +1283,52 @@ async fn sqlite_index_queries_by_fts_chinese_english_filters_and_pagination() {
             .unwrap()),
         vec![hot_live.clone()]
     );
+    assert_eq!(
+        ids(reopened
+            .query_session_catalog(&SessionQuery {
+                text: Some("deep_tail_live_marker".into()),
+                ..SessionQuery::default()
+            })
+            .await
+            .unwrap()),
+        vec![hot_live.clone()]
+    );
 
-    // 9. updated_at DESC, session_id ASC 排序与 offset/limit 分页
-    let all_roots = ids(reopened
-        .query_session_summaries(&SessionQuery::default())
+    // 9. updated_at DESC, session_id ASC 排序、total_count、has_more 与 offset/limit 分页
+    let all_catalog = reopened
+        .query_session_catalog(&SessionQuery::default())
         .await
-        .unwrap());
+        .unwrap();
+    assert_eq!(all_catalog.total_count, 3);
+    assert!(!all_catalog.has_more);
+    let all_roots = ids(all_catalog);
     assert_eq!(
         all_roots,
         vec![hot_live.clone(), root_b.clone(), root_a.clone()]
     );
     for (offset, expected_id) in all_roots.iter().enumerate() {
-        let page = ids(reopened
-            .query_session_summaries(&SessionQuery {
+        let page = reopened
+            .query_session_catalog(&SessionQuery {
                 offset,
                 limit: Some(1),
                 ..SessionQuery::default()
             })
             .await
-            .unwrap());
-        assert_eq!(page, vec![expected_id.clone()]);
+            .unwrap();
+        assert_eq!(page.total_count, 3);
+        assert_eq!(page.has_more, offset + 1 < 3);
+        assert_eq!(ids(page), vec![expected_id.clone()]);
     }
+    let count_only = reopened
+        .query_session_catalog(&SessionQuery {
+            limit: Some(0),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(count_only.summaries.is_empty());
+    assert_eq!(count_only.total_count, 3);
+    assert!(count_only.has_more);
 }
 
 #[tokio::test]
@@ -1297,6 +1336,7 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
     let dir = tempdir().unwrap();
     let root_id = SessionId::new("rebuild-root");
     let child_id = SessionId::new("rebuild-child");
+    let corrupt_id = SessionId::new("rebuild-corrupt");
 
     let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
     repo.create_session(started_event_with(
@@ -1308,9 +1348,45 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
     ))
     .await
     .unwrap();
-    repo.append_events_and_sync(vec![user_event(&root_id, "根会话索引重建测试")])
-        .await
-        .unwrap();
+    repo.append_events_and_sync(vec![
+        user_event(&root_id, "根会话索引重建测试"),
+        user_event(&root_id, &"压缩前填充文本 ".repeat(800)),
+    ])
+    .await
+    .unwrap();
+    // 压缩重写后验证冷扫描重建也能收录新的压缩摘要，与热读模型一致。
+    let before_compact = repo.session_read_model(&root_id).await.unwrap();
+    let rewrite = DurableEvent::session(
+        root_id.clone(),
+        DurableEventPayload::TranscriptRewritten {
+            source_seq: before_compact.stats.last_seq,
+            source_fingerprint: transcript_prefix_fingerprint(
+                &before_compact.system_prompt.text,
+                &before_compact
+                    .model_context
+                    .messages
+                    .iter()
+                    .map(|message| message.message.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            messages: vec![TranscriptMessage::plain(LlmMessage::user(
+                "压缩后的新摘要关键词 重建测试",
+            ))],
+            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                trigger: "manual".into(),
+                pre_tokens: 100,
+                post_tokens: 10,
+                summary: "压缩后的新摘要关键词".into(),
+                transcript_path: None,
+                strategy: CompactStrategy::Manual {
+                    keep_recent_turns: None,
+                },
+            }),
+        },
+    );
+    repo.append_events_and_sync(vec![rewrite]).await.unwrap();
+
     repo.create_session(started_event_with(
         &child_id,
         "/workspace",
@@ -1323,43 +1399,72 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
     repo.append_events_and_sync(vec![user_event(&child_id, "子会话索引重建测试")])
         .await
         .unwrap();
+    repo.create_session(started_event_with(
+        &corrupt_id,
+        "/workspace",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let corrupt_dir = repo.find_session_dir(&corrupt_id).await.unwrap();
     let index_path = repo.index.db_path().to_path_buf();
     drop(repo);
 
-    // 场景 A：schema user_version 不匹配时自动重建并从 JSONL 补齐索引。
+    std::fs::write(
+        FileSystemSessionRepository::event_log_path(&corrupt_dir, &corrupt_id),
+        "not json\n",
+    )
+    .unwrap();
+
+    // 场景 A：schema user_version 不匹配时自动重建，从 JSONL 补齐压缩摘要并保留坏日志诊断计数。
     {
         let conn = rusqlite::Connection::open(&index_path).unwrap();
         conn.execute_batch("PRAGMA user_version = 999;").unwrap();
     }
     let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
     let hits = reopened
-        .query_session_summaries(&SessionQuery {
+        .query_session_catalog(&SessionQuery {
             text: Some("重建测试".into()),
             include_subagents: true,
             ..SessionQuery::default()
         })
         .await
         .unwrap();
-    assert_eq!(hits.len(), 2);
+    assert_eq!(hits.summaries.len(), 2);
+    assert_eq!(hits.total_count, 2);
+    assert_eq!(hits.corrupt_log_count, 1);
+
+    let compacted_hit = reopened
+        .query_session_catalog(&SessionQuery {
+            text: Some("压缩后的新摘要关键词".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(compacted_hit.summaries.len(), 1);
+    assert_eq!(compacted_hit.summaries[0].session_id, root_id);
+    assert_eq!(compacted_hit.corrupt_log_count, 1);
 
     // 场景 B：cold_summaries 已预热时外部删除 SQLite 文件，查询仍应检测缺失并从 JSONL 自愈。
     let _ = reopened.list_all_session_summaries().await.unwrap();
     reopened.index.close_connection();
     std::fs::remove_file(&index_path).unwrap();
     let healed = reopened
-        .query_session_summaries(&SessionQuery {
-            text: Some("根会话索引".into()),
+        .query_session_catalog(&SessionQuery {
+            text: Some("压缩后的新摘要关键词".into()),
             ..SessionQuery::default()
         })
         .await
         .unwrap();
-    assert_eq!(healed.len(), 1);
-    assert_eq!(healed[0].session_id, root_id);
+    assert_eq!(healed.summaries.len(), 1);
+    assert_eq!(healed.summaries[0].session_id, root_id);
 
     // 场景 C：recycle / restore / delete 同步维护索引状态。
     reopened.recycle_session(&child_id).await.unwrap();
     let after_recycle = reopened
-        .query_session_summaries(&SessionQuery {
+        .query_session_catalog(&SessionQuery {
             text: Some("重建测试".into()),
             include_subagents: true,
             ..SessionQuery::default()
@@ -1368,6 +1473,7 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
         .unwrap();
     assert_eq!(
         after_recycle
+            .summaries
             .iter()
             .map(|summary| &summary.session_id)
             .collect::<Vec<_>>(),
@@ -1385,24 +1491,25 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
 
     reopened.restore_session(&child_id).await.unwrap();
     let after_restore = reopened
-        .query_session_summaries(&SessionQuery {
+        .query_session_catalog(&SessionQuery {
             text: Some("重建测试".into()),
             include_subagents: true,
             ..SessionQuery::default()
         })
         .await
         .unwrap();
-    assert_eq!(after_restore.len(), 2);
+    assert_eq!(after_restore.summaries.len(), 2);
 
     reopened.delete_session(&root_id).await.unwrap();
     assert!(
         reopened
-            .query_session_summaries(&SessionQuery {
+            .query_session_catalog(&SessionQuery {
                 include_subagents: true,
                 ..SessionQuery::default()
             })
             .await
             .unwrap()
+            .summaries
             .is_empty()
     );
 }

@@ -6,20 +6,24 @@ use astrcode_core::{
     types::SessionId,
     user_input::UserInput,
 };
-use astrcode_protocol::http::{
-    CommandCompletionItemDto, CommandCompletionRequest, CommandCompletionResponse,
-    CommandInvokeRequest, CommandInvokeResponse, CompactSessionRequest, CompactSessionResponse,
-    ConfigureSessionModelRequest, ConfigureSessionToolsRequest, ConfigureSessionToolsResponse,
-    ConversationCursorDto, ConversationItemsPageResponseDto, ConversationTimelineCursorDto,
-    CreateSessionRequest, CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest,
-    PromptSubmitResponse, SessionListItemDto, SessionListResponseDto, SessionModelResponseDto,
-    SlashCommandListResponseDto, ToolApprovalRequest, ToolSelectionDto,
+use astrcode_protocol::{
+    http::{
+        CommandCompletionItemDto, CommandCompletionRequest, CommandCompletionResponse,
+        CommandInvokeRequest, CommandInvokeResponse, CompactSessionRequest, CompactSessionResponse,
+        ConfigureSessionModelRequest, ConfigureSessionToolsRequest, ConfigureSessionToolsResponse,
+        ConversationCursorDto, ConversationItemsPageResponseDto, ConversationTimelineCursorDto,
+        CreateSessionRequest, CreateSessionResponseDto, DeleteProjectResponseDto, PromptRequest,
+        PromptSubmitResponse, SessionListItemDto, SessionListResponseDto, SessionModelResponseDto,
+        SlashCommandListResponseDto, ToolApprovalRequest, ToolSelectionDto,
+    },
+    wire::PhaseDto,
 };
 use astrcode_runtime::session_command_contract::{
     CommandInvocation, HandlerError, PromptSubmission,
 };
 use astrcode_session::compaction::ManualCompactionOutcome;
 use astrcode_session_projection::SessionSummary;
+use astrcode_storage::SessionQuery;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -42,6 +46,65 @@ use super::super::{
     session_read_error_response,
 };
 use crate::protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_dto};
+
+const MAX_SESSION_LIST_LIMIT: usize = 500;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::http) struct ListSessionsParams {
+    q: Option<String>,
+    working_dir: Option<String>,
+    parent_session_id: Option<String>,
+    model_id: Option<String>,
+    phase: Option<PhaseDto>,
+    include_subagents: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+impl ListSessionsParams {
+    fn into_session_query(self) -> Option<SessionQuery> {
+        let text = non_empty_trimmed(self.q);
+        let working_dir = self.working_dir.filter(|dir| !dir.is_empty());
+        let parent_session_id =
+            non_empty_trimmed(self.parent_session_id).map(|id| Some(SessionId::from(id)));
+        let model_id = non_empty_trimmed(self.model_id);
+        let phase = self.phase.map(Into::into);
+        let include_subagents = self.include_subagents.unwrap_or(false);
+        let limit = self.limit.map(|limit| limit.min(MAX_SESSION_LIST_LIMIT));
+        let offset = self.offset.unwrap_or(0);
+
+        let is_unfiltered = text.is_none()
+            && working_dir.is_none()
+            && parent_session_id.is_none()
+            && model_id.is_none()
+            && phase.is_none()
+            && !include_subagents
+            && limit.is_none()
+            && offset == 0;
+        if is_unfiltered {
+            return None;
+        }
+
+        Some(SessionQuery {
+            text,
+            working_dir,
+            parent_session_id,
+            model_id,
+            phase,
+            include_subagents,
+            limit,
+            offset,
+        })
+    }
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,9 +281,19 @@ fn normalized_tool_names(names: Vec<String>) -> Result<Vec<String>, String> {
     astrcode_core::tool::validated_tool_names(names).map_err(|error| error.to_string())
 }
 
-pub(in crate::http) async fn list_sessions(State(state): State<HttpState>) -> Response {
-    match state.app.runtime().session_manager().list_catalog().await {
+pub(in crate::http) async fn list_sessions(
+    State(state): State<HttpState>,
+    Query(params): Query<ListSessionsParams>,
+) -> Response {
+    let manager = state.app.runtime().session_manager();
+    let result = match params.into_session_query() {
+        Some(query) => manager.query_catalog(&query).await,
+        None => manager.list_catalog().await,
+    };
+    match result {
         Ok(catalog) => Json(SessionListResponseDto {
+            total_count: u32::try_from(catalog.total_count).unwrap_or(u32::MAX),
+            has_more: catalog.has_more,
             sessions: catalog.summaries.into_iter().map(summary_to_dto).collect(),
             unsupported_log_count: catalog.unsupported_log_count,
             corrupt_log_count: catalog.corrupt_log_count,
@@ -679,6 +752,48 @@ fn summary_to_dto(summary: SessionSummary) -> SessionListItemDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_sessions_params_maps_filters_and_treats_blank_query_as_unfiltered() {
+        assert!(ListSessionsParams::default().into_session_query().is_none());
+        assert!(
+            ListSessionsParams {
+                q: Some("   ".into()),
+                working_dir: Some(String::new()),
+                parent_session_id: Some(" ".into()),
+                model_id: Some(String::new()),
+                include_subagents: Some(false),
+                offset: Some(0),
+                ..ListSessionsParams::default()
+            }
+            .into_session_query()
+            .is_none()
+        );
+
+        let query = ListSessionsParams {
+            q: Some("  sqlite 索引 ".into()),
+            working_dir: Some("/repo-a".into()),
+            parent_session_id: Some("root-1".into()),
+            model_id: Some("gpt-5".into()),
+            phase: Some(PhaseDto::CallingTool),
+            include_subagents: Some(true),
+            limit: Some(9_999),
+            offset: Some(10),
+        }
+        .into_session_query()
+        .expect("non-empty params should produce a SessionQuery");
+        assert_eq!(query.text.as_deref(), Some("sqlite 索引"));
+        assert_eq!(query.working_dir.as_deref(), Some("/repo-a"));
+        assert_eq!(
+            query.parent_session_id,
+            Some(Some(SessionId::new("root-1")))
+        );
+        assert_eq!(query.model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(query.phase, Some(astrcode_core::event::Phase::CallingTool));
+        assert!(query.include_subagents);
+        assert_eq!(query.limit, Some(MAX_SESSION_LIST_LIMIT));
+        assert_eq!(query.offset, 10);
+    }
 
     #[test]
     fn approval_errors_preserve_not_found_and_busy_statuses() {

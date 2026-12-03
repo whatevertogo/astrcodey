@@ -336,6 +336,12 @@ pub struct SessionListItemDto {
 #[serde(rename_all = "camelCase")]
 pub struct SessionListResponseDto {
     pub sessions: Vec<SessionListItemDto>,
+    /// 符合当前查询条件的匹配会话总数（未分页前）。
+    #[serde(default)]
+    pub total_count: u32,
+    /// 当前页之后是否仍有更多匹配会话。
+    #[serde(default)]
+    pub has_more: bool,
     #[serde(default)]
     pub unsupported_log_count: u32,
     #[serde(default)]

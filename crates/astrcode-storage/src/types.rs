@@ -1,9 +1,17 @@
-use astrcode_core::{event::Phase, llm::LlmMessage, types::SessionId};
-use astrcode_session_projection::SessionSummary;
+use astrcode_core::{
+    event::Phase,
+    llm::{LlmMessage, LlmRole},
+    types::SessionId,
+};
+use astrcode_session_projection::{SessionReadModel, SessionSummary};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct SessionCatalog {
     pub summaries: Vec<SessionSummary>,
+    /// 符合当前查询条件的总会话数（未分页前）；无参列举时等于 `summaries.len()`。
+    pub total_count: usize,
+    /// 当前分页之后是否仍有更多匹配会话。
+    pub has_more: bool,
     pub unsupported_log_count: u32,
     pub corrupt_log_count: u32,
 }
@@ -34,13 +42,7 @@ impl SessionQuery {
         self.include_subagents || matches!(self.parent_session_id.as_ref(), Some(Some(_)))
     }
 
-    /// 按与 SQLite 索引一致的语义对内存摘要执行结构化筛选与多词 AND 文本匹配。
-    pub(crate) fn matches_summary(
-        &self,
-        summary: &SessionSummary,
-        is_root: bool,
-        search_text: &str,
-    ) -> bool {
+    fn matches_structured(&self, summary: &SessionSummary, is_root: bool) -> bool {
         if let Some(working_dir) = self.working_dir.as_deref()
             && summary.working_dir != working_dir
         {
@@ -64,33 +66,73 @@ impl SessionQuery {
         {
             return false;
         }
-        if let Some(text) = self
+        true
+    }
+
+    fn normalized_text_tokens(&self) -> Vec<String> {
+        let Some(text) = self
             .text
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
-        {
-            let haystack = format!(
-                "{} {} {} {}",
-                summary.first_user_message.as_deref().unwrap_or(""),
-                summary.working_dir,
-                summary.model_id,
-                search_text
-            )
-            .to_lowercase();
-            for token in text.split_whitespace() {
-                if !haystack.contains(&token.to_lowercase()) {
-                    return false;
-                }
-            }
-        }
-        true
+        else {
+            return Vec::new();
+        };
+        text.split_whitespace().map(str::to_lowercase).collect()
     }
 
-    pub(crate) fn sort_and_paginate(
+    /// 对仅有摘要的记录（默认实现或 SQLite 不可用回退路径）执行结构化筛选与多词 AND 匹配。
+    pub(crate) fn matches_summary(&self, summary: &SessionSummary, is_root: bool) -> bool {
+        if !self.matches_structured(summary, is_root) {
+            return false;
+        }
+        let tokens = self.normalized_text_tokens();
+        if tokens.is_empty() {
+            return true;
+        }
+        let haystack = summary_metadata_haystack(summary);
+        tokens.iter().all(|token| haystack.contains(token))
+    }
+
+    /// 对内存热会话完整读模型执行匹配：无文本搜索时零分配，有文本搜索时覆盖全量对话消息。
+    pub(crate) fn matches_read_model(
+        &self,
+        summary: &SessionSummary,
+        model: &SessionReadModel,
+        is_root: bool,
+    ) -> bool {
+        if !self.matches_structured(summary, is_root) {
+            return false;
+        }
+        let mut remaining = self.normalized_text_tokens();
+        if remaining.is_empty() {
+            return true;
+        }
+        let metadata = summary_metadata_haystack(summary);
+        remaining.retain(|token| !metadata.contains(token));
+        if remaining.is_empty() {
+            return true;
+        }
+        for sequenced in &model.model_context.messages {
+            if !matches!(sequenced.message.role, LlmRole::User | LlmRole::Assistant) {
+                continue;
+            }
+            let text = sequenced.message.joined_display_text(" ").to_lowercase();
+            remaining.retain(|token| !text.contains(token));
+            if remaining.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn paginate_catalog(
         &self,
         mut summaries: Vec<SessionSummary>,
-    ) -> Vec<SessionSummary> {
+        total_count: usize,
+        unsupported_log_count: u32,
+        corrupt_log_count: u32,
+    ) -> SessionCatalog {
         summaries.sort_by(|left, right| {
             right
                 .updated_at
@@ -98,11 +140,29 @@ impl SessionQuery {
                 .then_with(|| left.session_id.cmp(&right.session_id))
         });
         let paged = summaries.into_iter().skip(self.offset);
-        match self.limit {
+        let page: Vec<SessionSummary> = match self.limit {
             Some(limit) => paged.take(limit).collect(),
             None => paged.collect(),
+        };
+        let has_more = self.offset.saturating_add(page.len()) < total_count;
+        SessionCatalog {
+            summaries: page,
+            total_count,
+            has_more,
+            unsupported_log_count,
+            corrupt_log_count,
         }
     }
+}
+
+fn summary_metadata_haystack(summary: &SessionSummary) -> String {
+    format!(
+        "{} {} {}",
+        summary.first_user_message.as_deref().unwrap_or(""),
+        summary.working_dir,
+        summary.model_id
+    )
+    .to_lowercase()
 }
 
 #[derive(Debug, Clone)]

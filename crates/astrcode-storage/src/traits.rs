@@ -460,8 +460,12 @@ pub trait SessionReader: Send + Sync {
     }
 
     async fn list_session_catalog(&self) -> Result<SessionCatalog, StorageError> {
+        let summaries = self.list_session_summaries().await?;
+        let total_count = summaries.len();
         Ok(SessionCatalog {
-            summaries: self.list_session_summaries().await?,
+            summaries,
+            total_count,
+            has_more: false,
             ..SessionCatalog::default()
         })
     }
@@ -475,20 +479,31 @@ pub trait SessionReader: Send + Sync {
     }
 
     /// Queries active session summaries with optional full-text search, structured filters,
-    /// `updated_at DESC, session_id ASC` ordering, and pagination.
-    async fn query_session_summaries(
+    /// `updated_at DESC, session_id ASC` ordering, pagination metadata, and log diagnostics.
+    async fn query_session_catalog(
         &self,
         query: &SessionQuery,
-    ) -> Result<Vec<SessionSummary>, StorageError> {
-        let mut summaries = if query.includes_subagents() {
-            self.list_all_session_summaries().await?
-        } else {
-            self.list_session_summaries().await?
-        };
-        summaries.retain(|summary| {
-            query.matches_summary(summary, summary.parent_session_id.is_none(), "")
-        });
-        Ok(query.sort_and_paginate(summaries))
+    ) -> Result<SessionCatalog, StorageError> {
+        let (mut summaries, unsupported_log_count, corrupt_log_count) =
+            if query.includes_subagents() {
+                (self.list_all_session_summaries().await?, 0, 0)
+            } else {
+                let catalog = self.list_session_catalog().await?;
+                (
+                    catalog.summaries,
+                    catalog.unsupported_log_count,
+                    catalog.corrupt_log_count,
+                )
+            };
+        summaries
+            .retain(|summary| query.matches_summary(summary, summary.parent_session_id.is_none()));
+        let total_count = summaries.len();
+        Ok(query.paginate_catalog(
+            summaries,
+            total_count,
+            unsupported_log_count,
+            corrupt_log_count,
+        ))
     }
 }
 

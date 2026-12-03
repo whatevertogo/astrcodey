@@ -2072,6 +2072,202 @@ async fn session_routes_distinguish_incompatible_corrupt_and_missing_event_logs(
 }
 
 #[tokio::test]
+async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
+    use astrcode_core::event::ParentSessionRef;
+
+    let temp = tempfile::tempdir().unwrap();
+    let projects_base = temp.path().join("projects");
+    let config_path = temp.path().join("config.toml");
+    let repository =
+        astrcode_storage::testing::filesystem_session_repository(projects_base.clone());
+
+    let root_a = SessionId::new("http-root-a");
+    let root_b = SessionId::new("http-root-b");
+    let child_a = SessionId::new("http-child-a");
+    let corrupt_id = SessionId::new("http-corrupt");
+
+    let user_msg = |session_id: &SessionId, text: &str| {
+        DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: text.into(),
+                attachments: vec![],
+                accepted_seq: None,
+            },
+        )
+    };
+
+    repository
+        .create_session(session_started_event_for_test(
+            root_a.clone(),
+            "/repo-alpha",
+            "claude-opus",
+        ))
+        .await
+        .unwrap();
+    repository
+        .append_events_and_sync(vec![
+            user_msg(&root_a, "设计 SQLite 索引方案"),
+            user_msg(&root_a, "后续补充：支持中文检索与分页"),
+        ])
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    repository
+        .create_session(session_started_event_for_test(
+            root_b.clone(),
+            "/repo-beta",
+            "gpt-5",
+        ))
+        .await
+        .unwrap();
+    repository
+        .append_events_and_sync(vec![
+            user_msg(&root_b, "修复句柄释放问题"),
+            DurableEvent::turn(
+                root_b.clone(),
+                new_turn_id(),
+                DurableEventPayload::TurnStarted,
+            ),
+        ])
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut child_started =
+        session_started_event_for_test(child_a.clone(), "/repo-alpha", "claude-opus");
+    let DurableEventPayload::SessionStarted(started) = &mut child_started.payload else {
+        unreachable!("test fixture must contain SessionStarted");
+    };
+    started.parent = Some(ParentSessionRef {
+        session_id: root_a.clone(),
+    });
+    started.source_extension = Some("subagent".into());
+    repository.create_session(child_started).await.unwrap();
+    repository
+        .append_events_and_sync(vec![user_msg(&child_a, "子任务验证 SQLite 检索")])
+        .await
+        .unwrap();
+    repository
+        .create_session(session_started_event_for_test(
+            corrupt_id.clone(),
+            "/repo-alpha",
+            "claude-opus",
+        ))
+        .await
+        .unwrap();
+    let corrupt_dir = repository
+        .session_store_dir(&corrupt_id)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(repository);
+    fs::write(
+        corrupt_dir.join(format!("session-{corrupt_id}.jsonl")),
+        "corrupted json\n",
+    )
+    .unwrap();
+
+    let app = router(
+        runtime_with_event_store(
+            Arc::new(immediate_llm()),
+            Arc::new(astrcode_storage::testing::filesystem_session_repository(
+                projects_base,
+            )),
+            config_path,
+            Vec::new(),
+        )
+        .await,
+    )
+    .unwrap();
+
+    let ids = |listing: &SessionListResponseDto| -> Vec<String> {
+        listing
+            .sessions
+            .iter()
+            .map(|item| item.session_id.clone())
+            .collect()
+    };
+
+    // 默认无参数仅返回根会话，并上报 totalCount / hasMore / corruptLogCount
+    let default_list = get_json::<SessionListResponseDto>(app.clone(), "/api/sessions").await;
+    assert_eq!(default_list.total_count, 2);
+    assert!(!default_list.has_more);
+    assert_eq!(default_list.corrupt_log_count, 1);
+    assert_eq!(ids(&default_list), vec!["http-root-a", "http-root-b"]);
+
+    // 中文 FTS5 trigram 命中非首条消息正文（"中文检索"），且保留坏日志诊断计数
+    let chinese_fts = get_json::<SessionListResponseDto>(
+        app.clone(),
+        "/api/sessions?q=%E4%B8%AD%E6%96%87%E6%A3%80%E7%B4%A2",
+    )
+    .await;
+    assert_eq!(chinese_fts.total_count, 1);
+    assert!(!chinese_fts.has_more);
+    assert_eq!(chinese_fts.corrupt_log_count, 1);
+    assert_eq!(ids(&chinese_fts), vec!["http-root-a"]);
+
+    // 中英文多词 AND + includeSubagents=true（"SQLITE 检索"）
+    let with_subagents = get_json::<SessionListResponseDto>(
+        app.clone(),
+        "/api/sessions?q=SQLITE+%E6%A3%80%E7%B4%A2&includeSubagents=true",
+    )
+    .await;
+    assert_eq!(with_subagents.total_count, 2);
+    assert!(!with_subagents.has_more);
+    assert_eq!(ids(&with_subagents), vec!["http-child-a", "http-root-a"]);
+
+    // 按父会话 ID 过滤子会话
+    let by_parent = get_json::<SessionListResponseDto>(
+        app.clone(),
+        "/api/sessions?parentSessionId=http-root-a",
+    )
+    .await;
+    assert_eq!(by_parent.total_count, 1);
+    assert_eq!(ids(&by_parent), vec!["http-child-a"]);
+
+    // 按 workingDir + modelId + phase 组合过滤
+    let structured = get_json::<SessionListResponseDto>(
+        app.clone(),
+        "/api/sessions?workingDir=%2Frepo-beta&modelId=gpt-5&phase=thinking",
+    )
+    .await;
+    assert_eq!(structured.total_count, 1);
+    assert_eq!(ids(&structured), vec!["http-root-b"]);
+
+    // 分页遵循 updated_at DESC 顺序并精确返回 totalCount / hasMore / limit=0
+    let page0 =
+        get_json::<SessionListResponseDto>(app.clone(), "/api/sessions?limit=1&offset=0").await;
+    let page1 =
+        get_json::<SessionListResponseDto>(app.clone(), "/api/sessions?limit=1&offset=1").await;
+    let count_only = get_json::<SessionListResponseDto>(app.clone(), "/api/sessions?limit=0").await;
+    assert_eq!(page0.total_count, 2);
+    assert!(page0.has_more);
+    assert_eq!(page0.corrupt_log_count, 1);
+    assert_eq!(ids(&page0), vec!["http-root-b"]);
+    assert_eq!(page1.total_count, 2);
+    assert!(!page1.has_more);
+    assert_eq!(ids(&page1), vec!["http-root-a"]);
+    assert_eq!(count_only.total_count, 2);
+    assert!(count_only.has_more);
+    assert!(count_only.sessions.is_empty());
+
+    // 非法 phase 参数应返回 400 Bad Request
+    let invalid = app
+        .clone()
+        .oneshot(
+            Request::get("/api/sessions?phase=not_a_phase")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapshot_contract() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime)).unwrap();

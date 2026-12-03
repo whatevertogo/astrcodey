@@ -1,7 +1,7 @@
 //! Durable event consumer 状态:`event-consumers/<sha256(consumer_id)>.state.json`。
 //!
-//! 每个 consumer 一个状态文件,read-modify-write 周期在 commit lane 与
-//! consumer state lane 双重串行下执行(见 [`SessionMeta::edit_consumer_state`])。
+//! 每个 consumer 一个状态文件,read-modify-write 周期在 `consumer_state_lane` 串行下执行,
+//! 并基于已发布水印校验序号上界(见 [`SessionMeta::edit_consumer_state`])。
 
 use std::path::{Path, PathBuf};
 
@@ -129,8 +129,7 @@ pub(super) async fn read_event_consumer_state(
 }
 
 impl SessionMeta {
-    /// 在 commit lane 与 consumer state lane 下执行一个 consumer 状态的
-    /// read-modify-write 周期。
+    /// 在 `consumer_state_lane` 串行保护下执行一个 consumer 状态的 read-modify-write 周期。
     ///
     /// `seq_bound` 给出错误文案名词与上界 seq:越过当前事件日志末尾的
     /// checkpoint/failure 直接拒绝。闭包收到可变的内存状态与当前事件数。

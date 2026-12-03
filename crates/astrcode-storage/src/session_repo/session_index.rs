@@ -14,7 +14,7 @@ use std::{
 use astrcode_core::{
     config::SessionModelOverride,
     event::{DurableEventPayload, EVENT_FORMAT_VERSION, Phase},
-    llm::LlmRole,
+    llm::{LlmMessage, LlmRole},
     types::{SessionId, utf8_prefix},
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
@@ -25,8 +25,8 @@ use super::{dir_scan::is_subagent_dir, log_stamp::LogStamp};
 use crate::SessionQuery;
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
-const SCHEMA_VERSION: i32 = 1;
-const MAX_SEARCH_TEXT_BYTES: usize = 4 * 1024;
+const SCHEMA_VERSION: i32 = 2;
+const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 const SCHEMA_SQL: &str = r#"
@@ -189,9 +189,15 @@ pub(super) struct IndexedSessionEntry {
     pub(super) summary: SessionSummary,
 }
 
+/// SQLite 冷查询页：携带当前页候选行与未分页前冷会话匹配总数。
+pub(super) struct ColdQueryResult {
+    pub(super) summaries: Vec<SessionSummary>,
+    pub(super) total_count: usize,
+}
+
 /// 冷查询对账结果：稳态直接返回查询结果，仅在缺失行时要求调用方从 JSONL 补齐。
 pub(super) enum ColdQueryPlan {
-    Ready(Vec<SessionSummary>),
+    Ready(ColdQueryResult),
     NeedsBackfill(Vec<SessionId>),
 }
 
@@ -203,13 +209,22 @@ pub(crate) struct SearchTextCollector {
 
 impl SearchTextCollector {
     pub(crate) fn observe(&mut self, payload: &DurableEventPayload) {
-        let piece = match payload {
+        match payload {
             DurableEventPayload::UserMessage { text, .. }
             | DurableEventPayload::AssistantMessage { text, .. }
-            | DurableEventPayload::RecapGenerated { text, .. } => text.as_str(),
-            _ => return,
-        };
-        push_search_snippet(&mut self.text, piece);
+            | DurableEventPayload::RecapGenerated { text, .. } => {
+                push_search_snippet(&mut self.text, text);
+            },
+            DurableEventPayload::TranscriptRewritten { messages, .. } => {
+                // 压缩重写替换历史前缀；重置摘录以与 SessionReadModel 保持一致。
+                self.text.clear();
+                collect_messages_search_text(
+                    &mut self.text,
+                    messages.iter().map(|entry| &entry.message),
+                );
+            },
+            _ => {},
+        }
     }
 
     pub(crate) fn finish(self) -> String {
@@ -222,17 +237,31 @@ impl SearchTextCollector {
 /// 重复重建。
 pub(super) fn extract_search_text_from_model(model: &SessionReadModel) -> String {
     let mut text = String::new();
-    for sequenced in &model.model_context.messages {
-        if !matches!(sequenced.message.role, LlmRole::User | LlmRole::Assistant) {
+    collect_messages_search_text(
+        &mut text,
+        model
+            .model_context
+            .messages
+            .iter()
+            .map(|sequenced| sequenced.message.as_ref()),
+    );
+    text
+}
+
+fn collect_messages_search_text<'a>(
+    buffer: &mut String,
+    messages: impl Iterator<Item = &'a LlmMessage>,
+) {
+    for message in messages {
+        if !matches!(message.role, LlmRole::User | LlmRole::Assistant) {
             continue;
         }
-        if text.len() >= MAX_SEARCH_TEXT_BYTES {
+        if buffer.len() >= MAX_SEARCH_TEXT_BYTES {
             break;
         }
-        let piece = sequenced.message.joined_display_text(" ");
-        push_search_snippet(&mut text, &piece);
+        let piece = message.joined_display_text(" ");
+        push_search_snippet(buffer, &piece);
     }
-    text
 }
 
 fn push_search_snippet(buffer: &mut String, piece: &str) {
@@ -527,7 +556,7 @@ impl SessionIndex {
         query: &SessionQuery,
         exclude_ids: &HashSet<SessionId>,
         fetch_limit: Option<usize>,
-    ) -> Option<Vec<SessionSummary>> {
+    ) -> Option<ColdQueryResult> {
         self.with_conn("query session summaries", |conn| {
             run_cold_query(conn, query, exclude_ids, fetch_limit)
         })
@@ -598,13 +627,8 @@ fn run_cold_query(
     query: &SessionQuery,
     exclude_ids: &HashSet<SessionId>,
     fetch_limit: Option<usize>,
-) -> rusqlite::Result<Vec<SessionSummary>> {
-    let mut sql = String::from(
-        "SELECT s.session_id, s.created_at, s.updated_at, s.working_dir, s.model_id,
-                s.model_override_profile, s.model_override_id, s.parent_session_id,
-                s.phase, s.latest_cursor, s.first_user_message, s.source_extension
-         FROM sessions AS s",
-    );
+) -> rusqlite::Result<ColdQueryResult> {
+    let mut from_clause = String::from(" FROM sessions AS s");
     let mut conditions = vec![
         "s.is_recycled = 0".to_owned(),
         "s.event_format_version = ?".to_owned(),
@@ -613,7 +637,7 @@ fn run_cold_query(
 
     let (fts_match, short_tokens) = split_search_tokens(query.text.as_deref());
     if let Some(fts_expr) = fts_match {
-        sql.push_str(" JOIN sessions_fts ON sessions_fts.rowid = s.rowid");
+        from_clause.push_str(" JOIN sessions_fts ON sessions_fts.rowid = s.rowid");
         conditions.push("sessions_fts MATCH ?".to_owned());
         bind_values.push(Value::Text(fts_expr));
     }
@@ -657,23 +681,55 @@ fn run_cold_query(
         }
     }
 
-    sql.push_str(" WHERE ");
-    sql.push_str(&conditions.join(" AND "));
-    sql.push_str(" ORDER BY s.updated_at DESC, s.session_id ASC");
+    let from_where = format!("{from_clause} WHERE {}", conditions.join(" AND "));
+    let count_matching = || -> rusqlite::Result<usize> {
+        let count_sql = format!("SELECT count(*){from_where}");
+        let raw: i64 = conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(bind_values.iter()),
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(raw).unwrap_or(0))
+    };
+
+    if fetch_limit == Some(0) {
+        return Ok(ColdQueryResult {
+            summaries: Vec::new(),
+            total_count: count_matching()?,
+        });
+    }
+
+    let total_count_from_sql = if fetch_limit.is_some() {
+        Some(count_matching()?)
+    } else {
+        None
+    };
+
+    let mut select_sql = format!(
+        "SELECT s.session_id, s.created_at, s.updated_at, s.working_dir, s.model_id,
+                s.model_override_profile, s.model_override_id, s.parent_session_id,
+                s.phase, s.latest_cursor, s.first_user_message, s.source_extension
+         {from_where}
+         ORDER BY s.updated_at DESC, s.session_id ASC"
+    );
     if let Some(limit) = fetch_limit {
-        sql.push_str(" LIMIT ?");
+        select_sql.push_str(" LIMIT ?");
         bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
     }
 
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&select_sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_values.iter()))?;
-    let mut results = Vec::new();
+    let mut summaries = Vec::new();
     while let Some(row) = rows.next()? {
         if let Some(summary) = decode_summary_columns(row)? {
-            results.push(summary);
+            summaries.push(summary);
         }
     }
-    Ok(results)
+    let total_count = total_count_from_sql.unwrap_or(summaries.len());
+    Ok(ColdQueryResult {
+        summaries,
+        total_count,
+    })
 }
 
 /// 将搜索文本拆分为 FTS5 trigram 表达式（>=3 字符词项）与短词项（1~2 字符），防止 FTS5 语法注入。

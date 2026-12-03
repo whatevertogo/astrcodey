@@ -43,6 +43,7 @@ import type {
   PromptSubmitResponse,
   ProviderCatalogView,
   RemoveProfileResponse,
+  SessionListQuery,
   SessionListResponse,
   SessionModelInfo,
   SlashCommandListResponse,
@@ -133,8 +134,23 @@ export async function createSession(
   })
 }
 
-export async function listSessions(): Promise<SessionListResponse> {
-  return request<SessionListResponse>('/api/sessions')
+export async function listSessions(
+  params?: SessionListQuery
+): Promise<SessionListResponse> {
+  const query = new URLSearchParams()
+  if (params?.q) query.set('q', params.q)
+  if (params?.workingDir) query.set('workingDir', params.workingDir)
+  if (params?.parentSessionId)
+    query.set('parentSessionId', params.parentSessionId)
+  if (params?.modelId) query.set('modelId', params.modelId)
+  if (params?.phase) query.set('phase', params.phase)
+  if (params?.includeSubagents != null) {
+    query.set('includeSubagents', String(params.includeSubagents))
+  }
+  if (params?.limit != null) query.set('limit', String(params.limit))
+  if (params?.offset != null) query.set('offset', String(params.offset))
+  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  return request<SessionListResponse>(`/api/sessions${suffix}`)
 }
 
 export async function getConversationState(

@@ -19,7 +19,7 @@ use super::{
     FileSystemSessionRepository, SessionMeta, corrupt_projection,
     dir_scan::is_subagent_dir,
     log_stamp::LogStamp,
-    session_index::{ColdQueryPlan, IndexedSessionUpsert, extract_search_text_from_model},
+    session_index::{ColdQueryPlan, IndexedSessionUpsert},
     validate_storage_session_id,
 };
 use crate::{
@@ -241,37 +241,37 @@ impl SessionReader for FileSystemSessionRepository {
 
     async fn list_session_catalog(&self) -> Result<SessionCatalog, StorageError> {
         let locations = self.list_root_session_locations().await?;
-        self.catalog_for_locations(locations, true).await
+        self.catalog_for_locations(&locations, true).await
     }
 
     async fn list_all_session_summaries(&self) -> Result<Vec<SessionSummary>, StorageError> {
         let locations = self.list_all_session_locations().await?;
         Ok(self
-            .catalog_for_locations(locations, false)
+            .catalog_for_locations(&locations, false)
             .await?
             .summaries)
     }
 
-    async fn query_session_summaries(
+    async fn query_session_catalog(
         &self,
         query: &SessionQuery,
-    ) -> Result<Vec<SessionSummary>, StorageError> {
+    ) -> Result<SessionCatalog, StorageError> {
         let root_only = !query.includes_subagents();
         let locations = if root_only {
             self.list_root_session_locations().await?
         } else {
             self.list_all_session_locations().await?
         };
-        let catalog = self
-            .catalog_for_locations(locations.clone(), root_only)
-            .await?;
+        let catalog = self.catalog_for_locations(&locations, root_only).await?;
+        let unsupported_log_count = catalog.unsupported_log_count;
+        let corrupt_log_count = catalog.corrupt_log_count;
         let valid_active_ids: HashSet<SessionId> = catalog
             .summaries
             .iter()
             .map(|summary| summary.session_id.clone())
             .collect();
 
-        // 热会话可能包含尚未 sync 落盘的缓冲追加事件，统一用内存读模型快照叠加过滤。
+        // 热会话可能包含尚未 sync 落盘的缓冲追加事件，统一用内存完整读模型快照叠加过滤。
         let open_metas: Vec<Arc<SessionMeta>> = {
             let sessions = self.sessions.read();
             valid_active_ids
@@ -285,8 +285,7 @@ impl SessionReader for FileSystemSessionRepository {
             let model = meta.visibility.snapshot();
             let summary = model.to_summary();
             exclude_ids.insert(summary.session_id.clone());
-            let search_text = extract_search_text_from_model(&model);
-            if query.matches_summary(&summary, !is_subagent_dir(&meta.dir), &search_text) {
+            if query.matches_read_model(&summary, &model, !is_subagent_dir(&meta.dir)) {
                 hot_matches.push(summary);
             }
         }
@@ -297,9 +296,13 @@ impl SessionReader for FileSystemSessionRepository {
             .cloned()
             .collect::<Vec<_>>();
         let fetch_limit = query.limit.map(|limit| {
-            limit
-                .saturating_add(query.offset)
-                .saturating_add(hot_matches.len())
+            if limit == 0 {
+                0
+            } else {
+                limit
+                    .saturating_add(query.offset)
+                    .saturating_add(hot_matches.len())
+            }
         });
 
         let index = Arc::clone(&self.index);
@@ -317,8 +320,8 @@ impl SessionReader for FileSystemSessionRepository {
         })
         .await?;
 
-        let cold_results = match plan {
-            Some(ColdQueryPlan::Ready(results)) => Some(results),
+        let cold_result = match plan {
+            Some(ColdQueryPlan::Ready(result)) => Some(result),
             Some(ColdQueryPlan::NeedsBackfill(missing_cold_ids)) => {
                 // 典型触发：热缓存命中期间外部清理/损坏了索引文件，按需从 JSONL 补齐缺失行。
                 let missing_inputs = missing_cold_ids
@@ -369,15 +372,20 @@ impl SessionReader for FileSystemSessionRepository {
             None => None,
         };
 
-        let Some(mut merged) = cold_results else {
-            return Ok(fallback_filter_summaries(
-                catalog.summaries,
-                &locations,
-                query,
-            ));
+        let Some(cold_result) = cold_result else {
+            return Ok(fallback_filter_catalog(catalog, &locations, query));
         };
-        merged.extend(hot_matches);
-        Ok(query.sort_and_paginate(merged))
+        let total_count = cold_result.total_count.saturating_add(hot_matches.len());
+        let mut merged = cold_result.summaries;
+        if query.limit != Some(0) {
+            merged.extend(hot_matches);
+        }
+        Ok(query.paginate_catalog(
+            merged,
+            total_count,
+            unsupported_log_count,
+            corrupt_log_count,
+        ))
     }
 }
 
@@ -423,23 +431,22 @@ impl FileSystemSessionRepository {
 
     async fn catalog_for_locations(
         &self,
-        locations: BTreeMap<SessionId, PathBuf>,
+        locations: &BTreeMap<SessionId, PathBuf>,
         root_only: bool,
     ) -> Result<SessionCatalog, StorageError> {
         let mut catalog = SessionCatalog {
             summaries: Vec::with_capacity(locations.len()),
             ..SessionCatalog::default()
         };
-        let active_ids: HashSet<SessionId> = locations.keys().cloned().collect();
         let (open_metas, cold_candidates) = {
             let sessions = self.sessions.read();
             let mut open_metas = Vec::new();
             let mut cold_candidates = Vec::with_capacity(locations.len());
             for (session_id, session_dir) in locations {
-                match sessions.get(&session_id) {
+                match sessions.get(session_id) {
                     // 已打开的会话直接使用内存中的投影
                     Some(meta) => open_metas.push(Arc::clone(meta)),
-                    None => cold_candidates.push((session_id, session_dir)),
+                    None => cold_candidates.push((session_id.clone(), session_dir.clone())),
                 }
             }
             (open_metas, cold_candidates)
@@ -548,7 +555,7 @@ impl FileSystemSessionRepository {
             let mut to_prune = if has_memory_miss {
                 indexed_map
                     .keys()
-                    .filter(|id| !active_ids.contains(*id))
+                    .filter(|id| !locations.contains_key(*id))
                     .cloned()
                     .collect::<Vec<_>>()
             } else {
@@ -629,26 +636,35 @@ impl FileSystemSessionRepository {
         catalog
             .summaries
             .sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        catalog.total_count = catalog.summaries.len();
+        catalog.has_more = false;
         Ok(catalog)
     }
 }
 
-fn fallback_filter_summaries(
-    summaries: Vec<SessionSummary>,
+fn fallback_filter_catalog(
+    catalog: SessionCatalog,
     locations: &BTreeMap<SessionId, PathBuf>,
     query: &SessionQuery,
-) -> Vec<SessionSummary> {
-    let filtered = summaries
+) -> SessionCatalog {
+    let filtered: Vec<SessionSummary> = catalog
+        .summaries
         .into_iter()
         .filter(|summary| {
             let is_root = locations
                 .get(&summary.session_id)
                 .map(|dir| !is_subagent_dir(dir))
                 .unwrap_or_else(|| summary.parent_session_id.is_none());
-            query.matches_summary(summary, is_root, "")
+            query.matches_summary(summary, is_root)
         })
         .collect();
-    query.sort_and_paginate(filtered)
+    let total_count = filtered.len();
+    query.paginate_catalog(
+        filtered,
+        total_count,
+        catalog.unsupported_log_count,
+        catalog.corrupt_log_count,
+    )
 }
 
 /// 在至多 `worker_limit` 个并发阻塞 worker 上执行无序批处理工作，保持冷读取并发受控。

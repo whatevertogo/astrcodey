@@ -296,17 +296,17 @@ impl SessionCommandService {
     }
 
     pub async fn delete_project(&self, working_dir: &str) -> Result<usize, HandlerError> {
-        let summaries = self
+        let catalog = self
             .runtime
             .session_manager()
-            .list_summaries()
+            .query_catalog(&astrcode_storage::SessionQuery {
+                working_dir: Some(working_dir.to_owned()),
+                ..astrcode_storage::SessionQuery::default()
+            })
             .await
             .map_err(HandlerError::SessionManager)?;
         let mut deleted_count = 0;
-        for summary in summaries
-            .into_iter()
-            .filter(|summary| summary.working_dir == working_dir)
-        {
+        for summary in catalog.summaries {
             match self.delete_session(&summary.session_id).await {
                 Ok(()) => deleted_count += 1,
                 Err(error) => tracing::warn!(

@@ -4,4 +4,12 @@ import type { SessionListItemDto } from "./SessionListItemDto";
 /**
  * 会话列表响应。
  */
-export type SessionListResponseDto = { sessions: Array<SessionListItemDto>, unsupportedLogCount: number, corruptLogCount: number, };
+export type SessionListResponseDto = { sessions: Array<SessionListItemDto>,
+/**
+ * 符合当前查询条件的匹配会话总数（未分页前）。
+ */
+totalCount: number,
+/**
+ * 当前页之后是否仍有更多匹配会话。
+ */
+hasMore: boolean, unsupportedLogCount: number, corruptLogCount: number, };

@@ -137,6 +137,17 @@ export type SessionListItem = SessionListItemDto
 
 export type SessionListResponse = SessionListResponseDto
 
+export interface SessionListQuery {
+  q?: string
+  workingDir?: string
+  parentSessionId?: string
+  modelId?: string
+  phase?: Phase
+  includeSubagents?: boolean
+  limit?: number
+  offset?: number
+}
+
 // ── Conversation Snapshot ──
 
 export type AgentSessionStatus = AgentSessionStatusDto
