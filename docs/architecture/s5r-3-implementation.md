@@ -43,9 +43,9 @@ HostRouter lookup, trusted `InvokeContext` scope check, backend availability, an
 
 ## Stable Rust policy
 
-The workspace uses edition 2024 with Rust 1.88 as its minimum supported version. The dated nightly
+The workspace uses edition 2024 with Rust 1.89 as its minimum supported version. The dated nightly
 toolchain remains pinned for reproducible formatting, linting, and tests, but repository sources
-must not contain `#![feature(...)]`. CI compiles all workspace targets and features on Rust 1.88 on
+must not contain `#![feature(...)]`. CI compiles all workspace targets and features on Rust 1.89 on
 Linux, macOS, and Windows; this stable lane is authoritative for dependencies too.
 
 ## Handler registration

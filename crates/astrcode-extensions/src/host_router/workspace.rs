@@ -1800,7 +1800,7 @@ fn capture_observation(path: &Path) -> Result<FileObservation, ErrorPayload> {
         path: path.to_string_lossy().into_owned(),
         bytes: metadata.len(),
         modified_unix_nanos,
-        content_fingerprint: format!("{:x}", hasher.finalize()),
+        content_fingerprint: crate::encode_lower_hex(&hasher.finalize()),
     })
 }
 

@@ -158,91 +158,66 @@ pub(crate) fn apply_config_update(
     } else {
         MemoryConfig::deserialize(&*current).unwrap_or_default()
     };
+    let mut root = current.as_object().cloned().unwrap_or_default();
 
-    if let Some(value) = request.max_contexts {
-        candidate.max_contexts = value;
+    macro_rules! stage_field {
+        ($opt:expr, $field:ident, $key:literal) => {
+            if let Some(value) = $opt {
+                candidate.$field = value;
+                root.insert($key.to_owned(), serde_json::json!(value));
+            }
+        };
     }
-    if let Some(value) = request.auto_extract {
-        candidate.auto_extract = value;
-    }
-    if let Some(value) = request.auto_extract_after_save {
-        candidate.auto_extract_after_save = value;
-    }
-    if let Some(value) = request.max_changed_sessions {
-        candidate.max_changed_sessions = value;
-    }
-    if let Some(value) = request.min_conversation_chars {
-        candidate.min_conversation_chars = value;
-    }
-    if let Some(value) = request.max_context_age_days {
-        candidate.max_context_age_days = value;
-    }
-    if let Some(value) = request.inject_project_memories_per_turn {
-        candidate.inject_project_memories_per_turn = value;
-    }
-    if let Some(value) = request.max_injected_project_memories {
-        candidate.max_injected_project_memories = value;
-    }
-    if let Some(value) = request.min_project_memory_score {
-        candidate.min_project_memory_score = value;
-    }
-    if let Some(value) = request.max_injected_memory_chars {
-        candidate.max_injected_memory_chars = value;
-    }
-    if let Some(value) = request.min_recall_query_chars {
-        candidate.min_recall_query_chars = value;
-    }
+
+    stage_field!(request.max_contexts, max_contexts, "maxContexts");
+    stage_field!(request.auto_extract, auto_extract, "autoExtract");
+    stage_field!(
+        request.auto_extract_after_save,
+        auto_extract_after_save,
+        "autoExtractAfterSave"
+    );
+    stage_field!(
+        request.max_changed_sessions,
+        max_changed_sessions,
+        "maxChangedSessions"
+    );
+    stage_field!(
+        request.min_conversation_chars,
+        min_conversation_chars,
+        "minConversationChars"
+    );
+    stage_field!(
+        request.max_context_age_days,
+        max_context_age_days,
+        "maxContextAgeDays"
+    );
+    stage_field!(
+        request.inject_project_memories_per_turn,
+        inject_project_memories_per_turn,
+        "injectProjectMemoriesPerTurn"
+    );
+    stage_field!(
+        request.max_injected_project_memories,
+        max_injected_project_memories,
+        "maxInjectedProjectMemories"
+    );
+    stage_field!(
+        request.min_project_memory_score,
+        min_project_memory_score,
+        "minProjectMemoryScore"
+    );
+    stage_field!(
+        request.max_injected_memory_chars,
+        max_injected_memory_chars,
+        "maxInjectedMemoryChars"
+    );
+    stage_field!(
+        request.min_recall_query_chars,
+        min_recall_query_chars,
+        "minRecallQueryChars"
+    );
 
     candidate.validate()?;
-
-    let mut root = match std::mem::take(current) {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-
-    if let Some(value) = request.max_contexts {
-        root.insert("maxContexts".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.auto_extract {
-        root.insert("autoExtract".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.auto_extract_after_save {
-        root.insert("autoExtractAfterSave".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.max_changed_sessions {
-        root.insert("maxChangedSessions".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.min_conversation_chars {
-        root.insert("minConversationChars".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.max_context_age_days {
-        root.insert("maxContextAgeDays".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.inject_project_memories_per_turn {
-        root.insert(
-            "injectProjectMemoriesPerTurn".to_owned(),
-            serde_json::json!(value),
-        );
-    }
-    if let Some(value) = request.max_injected_project_memories {
-        root.insert(
-            "maxInjectedProjectMemories".to_owned(),
-            serde_json::json!(value),
-        );
-    }
-    if let Some(value) = request.min_project_memory_score {
-        root.insert("minProjectMemoryScore".to_owned(), serde_json::json!(value));
-    }
-    if let Some(value) = request.max_injected_memory_chars {
-        root.insert(
-            "maxInjectedMemoryChars".to_owned(),
-            serde_json::json!(value),
-        );
-    }
-    if let Some(value) = request.min_recall_query_chars {
-        root.insert("minRecallQueryChars".to_owned(), serde_json::json!(value));
-    }
-
     *current = Value::Object(root);
 
     let final_enabled = request.enabled.unwrap_or(currently_enabled);

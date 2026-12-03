@@ -28,3 +28,13 @@ pub use types::{
     CompactSnapshotInput, SessionCatalog, SessionQuery, ToolResultArtifactInput,
     ToolResultArtifactRef,
 };
+
+pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}

@@ -23,7 +23,6 @@ jiff = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
-fs2 = { workspace = true }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

@@ -17,7 +17,6 @@ async-trait = { workspace = true }
 uuid = { workspace = true }
 jiff = { workspace = true }
 astrcode-infra = { path = "../astrcode-infra" }
-fs2 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

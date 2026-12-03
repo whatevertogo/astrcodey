@@ -93,6 +93,15 @@ body {
   gap: 20px;
 }
 
+.astr-page-narrow {
+  max-width: 920px;
+}
+
+.astr-loading-card {
+  text-align: center;
+  padding: 48px 20px;
+}
+
 .astr-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -584,6 +593,59 @@ body {
   box-shadow: var(--shadow-soft);
 }
 
+.astr-panel-head {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.astr-panel-head-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.astr-panel-head-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.astr-panel-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.astr-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.astr-panel-hint {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.astr-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.astr-input-narrow {
+  width: 160px;
+  max-width: 100%;
+}
+
+.astr-input-wide {
+  width: 260px;
+  max-width: 100%;
+}
+
 .astr-panel-row {
   display: flex;
   align-items: center;
@@ -593,7 +655,8 @@ body {
   border-top: 1px solid var(--border);
 }
 
-.astr-panel-row:first-child {
+.astr-panel-row:first-child,
+.astr-panel-head + .astr-panel-row {
   border-top: none;
 }
 
@@ -625,6 +688,11 @@ body {
   .astr-panel-row {
     flex-direction: column;
     align-items: stretch;
+  }
+  .astr-row-controls,
+  .astr-input-narrow,
+  .astr-input-wide {
+    width: 100%;
   }
 }
 "#;
@@ -705,6 +773,130 @@ const ASTRCODE_BRIDGE_JS: &str = r#"(function () {
     });
   }
 
+  function appendChildSafe(parent, child) {
+    if (child == null || child === false) return;
+    if (typeof child === 'string' || typeof child === 'number') {
+      parent.appendChild(document.createTextNode(String(child)));
+    } else {
+      parent.appendChild(child);
+    }
+  }
+
+  function createEl(tag, attrs) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      var keys = Object.keys(attrs);
+      for (var i = 0; i < keys.length; i += 1) {
+        var key = keys[i];
+        var val = attrs[key];
+        if (val == null || val === false) continue;
+        if (key === 'className') {
+          node.className = val;
+        } else if (key === 'text') {
+          node.textContent = String(val);
+        } else if (key === 'style' && typeof val === 'object') {
+          Object.assign(node.style, val);
+        } else if (key.indexOf('on') === 0 && typeof val === 'function') {
+          node.addEventListener(key.slice(2).toLowerCase(), val);
+        } else if (key === 'checked') {
+          node.checked = Boolean(val);
+        } else if (key === 'value') {
+          node.value = String(val);
+        } else if (key === 'disabled') {
+          node.disabled = Boolean(val);
+        } else if (key === 'title') {
+          node.title = String(val);
+        } else if (key === 'ariaLabel') {
+          node.setAttribute('aria-label', String(val));
+        } else if (
+          key === 'type' ||
+          key === 'name' ||
+          key === 'placeholder' ||
+          key === 'min' ||
+          key === 'max' ||
+          key === 'step' ||
+          key === 'autocomplete' ||
+          key === 'role' ||
+          key.indexOf('aria-') === 0 ||
+          key.indexOf('data-') === 0
+        ) {
+          node.setAttribute(key, String(val));
+        }
+      }
+    }
+    for (var j = 2; j < arguments.length; j += 1) {
+      var child = arguments[j];
+      if (child == null || child === false) continue;
+      if (Array.isArray(child)) {
+        for (var k = 0; k < child.length; k += 1) {
+          appendChildSafe(node, child[k]);
+        }
+      } else {
+        appendChildSafe(node, child);
+      }
+    }
+    return node;
+  }
+
+  function createBadge(text, variant, dot, pulse) {
+    var cls = 'astr-badge';
+    if (variant && variant !== 'neutral') {
+      cls += ' astr-badge-' + variant;
+    }
+    return createEl(
+      'span',
+      { className: cls },
+      dot ? createEl('span', { className: 'astr-dot' + (pulse ? ' astr-dot-pulse' : '') }) : null,
+      text
+    );
+  }
+
+  function createSwitch(checked, onToggle, disabled, ariaLabel) {
+    var isChecked = Boolean(checked);
+    return createEl(
+      'button',
+      {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': isChecked ? 'true' : 'false',
+        'data-checked': isChecked ? 'true' : 'false',
+        className: 'astr-switch',
+        disabled: Boolean(disabled),
+        ariaLabel: ariaLabel || '开关',
+        onClick: function () {
+          if (!disabled && onToggle) onToggle(!isChecked);
+        },
+      },
+      createEl('span', { className: 'astr-switch-thumb' })
+    );
+  }
+
+  function createAlert(feedback) {
+    if (!feedback || !feedback.message) return null;
+    var variant =
+      feedback.kind === 'error'
+        ? 'astr-alert-error'
+        : feedback.kind === 'warning'
+          ? 'astr-alert-warning'
+          : 'astr-alert-success';
+    return createEl('div', {
+      className: 'astr-alert ' + variant,
+      text: feedback.message,
+    });
+  }
+
+  function createLoadingCard(message) {
+    return createEl(
+      'div',
+      { className: 'astr-card astr-loading-card' },
+      createEl('span', { className: 'astr-muted', text: message || '正在加载...' })
+    );
+  }
+
+  function formatError(err) {
+    return err && err.message ? err.message : String(err);
+  }
+
   window.astrcode = {
     api: function (method, path, body) {
       return callHost('api', { method: method, path: path, body: body });
@@ -741,6 +933,14 @@ const ASTRCODE_BRIDGE_JS: &str = r#"(function () {
           themeListeners.delete(fn);
         };
       },
+    },
+    ui: {
+      el: createEl,
+      badge: createBadge,
+      switch: createSwitch,
+      alert: createAlert,
+      loadingCard: createLoadingCard,
+      formatError: formatError,
     },
   };
 

@@ -2,6 +2,8 @@
   'use strict';
 
   var astrcode = window.astrcode;
+  var ui = astrcode.ui;
+  var el = ui.el;
 
   var PRESETS = [
     { label: '不限制', value: '' },
@@ -45,60 +47,6 @@
     return { shellTimeoutSecs: value };
   }
 
-  function el(tag, attrs) {
-    var node = document.createElement(tag);
-    if (attrs) {
-      var keys = Object.keys(attrs);
-      for (var i = 0; i < keys.length; i += 1) {
-        var key = keys[i];
-        var val = attrs[key];
-        if (val == null || val === false) continue;
-        if (key === 'className') {
-          node.className = val;
-        } else if (key === 'text') {
-          node.textContent = String(val);
-        } else if (key === 'style' && typeof val === 'object') {
-          Object.assign(node.style, val);
-        } else if (key.indexOf('on') === 0 && typeof val === 'function') {
-          node.addEventListener(key.slice(2).toLowerCase(), val);
-        } else if (key === 'value') {
-          node.value = String(val);
-        } else if (key === 'disabled') {
-          node.disabled = Boolean(val);
-        } else if (
-          key === 'type' ||
-          key === 'placeholder' ||
-          key === 'min' ||
-          key === 'max' ||
-          key.indexOf('data-') === 0
-        ) {
-          node.setAttribute(key, String(val));
-        }
-      }
-    }
-    for (var j = 2; j < arguments.length; j += 1) {
-      var child = arguments[j];
-      if (child == null || child === false) continue;
-      if (Array.isArray(child)) {
-        for (var k = 0; k < child.length; k += 1) {
-          appendChildSafe(node, child[k]);
-        }
-      } else {
-        appendChildSafe(node, child);
-      }
-    }
-    return node;
-  }
-
-  function appendChildSafe(parent, child) {
-    if (child == null || child === false) return;
-    if (typeof child === 'string' || typeof child === 'number') {
-      parent.appendChild(document.createTextNode(String(child)));
-    } else {
-      parent.appendChild(child);
-    }
-  }
-
   async function loadConfig() {
     state.loading = true;
     state.feedback = null;
@@ -110,7 +58,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: '加载编码工具配置失败：' + (err && err.message ? err.message : String(err)),
+        message: '加载编码工具配置失败：' + ui.formatError(err),
       };
     } finally {
       state.loading = false;
@@ -126,7 +74,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
       render();
       return;
@@ -150,7 +98,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
     } finally {
       state.busyAction = null;
@@ -171,7 +119,7 @@
     } catch (err) {
       state.feedback = {
         kind: 'error',
-        message: err && err.message ? err.message : String(err),
+        message: ui.formatError(err),
       };
     } finally {
       state.busyAction = null;
@@ -197,16 +145,8 @@
             'div',
             { className: 'astr-row astr-wrap' },
             el('h1', { className: 'astr-title', text: '编码工具' }),
-            el('span', { className: 'astr-badge astr-badge-accent', text: timeoutLabel }),
-            el(
-              'span',
-              {
-                className:
-                  'astr-badge ' + (enabled ? 'astr-badge-success' : 'astr-badge-warning'),
-              },
-              el('span', { className: 'astr-dot' }),
-              enabled ? '已启用' : '已停用'
-            )
+            ui.badge(timeoutLabel, 'accent'),
+            ui.badge(enabled ? '已启用' : '已停用', enabled ? 'success' : 'warning', true)
           ),
           el('p', {
             className: 'astr-subtitle',
@@ -244,10 +184,10 @@
         { className: 'astr-panel-row' },
         el(
           'div',
-          { className: 'cd-meta' },
-          el('div', { className: 'cd-row-title', text: '默认 Shell 命令超时（秒）' }),
+          { className: 'astr-panel-meta' },
+          el('div', { className: 'astr-panel-title', text: '默认 Shell 命令超时（秒）' }),
           el('div', {
-            className: 'cd-row-hint',
+            className: 'astr-panel-hint',
             text:
               '当 shell 工具调用未显式指定超时时间时使用的默认截止时间（1–' +
               max +
@@ -274,12 +214,12 @@
         ),
         el(
           'div',
-          { className: 'cd-controls' },
+          { className: 'astr-row-controls' },
           el('input', {
             type: 'number',
             min: 1,
             max: max,
-            className: 'astr-input cd-input-narrow',
+            className: 'astr-input astr-input-narrow',
             value: state.shellTimeoutSecs,
             disabled: busy,
             placeholder: '留空表示不限制',
@@ -315,40 +255,20 @@
     );
   }
 
-  function renderFeedback() {
-    if (!state.feedback) return null;
-    var variant =
-      state.feedback.kind === 'error'
-        ? 'astr-alert-error'
-        : state.feedback.kind === 'warning'
-          ? 'astr-alert-warning'
-          : 'astr-alert-success';
-    return el('div', {
-      className: 'astr-alert ' + variant,
-      text: state.feedback.message,
-    });
-  }
-
   function render() {
     var root = document.getElementById('app');
     if (!root) return;
     root.textContent = '';
 
     if (state.loading) {
-      root.appendChild(
-        el(
-          'div',
-          { className: 'astr-card', style: { textAlign: 'center', padding: '48px 20px' } },
-          el('span', { className: 'astr-muted', text: '正在加载编码工具配置...' })
-        )
-      );
+      root.appendChild(ui.loadingCard('正在加载编码工具配置...'));
       return;
     }
 
     var busy = state.busyAction !== null;
     root.appendChild(renderHeader());
     root.appendChild(renderPanel(busy));
-    var feedback = renderFeedback();
+    var feedback = ui.alert(state.feedback);
     if (feedback) root.appendChild(feedback);
   }
 

@@ -23,10 +23,10 @@ pub(super) fn event_consumer_state_path(
     consumer_id: &str,
 ) -> Result<PathBuf, StorageError> {
     crate::traits::validate_event_consumer_id(consumer_id)?;
-    let digest = Sha256::digest(consumer_id.as_bytes());
+    let digest = crate::encode_lower_hex(&Sha256::digest(consumer_id.as_bytes()));
     Ok(session_dir
         .join("event-consumers")
-        .join(format!("{digest:x}.state.json")))
+        .join(format!("{digest}.state.json")))
 }
 
 #[derive(Debug, Deserialize)]

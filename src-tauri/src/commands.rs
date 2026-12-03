@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     time::Duration,
 };
@@ -137,9 +137,10 @@ pub async fn start_server(
     }
     kill_process_tree(stale_pid);
 
-    let Some(port) = portpicker::pick_unused_port() else {
-        return Err("No available port found".to_string());
-    };
+    let port = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .map_err(|e| format!("No available port found: {e}"))?;
     let addr = format!("127.0.0.1:{port}");
     let sidecar_command = app
         .shell()

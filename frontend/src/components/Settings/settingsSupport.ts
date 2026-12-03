@@ -5,7 +5,6 @@ import type {
   UpdateModelOptionsRequest,
 } from '../../services/generated'
 import type {
-  ConfigView,
   ModelTestResult,
   ProfileView,
   ProviderSpecView,
@@ -192,34 +191,6 @@ export function isToggleOnlyThinking(
 }
 
 // ── Model Selection ──
-
-export interface ModelSelection {
-  profileName: string
-  modelId: string
-  thinkingFormValue: ThinkingFormValue
-}
-
-export const EMPTY_MODEL_SELECTION: ModelSelection = {
-  profileName: '',
-  modelId: '',
-  thinkingFormValue: DEFAULT_THINKING_FORM,
-}
-
-export function modelSelectionFromConfig(
-  config: ConfigView,
-  profiles: ProfileView[]
-): ModelSelection {
-  const profile = profiles.find((p) => p.name === config.activeProfile)
-  const model = profile?.models.find((m) => m.id === config.activeModel)
-  return {
-    profileName: config.activeProfile,
-    modelId: config.activeModel,
-    thinkingFormValue: deriveThinkingFormValue(
-      model?.thinkingCapability,
-      model?.modelOptions?.thinking
-    ),
-  }
-}
 
 export function deriveModelThinkingForm(
   profiles: ProfileView[],

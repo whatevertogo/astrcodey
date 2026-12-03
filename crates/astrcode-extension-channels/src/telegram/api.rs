@@ -1,10 +1,9 @@
 //! Telegram Bot HTTP API client, wire responses, and inbound message decoding.
 
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 use crate::origin::{ChannelOrigin, ChannelPlatform, ChatKind, InboundEnvelope};
 
@@ -261,7 +260,12 @@ pub(crate) struct TelegramBotCommand {
 }
 
 pub(crate) fn telegram_bot_fingerprint(bot_token: &str) -> String {
-    format!("{:x}", Sha256::digest(bot_token.as_bytes()))
+    let digest = ring::digest::digest(&ring::digest::SHA256, bot_token.as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 pub(crate) fn inbound_message(

@@ -273,29 +273,7 @@ pub(in crate::http) async fn get_extension_config(
     State(state): State<HttpState>,
     Path(extension_id): Path<String>,
 ) -> Response {
-    let loaded = state
-        .app
-        .runtime()
-        .extension_runner()
-        .loaded_extension(&extension_id)
-        .await;
-    let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
-    let enabled = astrcode_bundled_extensions::extension_enabled(
-        &effective.extensions.extension_states,
-        &extension_id,
-    );
-    let raw_config = raw
-        .extensions
-        .as_ref()
-        .and_then(|map| map.get(&extension_id))
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-
-    let view =
-        resolve_extension_config_view(loaded.as_deref(), &extension_id, &raw_config, enabled)
-            .await
-            .unwrap_or_else(|| default_extension_config_view(&extension_id, enabled, raw_config));
-    Json(view).into_response()
+    Json(load_extension_config_view(&state, &extension_id).await).into_response()
 }
 
 pub(in crate::http) async fn update_extension_config(
@@ -404,27 +382,7 @@ pub(in crate::http) async fn update_extension_config(
         return Json(serde_json::json!({ "success": true })).into_response();
     };
 
-    let fresh_loaded = state
-        .app
-        .runtime()
-        .extension_runner()
-        .loaded_extension(&extension_id)
-        .await;
-    let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
-    let enabled = astrcode_bundled_extensions::extension_enabled(
-        &effective.extensions.extension_states,
-        &extension_id,
-    );
-    let raw_config = raw
-        .extensions
-        .as_ref()
-        .and_then(|map| map.get(&extension_id))
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-    let view =
-        resolve_extension_config_view(fresh_loaded.as_deref(), &extension_id, &raw_config, enabled)
-            .await
-            .unwrap_or_else(|| default_extension_config_view(&extension_id, enabled, raw_config));
+    let view = load_extension_config_view(&state, &extension_id).await;
 
     let mut response = serde_json::json!({
         "success": true,
@@ -434,6 +392,30 @@ pub(in crate::http) async fn update_extension_config(
         response["warning"] = serde_json::Value::String(warning);
     }
     Json(response).into_response()
+}
+
+async fn load_extension_config_view(state: &HttpState, extension_id: &str) -> serde_json::Value {
+    let loaded = state
+        .app
+        .runtime()
+        .extension_runner()
+        .loaded_extension(extension_id)
+        .await;
+    let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
+    let enabled = astrcode_bundled_extensions::extension_enabled(
+        &effective.extensions.extension_states,
+        extension_id,
+    );
+    let raw_config = raw
+        .extensions
+        .as_ref()
+        .and_then(|map| map.get(extension_id))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+
+    resolve_extension_config_view(loaded.as_deref(), extension_id, &raw_config, enabled)
+        .await
+        .unwrap_or_else(|| default_extension_config_view(extension_id, enabled, raw_config))
 }
 
 async fn resolve_extension_config_view(

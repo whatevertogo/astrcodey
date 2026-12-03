@@ -7,7 +7,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use fs2::FileExt;
 use serde::{Serialize, de::DeserializeOwned};
 
 pub use crate::config::defaults::{astrcode_dir, user_home_dir};
@@ -207,9 +206,9 @@ fn with_state_file_lock<R>(
         .create(true)
         .truncate(false)
         .open(parent.join(format!(".{file_name}.lock")))?;
-    lock.lock_exclusive()?;
+    lock.lock()?;
     let result = operation();
-    let unlock_result = FileExt::unlock(&lock);
+    let unlock_result = lock.unlock();
     match (result, unlock_result) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),

@@ -296,7 +296,7 @@ fn configured_source_fingerprint(source: &str, config: &serde_json::Value) -> St
     let mut hasher = Sha256::new();
     hash_fingerprint_component(&mut hasher, source.as_bytes());
     hash_canonical_json(&mut hasher, config);
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", crate::encode_lower_hex(&hasher.finalize()))
 }
 
 fn hash_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
@@ -580,7 +580,10 @@ fn hash_disk_source(
         hash_fingerprint_component(&mut hasher, &bytes);
     }
 
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(format!(
+        "sha256:{}",
+        crate::encode_lower_hex(&hasher.finalize())
+    ))
 }
 
 fn resolve_program_path(program: &str) -> Option<PathBuf> {

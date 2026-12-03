@@ -5,12 +5,11 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, Weak},
 };
 
-use fs2::FileExt;
 use parking_lot::Mutex;
 
 use crate::StorageError;
@@ -71,16 +70,13 @@ impl SessionOwnerLease {
             .open(&lock_path)
             .map_err(StorageError::Io)?;
 
-        file.try_lock_exclusive().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                StorageError::LockError(format!(
-                    "session directory {} is already owned by another AstrCode repository; stop \
-                     that server before opening this session here",
-                    key.display()
-                ))
-            } else {
-                StorageError::Io(error)
-            }
+        file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StorageError::LockError(format!(
+                "session directory {} is already owned by another AstrCode repository; stop that \
+                 server before opening this session here",
+                key.display()
+            )),
+            TryLockError::Error(error) => StorageError::Io(error),
         })?;
 
         let inner = Arc::new(SessionOwnerLeaseInner {
@@ -97,7 +93,7 @@ impl Drop for SessionOwnerLeaseInner {
     fn drop(&mut self) {
         let mut leases = session_owner_leases().lock();
         // An inherited or duplicated descriptor can outlive this File.
-        let unlock = FileExt::unlock(&self.file);
+        let unlock = self.file.unlock();
         if leases
             .get(&self.path)
             .is_some_and(|lease| lease.strong_count() == 0)

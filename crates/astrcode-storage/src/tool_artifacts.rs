@@ -51,7 +51,7 @@ pub(crate) fn tool_result_artifact_id(tool_name: &str, call_id: &str, suffix: us
     hasher.update(tool_name.as_bytes());
     hasher.update([0]);
     hasher.update(call_id.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = crate::encode_lower_hex(&hasher.finalize());
     if suffix == 0 {
         format!("result-{digest}.txt")
     } else {

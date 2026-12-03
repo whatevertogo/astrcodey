@@ -6,34 +6,6 @@
     <title>编码工具 · AstrCode</title>
     <link rel="stylesheet" href="/api/ui-kit/astrcode-ui.css" />
     <style>
-      .cd-page {
-        max-width: 920px;
-      }
-      .cd-meta {
-        min-width: 0;
-        flex: 1;
-      }
-      .cd-row-title {
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--text-primary);
-      }
-      .cd-row-hint {
-        margin-top: 3px;
-        font-size: 12px;
-        line-height: 1.5;
-        color: var(--text-muted);
-      }
-      .cd-controls {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        flex-shrink: 0;
-      }
-      .cd-input-narrow {
-        width: 180px;
-        max-width: 100%;
-      }
       .cd-presets {
         display: flex;
         flex-wrap: wrap;
@@ -53,29 +25,23 @@
       }
       .cd-preset:hover:not(:disabled) {
         border-color: var(--border-strong);
-        background: var(--surface-hover);
+        background: var(--surface-muted);
         color: var(--text-primary);
       }
       .cd-preset[data-active='true'] {
-        border-color: var(--accent-border);
-        background: var(--accent-bg);
-        color: var(--accent-text);
+        border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+        background: var(--accent-soft);
+        color: var(--accent);
       }
       .cd-preset:disabled {
         opacity: 0.55;
         cursor: not-allowed;
       }
-      @media (max-width: 640px) {
-        .cd-controls,
-        .cd-input-narrow {
-          width: 100%;
-        }
-      }
     </style>
   </head>
   <body>
-    <div id="app" class="astr-page cd-page">
-      <div class="astr-card" style="text-align: center; padding: 48px 20px">
+    <div id="app" class="astr-page astr-page-narrow">
+      <div class="astr-card astr-loading-card">
         <span class="astr-muted">正在加载编码工具插件配置...</span>
       </div>
     </div>
