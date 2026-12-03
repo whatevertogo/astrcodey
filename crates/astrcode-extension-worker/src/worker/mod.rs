@@ -9,11 +9,12 @@ use std::{collections::BTreeSet, future::Future, io, pin::Pin, sync::Arc};
 pub use astrcode_s5r_runtime::InvocationCancellation as CancelToken;
 use astrcode_s5r_runtime::wire::{HandlerEffect, HandlerResult, ProcessStdioTransport};
 pub use builder::{
-    command_handler, continue_after_stop_handler, custom_event_handler, custom_event_handler_args,
-    hook_handler, hook_handler_args, http_handler, parse_hook_input, parse_tool_arguments,
-    post_compact_handler, post_tool_use_handler, pre_compact_handler, pre_tool_use_handler,
-    prompt_build_handler, provider_contribution_handler, provider_handler, service_handler,
-    tool_handler, tool_handler_args, tool_input_transform_handler, tool_planner, tool_planner_args,
+    command_handler, config_update_handler, config_view_handler, continue_after_stop_handler,
+    custom_event_handler, custom_event_handler_args, hook_handler, hook_handler_args, http_handler,
+    parse_hook_input, parse_tool_arguments, post_compact_handler, post_tool_use_handler,
+    pre_compact_handler, pre_tool_use_handler, prompt_build_handler, provider_contribution_handler,
+    provider_handler, service_handler, tool_handler, tool_handler_args,
+    tool_input_transform_handler, tool_planner, tool_planner_args,
 };
 pub use host::{
     BackgroundHost, BackgroundRootSessionClient, BackgroundStorageClient, EventClient,
@@ -48,9 +49,10 @@ pub use host::{
     llm_chat_request,
 };
 pub use registry::{
-    CommandHandlerFn, CustomEventHandlerFn, HookHandlerFn, HttpHandlerFn, ServiceHandlerFn,
-    ToolHandlerFn, ToolPlannerFn, WorkerCallContext, WorkerCommandContext, WorkerCommandInvocation,
-    WorkerCustomEventContext, WorkerInvocationContext, WorkerServiceContext, WorkerToolPlanContext,
+    CommandHandlerFn, ConfigUpdateHandlerFn, ConfigViewHandlerFn, CustomEventHandlerFn,
+    HookHandlerFn, HttpHandlerFn, ServiceHandlerFn, ToolHandlerFn, ToolPlannerFn,
+    WorkerCallContext, WorkerCommandContext, WorkerCommandInvocation, WorkerCustomEventContext,
+    WorkerInvocationContext, WorkerServiceContext, WorkerToolPlanContext,
 };
 use serde_json::json;
 
@@ -391,6 +393,18 @@ impl Worker {
         Ok(self)
     }
 
+    /// 注册自定义配置视图投影 handler（服务宿主 `GET /api/extensions/{id}/config`）。
+    pub fn on_config_view(&mut self, handler: ConfigViewHandlerFn) -> &mut Self {
+        self.registry.register_config_view(handler);
+        self
+    }
+
+    /// 注册自定义配置校验与合并 handler（服务宿主 `POST /api/extensions/{id}/config`）。
+    pub fn on_config_update(&mut self, handler: ConfigUpdateHandlerFn) -> &mut Self {
+        self.registry.register_config_update(handler);
+        self
+    }
+
     /// Runs this worker over the S5R 3.0 stdio transport.
     pub async fn run_stdio(mut self) -> Result<(), ErrorPayload> {
         use astrcode_s5r_runtime::{
@@ -404,6 +418,7 @@ impl Worker {
             FeatureName::extension_services_v1(),
             FeatureName::model_stream_v1(),
             FeatureName::custom_event_v1(),
+            FeatureName::config_api_v1(),
         ]);
         let mut initialization = WorkerInitialization::new(self.registry.take_manifest());
         initialization.supported_features = supported;
@@ -414,6 +429,11 @@ impl Worker {
             initialization
                 .required_features
                 .insert(FeatureName::extension_services_v1());
+        }
+        if initialization.manifest.has_config_view || initialization.manifest.has_config_update {
+            initialization
+                .required_features
+                .insert(FeatureName::config_api_v1());
         }
         let activation = self.activation.take();
         let shutdown = self.shutdown.take();
@@ -488,9 +508,9 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
         use astrcode_s5r_runtime::wire::{
             ModelStreamEvent,
             protocol::{
-                CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED,
-                CONFORMANCE_STREAM, CONFORMANCE_UNARY, CONFORMANCE_UNKNOWN_ERROR,
-                CONFORMANCE_WAIT_FOR_CANCEL,
+                CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING,
+                CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED, CONFORMANCE_STREAM, CONFORMANCE_UNARY,
+                CONFORMANCE_UNKNOWN_ERROR, CONFORMANCE_WAIT_FOR_CANCEL,
             },
         };
 
@@ -498,6 +518,32 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
             return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(
                 json!({ "ok": true }),
             ));
+        }
+        if invocation.request.operation == CAP_CONFIG_VIEW {
+            let response = self
+                .registry
+                .dispatch_config_view(invocation.request.input, invocation.cancellation)
+                .await?;
+            let output = serde_json::to_value(response).map_err(|error| {
+                ErrorPayload::new(
+                    WireErrorCode::SerializationFailed,
+                    format!("serialize S5R 3.0 config view response: {error}"),
+                )
+            })?;
+            return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(output));
+        }
+        if invocation.request.operation == CAP_CONFIG_UPDATE {
+            let response = self
+                .registry
+                .dispatch_config_update(invocation.request.input, invocation.cancellation)
+                .await?;
+            let output = serde_json::to_value(response).map_err(|error| {
+                ErrorPayload::new(
+                    WireErrorCode::SerializationFailed,
+                    format!("serialize S5R 3.0 config update response: {error}"),
+                )
+            })?;
+            return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(output));
         }
         match invocation.request.operation.as_str() {
             CONFORMANCE_UNARY => {
@@ -683,5 +729,63 @@ mod tests {
             error.code_enum(),
             Some(crate::WireErrorCode::InvalidHookRegistration)
         );
+    }
+
+    #[tokio::test]
+    async fn config_handlers_mark_manifest_flags_and_dispatch_roundtrip() {
+        let mut worker = Worker::new("cfg-worker", "0.1.0");
+        assert!(!worker.registry.manifest().has_config_view);
+        assert!(!worker.registry.manifest().has_config_update);
+
+        worker
+            .on_config_view(config_view_handler(|raw, enabled| async move {
+                Ok(json!({ "enabled": enabled, "seen": raw }))
+            }))
+            .on_config_update(config_update_handler(
+                |mut current, patch, currently_enabled| async move {
+                    if let Some(map) = current.as_object_mut() {
+                        map.insert("patched".into(), patch);
+                    }
+                    Ok((
+                        current,
+                        crate::extension::ExtensionConfigUpdate {
+                            enabled: Some(!currently_enabled),
+                            warning: Some("toggled".into()),
+                        },
+                    ))
+                },
+            ));
+
+        assert!(worker.registry.manifest().has_config_view);
+        assert!(worker.registry.manifest().has_config_update);
+
+        let view = worker
+            .registry
+            .dispatch_config_view(
+                json!({ "raw": { "k": 1 }, "enabled": true }),
+                CancelToken::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.view, json!({ "enabled": true, "seen": { "k": 1 } }));
+
+        let updated = worker
+            .registry
+            .dispatch_config_update(
+                json!({
+                    "current": { "old": true },
+                    "patch": { "new": 2 },
+                    "currently_enabled": true
+                }),
+                CancelToken::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.updated,
+            json!({ "old": true, "patched": { "new": 2 } })
+        );
+        assert_eq!(updated.enabled, Some(false));
+        assert_eq!(updated.warning.as_deref(), Some("toggled"));
     }
 }

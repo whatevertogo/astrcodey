@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>网络搜索 · AstrCode</title>
+    <link rel="stylesheet" href="/api/ui-kit/astrcode-ui.css" />
+    <style>
+      .ws-page {
+        max-width: 920px;
+      }
+      .ws-radio {
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+        accent-color: var(--accent-strong);
+      }
+      .ws-meta {
+        min-width: 0;
+        flex: 1;
+      }
+      .ws-row-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+      .ws-row-hint {
+        margin-top: 3px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--text-muted);
+      }
+      .ws-input-narrow {
+        width: 160px;
+        max-width: 100%;
+      }
+      .ws-input-key {
+        width: 260px;
+        max-width: 100%;
+      }
+      .ws-key-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      @media (max-width: 640px) {
+        .ws-input-narrow,
+        .ws-input-key {
+          width: 100%;
+        }
+        .ws-key-controls {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app" class="astr-page ws-page">
+      <div class="astr-card" style="text-align: center; padding: 48px 20px">
+        <span class="astr-muted">正在加载网络搜索插件配置...</span>
+      </div>
+    </div>
+    <script src="/api/ui-kit/astrcode-bridge.js"></script>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

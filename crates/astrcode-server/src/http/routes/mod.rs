@@ -7,7 +7,6 @@ use axum::response::Response;
 
 use super::{HttpState, bad_request_response, internal_error_response};
 
-pub(in crate::http) mod channels_config;
 pub(in crate::http) mod config;
 pub(in crate::http) mod event_consumers;
 pub(in crate::http) mod extensions;

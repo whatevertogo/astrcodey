@@ -16,16 +16,11 @@ import {
   AppearanceSettingsSection,
   PermissionsSettingsSection,
   SettingsFeedbackView,
-  WebSearchSettingsSection,
 } from './SettingsPanels'
 import {
-  DEFAULT_WEB_SEARCH_FORM,
-  webSearchFormFromConfig,
-  webSearchFormToRequest,
   type PendingOperation,
   type SettingsFeedback,
   type SettingsSection,
-  type WebSearchFormValue,
   SETTINGS_NAV_ITEMS,
 } from './settingsSupport'
 
@@ -44,9 +39,6 @@ export default function SettingsPage({
   const [section, setSection] = useState<SettingsSection>('providers')
   const [configView, setConfigView] = useState<ConfigView | null>(null)
   const [providerCatalog, setProviderCatalog] = useState<ProviderSpecView[]>([])
-  const [webSearchForm, setWebSearchForm] = useState<WebSearchFormValue>(
-    DEFAULT_WEB_SEARCH_FORM
-  )
   const [yoloEnabled, setYoloEnabled] = useState(false)
   const [themePreference, setThemePreference] =
     useState<ThemePreference>(getStoredTheme)
@@ -56,7 +48,6 @@ export default function SettingsPage({
 
   const applyConfig = useCallback((config: ConfigView) => {
     setConfigView(config)
-    setWebSearchForm(webSearchFormFromConfig(config.webSearch))
     setYoloEnabled(config.approvalMode === 'yolo')
   }, [])
 
@@ -141,31 +132,6 @@ export default function SettingsPage({
     })
   }, [applyConfig, bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
-  const handleWebSearchFormChange = useCallback(
-    (patch: Partial<WebSearchFormValue>) => {
-      setWebSearchForm((current) => ({ ...current, ...patch }))
-      setFeedback(null)
-    },
-    []
-  )
-
-  const handleSaveWebSearch = useCallback(
-    () =>
-      runOperation({ kind: 'save-web-search' }, async () => {
-        const response = await api.updateWebSearchConfig(
-          webSearchFormToRequest(webSearchForm)
-        )
-        await refreshConfig()
-        setFeedback({
-          kind: 'success',
-          message: response.warning
-            ? `已保存网络搜索设置；${response.warning}`
-            : '已保存网络搜索设置',
-        })
-      }),
-    [refreshConfig, runOperation, webSearchForm]
-  )
-
   const handleReload = useCallback(
     () =>
       runOperation({ kind: 'reload' }, async () => {
@@ -205,17 +171,6 @@ export default function SettingsPage({
         onRefreshConfig={refreshConfig}
         onReload={handleReload}
         onBumpModelRefreshKey={bumpModelRefreshKey}
-      />
-    )
-  } else if (section === 'web-search') {
-    sectionContent = (
-      <WebSearchSettingsSection
-        webSearchView={configView?.webSearch ?? null}
-        form={webSearchForm}
-        operation={operation}
-        onChange={handleWebSearchFormChange}
-        onReload={() => void handleReload()}
-        onSave={() => void handleSaveWebSearch()}
       />
     )
   } else if (section === 'permissions') {

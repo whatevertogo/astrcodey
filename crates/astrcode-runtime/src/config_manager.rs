@@ -562,6 +562,27 @@ impl ConfigManager {
         Ok(result)
     }
 
+    /// 异步配置更新入口：在持有一致性更新锁的情况下允许异步插件（如 S5R 外部扩展）参与
+    /// 配置补丁合并，随后统一执行校验、落盘与热发布。
+    pub async fn update_and_save_async<T, E, Fut>(
+        &self,
+        update: impl FnOnce(Config) -> Fut,
+    ) -> Result<T, ConfigUpdateError<E>>
+    where
+        Fut: Future<Output = Result<(Config, T), E>>,
+    {
+        let update_guard = Arc::clone(&self.update_lock).lock_owned().await;
+        let candidate = self.raw_config_snapshot();
+        let (candidate, result) = update(candidate)
+            .await
+            .map_err(ConfigUpdateError::Mutation)?;
+        let prepared = Self::prepare(candidate)?;
+        let publication =
+            self.start_publication_transaction(update_guard, prepared, ConfigPersistence::Save);
+        Self::await_publication(publication).await?;
+        Ok(result)
+    }
+
     fn start_publication_transaction(
         &self,
         update: tokio::sync::OwnedMutexGuard<()>,

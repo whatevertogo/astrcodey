@@ -20,16 +20,16 @@ use astrcode_extension_sdk::{
         CommandCompletionContext, CommandCompletions, CommandContext, CommandHandler,
         ContinueAfterStopContext, ContinueAfterStopHandler, ContinueAfterStopResult,
         CustomEventContext, CustomEventDisposition, CustomEventHandler, Extension, ExtensionCall,
-        ExtensionCallContext, ExtensionCommandResult, ExtensionError, ExtensionHttpHandler,
-        ExtensionHttpResponse, ExtensionPackageManifest, ExtensionStartContext,
-        ExtensionStopContext, HookResult, HttpContext, LifecycleContext, LifecycleEvent,
-        LifecycleHandler, PostCompactContext, PostCompactHandler, PostToolUseContext,
-        PostToolUseHandler, PostToolUseResult, PreCompactContext, PreCompactHandler,
-        PreCompactResult, PreToolUseContext, PreToolUseHandler, PreToolUseResult,
-        PreparedProviderContribution, PromptBuildContext, PromptBuildHandler, PromptContributions,
-        ProviderContext, ProviderContributionHandler, ProviderHandler, ProviderResult,
-        ProviderSettlementContext, Registrar, SlashCommand, ToolContext, ToolHandler,
-        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        ExtensionCallContext, ExtensionCommandResult, ExtensionConfigUpdate, ExtensionError,
+        ExtensionHttpHandler, ExtensionHttpResponse, ExtensionPackageManifest,
+        ExtensionStartContext, ExtensionStopContext, HookResult, HttpContext, LifecycleContext,
+        LifecycleEvent, LifecycleHandler, PostCompactContext, PostCompactHandler,
+        PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
+        PreCompactHandler, PreCompactResult, PreToolUseContext, PreToolUseHandler,
+        PreToolUseResult, PreparedProviderContribution, PromptBuildContext, PromptBuildHandler,
+        PromptContributions, ProviderContext, ProviderContributionHandler, ProviderHandler,
+        ProviderResult, ProviderSettlementContext, Registrar, SlashCommand, ToolContext,
+        ToolHandler, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         internal::extension_config_value,
     },
     tool::{ExecutionMode, ToolPlan},
@@ -372,6 +372,39 @@ impl Extension for S5rExtension {
 
     async fn health(&self) -> Result<(), ExtensionError> {
         self.session.ping().await
+    }
+
+    async fn config_view(&self, raw: &Value, enabled: bool) -> Option<Value> {
+        if !self.session.registration().has_config_view {
+            return None;
+        }
+        match self.session.config_view(raw, enabled).await {
+            Ok(view) => Some(view),
+            Err(error) => {
+                tracing::warn!(
+                    extension_id = %self.session.registration().extension_id,
+                    %error,
+                    "S5R config_view hook failed; falling back to host default view"
+                );
+                None
+            },
+        }
+    }
+
+    async fn apply_config_update(
+        &self,
+        current: &mut Value,
+        patch: &Value,
+        currently_enabled: bool,
+    ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+        if !self.session.registration().has_config_update {
+            return None;
+        }
+        Some(
+            self.session
+                .apply_config_update(current, patch, currently_enabled)
+                .await,
+        )
     }
 }
 

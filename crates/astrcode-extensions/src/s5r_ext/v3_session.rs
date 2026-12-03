@@ -10,14 +10,22 @@ use std::{
     time::Duration,
 };
 
-use astrcode_extension_sdk::{extension::ExtensionError, host::HostError, tool::ExecutionMode};
+use astrcode_extension_sdk::{
+    extension::{ExtensionConfigUpdate, ExtensionError},
+    host::HostError,
+    tool::ExecutionMode,
+    wire::WireErrorCode,
+};
 use astrcode_s5r_runtime::{
     HostInitialization, HostInitialized, InboundInvoke, InvocationResponse, InvokeError, Peer,
     PeerHandle, PeerInvokeHandler,
     wire::{
+        ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest, ConfigViewResponse,
         ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerResult,
         ModelStreamEvent, PeerInfo, StdioFrameTransport,
-        protocol::{CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK},
+        protocol::{
+            CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK,
+        },
     },
 };
 use futures_util::Stream;
@@ -40,6 +48,7 @@ use crate::{
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONFIG_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const MAX_PARALLEL_INVOKES: u32 = 8;
 
@@ -165,6 +174,7 @@ impl S5rV3Session {
             FeatureName::extension_services_v1(),
             FeatureName::model_stream_v1(),
             FeatureName::custom_event_v1(),
+            FeatureName::config_api_v1(),
         ]);
         let mut initialization = HostInitialization::new("initialize-1", extension_id);
         initialization.supported_features = features;
@@ -290,6 +300,72 @@ impl S5rV3Session {
                 "S5R 3.0 worker returned an invalid ping response".into(),
             ))
         }
+    }
+
+    pub(crate) async fn config_view(
+        &self,
+        raw: &Value,
+        enabled: bool,
+    ) -> Result<Value, ExtensionError> {
+        let handle = self
+            .handle
+            .read()
+            .clone()
+            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))?;
+        let input = serde_json::to_value(ConfigViewRequest {
+            raw: raw.clone(),
+            enabled,
+        })
+        .map_err(|error| {
+            ExtensionError::Internal(format!("serialize config view request: {error}"))
+        })?;
+        let output = run_with_cancellation(
+            handle.invoke(CAP_CONFIG_VIEW, input),
+            None,
+            Some(CONFIG_HOOK_TIMEOUT),
+        )
+        .await
+        .map_err(map_config_hook_error)?;
+        let response: ConfigViewResponse = serde_json::from_value(output).map_err(|error| {
+            ExtensionError::Internal(format!("parse ConfigViewResponse: {error}"))
+        })?;
+        Ok(response.view)
+    }
+
+    pub(crate) async fn apply_config_update(
+        &self,
+        current: &mut Value,
+        patch: &Value,
+        currently_enabled: bool,
+    ) -> Result<ExtensionConfigUpdate, ExtensionError> {
+        let handle = self
+            .handle
+            .read()
+            .clone()
+            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))?;
+        let input = serde_json::to_value(ConfigUpdateRequest {
+            current: current.clone(),
+            patch: patch.clone(),
+            currently_enabled,
+        })
+        .map_err(|error| {
+            ExtensionError::Internal(format!("serialize config update request: {error}"))
+        })?;
+        let output = run_with_cancellation(
+            handle.invoke(CAP_CONFIG_UPDATE, input),
+            None,
+            Some(CONFIG_HOOK_TIMEOUT),
+        )
+        .await
+        .map_err(map_config_hook_error)?;
+        let response: ConfigUpdateResponse = serde_json::from_value(output).map_err(|error| {
+            ExtensionError::Internal(format!("parse ConfigUpdateResponse: {error}"))
+        })?;
+        *current = response.updated;
+        Ok(ExtensionConfigUpdate {
+            enabled: response.enabled,
+            warning: response.warning,
+        })
     }
 
     pub(crate) async fn invoke_handler(
@@ -455,6 +531,15 @@ async fn run_with_cancellation(
 
 fn invoke_error_to_extension_error(error: InvokeError) -> ExtensionError {
     ExtensionError::Host(HostError::from(ErrorPayload::from(error)))
+}
+
+fn map_config_hook_error(error: ExtensionError) -> ExtensionError {
+    match error {
+        ExtensionError::Host(host) if host.code_enum() == Some(WireErrorCode::InvalidInput) => {
+            ExtensionError::invalid_input(host.message, host.hint)
+        },
+        other => other,
+    }
 }
 
 async fn terminate_failed_start(child: &mut SupervisedChild, stderr_task: JoinHandle<()>) {

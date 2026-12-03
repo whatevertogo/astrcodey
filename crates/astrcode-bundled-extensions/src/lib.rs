@@ -7,7 +7,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use astrcode_extension_sdk::extension::{
-    Extension, ExtensionConfig, ExtensionError, internal::extension_config,
+    Extension, ExtensionConfig, ExtensionConfigUpdate, ExtensionError, internal::extension_config,
 };
 use astrcode_extensions::{
     loader::{DiscoverExtensionsResult, ExtensionCandidate, ExtensionLoadContext, ExtensionSource},
@@ -204,6 +204,35 @@ pub fn bundled_extension_ids() -> Vec<&'static str> {
         .iter()
         .map(|spec| spec.id)
         .collect()
+}
+
+/// Project persisted configuration for a bundled extension into a secret-safe view, even
+/// when the extension is currently disabled and not instantiated in the runner.
+pub async fn bundled_extension_config_view(
+    extension_id: &str,
+    raw: &serde_json::Value,
+    enabled: bool,
+) -> Option<serde_json::Value> {
+    let spec = BUNDLED_EXTENSION_CATALOG
+        .iter()
+        .find(|spec| spec.id == extension_id)?;
+    (spec.factory)().config_view(raw, enabled).await
+}
+
+/// Apply a partial/structured configuration update for a bundled extension, even when the
+/// extension is currently disabled.
+pub async fn apply_bundled_extension_config_update(
+    extension_id: &str,
+    current: &mut serde_json::Value,
+    patch: &serde_json::Value,
+    currently_enabled: bool,
+) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+    let spec = BUNDLED_EXTENSION_CATALOG
+        .iter()
+        .find(|spec| spec.id == extension_id)?;
+    (spec.factory)()
+        .apply_config_update(current, patch, currently_enabled)
+        .await
 }
 
 /// 解析扩展是否启用（config 显式值优先，否则按扩展 id 的默认策略）。

@@ -210,6 +210,8 @@ mod tests {
                 workbench_views: vec![],
                 custom_events: vec![],
                 custom_event_subscriptions: vec![],
+                has_config_view: false,
+                has_config_update: false,
             },
             reentrancy: Arc::new(AtomicU32::new(0)),
             invoke_contexts: RwLock::new(HashMap::new()),

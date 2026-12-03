@@ -177,10 +177,12 @@ fn path_covers(
     required: &str,
     required_recursive: bool,
 ) -> bool {
+    let granted = path_to_access_string(Path::new(granted));
+    let required = path_to_access_string(Path::new(required));
     if granted == required {
         return granted_recursive || !required_recursive;
     }
-    granted_recursive && Path::new(required).starts_with(Path::new(granted))
+    granted_recursive && Path::new(&required).starts_with(Path::new(&granted))
 }
 
 fn path_to_access_string(path: &Path) -> String {
@@ -249,5 +251,15 @@ mod tests {
         assert!(
             !non_recursive.permits(&ResourceAccess::search_file("/workspace/src/lib.rs", false,))
         );
+
+        // Direct `ResourceAccess::File` literals with raw separators still normalize identically.
+        let raw_lease = ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::File {
+            operation: FileOperation::ReadWrite,
+            path: "/workspace//nested/./dir".into(),
+            recursive: true,
+        }]));
+        assert!(raw_lease.permits(&ResourceAccess::read_file(
+            "/workspace/nested/dir/probe.txt"
+        )));
     }
 }

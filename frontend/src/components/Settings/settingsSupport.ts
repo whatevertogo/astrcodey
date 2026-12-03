@@ -3,9 +3,6 @@ import type {
   ThinkingCapabilityDto,
   ThinkingConfigDto,
   UpdateModelOptionsRequest,
-  UpdateWebSearchConfigRequest,
-  WebSearchConfigViewDto,
-  WebSearchProviderDto,
 } from '../../services/generated'
 import type {
   ConfigView,
@@ -15,11 +12,7 @@ import type {
 } from '../../services/types'
 import type { IconName } from '../ui'
 
-export type SettingsSection =
-  | 'providers'
-  | 'web-search'
-  | 'permissions'
-  | 'appearance'
+export type SettingsSection = 'providers' | 'permissions' | 'appearance'
 
 export const SETTINGS_NAV_ITEMS: {
   id: SettingsSection
@@ -33,12 +26,6 @@ export const SETTINGS_NAV_ITEMS: {
     hint: '管理提供商来源、模型列表与全局默认模型',
     icon: 'plug',
   },
-  {
-    id: 'web-search',
-    label: '网络搜索',
-    hint: '网页搜索服务与密钥',
-    icon: 'globe',
-  },
   { id: 'permissions', label: '权限', hint: '工具批准策略', icon: 'shield' },
   { id: 'appearance', label: '外观', hint: '主题显示偏好', icon: 'monitor' },
 ]
@@ -48,14 +35,8 @@ export const settingsPanelClass =
 export const settingsRowClass =
   'flex min-w-0 flex-col items-stretch justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center sm:gap-4'
 export const settingsDividerClass = 'divide-y divide-border'
-export const quietButtonClass =
-  'inline-flex h-8 items-center justify-center whitespace-nowrap rounded-md border border-border-strong bg-surface px-3 text-[12px] font-medium text-text-primary transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-40'
 export const settingsPrimaryButtonClass =
   'inline-flex h-8 items-center justify-center whitespace-nowrap rounded-md border border-border-strong bg-btn-primary-bg px-3 text-[12px] font-medium text-btn-primary-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40'
-export const settingsDangerButtonClass =
-  'inline-flex h-8 items-center justify-center whitespace-nowrap rounded-md border border-danger/30 bg-danger-soft px-3 text-[12px] font-medium text-danger transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40'
-export const compactPillClass =
-  'inline-flex min-h-6 shrink-0 items-center rounded-md border border-border bg-panel-bg px-2 text-[12px] font-medium text-text-secondary'
 
 // ── Thinking Form ──
 
@@ -255,7 +236,6 @@ export function deriveModelThinkingForm(
 
 export type PendingOperation =
   | { kind: 'save-permissions' }
-  | { kind: 'save-web-search' }
   | { kind: 'reload' }
   | { kind: 'test' }
   | { kind: 'save-profile'; profileName: string }
@@ -264,124 +244,6 @@ export type PendingOperation =
   | { kind: 'activate-selection'; profileName: string; modelId: string }
   | { kind: 'test-model'; profileName: string; modelId: string }
   | { kind: 'save-model-options'; profileName: string; modelId: string }
-
-// ── Web Search Form ──
-
-export interface WebSearchFormValue {
-  provider: WebSearchProviderDto
-  deepseekApiKey: string
-  clearDeepseekApiKey: boolean
-  deepseekApiKeyEnv: string
-  braveApiKey: string
-  clearBraveApiKey: boolean
-  braveApiKeyEnv: string
-  serperApiKey: string
-  clearSerperApiKey: boolean
-  serperApiKeyEnv: string
-  defaultMaxResults: string
-  requestTimeoutSecs: string
-}
-
-export const DEFAULT_WEB_SEARCH_FORM: WebSearchFormValue = {
-  provider: 'duckduckgo',
-  deepseekApiKey: '',
-  clearDeepseekApiKey: false,
-  deepseekApiKeyEnv: '',
-  braveApiKey: '',
-  clearBraveApiKey: false,
-  braveApiKeyEnv: '',
-  serperApiKey: '',
-  clearSerperApiKey: false,
-  serperApiKeyEnv: '',
-  defaultMaxResults: '5',
-  requestTimeoutSecs: '30',
-}
-
-export const WEB_SEARCH_PROVIDER_OPTIONS: {
-  value: WebSearchProviderDto
-  label: string
-  badge: string
-  hint: string
-}[] = [
-  {
-    value: 'duckduckgo',
-    label: 'DuckDuckGo',
-    badge: '默认 · 免密钥',
-    hint: '无需 API Key，开箱即用',
-  },
-  {
-    value: 'deepseek',
-    label: 'DeepSeek 官方搜索',
-    badge: 'API Key',
-    hint: '独立搜索 API（默认读取 DEEPSEEK_API_KEY），可搭配任意聊天模型，成功返回非空结果的搜索按次计费',
-  },
-  {
-    value: 'brave',
-    label: 'Brave Search',
-    badge: 'API Key',
-    hint: '使用 Brave Web Search API，未配置密钥时回退到 DuckDuckGo',
-  },
-  {
-    value: 'serper',
-    label: 'Serper (Google)',
-    badge: 'API Key',
-    hint: '使用 Serper Google Search API，未配置密钥时回退到 DuckDuckGo',
-  },
-]
-
-export function webSearchFormFromConfig(
-  webSearch: WebSearchConfigViewDto | null | undefined
-): WebSearchFormValue {
-  if (!webSearch) {
-    return DEFAULT_WEB_SEARCH_FORM
-  }
-  return {
-    provider: webSearch.provider,
-    deepseekApiKey: '',
-    clearDeepseekApiKey: false,
-    deepseekApiKeyEnv: webSearch.deepseekApiKeyEnv ?? '',
-    braveApiKey: '',
-    clearBraveApiKey: false,
-    braveApiKeyEnv: webSearch.braveApiKeyEnv ?? '',
-    serperApiKey: '',
-    clearSerperApiKey: false,
-    serperApiKeyEnv: webSearch.serperApiKeyEnv ?? '',
-    defaultMaxResults: String(webSearch.defaultMaxResults),
-    requestTimeoutSecs: String(webSearch.requestTimeoutSecs),
-  }
-}
-
-export function webSearchFormToRequest(
-  form: WebSearchFormValue
-): UpdateWebSearchConfigRequest {
-  const defaultMaxResults = Number(form.defaultMaxResults.trim())
-  if (
-    !Number.isInteger(defaultMaxResults) ||
-    defaultMaxResults < 1 ||
-    defaultMaxResults > 20
-  ) {
-    throw new Error('默认返回条数必须是 1 到 20 之间的整数')
-  }
-  const requestTimeoutSecs = Number(form.requestTimeoutSecs.trim())
-  if (!Number.isInteger(requestTimeoutSecs) || requestTimeoutSecs <= 0) {
-    throw new Error('请求超时时间必须是正整数（秒）')
-  }
-
-  return {
-    provider: form.provider,
-    deepseekApiKey: form.deepseekApiKey.trim() || undefined,
-    clearDeepseekApiKey: form.clearDeepseekApiKey || undefined,
-    deepseekApiKeyEnv: form.deepseekApiKeyEnv.trim(),
-    braveApiKey: form.braveApiKey.trim() || undefined,
-    clearBraveApiKey: form.clearBraveApiKey || undefined,
-    braveApiKeyEnv: form.braveApiKeyEnv.trim(),
-    serperApiKey: form.serperApiKey.trim() || undefined,
-    clearSerperApiKey: form.clearSerperApiKey || undefined,
-    serperApiKeyEnv: form.serperApiKeyEnv.trim(),
-    defaultMaxResults,
-    requestTimeoutSecs,
-  }
-}
 
 export type SettingsFeedback =
   | { kind: 'test'; result: ModelTestResult }

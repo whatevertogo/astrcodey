@@ -19,9 +19,9 @@ use std::sync::Arc;
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
-        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionError,
-        ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest, ExtensionStartContext,
-        ExtensionStopContext, Registrar, WorkbenchAsset, WorkbenchView,
+        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate,
+        ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest,
+        ExtensionStartContext, ExtensionStopContext, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
 use http_api::{ChannelsHttpHandler, ChannelsRuntime};
@@ -113,6 +113,27 @@ impl Extension for ChannelsExtension {
 
     fn validate_config(&self, config: &ExtensionConfig) -> Result<(), ExtensionError> {
         validate_config(config)
+    }
+
+    async fn config_view(
+        &self,
+        raw: &serde_json::Value,
+        enabled: bool,
+    ) -> Option<serde_json::Value> {
+        Some(config::config_view(raw, enabled))
+    }
+
+    async fn apply_config_update(
+        &self,
+        current: &mut serde_json::Value,
+        patch: &serde_json::Value,
+        currently_enabled: bool,
+    ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+        Some(config::apply_config_update(
+            current,
+            patch,
+            currently_enabled,
+        ))
     }
 
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {

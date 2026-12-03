@@ -69,6 +69,19 @@ struct AskLlmArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GuestConfigPatch {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ParallelReadArgs {
     delay_ms: u64,
 }
@@ -449,6 +462,64 @@ async fn run() -> Result<(), ErrorPayload> {
             Ok(PreToolUseResult::Allow)
         },
     ))?;
+
+    worker
+        .on_config_view(config_view_handler(|raw, enabled| async move {
+            let obj = raw.as_object();
+            let has_api_key = non_empty_trimmed(
+                obj.and_then(|map| map.get("apiKey")).and_then(Value::as_str),
+            )
+            .is_some();
+            let endpoint = non_empty_trimmed(
+                obj.and_then(|map| map.get("endpoint"))
+                    .and_then(Value::as_str),
+            );
+            Ok(json!({
+                "enabled": enabled,
+                "hasApiKey": has_api_key,
+                "endpoint": endpoint,
+            }))
+        }))
+        .on_config_update(config_update_handler(
+            |mut current, patch, currently_enabled| async move {
+                let patch: GuestConfigPatch = serde_json::from_value(patch).map_err(|error| {
+                    ErrorPayload::new(
+                        WireErrorCode::InvalidInput,
+                        format!("invalid guest config patch: {error}"),
+                    )
+                })?;
+                if let Some(endpoint) = patch.endpoint.as_deref()
+                    && endpoint.trim().starts_with("invalid:")
+                {
+                    return Err(ErrorPayload::new(
+                        WireErrorCode::InvalidInput,
+                        "endpoint must not start with invalid:",
+                    ));
+                }
+                if !current.is_object() {
+                    current = json!({});
+                }
+                if let Some(root) = current.as_object_mut() {
+                    apply_secret_field(
+                        root,
+                        "apiKey",
+                        patch.api_key.as_deref(),
+                        patch.clear_api_key,
+                    );
+                    apply_optional_string_field(root, "endpoint", patch.endpoint.as_deref());
+                }
+                let final_enabled = patch.enabled.unwrap_or(currently_enabled);
+                let warning = (!final_enabled)
+                    .then(|| "s5r-guest-demo is disabled; enable it to activate".to_owned());
+                Ok((
+                    current,
+                    ExtensionConfigUpdate {
+                        enabled: patch.enabled,
+                        warning,
+                    },
+                ))
+            },
+        ));
 
     worker.on_shutdown(|| async {
         let Ok(path) = std::env::var("S5R_GUEST_SHUTDOWN_MARKER") else {

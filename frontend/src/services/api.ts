@@ -21,8 +21,6 @@ import type {
   UpdateActiveSelectionResponseDto,
   UpdateModelOptionsRequest,
   UpdateModelOptionsResponseDto,
-  UpdateWebSearchConfigRequest,
-  UpdateWebSearchConfigResponseDto,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
 } from './generated'
@@ -181,9 +179,13 @@ export async function getConversationItems(
 
 export async function listPendingAskUserQuestions(signal?: AbortSignal) {
   return decodePendingAskUserQuestionsResponse(
-    await request<unknown>('/api/extensions/astrcode-ask-user/questions', {
-      signal,
-    })
+    await requestExtensionHttp<unknown>(
+      'astrcode-ask-user',
+      'GET',
+      '/questions',
+      undefined,
+      { signal }
+    )
   )
 }
 
@@ -192,12 +194,11 @@ export async function respondAskUserQuestion(
   callId: string,
   answers: Record<string, string>
 ): Promise<void> {
-  await request<unknown>(
-    `/api/extensions/astrcode-ask-user/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(callId)}/respond`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ answers }),
-    }
+  await requestExtensionHttp<unknown>(
+    'astrcode-ask-user',
+    'POST',
+    `/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(callId)}/respond`,
+    { answers }
   )
 }
 
@@ -205,12 +206,11 @@ export async function rejectAskUserQuestion(
   sessionId: string,
   callId: string
 ): Promise<void> {
-  await request<unknown>(
-    `/api/extensions/astrcode-ask-user/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(callId)}/reject`,
-    {
-      method: 'POST',
-      body: JSON.stringify({}),
-    }
+  await requestExtensionHttp<unknown>(
+    'astrcode-ask-user',
+    'POST',
+    `/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(callId)}/reject`,
+    {}
   )
 }
 
@@ -433,15 +433,6 @@ export async function updateModelOptions(
   })
 }
 
-export async function updateWebSearchConfig(
-  requestBody: UpdateWebSearchConfigRequest
-): Promise<UpdateWebSearchConfigResponseDto> {
-  return request('/api/config/web-search', {
-    method: 'POST',
-    body: JSON.stringify(requestBody),
-  })
-}
-
 export async function getCurrentModel(): Promise<CurrentModelInfo> {
   return request<CurrentModelInfo>('/api/models/current')
 }
@@ -520,7 +511,8 @@ export async function requestExtensionHttp<T = unknown>(
   extensionId: string,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
-  body?: unknown
+  body?: unknown,
+  options?: { signal?: AbortSignal }
 ): Promise<T> {
   const cleanPath = path.trim()
   if (
@@ -530,7 +522,7 @@ export async function requestExtensionHttp<T = unknown>(
   ) {
     throw new Error(`Invalid extension HTTP path: ${path}`)
   }
-  const init: RequestInit = { method }
+  const init: RequestInit = { method, signal: options?.signal }
   if (body !== undefined && method !== 'GET') {
     init.body = JSON.stringify(body)
   }
@@ -548,7 +540,7 @@ export async function getExtensionConfig<T = Record<string, unknown>>(
 
 export async function updateExtensionConfig<T = unknown>(
   extensionId: string,
-  body: Record<string, unknown>
+  body: object
 ): Promise<T> {
   return request<T>(
     `/api/extensions/${encodeURIComponent(extensionId)}/config`,

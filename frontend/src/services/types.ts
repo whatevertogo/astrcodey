@@ -51,10 +51,8 @@ import type {
   ToolApprovalDto,
   ToolOutputStreamDto,
   UpdateModelOptionsRequest,
-  UpdateWebSearchConfigRequest,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
-  WebSearchConfigViewDto,
   WorkbenchViewDto,
   WorkbenchViewSurfaceDto,
 } from './generated'
@@ -100,7 +98,6 @@ export type {
   ProfileModelInputDto,
   RemoteModelDto,
   UpdateModelOptionsRequest,
-  UpdateWebSearchConfigRequest,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
 }
@@ -333,8 +330,6 @@ export type ProviderWireFormat = ProviderWireFormatDto
 export type ProviderAuthScheme = ProviderAuthSchemeDto
 
 export type ConfigView = ConfigViewResponseDto
-
-export type WebSearchConfigView = WebSearchConfigViewDto
 
 export type ProviderCatalogView = ProviderCatalogResponseDto
 

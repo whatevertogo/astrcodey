@@ -74,7 +74,7 @@ pub(crate) struct SupervisedChild {
 }
 
 impl SupervisedChild {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn id(&self) -> Option<u32> {
         #[cfg(windows)]
         {

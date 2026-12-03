@@ -24,9 +24,9 @@ use std::sync::Arc;
 use astrcode_extension_sdk::{
     builder::{custom_event, manifest},
     extension::{
-        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionError,
-        ExtensionManifest, ExtensionStartContext, ExtensionStopContext, HookMode, LifecycleEvent,
-        Registrar,
+        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate,
+        ExtensionError, ExtensionManifest, ExtensionStartContext, ExtensionStopContext, HookMode,
+        LifecycleEvent, Registrar, WorkbenchAsset, WorkbenchView,
     },
 };
 use handlers::{
@@ -34,12 +34,16 @@ use handlers::{
     MemorySessionStartHandler,
 };
 use parking_lot::RwLock;
+use serde_json::Value;
 use store::MemoryStorePool;
 use turn_recall::{
     MemoryProjectRecallDeliveryProvider, MemoryProjectRecallTurnEndHandler, SessionPrefsCache,
 };
 
 use crate::config::MemoryConfig;
+
+const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
+const UI_APP_JS: &str = include_str!("../ui/app.js");
 
 /// 返回记忆扩展；所需宿主能力在标准 `start()` 生命周期中取得。
 pub fn extension() -> Arc<dyn Extension> {
@@ -55,9 +59,7 @@ pub fn extension() -> Arc<dyn Extension> {
 
 /// Validate a candidate configuration without constructing extension runtime state.
 pub fn validate_config(config: &ExtensionConfig) -> Result<(), ExtensionError> {
-    MemoryConfig::from_extension_config(config)
-        .map(|_| ())
-        .map_err(Into::into)
+    MemoryConfig::from_extension_config(config).map(|_| ())
 }
 
 struct MemoryExtension {
@@ -70,7 +72,7 @@ struct MemoryExtension {
 #[async_trait::async_trait]
 impl Extension for MemoryExtension {
     fn manifest(&self) -> ExtensionManifest {
-        manifest("astrcode.memory")
+        manifest(config::EXTENSION_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .description(env!("CARGO_PKG_DESCRIPTION"))
             .capability(ExtensionCapability::Model)
@@ -82,6 +84,23 @@ impl Extension for MemoryExtension {
 
     fn validate_config(&self, config: &ExtensionConfig) -> Result<(), ExtensionError> {
         validate_config(config)
+    }
+
+    async fn config_view(&self, raw: &Value, enabled: bool) -> Option<Value> {
+        Some(config::config_view(raw, enabled))
+    }
+
+    async fn apply_config_update(
+        &self,
+        current: &mut Value,
+        patch: &Value,
+        currently_enabled: bool,
+    ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
+        Some(config::apply_config_update(
+            current,
+            patch,
+            currently_enabled,
+        ))
     }
 
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
@@ -172,6 +191,42 @@ impl Extension for MemoryExtension {
                 workers: self.workers.clone(),
                 config: self.config.clone(),
             }),
+        );
+        reg.workbench_view(
+            WorkbenchView::webview("memory", "持久化记忆", "/index.html")
+                .icon("spark")
+                .order(40),
+        );
+        reg.workbench_asset(WorkbenchAsset::html("/index.html", UI_INDEX_HTML));
+        reg.workbench_asset(WorkbenchAsset::js("/app.js", UI_APP_JS));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_extension_sdk::extension::Registrar;
+
+    use super::*;
+
+    #[test]
+    fn memory_extension_registers_workbench_view_and_assets() {
+        let ext = extension();
+        let mut registrar = Registrar::new();
+        ext.register(&mut registrar);
+        let (_, registrations) = registrar.finish(ext.manifest()).unwrap();
+        assert_eq!(registrations.workbench_views().len(), 1);
+        assert_eq!(registrations.workbench_views()[0].id, "memory");
+        assert!(
+            registrations
+                .workbench_assets()
+                .iter()
+                .any(|asset| asset.path == "/index.html")
+        );
+        assert!(
+            registrations
+                .workbench_assets()
+                .iter()
+                .any(|asset| asset.path == "/app.js")
         );
     }
 }

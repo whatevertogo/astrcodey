@@ -10,7 +10,8 @@ use std::{
 
 use astrcode_extension_sdk::{builder::ExtensionToolDefinition, config::ModelSelection};
 use astrcode_s5r_runtime::wire::{
-    ErrorPayload, HandlerEffect, HandlerId, HandlerInvokeRequest, HandlerKind, HandlerResult,
+    ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest, ConfigViewResponse, ErrorPayload,
+    HandlerEffect, HandlerId, HandlerInvokeRequest, HandlerKind, HandlerResult,
     manifest::{
         InitializeManifest, ManifestHook, ManifestHookEvent, ManifestHookOptions,
         ManifestHttpRoute, ManifestTool, ManifestToolMode,
@@ -110,6 +111,20 @@ pub type HttpHandlerFn = Arc<
             ExtensionHttpRequest,
             WorkerCallContext,
         ) -> BoxFuture<Result<ExtensionHttpResponse, ErrorPayload>>
+        + Send
+        + Sync,
+>;
+
+pub type ConfigViewHandlerFn =
+    Arc<dyn Fn(Value, bool) -> BoxFuture<Result<Value, ErrorPayload>> + Send + Sync>;
+
+pub type ConfigUpdateHandlerFn = Arc<
+    dyn Fn(
+            Value,
+            Value,
+            bool,
+        )
+            -> BoxFuture<Result<(Value, crate::extension::ExtensionConfigUpdate), ErrorPayload>>
         + Send
         + Sync,
 >;
@@ -529,6 +544,8 @@ pub(crate) struct HandlerRegistry {
     commands: HashMap<String, CommandHandlerFn>,
     http_routes: HashMap<String, HttpHandlerFn>,
     services: HashMap<String, ServiceHandlerFn>,
+    config_view: Option<ConfigViewHandlerFn>,
+    config_update: Option<ConfigUpdateHandlerFn>,
 }
 
 struct RegisteredTool {
@@ -547,6 +564,8 @@ impl HandlerRegistry {
             commands: HashMap::new(),
             http_routes: HashMap::new(),
             services: HashMap::new(),
+            config_view: None,
+            config_update: None,
         }
     }
 
@@ -953,6 +972,75 @@ impl HandlerRegistry {
         }
         self.manifest.workbench_views.push(view);
         Ok(())
+    }
+
+    pub(crate) fn register_config_view(&mut self, handler: ConfigViewHandlerFn) {
+        self.manifest.has_config_view = true;
+        self.config_view = Some(handler);
+    }
+
+    pub(crate) fn register_config_update(&mut self, handler: ConfigUpdateHandlerFn) {
+        self.manifest.has_config_update = true;
+        self.config_update = Some(handler);
+    }
+
+    pub async fn dispatch_config_view(
+        &self,
+        input: Value,
+        token: CancelToken,
+    ) -> Result<ConfigViewResponse, ErrorPayload> {
+        if token.is_cancelled() {
+            return Err(ErrorPayload::new(
+                WireErrorCode::Cancelled,
+                "config view invocation cancelled",
+            ));
+        }
+        let handler = self.config_view.as_ref().ok_or_else(|| {
+            ErrorPayload::new(
+                WireErrorCode::UnknownCapability,
+                "worker does not register a config view handler",
+            )
+        })?;
+        let request: ConfigViewRequest = serde_json::from_value(input).map_err(|error| {
+            ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                format!("invalid config view request: {error}"),
+            )
+        })?;
+        let view = handler(request.raw, request.enabled).await?;
+        Ok(ConfigViewResponse { view })
+    }
+
+    pub async fn dispatch_config_update(
+        &self,
+        input: Value,
+        token: CancelToken,
+    ) -> Result<ConfigUpdateResponse, ErrorPayload> {
+        if token.is_cancelled() {
+            return Err(ErrorPayload::new(
+                WireErrorCode::Cancelled,
+                "config update invocation cancelled",
+            ));
+        }
+        let handler = self.config_update.as_ref().ok_or_else(|| {
+            ErrorPayload::new(
+                WireErrorCode::UnknownCapability,
+                "worker does not register a config update handler",
+            )
+        })?;
+        let request: ConfigUpdateRequest = serde_json::from_value(input).map_err(|error| {
+            ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                format!("invalid config update request: {error}"),
+            )
+        })?;
+        let (updated, update) =
+            handler(request.current, request.patch, request.currently_enabled).await?;
+        Ok(ConfigUpdateResponse {
+            updated,
+            enabled: update.enabled,
+            warning: update.warning,
+        })
     }
 
     pub async fn dispatch_invoke(

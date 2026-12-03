@@ -14,6 +14,7 @@ pub use manifest::{
     CompactEvent, ContinueAfterStopLimit, HookMode, InitializeManifest, LifecycleEvent,
 };
 pub use protocol::{
-    ActivateMsg, ActivateOutput, ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest,
-    HandlerKind, InitializeMsg, InitializeOutput, ModelStreamEvent, PeerInfo, WireMessage,
+    ActivateMsg, ActivateOutput, ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest,
+    ConfigViewResponse, ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerKind,
+    InitializeMsg, InitializeOutput, ModelStreamEvent, PeerInfo, WireMessage,
 };

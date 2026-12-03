@@ -26,8 +26,11 @@ pub const FEATURE_EXTENSION_SERVICES_V1: &str = "extension_services_v1";
 pub const FEATURE_NESTED_INVOKE_V1: &str = "nested_invoke_v1";
 pub const FEATURE_MODEL_STREAM_V1: &str = "model_stream_v1";
 pub const FEATURE_CUSTOM_EVENT_V1: &str = "custom_event_v1";
+pub const FEATURE_CONFIG_API_V1: &str = "config_api_v1";
 pub const CAP_HANDLER_INVOKE: &str = "handler.invoke";
 pub const CAP_RUNTIME_PING: &str = "s5r.runtime.ping";
+pub const CAP_CONFIG_VIEW: &str = "s5r.config.view";
+pub const CAP_CONFIG_UPDATE: &str = "s5r.config.update";
 pub const CONFORMANCE_UNARY: &str = "s5r.conformance.unary";
 pub const CONFORMANCE_STREAM: &str = "s5r.conformance.stream";
 pub const CONFORMANCE_NESTED: &str = "s5r.conformance.nested";
@@ -156,6 +159,10 @@ impl FeatureName {
         Self(FEATURE_CUSTOM_EVENT_V1.into())
     }
 
+    pub fn config_api_v1() -> Self {
+        Self(FEATURE_CONFIG_API_V1.into())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -210,6 +217,41 @@ pub struct HandlerInvokeRequest {
     pub handler_id: HandlerId,
     #[serde(default)]
     pub event: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigViewRequest {
+    #[serde(default)]
+    pub raw: Value,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigViewResponse {
+    pub view: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigUpdateRequest {
+    #[serde(default)]
+    pub current: Value,
+    #[serde(default)]
+    pub patch: Value,
+    pub currently_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigUpdateResponse {
+    #[serde(default)]
+    pub updated: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

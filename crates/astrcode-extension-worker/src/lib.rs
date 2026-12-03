@@ -26,7 +26,11 @@ pub mod testing {
 pub mod worker_prelude {
     pub use astrcode_extension_sdk::{
         WireErrorCode,
-        config::ModelSelection,
+        config::{
+            ModelSelection, apply_optional_string_field, apply_secret_field,
+            apply_string_list_field, mutate_object_section, non_empty_trimmed,
+            resolve_secret_value,
+        },
         wire::session_inspect::{
             HostSessionInspectRequest, SessionHistorySnapshotOutput, SessionInspectListItem,
             SessionInspectListOutput, SessionInspectProviderMessagesOutput,
@@ -53,11 +57,11 @@ pub mod worker_prelude {
             CompactContributions, CompactRetainedContext, CompactTrigger, ContinueAfterStopResult,
             CustomEventDeclaration, CustomEventDelivery, CustomEventDisposition,
             CustomEventSubscription, DependencyKind, ExtensionCapability, ExtensionCommandResult,
-            ExtensionHttpDispatchRequest, ExtensionHttpMethod, ExtensionHttpRequest,
-            ExtensionHttpResponse, ExtensionHttpRoute, HookMode, HookResult, LifecycleEvent,
-            PostToolUseResult, PreCompactResult, PreToolUseResult, PromptContributions,
-            ProviderResult, ServiceKey, SessionCommandKind, SlashCommand, ToolInputTransformResult,
-            TransportFeature, WorkbenchView, WorkbenchViewSurface,
+            ExtensionConfigUpdate, ExtensionHttpDispatchRequest, ExtensionHttpMethod,
+            ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, HookMode, HookResult,
+            LifecycleEvent, PostToolUseResult, PreCompactResult, PreToolUseResult,
+            PromptContributions, ProviderResult, ServiceKey, SessionCommandKind, SlashCommand,
+            ToolInputTransformResult, TransportFeature, WorkbenchView, WorkbenchViewSurface,
         },
         llm::LlmMessage,
         model_stream::{ModelStream, ModelStreamEvent},

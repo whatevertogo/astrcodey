@@ -22,9 +22,10 @@ use crate::{
         ToolInputTransformResult,
     },
     worker::registry::{
-        CommandHandlerFn, CustomEventHandlerFn, HookHandlerFn, HttpHandlerFn, ToolHandlerFn,
-        ToolPlannerFn, WorkerCallContext, WorkerCommandContext, WorkerCustomEventContext,
-        WorkerInvocationContext, WorkerToolPlanContext,
+        CommandHandlerFn, ConfigUpdateHandlerFn, ConfigViewHandlerFn, CustomEventHandlerFn,
+        HookHandlerFn, HttpHandlerFn, ToolHandlerFn, ToolPlannerFn, WorkerCallContext,
+        WorkerCommandContext, WorkerCustomEventContext, WorkerInvocationContext,
+        WorkerToolPlanContext,
     },
 };
 
@@ -261,6 +262,28 @@ where
     Fut: Future<Output = Result<Value, ErrorPayload>> + Send + 'static,
 {
     Arc::new(move |input, context| Box::pin(f(input, context)))
+}
+
+/// 扩展配置视图投影 handler：`GET /api/extensions/{id}/config`。
+pub fn config_view_handler<F, Fut>(f: F) -> ConfigViewHandlerFn
+where
+    F: Fn(Value, bool) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, ErrorPayload>> + Send + 'static,
+{
+    Arc::new(move |raw, enabled| Box::pin(f(raw, enabled)))
+}
+
+/// 扩展配置校验与合并 handler：`POST /api/extensions/{id}/config`。
+pub fn config_update_handler<F, Fut>(f: F) -> ConfigUpdateHandlerFn
+where
+    F: Fn(Value, Value, bool) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(Value, crate::extension::ExtensionConfigUpdate), ErrorPayload>>
+        + Send
+        + 'static,
+{
+    Arc::new(move |current, patch, currently_enabled| {
+        Box::pin(f(current, patch, currently_enabled))
+    })
 }
 
 #[cfg(test)]
