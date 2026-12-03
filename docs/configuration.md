@@ -348,6 +348,8 @@ shellTimeoutSecs = 180
 
 `fetch-url` 阻止 localhost 与私网地址（SSRF 防护）。
 
+缓存命中会复用首次请求的最终 URL，并按最终来源重新应用预批准规则；例如，`github.com/anthropics` 重定向至同域 `/login` 时，后续命中缓存不会误把 `/login` 当作预批准文档。
+
 ### 8.4 `astrcode-channels`
 
 `astrcode-channels` 默认关闭，需在 `[runtime.extensionStates]` 中启用 `"astrcode-channels" = true`。当前支持 **Telegram Bot**、**QQ（OneBot v11：NapCat / Lagrange / LLOneBot）** 与 **QQ 官方机器人（官机：`q.qq.com`）**。通道创建的顶层 session 绑定扩展启动时的宿主 workspace，通道配置不能覆盖该路径。

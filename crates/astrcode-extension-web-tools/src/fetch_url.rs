@@ -111,15 +111,17 @@ pub(crate) async fn run_fetch_url(
 
     let cached = cache.lock().get(&cache_key);
     if let Some(entry) = cached {
+        let final_url = entry.final_url;
+        let final_url_parsed = Url::parse(&final_url).ok();
         let result = finalize_result(FinalizeInput {
             prompt: &args.prompt,
             original_url: &original_url,
-            final_url: request_url.as_ref(),
+            final_url: &final_url,
             status_code: entry.status_code,
             content_type: &entry.content_type,
             bytes: entry.bytes,
             markdown: &entry.content,
-            is_preapproved: is_preapproved_url(&request_url),
+            is_preapproved: final_url_parsed.as_ref().is_some_and(is_preapproved_url),
             max_output_chars: config.max_output_chars,
             summarizer_max_output_tokens: config.summarizer_max_output_tokens,
             llm: llm.as_ref(),
@@ -127,7 +129,7 @@ pub(crate) async fn run_fetch_url(
         .await?;
         return Ok(FetchUrlResult::Content(FetchUrlOutcome {
             url: original_url.clone(),
-            final_url: request_url.to_string(),
+            final_url,
             status_code: entry.status_code,
             content_type: entry.content_type,
             bytes: entry.bytes,
@@ -179,6 +181,7 @@ pub(crate) async fn run_fetch_url(
                 cache_key,
                 FetchCacheEntry {
                     content: markdown.clone(),
+                    final_url: final_url.clone(),
                     content_type: content_type.clone(),
                     status_code,
                     bytes,
@@ -493,6 +496,102 @@ mod tests {
         let resolved =
             resolve_redirect_location(&headers, "https://example.com/start").expect("redirect");
         assert_eq!(resolved, "https://example.com/docs/page");
+    }
+
+    #[tokio::test]
+    async fn cache_hit_preserves_redirected_final_url_and_source_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use astrcode_extension_sdk::{
+            extension::ExtensionCapability,
+            host::{
+                HostError, HostNetworkRequest, HostNetworkResponse, HostOperation,
+                internal::{HostInvoker, HostScope, extension_host},
+            },
+        };
+        use serde_json::Value;
+
+        struct FetchHost {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl HostInvoker for FetchHost {
+            async fn invoke(
+                &self,
+                operation: HostOperation,
+                input: Value,
+            ) -> Result<Value, HostError> {
+                assert_eq!(operation, HostOperation::NetworkClient);
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                let request: HostNetworkRequest = serde_json::from_value(input).unwrap();
+                let response = if attempt == 0 {
+                    assert_eq!(request.url, "https://github.com/anthropics");
+                    HostNetworkResponse {
+                        final_url: request.url,
+                        status: 302,
+                        headers: BTreeMap::from([("location".into(), "/login".into())]),
+                        body: Vec::new(),
+                    }
+                } else {
+                    assert_eq!(request.url, "https://github.com/login");
+                    HostNetworkResponse {
+                        final_url: request.url,
+                        status: 200,
+                        headers: BTreeMap::from([("content-type".into(), "text/markdown".into())]),
+                        body: b"# Login page".to_vec(),
+                    }
+                };
+                Ok(serde_json::to_value(response).unwrap())
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let invoker = Arc::new(FetchHost {
+            calls: AtomicUsize::new(0),
+        });
+        let host = extension_host(
+            invoker.clone(),
+            HostScope::new(
+                [ExtensionCapability::NetworkClient],
+                [HostOperation::NetworkClient],
+                true,
+                true,
+            ),
+        );
+        let cache = Arc::new(Mutex::new(FetchUrlCache::new(900, 8, 1024)));
+        let config = FetchConfig::default();
+        let fetch = || {
+            run_fetch_url(
+                &config,
+                &cache,
+                host.network().unwrap(),
+                None,
+                FetchUrlArgs {
+                    url: "https://github.com/anthropics".into(),
+                    prompt: "extract the heading".into(),
+                },
+            )
+        };
+
+        let first = fetch().await.unwrap();
+        let second = fetch().await.unwrap();
+        let FetchUrlResult::Content(first) = first else {
+            panic!("first fetch should return content");
+        };
+        let FetchUrlResult::Content(second) = second else {
+            panic!("cached fetch should return content");
+        };
+
+        assert_eq!(first.final_url, "https://github.com/login");
+        assert_eq!(second.final_url, first.final_url);
+        assert_eq!(second.result, first.result);
+        assert!(!second.result.starts_with("# Login page"));
+        assert!(second.cached);
+        assert_eq!(invoker.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
