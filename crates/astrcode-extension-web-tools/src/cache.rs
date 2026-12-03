@@ -6,6 +6,7 @@ use std::{
 #[derive(Debug, Clone)]
 pub(crate) struct FetchCacheEntry {
     pub(crate) content: String,
+    pub(crate) final_url: String,
     pub(crate) content_type: String,
     pub(crate) status_code: u16,
     pub(crate) bytes: usize,
@@ -95,6 +96,7 @@ mod tests {
             "https://example.com".into(),
             FetchCacheEntry {
                 content: "hello".into(),
+                final_url: "https://example.com".into(),
                 content_type: "text/plain".into(),
                 status_code: 200,
                 bytes: 5,

@@ -479,7 +479,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 
 - `web-search` 并行执行，参数支持 `query`、`maxResults`、`allowedDomains`、`blockedDomains`。
 - `fetch-url` 并行执行，参数为 `url` 和 `prompt`。
-- `fetch-url` 明确拒绝 authenticated/private/local/binary URL。
+- `fetch-url` 明确拒绝 authenticated/private/local/binary URL；缓存命中保留首次请求的最终 URL，并按实际最终来源重新应用预批准规则。
 - 抓取结果可用 small LLM 依据 prompt 做提取/总结。
 - 工具结果 metadata 只携带 URL、数量、缓存状态等展示/诊断信息。
 
