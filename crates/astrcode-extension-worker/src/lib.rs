@@ -1,75 +1,56 @@
-//! Worker-side S5R runtime. Authoring contracts remain owned by the SDK and contract crates.
+//! S5R 3.0 subprocess worker runtime for standard SDK [`Extension`] implementations.
+//!
+//! External Rust extensions implement [`astrcode_extension_sdk::extension::Extension`] with the
+//! same manifest, [`Registrar`](astrcode_extension_sdk::extension::Registrar), and typed handler
+//! contexts used by in-process bundled extensions, and serve over stdio via [`run_stdio`].
+//!
+//! ```no_run
+//! use astrcode_extension_sdk::{
+//!     builder::manifest,
+//!     extension::{Extension, ExtensionManifest},
+//! };
+//!
+//! struct DemoExtension;
+//!
+//! impl Extension for DemoExtension {
+//!     fn manifest(&self) -> ExtensionManifest {
+//!         manifest("demo-extension").version("0.1.0").build()
+//!     }
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() {
+//!     if let Err(error) = astrcode_extension_worker::run_stdio(DemoExtension).await {
+//!         eprintln!("worker failed: {} ({})", error.message, error.code);
+//!         std::process::exit(1);
+//!     }
+//! }
+//! ```
 
-pub(crate) use astrcode_extension_sdk::{
-    WireErrorCode, builder, event, extension, host, llm, model_stream, session, tool, wire,
-};
-pub(crate) use astrcode_s5r_runtime::s5r;
+mod dispatch;
+mod error;
+mod host;
+mod manifest;
 
-mod worker;
+use astrcode_extension_sdk::extension::Extension;
+use astrcode_s5r_runtime::wire::{FrameTransport, ProcessStdioTransport, protocol::ErrorPayload};
 
-pub use worker::Worker;
-
-#[cfg(any(test, feature = "testing"))]
-pub mod testing {
-    pub use super::worker::testing::*;
+/// Runs an [`Extension`] over the S5R 3.0 stdio transport.
+pub async fn run_stdio<E: Extension + 'static>(extension: E) -> Result<(), ErrorPayload> {
+    dispatch::run_transport(ProcessStdioTransport::new(), extension).await
 }
 
-/// Authoring contracts available without a direct dependency on the SDK crate.
-///
-/// ```
-/// use astrcode_extension_worker::{Worker, worker_prelude::*};
-///
-/// let mut worker = Worker::new("memory-consumer", "1");
-/// let key = ServiceKey::new("memory.entries.list", 1).unwrap();
-/// worker.dependency(key, DependencyKind::Required).unwrap();
-/// ```
-pub mod worker_prelude {
-    pub use astrcode_extension_sdk::{
-        WireErrorCode,
-        config::{
-            ModelSelection, apply_optional_string_field, apply_secret_field,
-            apply_string_list_field, mutate_object_section, non_empty_trimmed,
-            resolve_secret_value,
-        },
-        wire::session_inspect::{
-            HostSessionInspectRequest, SessionHistorySnapshotOutput, SessionInspectListItem,
-            SessionInspectListOutput, SessionInspectProviderMessagesOutput,
-            SessionInspectReadModel, SessionInspectReadModelOutput, SessionInspectSnapshot,
-            SessionInspectSnapshotOutput,
-        },
-    };
-    pub use astrcode_s5r_runtime::{
-        s5r::hooks::{
-            ContinueAfterStopHookInput, PostCompactHookInput, PostToolUseHookInput,
-            PreCompactHookInput, PromptBuildHookInput, ProviderContributionHookInput,
-            ProviderHookInput, ToolUseHookInput,
-        },
-        wire::{
-            HandlerEffect, HandlerResult, ProviderContributionData, ProviderContributionEffect,
-        },
-    };
+/// Runs an [`Extension`] over an arbitrary S5R 3.0 frame transport.
+pub async fn run_transport<T, E>(transport: T, extension: E) -> Result<(), ErrorPayload>
+where
+    T: FrameTransport + 'static,
+    E: Extension + 'static,
+{
+    dispatch::run_transport(transport, extension).await
+}
 
-    pub use crate::{
-        builder::{command, worker_tool as tool},
-        event::EventDeliveryReceipt,
-        extension::{
-            CommandAvailability, CommandCompletionItem, CommandCompletions, CommandExecution,
-            CompactContributions, CompactRetainedContext, CompactTrigger, ContinueAfterStopResult,
-            CustomEventDeclaration, CustomEventDelivery, CustomEventDisposition,
-            CustomEventSubscription, DependencyKind, ExtensionCapability, ExtensionCommandResult,
-            ExtensionConfigUpdate, ExtensionHttpDispatchRequest, ExtensionHttpMethod,
-            ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, HookMode, HookResult,
-            LifecycleEvent, PostToolUseResult, PreCompactResult, PreToolUseResult,
-            PromptContributions, ProviderResult, ServiceKey, SessionCommandKind, SlashCommand,
-            ToolInputTransformResult, TransportFeature, WorkbenchView, WorkbenchViewSurface,
-        },
-        llm::LlmMessage,
-        model_stream::{ModelStream, ModelStreamEvent},
-        session::tool_selection_to_dto,
-        tool::{HostResource, ResourceAccess, ToolPlan, ToolPresentation, ToolResult},
-        wire::ErrorPayload,
-        // worker 模块的 pub 面(HostClient、Host* DTO、context、handler 构造器)即
-        // worker 作者面,在此整体导出,避免两处手工清单漂移。
-        worker::*,
-    };
+/// Subprocess host transport seam for worker integration tests. Not part of the production API.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    pub use crate::host::{HostApi, host_from_api, invoke_host};
 }

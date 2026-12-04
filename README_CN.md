@@ -375,7 +375,7 @@ Cargo workspace 在 [`crates/`](crates/) 下包含 **23 个 crate**，另有 [`s
 | [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 线协议类型、命令、事件与 HTTP/UI DTO |
 | [`astrcode-session`](crates/astrcode-session) | 面向 `astrcode-core::runtime_ports` 执行的 Agent 循环：turn runner、工具管线、LLM 流与压缩编排 |
 | [`astrcode-extensions`](crates/astrcode-extensions) | 宿主侧扩展生命周期、钩子分发、能力门控与磁盘 IPC 加载 |
-| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 子进程 worker 运行时、handler 分发与远程类型化 `HostClient` |
+| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 子进程 worker 运行时，通过 stdio 承载 `astrcode-extension-sdk` 的 `Extension` 实现 |
 | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 合并 7 个轻量纯 SDK 内置扩展模块（`agent_tools`、`ask_user`、`goal`、`mode`、`session_commands`、`skill`、`todo_tool`） |
 | [`astrcode-extension-coding`](crates/astrcode-extension-coding) | 只通过 SDK Host 能力实现的 9 个第一方工具：read、read_tool_result、write、edit、patch、glob、grep、shell、shell_poll |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP 客户端：stdio/HTTP 传输、常驻进程池、预热与健康检查 |
@@ -461,7 +461,7 @@ Agent 支持运行模式切换（Code / Plan）。Plan 模式下只暴露只读�
 扩展系统（`astrcode-extensions`）是架构核心支柱，而非附属功能：
 
 - **Extension trait** — 每个扩展声明钩子订阅、贡献工具和斜杠命令、处理生命周期事件
-- **扩展作者入口** — 内置扩展使用 `astrcode-extension-sdk`，磁盘 S5R 扩展使用 `astrcode-extension-worker`，两者都不直接耦合宿主内部 crate
+- **扩展作者入口** — 内置扩展与磁盘 S5R 扩展统一实现 `astrcode-extension-sdk` 的 `Extension` 与 `Registrar` 契约，不耦合宿主内部 crate；磁盘扩展通过 `astrcode-extension-worker::run_stdio` 运行在 stdio 上
 - **能力声明** — 内置扩展通过 `Extension::manifest()` 声明；磁盘 IPC 扩展在 `extension/initialize` 的 `capabilities` 中声明 `session_state`、`session_control`、`small_model` 等；运行时经 `HostRouter` 鉴权后仅允许已声明的 `astrcode.*` invoke
 - **隔离状态目录** — session 级扩展状态存入 `<session>/extension_data/<extension-id>/`，避免扩展写入 session 根目录
 - **Hook 模式** — `Blocking`（可修改输入/输出）、`NonBlocking`（fire-and-forget）、`Advisory`（仅观察）
@@ -470,8 +470,7 @@ Agent 支持运行模式切换（Code / Plan）。Plan 模式下只暴露只读�
 - **磁盘 s5r 扩展** — stdio 长度前缀帧 + JSON `WireMessage`（`extension.json` 中 `protocol.s5r` + `command`）；Worker 发 `Initialize`、`handler.invoke` 与按能力裁剪的 `astrcode.*` invoke。规范见 [docs/extension-system.md](docs/extension-system.md)
 - **扩展运行时** — 带深度限制的会话派生、工具注册队列、优先级分派
 - **生命周期钩子** — `SessionStart` / `SessionResume` / `SessionShutdown`、`TurnStart` / `TurnEnd` / `TurnAborted`、`PreToolUse` / `PostToolUse`、`BeforeProviderRequest` / `AfterProviderResponse`、`PreCompact` / `PostCompact`、`PromptBuild`、`UserPromptSubmit`
-- **扩展运行时 API** — `Extension::start()` 接收 extension 级 `ExtensionStartContext`，提供配置、归属化路径、类型化 host client、事件、受管任务和取消信号；仅 session 可用的操作要等到带 session 归属的 handler 调用。`Extension::stop()` 接收 `StopReason`，`health()` 与 `on_config_changed()` 分别用于健康探测和配置热更新
-- **主动健康检查** — `ExtensionRunner::check_health()` 提供采样 API，宿主决定轮询策略
+- **扩展运行时 API** — `Extension::start()` 接收 extension 级 `ExtensionStartContext`，提供配置、归属化路径、类型化 host client、事件、受管任务和取消信号；仅 session 可用的操作要等到带 session 归属的 handler 调用。`Extension::stop()` 接收 `StopReason`，`health()` 用于健康探测
 - **启动阶段事件** — `bind_startup_event_channel()` 绑定进程级事件通道，扩展在 `start()` 阶段即可 emit 自定义事件
 
 ### ACP 适配器

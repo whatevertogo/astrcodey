@@ -379,11 +379,17 @@ impl Extension for S5rExtension {
     }
 
     async fn config_view(&self, raw: &Value, enabled: bool) -> Option<Value> {
-        if !self.session.registration().has_config_view {
+        if !self.session.registration().has_config_view && !self.session.supports_config_api() {
             return None;
         }
         match self.session.config_view(raw, enabled).await {
             Ok(view) => Some(view),
+            Err(ExtensionError::Host(host))
+                if host.code_enum()
+                    == Some(astrcode_extension_sdk::WireErrorCode::UnknownCapability) =>
+            {
+                None
+            },
             Err(error) => {
                 tracing::warn!(
                     extension_id = %self.session.registration().extension_id,
@@ -401,14 +407,22 @@ impl Extension for S5rExtension {
         patch: &Value,
         currently_enabled: bool,
     ) -> Option<Result<ExtensionConfigUpdate, ExtensionError>> {
-        if !self.session.registration().has_config_update {
+        if !self.session.registration().has_config_update && !self.session.supports_config_api() {
             return None;
         }
-        Some(
-            self.session
-                .apply_config_update(current, patch, currently_enabled)
-                .await,
-        )
+        match self
+            .session
+            .apply_config_update(current, patch, currently_enabled)
+            .await
+        {
+            Err(ExtensionError::Host(host))
+                if host.code_enum()
+                    == Some(astrcode_extension_sdk::WireErrorCode::UnknownCapability) =>
+            {
+                None
+            },
+            other => Some(other),
+        }
     }
 }
 

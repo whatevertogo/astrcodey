@@ -126,6 +126,7 @@ pub(crate) struct S5rV3Session {
     driver_task: Mutex<Option<JoinHandle<Result<(), astrcode_s5r_runtime::PeerError>>>>,
     driver_shutdown: CancellationToken,
     failure: tokio::sync::watch::Sender<Option<String>>,
+    negotiated_features: BTreeSet<FeatureName>,
     initialized_peer: Mutex<Option<Peer<StdioFrameTransport, HostInitialized>>>,
     handle: RwLock<Option<PeerHandle>>,
     host_invoke: Arc<HostInvokeState>,
@@ -193,9 +194,10 @@ impl S5rV3Session {
                 },
             };
 
+        let negotiated_features = peer.negotiated_features().clone();
         let registration = match registration_from_s5r_manifest(&worker_peer, worker_manifest)
             .and_then(|registration| {
-                validate_registration_features(&registration, peer.negotiated_features())?;
+                validate_registration_features(&registration, &negotiated_features)?;
                 Ok(registration)
             }) {
             Ok(registration) => registration,
@@ -219,6 +221,7 @@ impl S5rV3Session {
             driver_task: Mutex::new(None),
             driver_shutdown,
             failure: tokio::sync::watch::channel(None).0,
+            negotiated_features,
             initialized_peer: Mutex::new(Some(peer)),
             handle: RwLock::new(None),
             host_invoke,
@@ -228,6 +231,11 @@ impl S5rV3Session {
 
     pub(crate) fn runtime_failure(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.failure.subscribe()
+    }
+
+    pub(crate) fn supports_config_api(&self) -> bool {
+        self.negotiated_features
+            .contains(&FeatureName::config_api_v1())
     }
 
     pub(crate) fn registration(&self) -> &crate::extension_manifest::ExtensionRegistration {

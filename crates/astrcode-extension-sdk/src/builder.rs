@@ -378,11 +378,6 @@ pub fn tool(name: impl Into<String>) -> ToolDefinitionBuilder {
     tool_with_origin(name, ToolOrigin::Bundled)
 }
 
-/// Worker-only tool builder re-exported by the worker runtime prelude.
-pub fn worker_tool(name: impl Into<String>) -> ToolDefinitionBuilder {
-    tool_with_origin(name, ToolOrigin::Extension)
-}
-
 fn tool_with_origin(name: impl Into<String>, origin: ToolOrigin) -> ToolDefinitionBuilder {
     ToolDefinitionBuilder {
         name: name.into(),
@@ -548,7 +543,6 @@ mod tests {
         assert!(!def.strict);
         assert_eq!(def.origin, ToolOrigin::Bundled);
         assert_eq!(def.execution_policy(), ToolExecutionPolicy::default());
-        assert_eq!(worker_tool("worker").build().origin, ToolOrigin::Extension);
 
         assert!(tool("strict").strict().build().strict);
         assert!(!tool("dynamic").strict().non_strict().build().strict);

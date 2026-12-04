@@ -34,7 +34,7 @@
 | `astrcode-extensions::extension_manifest` / `s5r_handler` | typed S5R manifest 规范化与 handler 返回值解析 |
 | `astrcode-extension-sdk::wire` | 稳定错误码（`WireErrorCode`）、宿主操作 catalog 与跨边界命令/会话 DTO |
 | `astrcode-s5r-runtime` | S5R 3.0 线缆帧（`frame`）、握手 manifest/协议消息与 hook/plan DTO（`wire`、`s5r`）、`Peer` 状态机、多路复用 I/O driver 与 `s5r-conformance` |
-| `astrcode-extension-worker` | Worker 入口、`HandlerRegistry`、远程 `HostClient` |
+| `astrcode-extension-worker` | `run_stdio` / `run_transport`、SDK `Extension` 到 S5R 3.0 线缆与宿主能力适配 |
 
 参考实现：`crates/astrcode-extensions/tests/s5r-guest/`  
 E2E：`cargo test -p astrcode-extensions --test s5r_e2e_test`
@@ -143,7 +143,7 @@ session 用 plan 完成权限决策并签发 resource lease；`execute` 中的�
 `ToolContext::defer_context(content)` 向当前 session 的活跃 turn 追加一条 user message，
 在下一 agent step 边界进入模型上下文；不唤醒 session、不排队也不开新 turn，无活跃 turn 时
 返回类型化 `no_active_turn` 错误。与其他 session 输入投递操作一样需要 `session_control`
-capability。s5r worker 侧的对等入口是 `WorkerInvocationContext::defer_context`。
+capability。
 
 ### 3.3 公共与专用 context
 
@@ -301,9 +301,9 @@ builder 的默认值没有 session、workspace、capability 或可用 backend，
 ### 4.3 握手与调用
 
 1. 宿主启动子进程后发送 `Initialize`，声明预期扩展 ID、feature 与完整 Host operation 支持目录
-2. `Worker::run_stdio()` 返回 Worker 身份、协商 feature 和严格类型的 `InitializeManifest`
-3. 宿主完成 Registrar 校验及跨扩展冲突检查后发送 `Activate`，Worker 回复 Ready
-4. Ready 后宿主经 `handler.invoke` 调用工具 / 命令 / 钩子，子进程经 `astrcode.*` 调用宿主
+2. `astrcode_extension_worker::run_stdio(ext)` 编译 `Extension` 与 `Registrar` 注册结果，返回 Worker 身份、协商 feature 和严格类型的 `InitializeManifest`
+3. 宿主完成 Registrar 校验及跨扩展冲突检查后发送 `Activate`；worker 调用 `Extension::validate_config` 与 `Extension::start` 后回复 Ready，随后激活 `ctx.tasks().spawn(...)` 中的受管后台任务
+4. Ready 后宿主经 `handler.invoke` 调用工具 / 命令 / 钩子，子进程经 `ctx.host()` 调用 `astrcode.*` 宿主能力
 
 S5R 消息和 session host-operation DTO 的字段统一使用 `snake_case`。面向 HTTP/前端的 DTO
 可在其独立边界使用 `camelCase`，不得把该命名约定带回 S5R payload。
@@ -315,8 +315,9 @@ subscription 却未协商 `custom_event_v1` 的 manifest 在发布注册前被�
 嵌套 invoke 会携带父请求 ID，宿主据此恢复该请求自己的 session、working directory、
 取消令牌和授权上下文。未完成激活、feature 交集不满足任一方 required 集合、或携带
 未知父请求的调用都会在边界拒绝。
-handler 自行创建的脱离 Tokio task 不继承 task-local 调用作用域；当前 Worker API 不支持
-这类任务在原 handler 返回后继续使用会话级 HostClient 能力。
+handler 自行创建的脱离 Tokio task 不会持有请求级会话/工作区上下文；长期后台任务应通过
+`ExtensionStartContext::tasks().spawn(...)` 启动，在激活完成后通过 `ctx.host()` 发起
+detached root-scoped 宿主调用。
 
 ---
 
@@ -373,16 +374,16 @@ operation。`host_supports == true` 不是授权或可用性承诺；每次调�
 
 `workspace_write`、`process_spawn` 与 `network_client` 均为敏感授权。`process_spawn` 是进程执行授权，不是操作系统级沙箱；它只提供 Host-supervised pipes，Unix descendant-tree 已有真实回归，Windows Job Object 的真实 Windows CI 仍待验收。`network_client` 仅提供受限公网访问，
 不用于调用宿主本机或内网服务。只应给确实需要这些权限的插件声明相应 capability。
-Worker 使用与 bundled 同名的类型化领域方法，例如
-`HostClient::process().spawn(...)` 与 `HostClient::network().send(...)`。通用 raw invoke 仅保留在
-启用 `testing` feature 后的 `astrcode_extension_worker::testing` transport seam，不属于作者
-prelude，也不进入默认生产 API。
+Rust worker 与 bundled 扩展共用相同的类型化领域方法，例如
+`ctx.host().process()?.spawn(...)` 与 `ctx.host().network()?.send(...)`。通用 raw invoke 仅保留在
+启用 `testing` feature 后的 `astrcode_extension_worker::testing::invoke_host` transport seam，
+不属于默认生产 API。
 
 `session_inspect.read_model` 不会直接暴露核心的 `SessionReadModel`。宿主在
 `host_router::session_inspect` 边界显式映射到 `sdk::wire` DTO，内部 enum 的调整不会静默改变
 插件线缆契约。
 
-HTTP 路由由 `Worker::http_route(route, http_handler(...))` 同时写入握手 manifest 与
+HTTP 路由由 `Registrar::http_route(route, http_handler(...))` 同时写入握手 manifest 与
 handler 注册表。宿主在安装时校验 scope capability、路径格式、全局公开路由冲突和
 每路由请求体上限（默认 64 KiB，最高 1 MiB）；handler 响应体与执行时间同样有界。
 
@@ -397,7 +398,8 @@ manifest 归一化边界拒绝）；宿主按与 bundled 注册 API 相同的降
 `post_tool_use`）还可声明可选 `tools`（精确工具名列表），把 hook 限定到指定工具；
 缺省匹配全部工具。线缆类型按 hook 家族区分 payload，其他事件在类型上没有
 `tools` 字段，家族外字段在反序列化期即被拒绝。
-Rust worker 通过注册返回的 guard 链式声明：`worker.on_pre_tool_use(handler)?.priority(5)?.tools(["shell"])?`；
+Rust worker 通过 `Registrar` 注册可选工具限定与非负优先级，如
+`registrar.on_pre_tool_use_for(ToolHookTarget::names(["shell"]), 5, handler)`；
 Python SDK 的 `Worker.hook` 与各 `on_*` 注册方法接受 keyword-only `priority` 与
 `tools` 参数。
 
@@ -432,9 +434,11 @@ fingerprint 以及无需启动进程即可读取的权威 extension ID；reconci
 
 ## 6. 磁盘扩展编写入口
 
-磁盘扩展从 `astrcode_extension_worker::worker_prelude` 导入 `Worker`、handler adapter 与
-`HostClient`，参考 `tests/s5r-guest/src/main.rs` 与 `s5r_e2e_test.rs`。不要混入进程内 SDK 的
-`Extension`、`Registrar` 或生产 context。
+Rust 磁盘扩展直接实现 `astrcode_extension_sdk::extension::Extension`（使用标准 `Registrar`、
+`builder::*` 与类型化 `ToolContext` / `ctx.host()`），再在 `main()` 中调用
+`astrcode_extension_worker::run_stdio(ext)` 启动，可同一套代码同时支持进程内与 S5R 子进程部署，
+参考 `tests/s5r-guest/src/main.rs` 与 `s5r_e2e_test.rs`。Python 磁盘扩展继续使用 `sdks/python`
+下的 `s5r.Worker`。
 
 **agent-tool 类外置插件**（子 Agent 委派）：见 [extension-author-guide.md — 外置 agent-tool](extension-author-guide.md#外置-agent-tool-类插件)。
 

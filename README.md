@@ -375,7 +375,7 @@ The Cargo workspace under [`crates/`](crates/) contains **23 crates**, plus [`sr
 | [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 wire types, commands, events, and HTTP/UI DTOs |
 | [`astrcode-session`](crates/astrcode-session) | Agent loop executing against `astrcode-core::runtime_ports`: turn runner, tool pipeline, LLM stream, compact orchestration |
 | [`astrcode-extensions`](crates/astrcode-extensions) | Host-side extension lifecycle, hook dispatch, capability gating, and disk IPC loader |
-| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime, handler dispatch, and remote typed `HostClient` |
+| [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime hosting `astrcode-extension-sdk` `Extension` implementations over stdio |
 | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | Consolidated lightweight pure-SDK built-in extensions (`agent_tools`, `ask_user`, `goal`, `mode`, `session_commands`, `skill`, `todo_tool`) |
 | [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Nine first-party tools—read, read_tool_result, write, edit, patch, glob, grep, shell, and shell_poll—using only SDK host capabilities |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP client: stdio/HTTP transports, persistent process pool, pre-warm, and health checks |
@@ -461,7 +461,7 @@ Large tool results are automatically persisted to disk and replaced with preview
 The extension system (`astrcode-extensions`) is a core architectural pillar, not an afterthought:
 
 - **Extension trait** — each extension declares hook subscriptions, contributes tools and slash commands, handles lifecycle events
-- **Extension authoring** — bundled extensions use `astrcode-extension-sdk`; disk S5R extensions use `astrcode-extension-worker`; neither couples to host-internal crates
+- **Extension authoring** — both bundled extensions and disk S5R extensions implement `astrcode-extension-sdk`'s `Extension` and `Registrar` contract without coupling to host-internal crates; disk S5R extensions run over stdio via `astrcode-extension-worker::run_stdio`
 - **Capability declarations** — bundled extensions declare capabilities in `Extension::manifest()`; disk IPC extensions declare them during `extension/initialize`; the runtime authorizes `astrcode.*` invokes via `HostRouter`
 - **Namespaced session state** — session-scoped extension state is stored under `<session>/extension_data/<extension-id>/`, keeping the session root owned by the host
 - **Hook modes** — `Blocking` (can modify input/output), `NonBlocking` (fire-and-forget), `Advisory` (observe-only); lifecycle Blocking is limited to turn-entry gates
@@ -470,8 +470,7 @@ The extension system (`astrcode-extensions`) is a core architectural pillar, not
 - **Disk s5r extensions** — stdio length-prefixed frames + JSON `WireMessage` (`protocol.s5r` + `command` in `extension.json`); worker `Initialize`, `handler.invoke`, and capability-scoped `astrcode.*` invoke. See [docs/extension-system.md](docs/extension-system.md)
 - **Extension runtime** — session spawning with depth limits, tool registration queue, priority-based dispatch
 - **Lifecycle hooks** — `SessionStart` / `SessionResume` / `SessionShutdown`, `TurnStart` / `TurnEnd` / `TurnAborted`, `PreToolUse` / `PostToolUse`, `BeforeProviderRequest` / `AfterProviderResponse`, `PreCompact` / `PostCompact`, `PromptBuild`, `UserPromptSubmit`
-- **Extension runtime APIs** — `Extension::start()` receives an extension-scoped `ExtensionStartContext` with config, attributed paths, typed host clients, events, managed tasks, and cancellation; session-only operations remain unavailable until a session-scoped handler call. `Extension::stop()` receives `StopReason`; `health()` and `on_config_changed()` support health probes and hot config reloads
-- **Active health checks** — `ExtensionRunner::check_health()` provides an on-demand sampling API; polling strategy is decided by the host
+- **Extension runtime APIs** — `Extension::start()` receives an extension-scoped `ExtensionStartContext` with config, attributed paths, typed host clients, events, managed tasks, and cancellation; session-only operations remain unavailable until a session-scoped handler call. `Extension::stop()` receives `StopReason`; `health()` supports health probes
 - **Startup event channel** — `bind_startup_event_channel()` binds a process-level event channel so extensions can emit custom events during `start()`
 
 ### ACP Adapter

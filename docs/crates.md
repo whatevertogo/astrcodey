@@ -281,20 +281,20 @@ pipeline 不再接收第二份 `turn_id`。前端同样不复制 conversation ph
 
 路径：`crates/astrcode-extension-worker`
 
-职责：s5r worker（子进程）侧运行时。磁盘扩展通过它把 handler 暴露给宿主；authoring 契约来自 `astrcode-extension-sdk`，S5R 线缆协议、hook 载荷 DTO、帧传输与 Peer 运行时来自 `astrcode-s5r-runtime`。
+职责：s5r worker（子进程）侧运行时。磁盘扩展实现 `astrcode-extension-sdk` 的标准 `Extension` 与 `Registrar` 契约，通过 `astrcode-extension-worker` 将其编译并适配到 S5R 3.0 线缆协议（来自 `astrcode-s5r-runtime`）。
 
 主要模块：
 
-- `worker`：`Worker` 入口和 `run_stdio` 主循环，驱动握手、invoke 与取消。
-- `worker/registry`：`HandlerRegistry` 按 handler id 分发工具/命令/hook/custom event/service/HTTP handler。
-- `worker/host`：远程 `HostClient`、`BackgroundHost` 和各能力域客户端，经嵌套 invoke 调用宿主能力。
-- `worker/builder`：worker handler 注册辅助函数。
-- `worker_prelude`：磁盘扩展作者的一站式导入集合（汇总 `Worker`、`HostClient`、SDK 领域类型及 `astrcode-s5r-runtime` 的 hook/effect 类型）。
-- `testing`：只在 `testing` feature 下导出的 scoped `HostApi` transport seam；raw invoke 不进入默认生产 API。
+- `lib`：公开入口 `run_stdio` 与 `run_transport`，驱动 `impl Extension` 的握手、激活、后台任务和关闭。
+- `manifest`：调用 `Extension::manifest` 与 `Registrar::finish` 生成严格类型的 `InitializeManifest` 与本地 handler 索引。
+- `dispatch`：实现 `PeerInvokeHandler`，处理 `handler.invoke`（工具/命令/hook/custom event/service/HTTP）、配置接口（`s5r.config.view` / `s5r.config.update`）以及 `testing` 特性下的一致性探针。
+- `host`：将 `PeerHandle` 适配为 `ExtensionHost`（`HostInvoker`）与 `CustomEventSink`，并为 `ExtensionStartContext::tasks()` 中的后台任务提供激活后延迟就绪的 `DeferredPeerHostApi`。
+- `error`：将 `RegistrationError` / `ExtensionError` / `PeerError` 无损映射为 S5R `ErrorPayload`。
+- `testing`：只在 `testing` feature 下导出的 `HostApi`、`host_from_api` 与 `invoke_host` 测试接缝；不进入默认生产 API。
 
 依赖边界：只依赖 `astrcode-extension-sdk` 和 `astrcode-s5r-runtime`，不依赖宿主内部 crate。
 
-测试线索：`worker/registry.rs`、`worker/host.rs` 等模块内测试覆盖 handler dispatch、取消和宿主调用错误路径。
+测试线索：`host.rs`、`manifest.rs` 与 `dispatch.rs` 内置单元测试与双向内存传输集成测试，覆盖 manifest 规范化、生命周期任务启动与 handler 分发。
 
 ## `astrcode-extensions`
 

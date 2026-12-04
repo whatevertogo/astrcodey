@@ -257,6 +257,14 @@ impl<T> Peer<T, WorkerInitialized>
 where
     T: FrameTransport + 'static,
 {
+    pub fn negotiated_features(&self) -> &BTreeSet<FeatureName> {
+        &self.state.negotiated_features
+    }
+
+    pub fn host_operations(&self) -> &[String] {
+        &self.state.host_operations
+    }
+
     pub async fn accept_activation<F, Fut>(
         self,
         handler: F,
