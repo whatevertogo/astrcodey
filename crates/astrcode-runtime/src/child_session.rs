@@ -340,7 +340,7 @@ pub struct ChildSessionCoordinator {
 }
 
 impl ChildSessionCoordinator {
-    pub fn new(session_manager: Arc<SessionManager>) -> Self {
+    pub(crate) fn new(session_manager: Arc<SessionManager>) -> Self {
         let (completed_tx, completed_rx) = mpsc::unbounded_channel();
         Self {
             session_manager,
@@ -357,8 +357,8 @@ impl ChildSessionCoordinator {
 
     /// 启动后台任务：child guard 完成后自动 drain 终态、回收与 notify。
     ///
-    /// 每个实例只应调用一次（bootstrap 与测试 harness）。
-    pub fn spawn_completion_watcher(self: &Arc<Self>, scheduler: Arc<TurnScheduler>) {
+    /// 由 `TurnScheduler::new` 内部自动调用一次。
+    pub(crate) fn spawn_completion_watcher(self: &Arc<Self>, scheduler: Arc<TurnScheduler>) {
         let Some(mut rx) = self.completed_rx.lock().take() else {
             tracing::debug!("child completion watcher already running");
             return;
@@ -427,7 +427,7 @@ impl ChildSessionCoordinator {
         !self.by_parent.lock().is_empty() || !self.completion_claims.is_idle()
     }
 
-    pub async fn verify_access(
+    pub(crate) async fn verify_access(
         &self,
         caller: &SessionId,
         target: &SessionId,
@@ -492,7 +492,7 @@ impl ChildSessionCoordinator {
         }
     }
 
-    pub async fn session_depth(&self, session_id: &SessionId) -> Result<usize, SessionApiError> {
+    async fn session_depth(&self, session_id: &SessionId) -> Result<usize, SessionApiError> {
         let chain = collect_parent_chain(session_id, |current: SessionId| async move {
             let model = self
                 .session_manager
@@ -586,7 +586,7 @@ impl ChildSessionCoordinator {
     }
 
     /// 启动独立 completion owner；请求只等待结果，取消请求不会丢失 turn 收口所有权。
-    pub async fn submit_turn_sync(
+    pub(crate) async fn submit_turn_sync(
         self: &Arc<Self>,
         scheduler: Arc<TurnScheduler>,
         caller_sid: &SessionId,
@@ -633,7 +633,7 @@ impl ChildSessionCoordinator {
 
     /// 后台 turn：注册 completion guard，并 drain 父 session 上已完成的 child。
     #[allow(clippy::too_many_arguments)]
-    pub async fn submit_turn_background(
+    pub(crate) async fn submit_turn_background(
         &self,
         scheduler: &TurnScheduler,
         caller_sid: &SessionId,
@@ -1344,7 +1344,7 @@ impl ChildSessionCoordinator {
         }
     }
 
-    pub async fn cascade_abort_children(
+    pub(crate) async fn cascade_abort_children(
         &self,
         scheduler: &TurnScheduler,
         parent_sid: &SessionId,

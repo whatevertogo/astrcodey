@@ -42,9 +42,9 @@ use astrcode_server::{
     bootstrap::{ServerApp, ServerRuntime},
     http::router as app_router,
     test_support::{
-        ChildSessionCoordinator, ConfigManager, MAX_PROMPT_TEXT_BYTES, SessionManager,
-        TurnRegistry, TurnScheduler, assemble_server_runtime, bind_config_event_bus_for_test,
-        router_with_event_bus, session_started_event_for_test, shutdown_extensions_for_test,
+        ConfigManager, MAX_PROMPT_TEXT_BYTES, SessionManager, TurnScheduler,
+        assemble_server_runtime, bind_config_event_bus_for_test, router_with_event_bus,
+        session_started_event_for_test, shutdown_extensions_for_test,
     },
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
@@ -4424,13 +4424,7 @@ async fn runtime_with_event_store(
         &capabilities,
         &session_manager,
     );
-    let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
-    let scheduler = Arc::new(TurnScheduler::new(
-        Arc::clone(&session_manager),
-        Arc::new(TurnRegistry::new()),
-        Arc::clone(&child_sessions),
-    ));
-    child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
+    let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
     // bundled extensions(含 astrcode-mode、session-commands、coding)经 source
     // generation 加载,与生产 reconcile 同 origin;publication 用测试注入的 LLM
     // 发布同一 extension epoch,既不覆盖测试 provider,也让 turn pin 的 expected

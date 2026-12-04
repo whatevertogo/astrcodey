@@ -1978,14 +1978,7 @@ mod tests {
             .await
             .unwrap_err();
         let pending_seq = error.uncertain_through_seq().unwrap();
-        let child_sessions = Arc::new(crate::child_session::ChildSessionCoordinator::new(
-            Arc::clone(&manager),
-        ));
-        let scheduler = crate::turn_scheduler::TurnScheduler::new(
-            Arc::clone(&manager),
-            Arc::new(crate::turn_registry::TurnRegistry::new()),
-            child_sessions,
-        );
+        let scheduler = crate::turn_scheduler::TurnScheduler::new(Arc::clone(&manager));
         let mut published = manager
             .event_bus()
             .subscribe_conversation_events(&session_id);

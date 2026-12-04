@@ -233,22 +233,25 @@ pub struct TurnScheduler {
 }
 
 impl TurnScheduler {
-    pub fn new(
-        session_manager: Arc<SessionManager>,
-        registry: Arc<TurnRegistry>,
-        child_sessions: Arc<ChildSessionCoordinator>,
-    ) -> Self {
+    pub fn new(session_manager: Arc<SessionManager>) -> Arc<Self> {
         let (completion_events, _) = broadcast::channel(256);
-        Self {
+        let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
+        let scheduler = Arc::new(Self {
             owned_tasks: Arc::clone(session_manager.owned_tasks()),
             session_manager,
-            registry,
-            child_sessions,
+            registry: Arc::new(TurnRegistry::new()),
+            child_sessions: Arc::clone(&child_sessions),
             queue_drains: Arc::new(QueueDrainTracker::default()),
             delivery_gates: Arc::new(SessionDeliveryGates::default()),
             background_shutdown: CancellationToken::new(),
             completion_events,
-        }
+        });
+        child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
+        scheduler
+    }
+
+    pub(crate) fn child_sessions(&self) -> &Arc<ChildSessionCoordinator> {
+        &self.child_sessions
     }
 
     pub(crate) fn admit_owned(&self) -> Result<OwnedTaskAdmission, TurnScheduleError> {

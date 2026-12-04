@@ -834,14 +834,7 @@ fn test_runtime_with_runner(
         vec![],
     ));
     crate::test_support::bind_config_event_bus_for_test(&config, &session_manager);
-    let child_sessions = Arc::new(crate::test_support::ChildSessionCoordinator::new(
-        Arc::clone(&session_manager),
-    ));
-    let scheduler = Arc::new(crate::test_support::TurnScheduler::new(
-        Arc::clone(&session_manager),
-        Arc::new(crate::test_support::TurnRegistry::new()),
-        child_sessions,
-    ));
+    let scheduler = crate::test_support::TurnScheduler::new(Arc::clone(&session_manager));
     Arc::new(crate::test_support::assemble_server_runtime(
         event_store,
         config,

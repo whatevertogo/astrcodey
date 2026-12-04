@@ -57,9 +57,8 @@ pub async fn load_merged_config(
 }
 
 use crate::{
-    child_session::ChildSessionCoordinator, config_manager::ConfigManager,
-    session_manager::SessionManager, session_operations::ServerSessionOperations,
-    turn_registry::TurnRegistry, turn_scheduler::TurnScheduler,
+    config_manager::ConfigManager, session_manager::SessionManager,
+    session_operations::ServerSessionOperations, turn_scheduler::TurnScheduler,
 };
 
 // ─── ServerRuntime ───────────────────────────────────────────────────────
@@ -218,17 +217,11 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
     session_manager.bind_custom_event_runner(Arc::clone(&extension_runner));
     bind_extension_runtime_change_publisher(&extension_runner, &runtime_services, &session_manager);
 
-    let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
-    let scheduler = Arc::new(TurnScheduler::new(
-        Arc::clone(&session_manager),
-        Arc::new(TurnRegistry::new()),
-        Arc::clone(&child_sessions),
-    ));
-    child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
+    let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
     let session_ops: Arc<dyn SessionOperations> = Arc::new(ServerSessionOperations {
         session_manager: Arc::clone(&session_manager),
+        child_sessions: Arc::clone(scheduler.child_sessions()),
         scheduler: Arc::clone(&scheduler),
-        child_sessions,
     });
     extension_runner.bind_session_ops(Arc::clone(&session_ops));
 

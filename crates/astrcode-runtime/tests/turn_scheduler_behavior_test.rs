@@ -27,10 +27,9 @@ use astrcode_extension_sdk::{
 };
 use astrcode_extensions::{runner::ExtensionRunner, testing::extension_runner_with_extensions};
 use astrcode_runtime::test_support::{
-    ChildSessionCoordinator, DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION,
-    MAX_PROMPT_TEXT_BYTES, SessionManager, StartedExecution, TurnRegistry, TurnScheduleError,
-    TurnScheduler, cleanup_execution_for_test, execution_view_for_test,
-    finish_and_watch_next_for_test, recycle_completed_session_for_test,
+    DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
+    SessionManager, StartedExecution, TurnScheduleError, TurnScheduler, cleanup_execution_for_test,
+    execution_view_for_test, finish_and_watch_next_for_test, recycle_completed_session_for_test,
     release_completed_execution_for_test, session_started_event_for_test,
     start_with_completion_for_test,
 };
@@ -221,13 +220,7 @@ fn build_scheduler_with_runtime(
         capabilities,
         vec![],
     ));
-    let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
-    let scheduler = Arc::new(TurnScheduler::new(
-        Arc::clone(&session_manager),
-        Arc::new(TurnRegistry::new()),
-        Arc::clone(&child_sessions),
-    ));
-    child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
+    let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
     scheduler.as_ref().clone()
 }
 

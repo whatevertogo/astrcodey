@@ -26,11 +26,11 @@ impl ServerEventBus {
     const EVENT_CHANNEL_CAPACITY: usize = RuntimeEventBus::EVENT_CHANNEL_CAPACITY;
 
     #[cfg(test)]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::from_runtime(Arc::new(RuntimeEventBus::new()))
     }
 
-    pub fn from_runtime(runtime: Arc<RuntimeEventBus>) -> Self {
+    pub(crate) fn from_runtime(runtime: Arc<RuntimeEventBus>) -> Self {
         let (all_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
         let (global_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
         let channels = Arc::new(NotificationChannels {
@@ -47,24 +47,24 @@ impl ServerEventBus {
     }
 
     #[cfg(test)]
-    pub fn runtime_bus(&self) -> &Arc<RuntimeEventBus> {
+    fn runtime_bus(&self) -> &Arc<RuntimeEventBus> {
         &self.runtime
     }
 
     /// Subscribe to the complete transport-facing notification stream.
     ///
-    /// Unlike [`Self::subscribe_global_notifications`], this includes session
+    /// Unlike `subscribe_global_notifications`, this includes session
     /// events and is intended for transports such as stdio/TUI that expose one
     /// process-wide notification channel.
     pub fn subscribe_all_notifications(&self) -> broadcast::Receiver<ClientNotification> {
         self.channels.all_notifications.subscribe()
     }
 
-    pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<ClientNotification> {
+    pub(crate) fn subscribe_global_notifications(&self) -> broadcast::Receiver<ClientNotification> {
         self.channels.global_notifications.subscribe()
     }
 
-    pub fn subscribe_conversation_events(
+    pub(crate) fn subscribe_conversation_events(
         &self,
         session_id: &SessionId,
     ) -> broadcast::Receiver<Arc<Event>> {
@@ -95,7 +95,7 @@ impl ServerEventBus {
         }
     }
 
-    pub fn publish_event(&self, event: Arc<Event>) {
+    fn publish_event(&self, event: Arc<Event>) {
         self.runtime.publish_event(event);
     }
 

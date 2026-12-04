@@ -243,3 +243,7 @@ pub fn completed_completion_guard_count_for_test(
 ) -> usize {
     coordinator.completed_guard_count(parent_session_id)
 }
+
+pub fn child_sessions_for_test(scheduler: &TurnScheduler) -> Arc<ChildSessionCoordinator> {
+    Arc::clone(scheduler.child_sessions())
+}

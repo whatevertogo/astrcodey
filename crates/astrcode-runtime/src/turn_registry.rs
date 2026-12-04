@@ -37,7 +37,7 @@ pub struct TurnRegistry {
 }
 
 impl TurnRegistry {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
         }

@@ -28,7 +28,7 @@ use astrcode_core::{
 };
 use astrcode_extensions::runner::ExtensionRunner;
 use astrcode_runtime::test_support::{
-    ChildSessionCoordinator, ServerSessionOperations, SessionManager, TurnRegistry, TurnScheduler,
+    ServerSessionOperations, SessionManager, TurnScheduler, child_sessions_for_test,
     completed_completion_guard_count_for_test, finish_and_watch_next_for_test,
     pause_next_completion_guard_claim_for_test, pause_next_completion_guard_registration_for_test,
     pause_next_sync_completion_settled_for_test, registered_completion_guard_count_for_test,
@@ -611,13 +611,8 @@ fn assemble_test_ops(
         capabilities,
         vec![],
     ));
-    let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
-    let scheduler = Arc::new(TurnScheduler::new(
-        Arc::clone(&session_manager),
-        Arc::new(TurnRegistry::new()),
-        Arc::clone(&child_sessions),
-    ));
-    child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
+    let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
+    let child_sessions = child_sessions_for_test(&scheduler);
     Arc::new(ServerSessionOperations {
         session_manager,
         scheduler,

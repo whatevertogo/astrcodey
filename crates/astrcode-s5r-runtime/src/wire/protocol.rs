@@ -21,11 +21,11 @@ use crate::wire::manifest::InitializeManifest;
 pub const S5R_VERSION: &str = "3.0";
 pub const S5R_STACK: &str = "astrcode";
 
-pub const FEATURE_EXTENSION_SERVICES_V1: &str = "extension_services_v1";
-pub const FEATURE_NESTED_INVOKE_V1: &str = "nested_invoke_v1";
-pub const FEATURE_MODEL_STREAM_V1: &str = "model_stream_v1";
-pub const FEATURE_CUSTOM_EVENT_V1: &str = "custom_event_v1";
-pub const FEATURE_CONFIG_API_V1: &str = "config_api_v1";
+const FEATURE_EXTENSION_SERVICES_V1: &str = "extension_services_v1";
+const FEATURE_NESTED_INVOKE_V1: &str = "nested_invoke_v1";
+const FEATURE_MODEL_STREAM_V1: &str = "model_stream_v1";
+const FEATURE_CUSTOM_EVENT_V1: &str = "custom_event_v1";
+const FEATURE_CONFIG_API_V1: &str = "config_api_v1";
 pub const CAP_HANDLER_INVOKE: &str = "handler.invoke";
 pub const CAP_RUNTIME_PING: &str = "s5r.runtime.ping";
 pub const CAP_CONFIG_VIEW: &str = "s5r.config.view";
