@@ -54,8 +54,8 @@ pub use provider_catalog::{
 };
 pub use raw::{
     Config, ConfigOverlay, ExtensionRawConfig, ModelConfig, ModelOptionsConfig, ModelSelection,
-    OpenAiApiMode, Profile, ProviderAuthScheme, ProviderCapabilities, ProviderWireFormat,
-    RuntimeSection, SessionModelOverride, SessionModelTarget,
+    Profile, ProviderAuthScheme, ProviderCapabilities, ProviderWireFormat, RuntimeSection,
+    SessionModelOverride, SessionModelTarget,
 };
 pub use resolve::{
     ResolveError, merge_overlay, profile_has_resolvable_api_key,

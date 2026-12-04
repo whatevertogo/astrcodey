@@ -15,7 +15,7 @@ use super::{
 use crate::{
     CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
     EventConsumerFailureOutcome, EventConsumerState, SessionEventJournal, SessionStore,
-    StorageError, durable_write::spawn_blocking_storage, traits::validate_quarantine_after,
+    StorageError, durable_write::spawn_blocking_storage, event_consumer::validate_quarantine_after,
 };
 
 #[derive(Serialize)]

@@ -26,11 +26,12 @@ use crate::{
     EventConsumerState, EventReader, SessionEventJournal, SessionPathResolver, SessionReader,
     SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
     ToolResultArtifactStore,
-    tool_artifacts::{slice_tool_result_content, tool_result_artifact_id},
-    traits::{
-        ConsumerStateEdit, parse_cursor, validate_consumer_seq_bound, validate_event_consumer_id,
+    event_consumer::{
+        ConsumerStateEdit, validate_consumer_seq_bound, validate_event_consumer_id,
         validate_quarantine_after,
     },
+    tool_artifacts::{slice_tool_result_content, tool_result_artifact_id},
+    traits::parse_cursor,
 };
 
 /// 纯内存 session persistence 实现。

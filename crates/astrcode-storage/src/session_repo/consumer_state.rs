@@ -13,7 +13,7 @@ use super::SessionMeta;
 use crate::{
     EventConsumerState, StorageError,
     durable_write::{replace_durable_file, spawn_blocking_storage},
-    traits::{ConsumerStateEdit, validate_consumer_seq_bound},
+    event_consumer::{ConsumerStateEdit, validate_consumer_seq_bound, validate_event_consumer_id},
 };
 
 const EVENT_CONSUMER_STATE_VERSION: u8 = 3;
@@ -22,8 +22,8 @@ pub(super) fn event_consumer_state_path(
     session_dir: &Path,
     consumer_id: &str,
 ) -> Result<PathBuf, StorageError> {
-    crate::traits::validate_event_consumer_id(consumer_id)?;
-    let digest = crate::encode_lower_hex(&Sha256::digest(consumer_id.as_bytes()));
+    validate_event_consumer_id(consumer_id)?;
+    let digest = astrcode_core::types::encode_lower_hex(&Sha256::digest(consumer_id.as_bytes()));
     Ok(session_dir
         .join("event-consumers")
         .join(format!("{digest}.state.json")))

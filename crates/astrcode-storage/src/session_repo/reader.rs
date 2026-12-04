@@ -72,18 +72,6 @@ impl EventReader for FileSystemSessionRepository {
             .await
     }
 
-    async fn replay_from_start_limited(
-        &self,
-        session_id: &SessionId,
-        max_events: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        let watermark = meta.confirmed_watermark(session_id)?;
-        meta.log
-            .replay_from_start_limited_at(watermark, max_events)
-            .await
-    }
-
     async fn replay_before_limited(
         &self,
         session_id: &SessionId,
@@ -410,6 +398,18 @@ enum ColdSummaryOutcome {
 }
 
 impl FileSystemSessionRepository {
+    async fn replay_from_start_limited(
+        &self,
+        session_id: &SessionId,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let meta = self.get_or_open_meta(session_id).await?;
+        let watermark = meta.confirmed_watermark(session_id)?;
+        meta.log
+            .replay_from_start_limited_at(watermark, max_events)
+            .await
+    }
+
     async fn recycled_events_range(
         &self,
         session_id: &SessionId,

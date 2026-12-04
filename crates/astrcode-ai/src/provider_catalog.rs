@@ -7,12 +7,13 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::{OpenAiApiMode, ProviderWireFormat},
+    config::ProviderWireFormat,
     llm::{LlmClientConfig, LlmError, LlmProvider},
 };
 
-use crate::providers::{
-    anthropic::AnthropicProvider, openai::StandardProvider as OpenAiStandardProvider,
+use crate::{
+    providers::{anthropic::AnthropicProvider, openai::StandardProvider as OpenAiStandardProvider},
+    wire::openai::OpenAiApiMode,
 };
 
 pub(crate) fn build_provider(

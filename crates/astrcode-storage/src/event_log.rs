@@ -389,18 +389,20 @@ fn replay_events_at_path(
     replay_events_from_file(&mut file, path, max_bytes, after_seq, max_events)
 }
 
-fn replay_range_via_index(
+enum IndexedScanStep {
+    Continue,
+    Stop,
+    InvalidAnchor,
+}
+
+fn scan_indexed_lines_from_anchor<T>(
     path: &Path,
-    session_id: &SessionId,
-    max_bytes: u64,
+    valid_end_offset: u64,
     anchor_seq: u64,
     anchor_offset: u64,
-    after_seq: u64,
-    max_events: Option<usize>,
-) -> Result<Option<Vec<StoredEvent>>, StorageError> {
-    if max_events == Some(0) {
-        return Ok(Some(Vec::new()));
-    }
+    mut acc: T,
+    mut visit: impl FnMut(&mut T, &str, u64, bool) -> Result<IndexedScanStep, StorageError>,
+) -> Result<Option<T>, StorageError> {
     let mut file = File::open(path).map_err(|error| {
         StorageError::Io(std::io::Error::new(
             error.kind(),
@@ -408,7 +410,7 @@ fn replay_range_via_index(
         ))
     })?;
     let file_len = file.metadata().map_err(StorageError::Io)?.len();
-    let scan_end = max_bytes.min(file_len);
+    let scan_end = valid_end_offset.min(file_len);
     if anchor_offset >= scan_end {
         return Ok(None);
     }
@@ -420,7 +422,6 @@ fn replay_range_via_index(
     let mut line = Vec::new();
     let mut expected_seq = anchor_seq;
     let mut is_anchor = true;
-    let mut events = Vec::new();
 
     loop {
         line.clear();
@@ -458,71 +459,13 @@ fn replay_range_via_index(
             continue;
         }
 
-        if expected_seq > after_seq {
-            let event = match parse_event_line(path, 0, trimmed) {
-                Ok(event) => event,
-                Err(_) if is_anchor => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if event.seq != expected_seq
-                || &event.session_id != session_id
-                || matches!(event.payload, DurableEventPayload::SessionStarted(_))
-            {
-                if is_anchor {
-                    return Ok(None);
-                }
-                return Err(corrupt_indexed_event(
-                    path,
-                    expected_seq,
-                    session_id,
-                    &event,
-                ));
-            }
-            is_anchor = false;
-            events.push(event);
-            if max_events.is_some_and(|limit| events.len() >= limit) {
+        match visit(&mut acc, trimmed, expected_seq, is_anchor)? {
+            IndexedScanStep::InvalidAnchor => return Ok(None),
+            IndexedScanStep::Continue => is_anchor = false,
+            IndexedScanStep::Stop => {
+                is_anchor = false;
                 break;
-            }
-        } else {
-            let header_valid =
-                serde_json::from_str::<EventKindHeader<'_>>(trimmed).is_ok_and(|header| {
-                    header.format_version == EVENT_FORMAT_VERSION
-                        && header.seq == expected_seq
-                        && header.session_id == session_id.as_str()
-                        && (expected_seq == 0 || header.payload.kind != SESSION_STARTED_TYPE)
-                });
-            if !header_valid {
-                if is_anchor {
-                    return Ok(None);
-                }
-                let event = parse_event_line(path, 0, trimmed)?;
-                return Err(corrupt_indexed_event(
-                    path,
-                    expected_seq,
-                    session_id,
-                    &event,
-                ));
-            }
-            if expected_seq == 0 {
-                let event = match parse_event_line(path, 1, trimmed) {
-                    Ok(event) => event,
-                    Err(_) if is_anchor => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                if event.turn_id.is_some()
-                    || !matches!(event.payload, DurableEventPayload::SessionStarted(_))
-                {
-                    if is_anchor {
-                        return Ok(None);
-                    }
-                    return Err(corrupt_log(
-                        path,
-                        1,
-                        "first event must be session-level SessionStarted",
-                    ));
-                }
-            }
-            is_anchor = false;
+            },
         }
 
         expected_seq = expected_seq
@@ -533,7 +476,115 @@ fn replay_range_via_index(
     if is_anchor {
         return Ok(None);
     }
-    Ok(Some(events))
+    Ok(Some(acc))
+}
+
+fn parse_and_validate_indexed_header<'a>(
+    path: &Path,
+    session_id: &SessionId,
+    expected_seq: u64,
+    is_anchor: bool,
+    trimmed: &'a str,
+) -> Result<Option<EventKindHeader<'a>>, StorageError> {
+    let header = match serde_json::from_str::<EventKindHeader<'_>>(trimmed) {
+        Ok(header)
+            if header.format_version == EVENT_FORMAT_VERSION
+                && header.seq == expected_seq
+                && header.session_id == session_id.as_str()
+                && (expected_seq == 0 || header.payload.kind != SESSION_STARTED_TYPE) =>
+        {
+            header
+        },
+        _ if is_anchor => return Ok(None),
+        _ => {
+            let event = parse_event_line(path, 0, trimmed)?;
+            return Err(corrupt_indexed_event(
+                path,
+                expected_seq,
+                session_id,
+                &event,
+            ));
+        },
+    };
+    if expected_seq == 0 {
+        let event = match parse_event_line(path, 1, trimmed) {
+            Ok(event) => event,
+            Err(_) if is_anchor => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if event.turn_id.is_some()
+            || !matches!(event.payload, DurableEventPayload::SessionStarted(_))
+        {
+            if is_anchor {
+                return Ok(None);
+            }
+            return Err(corrupt_log(
+                path,
+                1,
+                "first event must be session-level SessionStarted",
+            ));
+        }
+    }
+    Ok(Some(header))
+}
+
+fn replay_range_via_index(
+    path: &Path,
+    session_id: &SessionId,
+    max_bytes: u64,
+    anchor_seq: u64,
+    anchor_offset: u64,
+    after_seq: u64,
+    max_events: Option<usize>,
+) -> Result<Option<Vec<StoredEvent>>, StorageError> {
+    if max_events == Some(0) {
+        return Ok(Some(Vec::new()));
+    }
+    scan_indexed_lines_from_anchor(
+        path,
+        max_bytes,
+        anchor_seq,
+        anchor_offset,
+        Vec::new(),
+        |events, trimmed, expected_seq, is_anchor| {
+            if expected_seq > after_seq {
+                let event = match parse_event_line(path, 0, trimmed) {
+                    Ok(event) => event,
+                    Err(_) if is_anchor => return Ok(IndexedScanStep::InvalidAnchor),
+                    Err(error) => return Err(error),
+                };
+                if event.seq != expected_seq
+                    || &event.session_id != session_id
+                    || matches!(event.payload, DurableEventPayload::SessionStarted(_))
+                {
+                    if is_anchor {
+                        return Ok(IndexedScanStep::InvalidAnchor);
+                    }
+                    return Err(corrupt_indexed_event(
+                        path,
+                        expected_seq,
+                        session_id,
+                        &event,
+                    ));
+                }
+                events.push(event);
+                if max_events.is_some_and(|limit| events.len() >= limit) {
+                    return Ok(IndexedScanStep::Stop);
+                }
+            } else if parse_and_validate_indexed_header(
+                path,
+                session_id,
+                expected_seq,
+                is_anchor,
+                trimmed,
+            )?
+            .is_none()
+            {
+                return Ok(IndexedScanStep::InvalidAnchor);
+            }
+            Ok(IndexedScanStep::Continue)
+        },
+    )
 }
 
 fn find_event_end_via_index(
@@ -840,135 +891,37 @@ fn tool_settlements_after_via_index(
     after_seq: u64,
     call_ids: &mut HashSet<ToolCallId>,
 ) -> Result<Option<Vec<StoredEvent>>, StorageError> {
-    let mut file = File::open(path).map_err(|error| {
-        StorageError::Io(std::io::Error::new(
-            error.kind(),
-            enhance_open_error(path, error),
-        ))
-    })?;
-    let file_len = file.metadata().map_err(StorageError::Io)?.len();
-    let scan_end = max_bytes.min(file_len);
-    if anchor_offset >= scan_end {
-        return Ok(None);
-    }
-    file.seek(SeekFrom::Start(anchor_offset))
-        .map_err(StorageError::Io)?;
-    let mut reader =
-        BufReader::with_capacity(READ_BUFFER_BYTES, (&file).take(scan_end - anchor_offset));
-
-    let mut line = Vec::new();
-    let mut expected_seq = anchor_seq;
-    let mut is_anchor = true;
-    let mut settlements = Vec::new();
-
-    loop {
-        line.clear();
-        let bytes_read = reader.read_until(b'\n', &mut line).map_err(|error| {
-            StorageError::Io(std::io::Error::new(
-                error.kind(),
-                enhance_read_error(path, error),
-            ))
-        })?;
-        if bytes_read == 0 {
-            break;
-        }
-        if !line.ends_with(b"\n") {
-            if is_anchor {
-                return Ok(None);
-            }
-            tracing::warn!(
-                path = %path.display(),
-                discarded_bytes = bytes_read,
-                "ignored incomplete trailing event log record while scanning"
-            );
-            break;
-        }
-        let line_str = match std::str::from_utf8(&line) {
-            Ok(line) => line,
-            Err(error) => {
-                if is_anchor {
-                    return Ok(None);
-                }
-                return Err(corrupt_log(path, 0, error.to_string()));
-            },
-        };
-        let trimmed = line_str.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let header = match serde_json::from_str::<EventKindHeader<'_>>(trimmed) {
-            Ok(header) => header,
-            Err(_) if is_anchor => return Ok(None),
-            Err(_) => {
-                let event = parse_event_line(path, 0, trimmed)?;
-                return Err(corrupt_indexed_event(
-                    path,
-                    expected_seq,
-                    session_id,
-                    &event,
-                ));
-            },
-        };
-        if header.format_version != EVENT_FORMAT_VERSION
-            || header.seq != expected_seq
-            || header.session_id != session_id.as_str()
-            || (expected_seq > 0 && header.payload.kind == SESSION_STARTED_TYPE)
-        {
-            if is_anchor {
-                return Ok(None);
-            }
-            let event = parse_event_line(path, 0, trimmed)?;
-            return Err(corrupt_indexed_event(
+    scan_indexed_lines_from_anchor(
+        path,
+        max_bytes,
+        anchor_seq,
+        anchor_offset,
+        Vec::new(),
+        |settlements, trimmed, expected_seq, is_anchor| {
+            let Some(header) = parse_and_validate_indexed_header(
                 path,
-                expected_seq,
                 session_id,
-                &event,
-            ));
-        }
-
-        if expected_seq == 0 {
-            let event = match parse_event_line(path, 1, trimmed) {
-                Ok(event) => event,
-                Err(_) if is_anchor => return Ok(None),
-                Err(error) => return Err(error),
+                expected_seq,
+                is_anchor,
+                trimmed,
+            )?
+            else {
+                return Ok(IndexedScanStep::InvalidAnchor);
             };
-            if event.turn_id.is_some()
-                || !matches!(event.payload, DurableEventPayload::SessionStarted(_))
-            {
-                if is_anchor {
-                    return Ok(None);
-                }
-                return Err(corrupt_log(
-                    path,
-                    1,
-                    "first event must be session-level SessionStarted",
-                ));
-            }
-        }
-        is_anchor = false;
-
-        if header.seq > after_seq && header.payload.kind == TOOL_CALL_SETTLED_TYPE {
-            let event = parse_event_line(path, 0, trimmed)?;
-            if let DurableEventPayload::ToolCallSettled { call_id, .. } = &event.payload
-                && call_ids.remove(call_id)
-            {
-                settlements.push(event);
-                if call_ids.is_empty() {
-                    break;
+            if header.seq > after_seq && header.payload.kind == TOOL_CALL_SETTLED_TYPE {
+                let event = parse_event_line(path, 0, trimmed)?;
+                if let DurableEventPayload::ToolCallSettled { call_id, .. } = &event.payload
+                    && call_ids.remove(call_id)
+                {
+                    settlements.push(event);
+                    if call_ids.is_empty() {
+                        return Ok(IndexedScanStep::Stop);
+                    }
                 }
             }
-        }
-
-        expected_seq = expected_seq
-            .checked_add(1)
-            .ok_or_else(|| StorageError::CorruptLog("session event sequence overflow".into()))?;
-    }
-
-    if is_anchor {
-        return Ok(None);
-    }
-    Ok(Some(settlements))
+            Ok(IndexedScanStep::Continue)
+        },
+    )
 }
 
 fn read_summary_and_search_text_from_file(

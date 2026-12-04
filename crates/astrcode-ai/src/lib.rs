@@ -20,7 +20,7 @@ use astrcode_core::{
     config::ProviderWireFormat,
     llm::{LlmClientConfig, LlmError, LlmProvider},
 };
-pub use models_list::{RemoteModelInfo, fetch_remote_models, models_endpoint_url};
+pub use models_list::{RemoteModelInfo, fetch_remote_models};
 pub use strict_tools::{StrictToolProvider, prepare_strict_tools};
 
 /// 根据显式 wire format、连接配置和模型创建 LLM provider。

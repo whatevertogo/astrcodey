@@ -9,6 +9,12 @@ mod parser;
 mod serialization;
 pub(crate) mod transport;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenAiApiMode {
+    ChatCompletions,
+    Responses,
+}
+
 pub(crate) use body::{
     OpenAiRequestConfig, build_input_token_count_body, build_request_body, endpoint_url,
     input_tokens_endpoint,

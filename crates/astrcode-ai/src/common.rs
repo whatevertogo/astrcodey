@@ -26,6 +26,16 @@ fn stream_decoder_error(error: StreamDecoderError) -> LlmError {
     LlmError::stream_parse(error.to_string())
 }
 
+pub(crate) fn ends_with_version_segment(url: &str) -> bool {
+    let Some(last_segment) = url.rsplit('/').next() else {
+        return false;
+    };
+    let Some(digits) = last_segment.strip_prefix('v') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(crate) fn token_usage_has_value(usage: &LlmTokenUsage) -> bool {
     usage.input_tokens.is_some()
         || usage.cached_input_tokens.is_some()

@@ -12,7 +12,7 @@ use astrcode_core::{
     tool::ToolDefinition,
 };
 
-use crate::tool_result_wire::anthropic_tool_result_content;
+use crate::{common::ends_with_version_segment, tool_result_wire::anthropic_tool_result_content};
 
 /// Anthropic Messages API 版本请求头。流式与 count_tokens 两条路径都需要。
 pub(crate) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -30,7 +30,7 @@ pub(crate) fn endpoint_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     if base.ends_with("/messages") {
         base.to_string()
-    } else if is_versioned_path(base) {
+    } else if ends_with_version_segment(base) {
         format!("{base}/messages")
     } else {
         format!("{base}/v1/messages")
@@ -357,12 +357,6 @@ fn convert_tools(tools: &[ToolDefinition], supports_strict_tool_use: bool) -> se
         last["cache_control"] = serde_json::json!({"type": "ephemeral"});
     }
     serde_json::Value::Array(converted)
-}
-
-fn is_versioned_path(url: &str) -> bool {
-    url.rsplit('/').next().is_some_and(|seg| {
-        seg.starts_with('v') && seg.len() > 1 && seg[1..].chars().all(|c| c.is_ascii_digit())
-    })
 }
 
 fn mark_history_cache_breakpoint(api_messages: &mut [serde_json::Value]) {

@@ -6,11 +6,11 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::OpenAiApiMode,
     llm::{LlmContent, LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver},
     tool::ToolDefinition,
 };
 
+use super::OpenAiApiMode;
 use crate::tool_result_wire::{
     openai_chat_tool_result_content, openai_responses_tool_result_output,
 };

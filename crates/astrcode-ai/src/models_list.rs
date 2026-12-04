@@ -13,8 +13,8 @@ use astrcode_core::{
 
 use crate::{
     common::{
-        base_headers, build_client, classify_error, ensure_header, parse_retry_after_ms,
-        read_http_error_body, transport_error,
+        base_headers, build_client, classify_error, ends_with_version_segment, ensure_header,
+        parse_retry_after_ms, read_http_error_body, transport_error,
     },
     wire::anthropic::body::ANTHROPIC_API_VERSION,
 };
@@ -31,7 +31,7 @@ pub struct RemoteModelInfo {
 }
 
 /// 根据 `wire_format` 和 `base_url` 推导远端 `/models` 请求 URL。
-pub fn models_endpoint_url(wire_format: ProviderWireFormat, base_url: &str) -> String {
+fn models_endpoint_url(wire_format: ProviderWireFormat, base_url: &str) -> String {
     let mut base = base_url.trim().trim_end_matches('/');
     for suffix in ["/chat/completions", "/responses", "/messages"] {
         if let Some(stripped) = base.strip_suffix(suffix) {
@@ -56,16 +56,6 @@ pub fn models_endpoint_url(wire_format: ProviderWireFormat, base_url: &str) -> S
             format!("{base}/models")
         },
     }
-}
-
-fn ends_with_version_segment(base: &str) -> bool {
-    let Some(last_segment) = base.rsplit('/').next() else {
-        return false;
-    };
-    let Some(digits) = last_segment.strip_prefix('v') else {
-        return false;
-    };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 请求上游 `/models` 并规范化返回可用模型列表（按模型 ID 升序去重）。

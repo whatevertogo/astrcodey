@@ -7,7 +7,12 @@
 use std::{collections::BTreeMap, process::Command};
 
 use crate::{
-    config::{defaults, effective::*, provider_catalog::resolve_thinking_capability, raw::*},
+    config::{
+        defaults,
+        effective::*,
+        provider_catalog::{fallback_api_key_env_vars, resolve_thinking_capability},
+        raw::*,
+    },
     llm::thinking::validate_thinking,
     permission::ApprovalMode,
 };
@@ -43,44 +48,12 @@ pub enum ResolveError {
 }
 
 fn known_env_keys_for_profile(profile: &Profile) -> &'static [&'static str] {
-    // Note: keep this list intentionally small and stable. It is a fallback when
-    // the user does not specify `api_key` in config.toml.
-    let name = profile.name.as_str();
-    let provider_kind = profile.provider_kind.as_str();
-    if matches!(name, "deepseek") || matches!(provider_kind, "deepseek") {
-        return &["DEEPSEEK_API_KEY"];
-    }
-    if matches!(name, "anthropic") || matches!(provider_kind, "anthropic") {
-        return &["ANTHROPIC_API_KEY"];
-    }
-    if matches!(name, "qwen")
-        || matches!(provider_kind, "qwen")
-        || profile.base_url.contains("dashscope.aliyuncs.com")
-    {
-        return &["DASHSCOPE_API_KEY", "QWEN_API_KEY"];
-    }
-    if matches!(name, "ark")
-        || matches!(provider_kind, "ark")
-        || profile.base_url.contains("volces.com")
-    {
-        return &["ARK_API_KEY", "VOLCENGINE_API_KEY"];
-    }
-    if matches!(name, "zhipu" | "zai")
-        || matches!(provider_kind, "zhipu" | "zai")
-        || profile.base_url.contains("open.bigmodel.cn")
-        || profile.base_url.contains("api.z.ai")
-    {
-        return &["ZHIPU_API_KEY", "BIGMODEL_API_KEY"];
-    }
-    if matches!(name, "openai") || matches!(provider_kind, "openai") {
-        return &["OPENAI_API_KEY"];
-    }
-
-    match profile.wire_format {
-        ProviderWireFormat::AnthropicMessages => &["ANTHROPIC_API_KEY"],
-        // openai-compatible providers vary widely; do not guess here.
-        ProviderWireFormat::OpenAiChatCompletions | ProviderWireFormat::OpenAiResponses => &[],
-    }
+    fallback_api_key_env_vars(
+        &profile.name,
+        &profile.provider_kind,
+        &profile.base_url,
+        profile.wire_format,
+    )
 }
 
 fn resolve_shell_command(raw_command: &str) -> Result<String, ResolveError> {

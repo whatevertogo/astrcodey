@@ -126,16 +126,6 @@ pub enum ProviderAuthScheme {
     XApiKey,
 }
 
-/// OpenAI wire format 的内部模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenAiApiMode {
-    /// 使用 Chat Completions API。
-    ChatCompletions,
-    /// 使用 Responses API。
-    Responses,
-}
-
 /// Provider 能力声明。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

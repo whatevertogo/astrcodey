@@ -201,6 +201,7 @@ impl SessionReadModelProjection {
         }
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> Result<SessionReadModel, ProjectionError> {
         self.model
             .clone()
@@ -283,6 +284,7 @@ impl SessionSummaryProjection {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> Result<SessionSummary, ProjectionError> {
         let mut summary = self
             .summary

@@ -368,6 +368,7 @@ pub fn provider_visible_shared_messages(messages: Vec<Arc<LlmMessage>>) -> Vec<A
 ///
 /// system prompt 单独参与指纹与请求组装（见
 /// `crate::event::transcript_prefix_fingerprint`），因此 transcript 只保留对话消息。
+#[doc(hidden)]
 pub fn provider_transcript(messages: Vec<LlmMessage>) -> Vec<LlmMessage> {
     provider_transcript_messages(messages.into_iter().map(TranscriptMessage::plain).collect())
         .into_iter()
@@ -902,15 +903,6 @@ pub enum PromptCacheRetention {
     /// 请求保留更长的 24 小时缓存。
     #[serde(rename = "24h")]
     TwentyFourHours,
-}
-
-/// 推理强度级别（跨模型选项的标准化抽象）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThinkingLevel {
-    Low,
-    Medium,
-    High,
 }
 
 /// OpenAI 兼容 API 的 provider 特有选项（prompt cache 等）。

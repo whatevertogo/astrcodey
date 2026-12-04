@@ -15,6 +15,7 @@ use std::{
     str::FromStr,
 };
 
+pub use astrcode_infra::encode_lower_hex;
 use serde::{Deserialize, Serialize};
 
 macro_rules! id_newtype {
@@ -113,9 +114,6 @@ id_newtype! {
 /// 对客户端不透明；服务器用于分页和恢复。
 pub type Cursor = String;
 
-/// 项目标识符，从工作目录路径派生，可安全作为单个目录名。
-pub type ProjectKey = String;
-
 /// 生成新的唯一会话 ID（基于 UUID v4）。
 pub fn new_session_id() -> SessionId {
     SessionId::new(uuid::Uuid::new_v4().to_string())
@@ -144,7 +142,7 @@ pub fn new_tool_call_id() -> ToolCallId {
 ///
 /// 目录名不能直接包含 Windows 路径中的 `:` 和 `\` 等字符。路径分隔符会转换为
 /// `-`，路径片段内部只对文件系统不安全字符和 `-` 做百分号编码。
-pub fn project_key_from_path(path: &Path) -> ProjectKey {
+pub fn project_key_from_path(path: &Path) -> String {
     let canonical = canonical_project_path(path);
     let display_path = display_project_path(&canonical.to_string_lossy());
     human_project_key(&display_path)
@@ -220,6 +218,17 @@ pub fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+/// Collapse whitespace into single spaces and truncate to at most `max_chars` Unicode scalar
+/// values.
+pub fn inline_preview(text: &str, max_chars: usize) -> String {
+    let mut preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((byte_index, _)) = preview.char_indices().nth(max_chars) {
+        preview.truncate(byte_index);
+        preview.push('…');
+    }
+    preview
+}
+
 fn push_percent_encoded(output: &mut String, ch: char) {
     let mut buffer = [0_u8; 4];
     for byte in ch.encode_utf8(&mut buffer).as_bytes() {
@@ -237,6 +246,12 @@ mod tests {
         assert_eq!(utf8_prefix("a界bc", 0), "");
         assert_eq!(utf8_prefix("a界bc", 2), "a");
         assert_eq!(utf8_prefix("a界bc", 4), "a界");
+    }
+
+    #[test]
+    fn inline_preview_collapses_whitespace_and_truncates_by_chars() {
+        assert_eq!(inline_preview("  hello\n\tworld  ", 20), "hello world");
+        assert_eq!(inline_preview("hello  界bc", 7), "hello 界…");
     }
 
     #[test]

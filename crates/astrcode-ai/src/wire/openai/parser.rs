@@ -2,12 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use astrcode_core::{
-    config::OpenAiApiMode,
-    llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource},
-};
+use astrcode_core::llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource};
 use tokio::sync::mpsc;
 
+use super::OpenAiApiMode;
 use crate::{
     common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value},
     stream_decoder::clean_json_fragment,
@@ -16,18 +14,9 @@ use crate::{
 // ─── StandardAccumulator ────────────────────────────────────────────────
 
 #[derive(Debug, Default)]
-struct ToolCallPartial {
-    id: Option<String>,
-    emitted_call_id: Option<String>,
-    name: Option<String>,
-    started: bool,
-    completed: bool,
-    pending_arguments: String,
-}
-
-#[derive(Debug, Default)]
-struct ResponseToolCallPartial {
+struct PartialToolCall {
     call_id: Option<String>,
+    emitted_call_id: Option<String>,
     name: Option<String>,
     started: bool,
     completed: bool,
@@ -35,12 +24,95 @@ struct ResponseToolCallPartial {
     pending_arguments: String,
 }
 
+impl PartialToolCall {
+    fn resolved_call_id(&self, fallback_id: &str) -> String {
+        self.emitted_call_id
+            .clone()
+            .or_else(|| self.call_id.clone())
+            .unwrap_or_else(|| fallback_id.to_string())
+    }
+
+    fn try_start(
+        &mut self,
+        fallback_id: &str,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+        saw_tool_call: &mut bool,
+    ) -> Option<String> {
+        if self.started {
+            return Some(self.resolved_call_id(fallback_id));
+        }
+        let name = self.name.clone()?;
+        let call_id = self.resolved_call_id(fallback_id);
+        self.emitted_call_id = Some(call_id.clone());
+        self.started = true;
+        *saw_tool_call = true;
+        send_event(
+            tx,
+            LlmEvent::ToolCallStart {
+                call_id: call_id.clone(),
+                name,
+                arguments: String::new(),
+            },
+        );
+        if !self.pending_arguments.is_empty() {
+            let delta = std::mem::take(&mut self.pending_arguments);
+            send_event(
+                tx,
+                LlmEvent::ToolCallDelta {
+                    call_id: call_id.clone(),
+                    delta,
+                },
+            );
+        }
+        Some(call_id)
+    }
+
+    fn push_arguments(
+        &mut self,
+        fallback_id: &str,
+        arguments: String,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+    ) {
+        if arguments.is_empty() {
+            return;
+        }
+        if self.started {
+            send_event(
+                tx,
+                LlmEvent::ToolCallDelta {
+                    call_id: self.resolved_call_id(fallback_id),
+                    delta: arguments,
+                },
+            );
+        } else {
+            self.pending_arguments.push_str(&arguments);
+        }
+    }
+
+    fn complete_if_started(
+        &mut self,
+        fallback_id: &str,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+    ) -> bool {
+        if !self.started || self.completed {
+            return true;
+        }
+        let call_id = self.resolved_call_id(fallback_id);
+        if !call_id.is_empty() && !send_event(tx, LlmEvent::ToolCallArgumentsCompleted { call_id })
+        {
+            return false;
+        }
+        self.completed = true;
+        true
+    }
+}
+
 /// 标准 OpenAI 格式的流累积器。
 #[derive(Default)]
 pub(crate) struct StandardAccumulator {
     text: TextDeltaAccumulator,
-    tool_calls: BTreeMap<u64, ToolCallPartial>,
-    response_tool_items: BTreeMap<String, ResponseToolCallPartial>,
+    tool_calls: BTreeMap<u64, PartialToolCall>,
+    response_tool_items: BTreeMap<String, PartialToolCall>,
     done: DoneOnce,
     finish_reason: Option<String>,
     cache_usage_reported: bool,
@@ -67,55 +139,23 @@ impl StandardAccumulator {
         function: &serde_json::Value,
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) {
+        let fallback = index.to_string();
         let partial = self.tool_calls.entry(index).or_default();
         if let Some(id) = id {
-            partial.id = Some(id.to_string());
-        } else if partial.id.is_none()
-            && let Some(fallback) = fallback_id
+            partial.call_id = Some(id.to_string());
+        } else if partial.call_id.is_none()
+            && let Some(fallback_id) = fallback_id
         {
-            partial.id = Some(fallback.to_string());
+            partial.call_id = Some(fallback_id.to_string());
         }
         if let Some(name) = function["name"].as_str() {
             partial.name = Some(name.to_string());
         }
 
         let arguments = function.get("arguments").and_then(json_argument_fragment);
-        if !partial.started
-            && let Some(name) = partial.name.clone()
-        {
-            let call_id = chat_tool_call_id(index, partial);
-            partial.emitted_call_id = Some(call_id.clone());
-            partial.started = true;
-            self.saw_tool_call = true;
-            send_event(
-                tx,
-                LlmEvent::ToolCallStart {
-                    call_id: call_id.clone(),
-                    name,
-                    arguments: String::new(),
-                },
-            );
-            if !partial.pending_arguments.is_empty() {
-                let delta = std::mem::take(&mut partial.pending_arguments);
-                send_event(tx, LlmEvent::ToolCallDelta { call_id, delta });
-            }
-        }
-
+        partial.try_start(&fallback, tx, &mut self.saw_tool_call);
         if let Some(arguments) = arguments {
-            if arguments.is_empty() {
-                return;
-            }
-            if partial.started {
-                send_event(
-                    tx,
-                    LlmEvent::ToolCallDelta {
-                        call_id: chat_tool_call_id(index, partial),
-                        delta: arguments,
-                    },
-                );
-            } else {
-                partial.pending_arguments.push_str(&arguments);
-            }
+            partial.push_arguments(&fallback, arguments, tx);
         }
     }
 
@@ -138,46 +178,6 @@ impl StandardAccumulator {
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) {
         self.ingest_tool_call_like_delta(0, None, Some("function_call"), function_call, tx);
-    }
-
-    fn emit_response_tool_start(
-        &mut self,
-        item_id: &str,
-        tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) -> Option<String> {
-        let partial = self
-            .response_tool_items
-            .entry(item_id.to_string())
-            .or_default();
-        if partial.started {
-            return partial.call_id.clone();
-        }
-        let name = partial.name.clone()?;
-        let call_id = partial
-            .call_id
-            .clone()
-            .unwrap_or_else(|| item_id.to_string());
-        partial.started = true;
-        self.saw_tool_call = true;
-        send_event(
-            tx,
-            LlmEvent::ToolCallStart {
-                call_id: call_id.clone(),
-                name,
-                arguments: String::new(),
-            },
-        );
-        if !partial.pending_arguments.is_empty() {
-            let delta = std::mem::take(&mut partial.pending_arguments);
-            send_event(
-                tx,
-                LlmEvent::ToolCallDelta {
-                    call_id: call_id.clone(),
-                    delta,
-                },
-            );
-        }
-        Some(call_id)
     }
 
     fn report_usage_once(
@@ -308,14 +308,10 @@ impl StandardAccumulator {
                 partial.call_id = Some(call_id);
                 partial.name = Some(name.to_string());
                 let item_arguments = item.get("arguments").and_then(json_argument_fragment);
-                let started_call_id = self.emit_response_tool_start(item_id, tx);
-                if let (Some(call_id), Some(arguments)) = (started_call_id, item_arguments)
+                if let Some(call_id) = partial.try_start(item_id, tx, &mut self.saw_tool_call)
+                    && let Some(arguments) = item_arguments
                     && !arguments.is_empty()
                 {
-                    let partial = self
-                        .response_tool_items
-                        .entry(item_id.to_string())
-                        .or_default();
                     partial.arguments_delta_seen = true;
                     send_event(
                         tx,
@@ -342,21 +338,12 @@ impl StandardAccumulator {
                     if delta.is_empty() {
                         return;
                     }
-                    let call_id = self
-                        .response_tool_items
-                        .get(item_id)
-                        .and_then(|p| p.call_id.clone())
-                        .unwrap_or_else(|| item_id.to_string());
                     let partial = self
                         .response_tool_items
                         .entry(item_id.to_string())
                         .or_default();
                     partial.arguments_delta_seen = true;
-                    if partial.started {
-                        send_event(tx, LlmEvent::ToolCallDelta { call_id, delta });
-                    } else {
-                        partial.pending_arguments.push_str(&delta);
-                    }
+                    partial.push_arguments(item_id, delta, tx);
                 }
             },
             "response.function_call_arguments.done" => {
@@ -381,20 +368,9 @@ impl StandardAccumulator {
                 if let Some(name) = event["name"].as_str() {
                     partial.name = Some(name.to_string());
                 }
-                let fallback_call_id = partial
-                    .call_id
-                    .clone()
-                    .unwrap_or_else(|| item_id.to_string());
-                let call_id = if partial.started {
-                    fallback_call_id
-                } else {
-                    self.emit_response_tool_start(item_id, tx)
-                        .unwrap_or(fallback_call_id)
-                };
-                let partial = self
-                    .response_tool_items
-                    .entry(item_id.to_string())
-                    .or_default();
+                let call_id = partial
+                    .try_start(item_id, tx, &mut self.saw_tool_call)
+                    .unwrap_or_else(|| partial.resolved_call_id(item_id));
                 if !partial.arguments_delta_seen
                     && let Some(arguments) = event.get("arguments").and_then(json_argument_fragment)
                     && !arguments.is_empty()
@@ -429,28 +405,14 @@ impl StandardAccumulator {
     }
 
     fn emit_pending_tool_completions(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) {
-        for partial in self.tool_calls.values_mut() {
-            if partial.started && !partial.completed {
-                let call_id = partial
-                    .emitted_call_id
-                    .clone()
-                    .or_else(|| partial.id.clone())
-                    .unwrap_or_default();
-                if !call_id.is_empty()
-                    && !send_event(tx, LlmEvent::ToolCallArgumentsCompleted { call_id })
-                {
-                    return;
-                }
-                partial.completed = true;
+        for (index, partial) in &mut self.tool_calls {
+            if !partial.complete_if_started(&index.to_string(), tx) {
+                return;
             }
         }
         for (item_id, partial) in &mut self.response_tool_items {
-            if partial.started && !partial.completed {
-                let call_id = partial.call_id.clone().unwrap_or_else(|| item_id.clone());
-                if !send_event(tx, LlmEvent::ToolCallArgumentsCompleted { call_id }) {
-                    return;
-                }
-                partial.completed = true;
+            if !partial.complete_if_started(item_id, tx) {
+                return;
             }
         }
     }
@@ -581,14 +543,6 @@ fn stream_error_message(event: &serde_json::Value) -> Option<String> {
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         })
-}
-
-fn chat_tool_call_id(index: u64, partial: &ToolCallPartial) -> String {
-    partial
-        .emitted_call_id
-        .clone()
-        .or_else(|| partial.id.clone())
-        .unwrap_or_else(|| index.to_string())
 }
 
 fn json_argument_fragment(value: &serde_json::Value) -> Option<String> {

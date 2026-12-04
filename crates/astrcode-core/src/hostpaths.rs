@@ -65,6 +65,11 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
+    // Windows MoveFileExW can report transient ERROR_ACCESS_DENIED (5) or
+    // ERROR_SHARING_VIOLATION (32) under concurrent replacements on the same target path.
+    const MAX_ATTEMPTS: usize = 20;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
     let source = source
         .as_os_str()
         .encode_wide()
@@ -75,19 +80,32 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
-    // SAFETY: both paths are owned, NUL-terminated UTF-16 buffers that remain alive for the call.
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+
+    for attempt in 0..MAX_ATTEMPTS {
+        // SAFETY: both paths are owned, NUL-terminated UTF-16 buffers that remain alive for the
+        // call.
+        let replaced = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if replaced != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let retryable = error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION);
+        if attempt + 1 < MAX_ATTEMPTS && retryable {
+            std::thread::sleep(std::time::Duration::from_millis(
+                (attempt as u64 + 1).min(10),
+            ));
+            continue;
+        }
+        return Err(error);
     }
+    unreachable!("loop always returns on the final attempt")
 }
 
 static NEXT_ATOMIC_WRITE_ID: AtomicU64 = AtomicU64::new(0);
@@ -126,7 +144,7 @@ pub fn write_json_state<T: serde::Serialize>(path: &Path, state: &T) -> std::io:
 }
 
 /// Atomically read, update, and replace one JSON state file under its sibling lock file.
-pub fn update_json_state<T, R>(
+fn update_json_state<T, R>(
     path: &Path,
     update: impl FnOnce(Option<T>) -> std::io::Result<(Option<T>, R)>,
 ) -> std::io::Result<R>
@@ -300,8 +318,11 @@ pub fn is_sensitive_path_component(component: &str) -> bool {
         || name == ".aws"
         || name == ".azure"
         || name == ".gcloud"
+        || name == ".kube"
         || name == ".gitconfig"
         || name == ".npmrc"
+        || name == ".pypirc"
+        || name == ".netrc"
         || name == ".env"
         || name.starts_with(".env.")
         || name.starts_with("credentials")
@@ -337,8 +358,11 @@ pub fn pattern_explicitly_targets_sensitive_path(pattern: &str) -> bool {
         ".aws",
         ".azure",
         ".gcloud",
+        ".kube",
         ".gitconfig",
         ".npmrc",
+        ".pypirc",
+        ".netrc",
         ".env",
         "credential",
         "secret",

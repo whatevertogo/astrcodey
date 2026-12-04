@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use astrcode_core::{config::OpenAiApiMode, llm::*, tool::ToolDefinition};
+use astrcode_core::{llm::*, tool::ToolDefinition};
 use tokio::sync::mpsc;
 
 use crate::{
     common::{ConnectionSnapshot, HttpPostRequest, build_client, spawn_stream_task},
     strict_tools::{StrictToolProvider, prepare_strict_tools},
-    wire::openai as openai_wire,
+    wire::openai::{self as openai_wire, OpenAiApiMode},
 };
 
 // ─── StandardProvider ───────────────────────────────────────────────────
@@ -176,7 +176,6 @@ impl LlmProvider for StandardProvider {
 #[cfg(test)]
 mod tests {
     use astrcode_core::{
-        config::OpenAiApiMode,
         llm::thinking::ThinkingConfig,
         tool::{ToolDefinition, ToolOrigin},
     };

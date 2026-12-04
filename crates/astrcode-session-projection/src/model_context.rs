@@ -391,37 +391,7 @@ impl SessionModelContext {
     }
 
     pub(crate) fn has_tail_unanswered_tool_calls(&self) -> bool {
-        let Some(last_assistant_index) = self.messages.iter().rposition(|message| {
-            message.message.role == LlmRole::Assistant
-                && message
-                    .message
-                    .content
-                    .iter()
-                    .any(|content| matches!(content, LlmContent::ToolCall { .. }))
-        }) else {
-            return false;
-        };
-        let tail = &self.messages[last_assistant_index + 1..];
-        if tail
-            .iter()
-            .any(|message| message.message.role != LlmRole::Tool)
-        {
-            return false;
-        }
-        let assistant = &self.messages[last_assistant_index].message;
-        assistant.content.iter().any(|content| {
-            let LlmContent::ToolCall { call_id, .. } = content else {
-                return false;
-            };
-            !tail.iter().any(|message| {
-                message.message.content.iter().any(|tool_content| {
-                    matches!(
-                        tool_content,
-                        LlmContent::ToolResult { tool_call_id, .. } if tool_call_id == call_id
-                    )
-                })
-            })
-        })
+        self.tail_unanswered_tool_call_iter().next().is_some()
     }
 
     pub(crate) fn requested_tool_calls(
@@ -450,33 +420,46 @@ impl SessionModelContext {
     }
 
     pub(crate) fn tail_unanswered_tool_calls(&self) -> Vec<UnansweredToolCall> {
-        let Some(last_assistant_index) = self.messages.iter().rposition(|message| {
+        self.tail_unanswered_tool_call_iter().collect()
+    }
+
+    fn tail_unanswered_tool_call_iter(&self) -> impl Iterator<Item = UnansweredToolCall> + '_ {
+        let tail_split = self.messages.iter().rposition(|message| {
             message.message.role == LlmRole::Assistant
                 && message
                     .message
                     .content
                     .iter()
                     .any(|content| matches!(content, LlmContent::ToolCall { .. }))
-        }) else {
-            return Vec::new();
+        });
+        let (assistant_content, answered) = match tail_split {
+            Some(last_assistant_index)
+                if self.messages[last_assistant_index + 1..]
+                    .iter()
+                    .all(|message| message.message.role == LlmRole::Tool) =>
+            {
+                let answered: HashSet<&str> = self.messages[last_assistant_index + 1..]
+                    .iter()
+                    .flat_map(|message| &message.message.content)
+                    .filter_map(|content| match content {
+                        LlmContent::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    self.messages[last_assistant_index]
+                        .message
+                        .content
+                        .as_slice(),
+                    answered,
+                )
+            },
+            _ => (&[][..], HashSet::new()),
         };
-        let assistant = &self.messages[last_assistant_index].message;
-        let mut answered = HashSet::new();
-        for message in self.messages.iter().skip(last_assistant_index + 1) {
-            if message.message.role != LlmRole::Tool {
-                return Vec::new();
-            }
-            for content in &message.message.content {
-                if let LlmContent::ToolResult { tool_call_id, .. } = content {
-                    answered.insert(tool_call_id.as_str());
-                }
-            }
-        }
         let mut seen = HashSet::new();
-        assistant
-            .content
+        assistant_content
             .iter()
-            .filter_map(|content| match content {
+            .filter_map(move |content| match content {
                 LlmContent::ToolCall { call_id, name, .. }
                     if !answered.contains(call_id.as_str()) && seen.insert(call_id.as_str()) =>
                 {
@@ -487,7 +470,6 @@ impl SessionModelContext {
                 },
                 _ => None,
             })
-            .collect()
     }
 }
 

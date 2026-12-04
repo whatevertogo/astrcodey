@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::OpenAiApiMode,
     event::stable_hash_hex,
     llm::{
         LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver,
@@ -16,9 +15,12 @@ use astrcode_core::{
     tool::ToolDefinition,
 };
 
-use super::serialization::{
-    chat_message_to_json, prompt_cache_retention_wire_value, responses_input_items,
-    responses_tools_json, system_text, tools_to_json,
+use super::{
+    OpenAiApiMode,
+    serialization::{
+        chat_message_to_json, prompt_cache_retention_wire_value, responses_input_items,
+        responses_tools_json, system_text, tools_to_json,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -248,8 +250,6 @@ fn prompt_cache_key(model_id: &str, system_text: &str, body: &serde_json::Value)
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::config::OpenAiApiMode;
-
     use super::*;
 
     #[test]

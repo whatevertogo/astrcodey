@@ -104,13 +104,6 @@ const OPENAI_RESPONSES_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapa
     strict_tool_use: true,
 };
 
-const OPENAI_CHAT_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
-    prompt_cache_key: false,
-    stream_usage: false,
-    reasoning_effort: false,
-    strict_tool_use: false,
-};
-
 const BASIC_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
     prompt_cache_key: false,
     stream_usage: false,
@@ -155,7 +148,7 @@ const BUILTIN_PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "deepseek-v4-flash",
         api_key_env_vars: &["DEEPSEEK_API_KEY"],
         endpoints: DEEPSEEK_ENDPOINTS,
-        capabilities: OPENAI_CHAT_CAPABILITIES,
+        capabilities: BASIC_CAPABILITIES,
     },
     ProviderSpec {
         id: "qwen",
@@ -166,7 +159,7 @@ const BUILTIN_PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "qwen3-coder-plus",
         api_key_env_vars: &["DASHSCOPE_API_KEY", "QWEN_API_KEY"],
         endpoints: QWEN_ENDPOINTS,
-        capabilities: OPENAI_CHAT_CAPABILITIES,
+        capabilities: BASIC_CAPABILITIES,
     },
     ProviderSpec {
         id: "ark",
@@ -177,7 +170,7 @@ const BUILTIN_PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "doubao-seed-1-6",
         api_key_env_vars: &["ARK_API_KEY", "VOLCENGINE_API_KEY"],
         endpoints: ARK_ENDPOINTS,
-        capabilities: OPENAI_CHAT_CAPABILITIES,
+        capabilities: BASIC_CAPABILITIES,
     },
     ProviderSpec {
         id: "zhipu",
@@ -188,7 +181,7 @@ const BUILTIN_PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "glm-5.2",
         api_key_env_vars: &["ZHIPU_API_KEY", "BIGMODEL_API_KEY"],
         endpoints: ZHIPU_ENDPOINTS,
-        capabilities: OPENAI_CHAT_CAPABILITIES,
+        capabilities: BASIC_CAPABILITIES,
     },
     ProviderSpec {
         id: "openai-compatible",
@@ -199,12 +192,55 @@ const BUILTIN_PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "gpt-4.1",
         api_key_env_vars: &["OPENAI_API_KEY"],
         endpoints: OPENAI_COMPATIBLE_ENDPOINTS,
-        capabilities: OPENAI_CHAT_CAPABILITIES,
+        capabilities: BASIC_CAPABILITIES,
     },
 ];
 
 pub fn builtin_provider_catalog() -> &'static [ProviderSpec] {
     BUILTIN_PROVIDER_CATALOG
+}
+
+/// Derive fallback API key environment variable names for a profile from
+/// [`BUILTIN_PROVIDER_CATALOG`].
+pub(crate) fn fallback_api_key_env_vars(
+    name: &str,
+    provider_kind: &str,
+    base_url: &str,
+    wire_format: ProviderWireFormat,
+) -> &'static [&'static str] {
+    let matches_alias = |spec: &ProviderSpec, value: &str| {
+        spec.id == value || spec.provider_kind == value || (spec.id == "zhipu" && value == "zai")
+    };
+    let is_specific = |spec: &ProviderSpec| !matches!(spec.id, "openai" | "openai-compatible");
+
+    if let Some(spec) = BUILTIN_PROVIDER_CATALOG.iter().find(|spec| {
+        is_specific(spec)
+            && (matches_alias(spec, name)
+                || matches_alias(spec, provider_kind)
+                || spec.endpoints.iter().any(|endpoint| {
+                    endpoint
+                        .base_url
+                        .and_then(|url| url.strip_prefix("https://"))
+                        .and_then(|rest| rest.split('/').next())
+                        .is_some_and(|host| !host.is_empty() && base_url.contains(host))
+                }))
+    }) {
+        return spec.api_key_env_vars;
+    }
+
+    if (name == "openai" || provider_kind == "openai")
+        && let Some(spec) = BUILTIN_PROVIDER_CATALOG
+            .iter()
+            .find(|spec| spec.id == "openai")
+    {
+        return spec.api_key_env_vars;
+    }
+
+    match wire_format {
+        ProviderWireFormat::AnthropicMessages => &["ANTHROPIC_API_KEY"],
+        // openai-compatible providers vary widely; do not guess here.
+        ProviderWireFormat::OpenAiChatCompletions | ProviderWireFormat::OpenAiResponses => &[],
+    }
 }
 
 #[cfg(test)]
