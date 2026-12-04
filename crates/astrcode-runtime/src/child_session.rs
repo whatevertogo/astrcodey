@@ -856,13 +856,15 @@ impl ChildSessionCoordinator {
                     .unwrap_or_else(|| "missing".into()),
             });
         }
+        let agent_name = link.map(|link| link.agent_name.clone());
         let lifecycle_meta = match &update {
             ChildRelationUpdate::Completed {
                 child_session_id, ..
-            } => Some((child_session_id.clone(), "completed")),
+            } => Some((child_session_id.clone(), "completed", None)),
             ChildRelationUpdate::Failed {
-                child_session_id, ..
-            } => Some((child_session_id.clone(), "failed")),
+                child_session_id,
+                error,
+            } => Some((child_session_id.clone(), "failed", Some(error.clone()))),
             ChildRelationUpdate::Recycled { .. } => None,
         };
         parent_session
@@ -873,25 +875,35 @@ impl ChildSessionCoordinator {
             .sync_durable_events_required(parent_sid)
             .await
             .map_err(TurnScheduleError::SessionManager)?;
-        if let Some((child_session_id, status)) = lifecycle_meta
-            && let Err(error) = parent_session
+        if let Some((child_session_id, status, child_error)) = lifecycle_meta {
+            let mut metadata = serde_json::json!({
+                "parentSessionId": parent_sid.as_str(),
+                "childSessionId": child_session_id.as_str(),
+                "status": status,
+            });
+            if let Some(obj) = metadata.as_object_mut() {
+                if let Some(agent_name) = agent_name {
+                    obj.insert("agentName".into(), serde_json::Value::String(agent_name));
+                }
+                if let Some(child_error) = child_error {
+                    obj.insert("error".into(), serde_json::Value::String(child_error));
+                }
+            }
+            if let Err(error) = parent_session
                 .emit_lifecycle_with_metadata(
                     astrcode_core::hooks::LifecycleEvent::SubagentCompleted,
-                    serde_json::json!({
-                        "parentSessionId": parent_sid.as_str(),
-                        "childSessionId": child_session_id.as_str(),
-                        "status": status,
-                    }),
+                    metadata,
                 )
                 .await
-        {
-            tracing::warn!(
-                parent_session_id = %parent_sid,
-                child_session_id = %child_session_id,
-                status,
-                %error,
-                "SubagentCompleted lifecycle hook failed"
-            );
+            {
+                tracing::warn!(
+                    parent_session_id = %parent_sid,
+                    child_session_id = %child_session_id,
+                    status,
+                    %error,
+                    "SubagentCompleted lifecycle hook failed"
+                );
+            }
         }
         Ok(())
     }

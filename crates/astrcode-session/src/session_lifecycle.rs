@@ -309,6 +309,18 @@ impl Session {
             return Err(error);
         }
 
+        let mut subagent_meta = serde_json::json!({
+            "parentSessionId": self.id().as_str(),
+            "childSessionId": child_sid.as_str(),
+            "agentName": &agent_name,
+            "task": &task,
+        });
+        if let (Some(obj), Some(tool_call_id)) = (subagent_meta.as_object_mut(), &tool_call_id) {
+            obj.insert(
+                "toolCallId".into(),
+                serde_json::Value::String(tool_call_id.as_str().to_owned()),
+            );
+        }
         if let Err(error) = self
             .emit_durable(
                 None,
@@ -333,13 +345,7 @@ impl Session {
         }
         creation.commit();
         if let Err(error) = self
-            .emit_lifecycle_with_metadata(
-                LifecycleEvent::SubagentSpawned,
-                serde_json::json!({
-                    "parentSessionId": self.id().as_str(),
-                    "childSessionId": child_sid.as_str(),
-                }),
-            )
+            .emit_lifecycle_with_metadata(LifecycleEvent::SubagentSpawned, subagent_meta)
             .await
         {
             tracing::warn!(
