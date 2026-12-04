@@ -570,7 +570,7 @@ async fn parallel_panic_isolation_large_dedup_artifact_and_sequential_no_dedup()
 // ── Test 3: Hook ordering, abort cleanup token, ProviderRetry & SubagentSpawned ──
 
 struct LifecycleTimelineHooks {
-    remaining_continuations: AtomicUsize,
+    remaining_continuations: Mutex<usize>,
     timeline: Mutex<Vec<(&'static str, bool)>>,
     retry_meta: Mutex<Vec<serde_json::Value>>,
     subagent_meta: Mutex<Vec<serde_json::Value>>,
@@ -633,11 +633,9 @@ impl TurnHooks for LifecycleTimelineHooks {
             "ContinueAfterStop",
             ctx.call().cancellation().is_cancelled(),
         ));
-        if self
-            .remaining_continuations
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-        {
+        let mut remaining = self.remaining_continuations.lock().unwrap();
+        if let Some(next) = remaining.checked_sub(1) {
+            *remaining = next;
             Ok(ContinueAfterStopResult::ContinueOneStep)
         } else {
             Ok(ContinueAfterStopResult::EndTurn)
@@ -671,7 +669,7 @@ impl LlmProvider for BlockingStreamLlm {
 async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
     // Part A: ordering + ProviderRetry + ContinueAfterStop + SubagentSpawned
     let hooks = Arc::new(LifecycleTimelineHooks {
-        remaining_continuations: AtomicUsize::new(1),
+        remaining_continuations: Mutex::new(1),
         timeline: Mutex::new(Vec::new()),
         retry_meta: Mutex::new(Vec::new()),
         subagent_meta: Mutex::new(Vec::new()),
@@ -771,7 +769,7 @@ async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
 
     // Part B: Aborted turn pairs StepEnd + fires TurnAborted & TurnEnd with uncancelled token
     let abort_hooks = Arc::new(LifecycleTimelineHooks {
-        remaining_continuations: AtomicUsize::new(0),
+        remaining_continuations: Mutex::new(0),
         timeline: Mutex::new(Vec::new()),
         retry_meta: Mutex::new(Vec::new()),
         subagent_meta: Mutex::new(Vec::new()),
