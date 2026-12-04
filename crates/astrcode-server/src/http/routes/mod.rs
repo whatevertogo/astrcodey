@@ -1,7 +1,6 @@
 //! 各 HTTP 路由按职责分组的子模块。
 
 use astrcode_core::config::Config;
-use astrcode_protocol::events::ClientNotification;
 use astrcode_runtime::config_manager::{ConfigUpdateError, PreparedConfigError};
 use axum::response::Response;
 
@@ -93,10 +92,6 @@ pub(in crate::http) async fn update_config<T>(
 
 async fn reload_extension_registry(state: &HttpState) -> Vec<String> {
     let errors = state.app.runtime().reload_extensions().await;
-    state
-        .app
-        .event_bus()
-        .send_notification(ClientNotification::ExtensionRegistryChanged);
     for error in &errors {
         tracing::warn!("extension reload error: {error}");
     }

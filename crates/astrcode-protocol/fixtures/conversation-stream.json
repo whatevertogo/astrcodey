@@ -43,9 +43,9 @@
     "sessionId": "session-1",
     "cursor": { "value": "5" },
     "delta": {
-      "kind": "patchArguments",
-      "blockId": "tool-1",
-      "arguments": "Cargo.toml"
+      "kind": "toolArgumentsDelta",
+      "callId": "tool-1",
+      "delta": "Cargo.toml"
     }
   }
 ]

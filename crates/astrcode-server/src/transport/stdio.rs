@@ -22,7 +22,7 @@ pub struct StdioTransport {
     initialize_request_id: Option<u64>,
 }
 
-pub enum StdioMessage {
+enum StdioMessage {
     Initialize {
         id: Option<u64>,
         request: InitializeRequest,
@@ -34,20 +34,17 @@ pub enum StdioMessage {
 }
 
 impl StdioTransport {
-    /// Create a channel pair: the sender for stdin reader, and the transport.
-    pub fn new_channel() -> (mpsc::Sender<StdioMessage>, Self) {
+    /// Spawn a background stdin reader thread and return the connected transport.
+    pub fn spawn_from_stdin() -> Self {
         let (tx, rx) = mpsc::channel(STDIO_MESSAGE_CAPACITY);
-        (
-            tx,
-            Self {
-                rx,
-                initialize_request_id: None,
-            },
-        )
+        Self::spawn_stdin_reader(tx);
+        Self {
+            rx,
+            initialize_request_id: None,
+        }
     }
 
-    /// Spawn a background task that reads JSON-RPC lines from stdin.
-    pub fn spawn_stdin_reader(tx: mpsc::Sender<StdioMessage>) {
+    fn spawn_stdin_reader(tx: mpsc::Sender<StdioMessage>) {
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
             let reader = BufReader::new(stdin);

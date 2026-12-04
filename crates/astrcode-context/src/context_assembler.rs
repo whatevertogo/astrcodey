@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use astrcode_core::llm::{LlmMessage, ModelLimits, provider_visible_shared_messages};
+use astrcode_core::llm::{LlmMessage, ModelLimits};
 
 use crate::{
     ContextSettings,
@@ -24,144 +24,70 @@ pub struct ContextPrepareInput<'a> {
     pub provider_input_tokens: Option<usize>,
 }
 
-/// 经过 provider 协议归一化的可见消息及其 token 快照。
-#[derive(Debug, Clone)]
-pub struct PreparedContext {
-    pub messages: Vec<Arc<LlmMessage>>,
-    pub token_snapshot: PromptTokenSnapshot,
-}
-
-/// provider-ready 上下文组装边界。
-///
-/// Compact 是独立的 transcript 重写事务，不属于普通 request prepare。
-pub trait ContextAssembler: Send + Sync {
-    fn settings(&self) -> &ContextSettings;
-
-    fn prepare_messages(&self, input: ContextPrepareInput<'_>) -> PreparedContext;
-
-    fn should_auto_compact(&self, input: &ContextPrepareInput<'_>) -> bool;
-
-    fn auto_compact_enabled(&self) -> bool {
-        self.settings().auto_compact_enabled
+fn build_input_token_snapshot(
+    settings: &ContextSettings,
+    input: &ContextPrepareInput<'_>,
+) -> PromptTokenSnapshot {
+    if let Some(context_tokens) = input.provider_input_tokens {
+        return PromptTokenSnapshot {
+            context_tokens,
+            threshold_tokens: compact_threshold_tokens(
+                input.model_limits.max_input_tokens,
+                settings.compact_threshold_percent,
+            ),
+            max_input_tokens: input.model_limits.max_input_tokens,
+            max_output_tokens: input.model_limits.max_output_tokens,
+        };
     }
+    build_prompt_snapshot(
+        input.messages,
+        input.system_prompt,
+        input.model_limits.clone(),
+        settings.compact_threshold_percent,
+    )
 }
 
-pub struct LlmContextAssembler {
-    settings: ContextSettings,
-}
-
-impl LlmContextAssembler {
-    pub fn new(settings: ContextSettings) -> Self {
-        Self { settings }
-    }
-
-    fn snapshot(
-        &self,
-        messages: &[Arc<LlmMessage>],
-        system_prompt: Option<&str>,
-        model_limits: ModelLimits,
-        provider_input_tokens: Option<usize>,
-    ) -> PromptTokenSnapshot {
-        if let Some(context_tokens) = provider_input_tokens {
-            return PromptTokenSnapshot {
-                context_tokens,
-                threshold_tokens: compact_threshold_tokens(
-                    model_limits.max_input_tokens,
-                    self.settings.compact_threshold_percent,
+pub fn should_auto_compact(settings: &ContextSettings, input: &ContextPrepareInput<'_>) -> bool {
+    let snapshot = build_input_token_snapshot(settings, input);
+    should_compact(snapshot)
+        || (settings.predictive_compact_enabled
+            && should_compact_predictive(
+                snapshot,
+                estimate_turn_growth(
+                    input.messages.iter().map(|message| message.as_ref()),
+                    settings.predictive_compact_baseline_growth_tokens,
                 ),
-                max_input_tokens: model_limits.max_input_tokens,
-                max_output_tokens: model_limits.max_output_tokens,
-            };
-        }
-        build_prompt_snapshot(
-            messages,
-            system_prompt,
-            model_limits,
-            self.settings.compact_threshold_percent,
-        )
-    }
-}
-
-impl ContextAssembler for LlmContextAssembler {
-    fn settings(&self) -> &ContextSettings {
-        &self.settings
-    }
-
-    fn prepare_messages(&self, input: ContextPrepareInput<'_>) -> PreparedContext {
-        // 归一化在共享条目上原地筛选/截断,仅合并 assistant 时 copy-on-write;
-        // 稳态下不复制任何消息体。
-        let messages = provider_visible_shared_messages(input.messages.to_vec());
-        let token_snapshot = self.snapshot(
-            &messages,
-            input.system_prompt,
-            input.model_limits,
-            input.provider_input_tokens,
-        );
-        PreparedContext {
-            messages,
-            token_snapshot,
-        }
-    }
-
-    fn should_auto_compact(&self, input: &ContextPrepareInput<'_>) -> bool {
-        let snapshot = self.snapshot(
-            input.messages,
-            input.system_prompt,
-            input.model_limits.clone(),
-            input.provider_input_tokens,
-        );
-        should_compact(snapshot)
-            || (self.settings.predictive_compact_enabled
-                && should_compact_predictive(
-                    snapshot,
-                    estimate_turn_growth(
-                        input.messages.iter().map(|message| message.as_ref()),
-                        self.settings.predictive_compact_baseline_growth_tokens,
-                    ),
-                    input.model_limits.clone(),
-                ))
-    }
+                input.model_limits.clone(),
+            ))
 }
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::llm::{LlmRole, ModelLimits};
+    use astrcode_core::llm::ModelLimits;
 
     use super::*;
 
     #[test]
-    fn prepares_provider_messages_and_uses_current_token_source() {
-        let assembler = LlmContextAssembler::new(ContextSettings::default());
-        let messages = [
-            LlmMessage::system("stale"),
-            LlmMessage::user("hello"),
-            LlmMessage::assistant("world"),
-        ]
-        .map(Arc::new);
-        let input = ContextPrepareInput {
+    fn auto_compact_honors_provider_input_tokens() {
+        let settings = ContextSettings::default();
+        let messages = [LlmMessage::user("hello")].map(Arc::new);
+        let input = |provider_input_tokens| ContextPrepareInput {
             messages: &messages,
             system_prompt: Some("current system"),
             model_limits: ModelLimits {
                 max_input_tokens: 10_000,
                 max_output_tokens: 1_024,
             },
-            provider_input_tokens: Some(4_200),
+            provider_input_tokens,
         };
 
-        let prepared = assembler.prepare_messages(input);
-
-        assert_eq!(prepared.token_snapshot.context_tokens, 4_200);
-        assert!(
-            prepared
-                .messages
-                .iter()
-                .any(|message| message.role == LlmRole::User)
-        );
+        assert!(!should_auto_compact(&settings, &input(Some(4_200))));
+        assert!(should_auto_compact(&settings, &input(Some(9_500))));
     }
 
     #[test]
     fn auto_compact_uses_limits_from_each_request() {
-        let assembler = LlmContextAssembler::new(ContextSettings::default());
+        let settings = ContextSettings::default();
         let messages = vec![
             LlmMessage::user("old user ".repeat(400)),
             LlmMessage::assistant("old answer ".repeat(400)),
@@ -180,7 +106,7 @@ mod tests {
             provider_input_tokens: None,
         };
 
-        assert!(!assembler.should_auto_compact(&input(200_000)));
-        assert!(assembler.should_auto_compact(&input(100)));
+        assert!(!should_auto_compact(&settings, &input(200_000)));
+        assert!(should_auto_compact(&settings, &input(100)));
     }
 }

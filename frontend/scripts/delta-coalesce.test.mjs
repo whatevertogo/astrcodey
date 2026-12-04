@@ -63,10 +63,9 @@ const patchedCreatedTool = applyCoalescedDeltas(
       parts: [{ stream: 'stdout', delta: 'ready' }],
     },
     {
-      kind: 'patchArguments',
-      blockId: 'tool-2',
-      arguments: 'run command',
-      argumentsJson: { command: 'test' },
+      kind: 'toolArgumentsDelta',
+      callId: 'tool-2',
+      delta: 'run command',
     },
   ]
 )
@@ -527,17 +526,17 @@ assert.equal(frameBuffer.isEmpty(), true)
 const replacementBuffer = new ConversationDeltaFrameBuffer()
 replacementBuffer.push(
   {
-    kind: 'patchArguments',
-    blockId: 'tool-buffered',
-    arguments: '{"command":"old"}',
+    kind: 'toolArgumentsDelta',
+    callId: 'tool-buffered',
+    delta: '{"command":',
   },
   '20'
 )
 replacementBuffer.push(
   {
-    kind: 'patchArguments',
-    blockId: 'tool-buffered',
-    arguments: '{"command":"new"}',
+    kind: 'toolArgumentsDelta',
+    callId: 'tool-buffered',
+    delta: '"new"}',
   },
   '21'
 )
@@ -561,9 +560,9 @@ replacementBuffer.push(
 )
 assert.deepEqual(coalesceDeltas(replacementBuffer.drain().deltas), [
   {
-    kind: 'patchArguments',
-    blockId: 'tool-buffered',
-    arguments: '{"command":"new"}',
+    kind: 'toolArgumentsDelta',
+    callId: 'tool-buffered',
+    delta: '{"command":"new"}',
   },
   {
     kind: 'toolOutput',
@@ -670,11 +669,6 @@ assert.equal(lifecycle.blocks[1].status, 'pending')
 applyLifecycle([{ kind: 'toolExecutionStarted', callId: 'runtime-new' }])
 assert.equal(lifecycle.blocks[1].status, 'running')
 applyLifecycle([
-  {
-    kind: 'patchArguments',
-    blockId: 'runtime-new',
-    arguments: '{"command":"echo before settlement"}',
-  },
   { kind: 'statusItemUpdate', id: 'progress', text: 'running' },
   {
     kind: 'toolCallSettled',
@@ -683,12 +677,8 @@ applyLifecycle([
     text: 'process stopped',
   },
   { kind: 'statusItemUpdate', id: 'progress', text: 'stopped' },
-  { kind: 'patchArguments', blockId: 'runtime-new', arguments: 'stale' },
 ])
-assert.equal(
-  lifecycle.blocks[1].arguments,
-  '{"command":"echo before settlement"}'
-)
+assert.equal(lifecycle.blocks[1].arguments, '{"command":"echo new"}')
 assert.deepEqual(lifecycle.statusItems, { progress: 'stopped' })
 assert.deepEqual(lifecycle.statusItemRevisions, { progress: 2 })
 applyLifecycle([

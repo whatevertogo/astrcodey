@@ -36,8 +36,7 @@ async fn main() {
         },
     };
 
-    let (cmd_tx, mut transport) = StdioTransport::new_channel();
-    StdioTransport::spawn_stdin_reader(cmd_tx);
+    let mut transport = StdioTransport::spawn_from_stdin();
     let initialize = match transport.initialize().await {
         Ok(initialize) => initialize,
         Err(e) => {

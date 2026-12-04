@@ -13,7 +13,7 @@ use astrcode_core::{
 };
 
 use crate::{
-    child_session::{ChildCleanup, ChildSessionCoordinator},
+    child_session::{ChildCleanup, ChildSessionCoordinator, map_session_storage_error},
     session_manager::{SessionManager, SessionManagerError},
     turn_scheduler::{InputDelivery, TurnScheduleError, TurnScheduler},
 };
@@ -279,17 +279,13 @@ impl SessionOperations for ServerSessionOperations {
         selection: SessionToolSelection,
     ) -> Result<SessionToolSelection, SessionApiError> {
         let (_, target_sid) = self.verified_session_ids(access).await?;
-        let session = self
-            .session_manager
-            .open(target_sid.clone())
+        self.session_manager
+            .configure_session_tools(&target_sid, selection)
             .await
-            .map_err(|error| SessionApiError::NotFound(error.to_string()))?;
-        let effective = self
-            .session_manager
-            .configure_session_tools(&session, selection)
-            .await
-            .map_err(SessionApiError::internal)?;
-        Ok(effective)
+            .map_err(|error| match error {
+                error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
+                error => SessionApiError::internal(error),
+            })
     }
 
     async fn configure_session_model(
@@ -298,15 +294,11 @@ impl SessionOperations for ServerSessionOperations {
         target: astrcode_core::config::SessionModelTarget,
     ) -> Result<(astrcode_core::config::ModelSelection, bool), SessionApiError> {
         let (_, target_sid) = self.verified_session_ids(access).await?;
-        let session = self
-            .session_manager
-            .open(target_sid.clone())
-            .await
-            .map_err(|error| SessionApiError::NotFound(error.to_string()))?;
         self.session_manager
-            .configure_session_model(&session, target)
+            .configure_session_model(&target_sid, target)
             .await
             .map_err(|error| match error {
+                error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
                 SessionManagerError::InvalidRequest(message) => {
                     SessionApiError::InvalidInput(message)
                 },
@@ -421,7 +413,7 @@ impl SessionOperations for ServerSessionOperations {
                     .session_manager
                     .read_recycled_model(&target_sid)
                     .await
-                    .map_err(map_restore_error)?;
+                    .map_err(map_session_storage_error)?;
                 Ok(SessionState {
                     lifecycle: SessionLifecycleState::Recycled,
                     phase: model.execution.phase,
@@ -480,7 +472,7 @@ impl SessionOperations for ServerSessionOperations {
                 session_manager
                     .restore_session_in_transition(&transition)
                     .await
-                    .map_err(map_restore_error)
+                    .map_err(map_session_storage_error)
             }
             .await;
             let _ = result_tx.send(result);
@@ -545,7 +537,7 @@ impl SessionOperations for ServerSessionOperations {
                             let model = session_manager
                                 .read_recycled_model(&target_sid)
                                 .await
-                                .map_err(map_restore_error)?;
+                                .map_err(map_session_storage_error)?;
                             (model, true)
                         },
                         Err(error) => return Err(SessionApiError::internal(error)),
@@ -566,7 +558,7 @@ impl SessionOperations for ServerSessionOperations {
                     session_manager
                         .restore_session_in_transition(&transition)
                         .await
-                        .map_err(map_restore_error)?;
+                        .map_err(map_session_storage_error)?;
                     drop(transition);
                 }
 
@@ -637,16 +629,6 @@ impl SessionOperations for ServerSessionOperations {
                     SessionApiError::SessionBusy(error.to_string())
                 },
             })
-    }
-}
-
-fn map_restore_error(error: crate::session_manager::SessionManagerError) -> SessionApiError {
-    match error {
-        error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
-        crate::session_manager::SessionManagerError::Storage(
-            astrcode_storage::StorageError::Unsupported(reason),
-        ) => SessionApiError::Unsupported(reason),
-        error => SessionApiError::internal(error),
     }
 }
 

@@ -183,7 +183,7 @@ impl CommandHandler {
                     );
                     if matches!(event.completion, TurnCompletion::Completed { .. })
                         && self.focused_session_id.as_ref() == Some(&event.session_id)
-                        && !self.scheduler.registry().has_active(&event.session_id)
+                        && !self.scheduler.has_active_turn(&event.session_id)
                     {
                         recap_deadline = Some(Instant::now() + IDLE_RECAP_DELAY);
                     }
@@ -200,7 +200,7 @@ impl CommandHandler {
                     if self
                         .focused_session_id
                         .as_ref()
-                        .is_some_and(|sid| !self.scheduler.registry().has_active(sid))
+                        .is_some_and(|sid| !self.scheduler.has_active_turn(sid))
                         && let Err(error) = self.recap_session().await
                     {
                         tracing::debug!(%error, "auto-recap skipped");

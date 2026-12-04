@@ -74,10 +74,19 @@ fn budget_contributions(
             },
         };
 
-        remaining_tokens = remaining_tokens.saturating_sub(contribution.estimated_tokens());
+        remaining_tokens =
+            remaining_tokens.saturating_sub(estimated_retained_tokens(&contribution));
         kept.push(contribution);
     }
     kept
+}
+
+fn estimated_retained_tokens(contribution: &CompactRetainedContext) -> usize {
+    let (label, content) = match contribution {
+        CompactRetainedContext::File { path, content } => (path, content),
+        CompactRetainedContext::Note { title, body } => (title, body),
+    };
+    estimate_text_tokens(label).saturating_add(estimate_text_tokens(content))
 }
 
 fn budget_body(content: &str, max_tokens: usize) -> Option<String> {
@@ -181,7 +190,7 @@ mod tests {
         assert!(
             budgeted
                 .iter()
-                .map(CompactRetainedContext::estimated_tokens)
+                .map(estimated_retained_tokens)
                 .sum::<usize>()
                 <= settings.post_compact_token_budget
         );

@@ -23,6 +23,8 @@ use ratatui::{
 use ratatui_crossterm::IntoCrossterm;
 use unicode_width::UnicodeWidthStr;
 
+use super::modifier_diff::ModifierDiff;
+
 /// Returns the display width of a cell symbol, ignoring OSC escape sequences.
 fn display_width(s: &str) -> usize {
     if !s.contains('\x1B') {
@@ -46,7 +48,7 @@ fn display_width(s: &str) -> usize {
 }
 
 /// Custom Frame that tracks cursor position and viewport area.
-pub struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     /// Where the cursor should be after drawing this frame.
     pub(crate) cursor_position: Option<Position>,
     cursor_style: SetCursorStyle,
@@ -55,21 +57,21 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    pub fn area(&self) -> Rect {
+    pub(crate) fn area(&self) -> Rect {
         self.viewport_area
     }
 
-    pub fn render_widget<W: ratatui::widgets::Widget>(&mut self, widget: W, area: Rect) {
+    pub(crate) fn render_widget<W: ratatui::widgets::Widget>(&mut self, widget: W, area: Rect) {
         widget.render(area, self.buffer);
     }
 
-    pub fn set_cursor_position<P: Into<Position>>(&mut self, position: P) {
+    pub(crate) fn set_cursor_position<P: Into<Position>>(&mut self, position: P) {
         self.cursor_position = Some(position.into());
     }
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Hash)]
-pub struct Terminal<B>
+pub(crate) struct Terminal<B>
 where
     B: Backend<Error = io::Error> + Write,
 {
@@ -78,12 +80,11 @@ where
     current: usize,
     hidden_cursor: bool,
     /// Viewport area (inline mode: fixed at screen bottom)
-    pub viewport_area: Rect,
+    pub(crate) viewport_area: Rect,
     /// Last known screen size
-    pub last_known_screen_size: Size,
+    pub(crate) last_known_screen_size: Size,
     /// Last known cursor position
-    pub last_known_cursor_pos: Position,
-    visible_history_rows: u16,
+    pub(crate) last_known_cursor_pos: Position,
 }
 
 impl<B> Drop for Terminal<B>
@@ -107,7 +108,10 @@ where
     B: Backend<Error = io::Error> + Write,
 {
     /// Create terminal with a caller-provided initial cursor position.
-    pub fn with_options_and_cursor_position(backend: B, cursor_pos: Position) -> io::Result<Self> {
+    pub(crate) fn with_options_and_cursor_position(
+        backend: B,
+        cursor_pos: Position,
+    ) -> io::Result<Self> {
         let screen_size = backend.size()?;
         Ok(Self {
             backend,
@@ -117,7 +121,6 @@ where
             viewport_area: Rect::new(0, cursor_pos.y, 0, 0),
             last_known_screen_size: screen_size,
             last_known_cursor_pos: cursor_pos,
-            visible_history_rows: 0,
         })
     }
 
@@ -146,11 +149,11 @@ where
         &mut self.buffers[1 - self.current]
     }
 
-    pub fn backend(&self) -> &B {
+    pub(crate) fn backend(&self) -> &B {
         &self.backend
     }
 
-    pub fn backend_mut(&mut self) -> &mut B {
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
     }
 
@@ -164,11 +167,10 @@ where
     }
 
     /// Set viewport area and resize internal buffers.
-    pub fn set_viewport_area(&mut self, area: Rect) {
+    pub(crate) fn set_viewport_area(&mut self, area: Rect) {
         self.current_buffer_mut().resize(area);
         self.previous_buffer_mut().resize(area);
         self.viewport_area = area;
-        self.visible_history_rows = self.visible_history_rows.min(area.top());
     }
 
     fn autoresize(&mut self) -> io::Result<()> {
@@ -180,12 +182,12 @@ where
     }
 
     /// Gets the current cursor position from the backend.
-    pub fn get_cursor_position(&mut self) -> io::Result<Position> {
+    pub(crate) fn get_cursor_position(&mut self) -> io::Result<Position> {
         self.backend.get_cursor_position()
     }
 
     /// Draw a single frame: run render callback, diff, flush.
-    pub fn draw<F>(&mut self, render_callback: F) -> io::Result<()>
+    pub(crate) fn draw<F>(&mut self, render_callback: F) -> io::Result<()>
     where
         F: FnOnce(&mut Frame),
     {
@@ -220,7 +222,7 @@ where
         Ok(())
     }
 
-    pub fn show_cursor(&mut self) -> io::Result<()> {
+    pub(crate) fn show_cursor(&mut self) -> io::Result<()> {
         self.backend.show_cursor()?;
         self.hidden_cursor = false;
         Ok(())
@@ -234,7 +236,7 @@ where
         self.set_cursor_style(SetCursorStyle::DefaultUserShape)
     }
 
-    pub fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+    pub(crate) fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
         let position = position.into();
         self.backend.set_cursor_position(position)?;
         self.last_known_cursor_pos = position;
@@ -242,7 +244,7 @@ where
     }
 
     /// Clear the viewport area and force a full redraw on the next draw call.
-    pub fn clear(&mut self) -> io::Result<()> {
+    pub(crate) fn clear(&mut self) -> io::Result<()> {
         if self.viewport_area.is_empty() {
             return Ok(());
         }
@@ -254,17 +256,9 @@ where
         Ok(())
     }
 
-
     /// Force full repaint by resetting the diff buffer.
-    pub fn invalidate_viewport(&mut self) {
+    pub(crate) fn invalidate_viewport(&mut self) {
         self.previous_buffer_mut().reset();
-    }
-
-    pub fn note_history_rows_inserted(&mut self, rows: u16) {
-        self.visible_history_rows = self
-            .visible_history_rows
-            .saturating_add(rows)
-            .min(self.viewport_area.top());
     }
 
     fn swap_buffers(&mut self) {
@@ -272,12 +266,12 @@ where
         self.current = 1 - self.current;
     }
 
-    pub fn size(&self) -> io::Result<Size> {
+    pub(crate) fn size(&self) -> io::Result<Size> {
         self.backend.size()
     }
 
     /// Get composer available width (viewport width minus padding).
-    pub fn composer_width(&self) -> usize {
+    pub(crate) fn composer_width(&self) -> usize {
         self.viewport_area.width.saturating_sub(2).max(1) as usize
     }
 
@@ -286,8 +280,7 @@ where
     /// When the terminal shrinks, scrolls content above the viewport upward.
     /// When the terminal grows and the viewport was bottom-aligned, moves the
     /// viewport back to the bottom so new space appears as history area.
-    /// Returns `true` when the caller must invalidate the diff buffer.
-    pub fn update_inline_viewport(&mut self, height: u16) -> io::Result<bool> {
+    pub(crate) fn update_inline_viewport(&mut self, height: u16) -> io::Result<()> {
         let size = self.size()?;
         let mut area = self.viewport_area;
         area.height = height.min(size.height);
@@ -316,7 +309,7 @@ where
         // That is handled by autoresize() inside draw(), which is called
         // after update_inline_viewport. Updating it here would cause
         // pending_viewport_area to miss the resize on the next frame.
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -422,7 +415,7 @@ where
                         from: modifier,
                         to: cell.modifier,
                     }
-                    .queue(writer)?;
+                    .queue(&mut *writer)?;
                     modifier = cell.modifier;
                 }
                 if cell.fg != fg || cell.bg != bg {
@@ -456,68 +449,4 @@ where
     )?;
 
     Ok(())
-}
-
-struct ModifierDiff {
-    from: Modifier,
-    to: Modifier,
-}
-
-impl ModifierDiff {
-    fn queue<W: io::Write>(self, w: &mut W) -> io::Result<()> {
-        use crossterm::style::Attribute as CAttribute;
-        let removed = self.from - self.to;
-        if removed.contains(Modifier::REVERSED) {
-            queue!(w, SetAttribute(CAttribute::NoReverse))?;
-        }
-        if removed.contains(Modifier::BOLD) {
-            queue!(w, SetAttribute(CAttribute::NormalIntensity))?;
-            if self.to.contains(Modifier::DIM) {
-                queue!(w, SetAttribute(CAttribute::Dim))?;
-            }
-        }
-        if removed.contains(Modifier::ITALIC) {
-            queue!(w, SetAttribute(CAttribute::NoItalic))?;
-        }
-        if removed.contains(Modifier::UNDERLINED) {
-            queue!(w, SetAttribute(CAttribute::NoUnderline))?;
-        }
-        if removed.contains(Modifier::DIM) {
-            queue!(w, SetAttribute(CAttribute::NormalIntensity))?;
-        }
-        if removed.contains(Modifier::CROSSED_OUT) {
-            queue!(w, SetAttribute(CAttribute::NotCrossedOut))?;
-        }
-        if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
-            queue!(w, SetAttribute(CAttribute::NoBlink))?;
-        }
-
-        let added = self.to - self.from;
-        if added.contains(Modifier::REVERSED) {
-            queue!(w, SetAttribute(CAttribute::Reverse))?;
-        }
-        if added.contains(Modifier::BOLD) {
-            queue!(w, SetAttribute(CAttribute::Bold))?;
-        }
-        if added.contains(Modifier::ITALIC) {
-            queue!(w, SetAttribute(CAttribute::Italic))?;
-        }
-        if added.contains(Modifier::UNDERLINED) {
-            queue!(w, SetAttribute(CAttribute::Underlined))?;
-        }
-        if added.contains(Modifier::DIM) {
-            queue!(w, SetAttribute(CAttribute::Dim))?;
-        }
-        if added.contains(Modifier::CROSSED_OUT) {
-            queue!(w, SetAttribute(CAttribute::CrossedOut))?;
-        }
-        if added.contains(Modifier::SLOW_BLINK) {
-            queue!(w, SetAttribute(CAttribute::SlowBlink))?;
-        }
-        if added.contains(Modifier::RAPID_BLINK) {
-            queue!(w, SetAttribute(CAttribute::RapidBlink))?;
-        }
-
-        Ok(())
-    }
 }

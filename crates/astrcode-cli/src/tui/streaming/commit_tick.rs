@@ -10,13 +10,13 @@ use super::{
 };
 
 /// Output of a single commit tick.
-pub struct CommitTickOutput {
-    pub lines: Vec<Line<'static>>,
-    pub _all_idle: bool,
+pub(crate) struct CommitTickOutput {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) _all_idle: bool,
 }
 
 /// Run one commit tick against the provided stream controller.
-pub fn run_commit_tick(
+pub(crate) fn run_commit_tick(
     policy: &mut AdaptiveChunkingPolicy,
     controller: Option<&mut StreamController>,
     now: Instant,

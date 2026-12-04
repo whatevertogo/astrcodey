@@ -41,8 +41,8 @@ pub enum HttpServerError {
 }
 
 /// Build an axum router for the HTTP/SSE API.
-pub fn router(server_app: Arc<ServerApp>) -> Result<Router, HttpServerError> {
-    Ok(router_parts(server_app))
+pub fn router(server_app: Arc<ServerApp>) -> Router {
+    router_parts(server_app)
 }
 
 fn router_parts(server_app: Arc<ServerApp>) -> Router {
@@ -214,7 +214,7 @@ pub async fn run_http_server(
     }
     server_app.initialize().await;
     let shutdown_token = server_app.runtime().shutdown_token().clone();
-    let app = router(Arc::clone(&server_app))?;
+    let app = router(Arc::clone(&server_app));
 
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
         tracing::error!("failed to bind HTTP server at {addr}: {error}");

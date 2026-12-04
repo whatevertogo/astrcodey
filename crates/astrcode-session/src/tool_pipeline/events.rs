@@ -1,7 +1,7 @@
 use astrcode_core::event::{DurableEventPayload, ToolCallOutcome};
 
 use crate::{
-    tool_types::{PreparedToolInvocation, ToolBatch, ToolExecutionOutcome},
+    tool_types::{PreparedToolInvocation, ToolExecutionOutcome},
     turn_context::TurnError,
     turn_publish::TurnEvents,
 };
@@ -10,9 +10,9 @@ use crate::{
 
 pub(super) async fn declare_tool_batch(
     publisher: &TurnEvents,
-    batch: &ToolBatch,
+    batch: &[PreparedToolInvocation],
 ) -> Result<(), TurnError> {
-    for call in &batch.calls {
+    for call in batch {
         declare_tool_call(publisher, call).await?;
     }
     Ok(())

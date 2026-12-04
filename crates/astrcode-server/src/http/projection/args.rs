@@ -1,6 +1,6 @@
 //! 工具参数在 HTTP 边界的解析投影与摘要展示。
 
-use astrcode_runtime::presentation::inline_preview;
+use astrcode_core::types::inline_preview;
 
 const MAX_ARGUMENT_SUMMARY_CHARS: usize = 140;
 

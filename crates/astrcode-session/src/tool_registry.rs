@@ -23,24 +23,24 @@ struct RegisteredTool {
 
 /// Registry of tools available to a session runtime.
 #[derive(Clone)]
-pub struct ToolRegistry {
+pub(crate) struct ToolRegistry {
     tools: BTreeMap<String, RegisteredTool>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum ToolRegistryError {
+pub(crate) enum ToolRegistryError {
     #[error("duplicate tool registered: {0}")]
     DuplicateTool(String),
 }
 
 impl ToolRegistry {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             tools: BTreeMap::new(),
         }
     }
 
-    pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), ToolRegistryError> {
+    pub(crate) fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), ToolRegistryError> {
         let definition = tool.definition();
         let execution_policy = tool.execution_policy();
         let name = definition.name.clone();
@@ -64,7 +64,8 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
-    pub fn list_definitions(&self) -> Vec<ToolDefinition> {
+    #[cfg(test)]
+    pub(crate) fn list_definitions(&self) -> Vec<ToolDefinition> {
         self.tools
             .values()
             .map(|entry| entry.definition.clone())
@@ -81,7 +82,7 @@ impl ToolRegistry {
             .collect()
     }
 
-    pub async fn execute(
+    pub(crate) async fn execute(
         &self,
         name: &str,
         args: serde_json::Value,
@@ -118,7 +119,7 @@ impl ToolRegistry {
         Ok(())
     }
 
-    pub async fn plan(
+    pub(crate) async fn plan(
         &self,
         name: &str,
         args: &Value,
@@ -130,7 +131,7 @@ impl ToolRegistry {
         }
     }
 
-    pub fn execution_mode(&self, name: &str) -> ExecutionMode {
+    pub(crate) fn execution_mode(&self, name: &str) -> ExecutionMode {
         self.tools
             .get(name)
             .map(|entry| entry.execution_policy.mode)

@@ -7,9 +7,9 @@
 use astrcode_core::{
     config::{ProviderAuthScheme, ProviderWireFormat},
     event::{Phase, ToolOutputStream},
-    llm::{LlmRole, ThinkingLevel},
+    llm::LlmRole,
     permission::{ApprovalDecision, ApprovalMode},
-    tool::{ExecutionMode, ToolOrigin},
+    tool::ToolOrigin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -245,17 +245,6 @@ impl_bidirectional_wire_conversion!(ProviderAuthScheme => ProviderAuthSchemeDto 
     XApiKey,
 });
 
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThinkingLevelDto {
-    Low,
-    Medium,
-    High,
-}
-
-impl_bidirectional_wire_conversion!(ThinkingLevel => ThinkingLevelDto { Low, Medium, High });
-
 /// User-facing thinking capability. Provider wire encoding remains an internal
 /// config/provider concern and is intentionally omitted from this DTO.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -361,16 +350,6 @@ impl_domain_to_wire_conversion!(ToolOrigin => ToolOriginDto {
     Extension,
 });
 
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionModeDto {
-    Sequential,
-    Parallel,
-}
-
-impl_domain_to_wire_conversion!(ExecutionMode => ExecutionModeDto { Sequential, Parallel });
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,13 +418,11 @@ mod tests {
         );
         assert_wire_values(ToolOutputStreamDto::ALL, &["stdout", "stderr"]);
         assert_wire_values(ProviderAuthSchemeDto::ALL, &["none", "bearer", "x_api_key"]);
-        assert_wire_values(ThinkingLevelDto::ALL, &["low", "medium", "high"]);
         assert_wire_values(
             AgentSessionStatusDto::ALL,
             &["running", "completed", "failed"],
         );
         assert_wire_values(ToolOriginDto::ALL, &["bundled", "extension"]);
-        assert_wire_values(ExecutionModeDto::ALL, &["sequential", "parallel"]);
         assert_wire_values(
             ExtensionCapabilityDto::ALL,
             &[

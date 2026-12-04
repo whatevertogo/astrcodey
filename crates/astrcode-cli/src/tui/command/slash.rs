@@ -5,20 +5,20 @@
 
 /// 斜杠命令的规范描述。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlashCommandSpec {
+pub(crate) struct SlashCommandSpec {
     /// 命令名称（不含斜杠前缀）
-    pub name: String,
+    pub(crate) name: String,
     /// 用法示例（含斜杠前缀和参数占位符）
-    pub usage: String,
+    pub(crate) usage: String,
     /// 命令描述
-    pub description: String,
+    pub(crate) description: String,
     /// 是否需要额外参数
-    pub needs_argument: bool,
+    pub(crate) needs_argument: bool,
 }
 
 /// 已解析的斜杠命令枚举。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SlashCommand {
+pub(crate) enum SlashCommand {
     /// 创建新会话
     New,
     /// 恢复指定 ID 的会话
@@ -73,7 +73,10 @@ fn builtin_commands() -> Vec<SlashCommandSpec> {
 ///
 /// 合并内置命令和扩展命令，去掉前导 `/` 后按前缀匹配。
 /// 空过滤字符串返回全部命令。
-pub fn filtered(filter: &str, extension_commands: &[SlashCommandSpec]) -> Vec<SlashCommandSpec> {
+pub(crate) fn filtered(
+    filter: &str,
+    extension_commands: &[SlashCommandSpec],
+) -> Vec<SlashCommandSpec> {
     let filter = filter.trim_start_matches('/').trim().to_ascii_lowercase();
     let mut all = builtin_commands();
     all.extend(extension_commands.iter().cloned());
@@ -98,7 +101,7 @@ pub fn filtered(filter: &str, extension_commands: &[SlashCommandSpec]) -> Vec<Sl
 /// 输入必须以 `/` 开头。支持命令别名（如 `/q` = `/quit`，`/ls` = `/sessions`）。
 /// 未匹配内置命令时检查扩展命令名列表（大小写不敏感，与 server 端一致）。
 /// 返回 `None` 表示输入不是斜杠命令。
-pub fn parse(input: &str, extension_command_names: &[String]) -> Option<SlashCommand> {
+pub(crate) fn parse(input: &str, extension_command_names: &[String]) -> Option<SlashCommand> {
     let input = input.trim();
     if !input.starts_with('/') {
         return None;
@@ -134,7 +137,7 @@ pub fn parse(input: &str, extension_command_names: &[String]) -> Option<SlashCom
 ///
 /// 需要参数的命令仅返回命令前缀加空格（等待用户输入参数），
 /// 不需要参数的命令返回完整用法字符串。
-pub fn command_line_for(spec: &SlashCommandSpec) -> String {
+pub(crate) fn command_line_for(spec: &SlashCommandSpec) -> String {
     if spec.needs_argument {
         let command = spec.usage.split_whitespace().next().unwrap_or(&spec.usage);
         format!("{command} ")

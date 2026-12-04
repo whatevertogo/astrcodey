@@ -127,11 +127,6 @@ pub(in crate::http) async fn set_enabled(
         return error.into_response();
     }
 
-    state
-        .app
-        .event_bus()
-        .send_notification(astrcode_protocol::events::ClientNotification::ExtensionRegistryChanged);
-
     Json(SetExtensionEnabledResponseDto {
         success: true,
         reload_errors: Vec::new(),
@@ -372,11 +367,6 @@ pub(in crate::http) async fn update_extension_config(
             );
         },
     };
-
-    state
-        .app
-        .event_bus()
-        .send_notification(astrcode_protocol::events::ClientNotification::ExtensionRegistryChanged);
 
     let Some(update) = custom_update else {
         return Json(serde_json::json!({ "success": true })).into_response();

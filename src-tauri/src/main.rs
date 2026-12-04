@@ -63,13 +63,7 @@ fn run() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     startup::normalize_tmp_launch()?;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("ASTRCODE_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let _log_guard = astrcode_infra::log::init();
 
     let coordinator = match InstanceCoordinator::bootstrap()? {
         InstanceBootstrap::Primary(c) => c,

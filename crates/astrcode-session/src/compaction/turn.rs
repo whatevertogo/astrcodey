@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use astrcode_context::{
-    ContextAssembler, ContextPrepareInput, ContextSnapshot,
+    ContextPrepareInput, ContextSettings, ContextSnapshot, should_auto_compact,
     token_budget::{PROVIDER_COUNT_GATE_RATIO, compact_threshold_tokens},
 };
 use astrcode_core::{
@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     deferred_tools::append_deferred_tools_reminder, projection_context::context_snapshot,
-    session::Session, turn_context::TurnError, turn_publish::TurnEvents, turn_stages::TurnState,
+    session::Session, turn_context::TurnError, turn_stages::TurnState,
 };
 
 pub(crate) struct CompactionPlan {
@@ -42,7 +42,7 @@ pub(crate) struct PreparedProviderHistory {
 pub(crate) struct CompactionHost<'a> {
     pub session: &'a Session,
     pub llm: &'a Arc<dyn LlmProvider>,
-    pub context_assembler: &'a Arc<dyn ContextAssembler>,
+    pub context_settings: &'a ContextSettings,
     pub hook_call: RuntimeHookCallContext,
     pub extension_runner: &'a dyn TurnHooks,
     pub breaker: &'a parking_lot::Mutex<CompactCircuitBreaker>,
@@ -54,7 +54,7 @@ pub(crate) async fn plan_auto_compaction(
     tools: &[ToolDefinition],
     tools_tokens: usize,
 ) -> Option<CompactionPlan> {
-    if !host.context_assembler.auto_compact_enabled() {
+    if !host.context_settings.auto_compact_enabled {
         return None;
     }
     let model_limits = host.llm.model_limits();
@@ -63,7 +63,7 @@ pub(crate) async fn plan_auto_compaction(
     // snapshot 自估算,不物化请求 Vec。
     let threshold_tokens = compact_threshold_tokens(
         model_limits.max_input_tokens,
-        host.context_assembler.settings().compact_threshold_percent,
+        host.context_settings.compact_threshold_percent,
     );
     let gate_floor = (threshold_tokens as f64 * PROVIDER_COUNT_GATE_RATIO) as usize;
     let estimated_input_tokens =
@@ -82,14 +82,15 @@ pub(crate) async fn plan_auto_compaction(
     } else {
         None
     };
-    let threshold_met = host
-        .context_assembler
-        .should_auto_compact(&ContextPrepareInput {
+    let threshold_met = should_auto_compact(
+        host.context_settings,
+        &ContextPrepareInput {
             messages: &snapshot.messages,
             system_prompt: Some(&snapshot.system_prompt),
             model_limits,
             provider_input_tokens: Some(provider_input_tokens.unwrap_or(estimated_input_tokens)),
-        });
+        },
+    );
     if !threshold_met {
         return None;
     }
@@ -106,18 +107,11 @@ pub(crate) async fn prepare_provider_history(
     initial_snapshot: ContextSnapshot,
     plan: Option<CompactionPlan>,
     tools: &[ToolDefinition],
-    publisher: &TurnEvents,
 ) -> Result<PreparedProviderHistory, TurnError> {
     let snapshot = match plan {
         Some(plan) => {
-            let (snapshot, _) = run_compaction(
-                host,
-                initial_snapshot.messages.clone(),
-                plan,
-                tools,
-                publisher,
-            )
-            .await?;
+            let (snapshot, _) =
+                run_compaction(host, initial_snapshot.messages.clone(), plan, tools).await?;
             snapshot
         },
         None => initial_snapshot,
@@ -139,9 +133,8 @@ pub(crate) async fn prepare_provider_history(
 pub(crate) async fn run_reactive_compaction(
     host: &CompactionHost<'_>,
     state: &TurnState,
-    publisher: &TurnEvents,
 ) -> Result<bool, TurnError> {
-    let model = publisher.snapshot_model().await?;
+    let model = host.session.read_model().await?;
     let snapshot = context_snapshot(&model);
     let tools = state.visible_tools();
     let (_, outcome) = run_compaction(
@@ -152,7 +145,6 @@ pub(crate) async fn run_reactive_compaction(
             pre_tokens_hint: None,
         },
         tools,
-        publisher,
     )
     .await?;
     if let CompactionOutcome::NotCommitted { reason } = &outcome {
@@ -166,7 +158,6 @@ async fn run_compaction(
     probe_messages: Vec<Arc<LlmMessage>>,
     plan: CompactionPlan,
     tools: &[ToolDefinition],
-    publisher: &TurnEvents,
 ) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
     let CompactionPlan {
         strategy,
@@ -181,7 +172,7 @@ async fn run_compaction(
     let outcome = CompactionPipeline {
         session: host.session,
         llm: Arc::clone(host.llm),
-        context_assembler: Arc::clone(host.context_assembler),
+        context_settings: host.context_settings,
         extension_runner: host.extension_runner,
         hook_call: host.hook_call.clone(),
         pre_hook_messages: probe_messages,
@@ -226,7 +217,7 @@ async fn run_compaction(
     let snapshot = match fallback_snapshot {
         Some(snapshot) => snapshot,
         None => {
-            let model = publisher.snapshot_model().await?;
+            let model = host.session.read_model().await?;
             context_snapshot(&model)
         },
     };

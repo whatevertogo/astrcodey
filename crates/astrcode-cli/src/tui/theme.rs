@@ -8,31 +8,31 @@ use ratatui::style::{Color, Modifier, Style};
 ///
 /// 通过 [`Theme::detect()`] 自动检测终端明暗并生成对应配色。
 #[derive(Debug, Clone)]
-pub struct Theme {
+pub(crate) struct Theme {
     /// 用户消息标签样式
-    pub user_label: Style,
+    pub(crate) user_label: Style,
     /// 用户消息背景样式（整行带背景色）
-    pub user_bg: Style,
+    pub(crate) user_bg: Style,
     /// 助手消息标签样式
-    pub assistant_label: Style,
+    pub(crate) assistant_label: Style,
     /// 工具消息标签样式
-    pub tool_label: Style,
+    pub(crate) tool_label: Style,
     /// 系统消息标签样式
-    pub system_label: Style,
+    pub(crate) system_label: Style,
     /// 错误消息标签样式
-    pub error_label: Style,
+    pub(crate) error_label: Style,
     /// 正文内容样式
-    pub body: Style,
+    pub(crate) body: Style,
     /// 次要/暗淡文本样式
-    pub dim: Style,
+    pub(crate) dim: Style,
     /// 底部信息栏样式
-    pub footer: Style,
+    pub(crate) footer: Style,
     /// 输入编辑器文本样式
-    pub composer: Style,
+    pub(crate) composer: Style,
     /// 输入编辑器占位提示样式
-    pub composer_placeholder: Style,
+    pub(crate) composer_placeholder: Style,
     /// 弹窗选中项样式
-    pub popup_selected: Style,
+    pub(crate) popup_selected: Style,
 }
 
 impl Theme {
@@ -40,7 +40,7 @@ impl Theme {
     ///
     /// 通过 `TERM_PROGRAM` 环境变量判断是否为浅色终端（目前仅识别 Apple_Terminal），
     /// 其他终端默认使用深色配色方案。
-    pub fn detect() -> Self {
+    pub(crate) fn detect() -> Self {
         let dark = is_terminal_dark();
         // 次要文本颜色保持低饱和，避免抢正文注意力。
         let muted = if dark {

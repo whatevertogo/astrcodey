@@ -47,14 +47,9 @@ fn conversation_stream_fixture_matches_wire_contract() {
     }
 
     match &envelopes[4].delta {
-        ConversationDeltaDto::PatchArguments {
-            block_id,
-            arguments,
-            arguments_json,
-        } => {
-            assert_eq!(block_id, "tool-1");
-            assert_eq!(arguments, "Cargo.toml");
-            assert!(arguments_json.is_none());
+        ConversationDeltaDto::ToolArgumentsDelta { call_id, delta } => {
+            assert_eq!(call_id, "tool-1");
+            assert_eq!(delta, "Cargo.toml");
         },
         other => panic!("unexpected fixture delta: {other:?}"),
     }

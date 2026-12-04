@@ -146,13 +146,13 @@ pub struct StartedExecution {
     pub handle: TurnHandle,
 }
 
-pub struct OwnedExecution {
+pub(crate) struct OwnedExecution {
     turn_id: TurnId,
     handle: TurnHandle,
     admission: OwnedTaskAdmission,
 }
 
-pub enum FinishOutcome {
+pub(crate) enum FinishOutcome {
     Settled(Option<OwnedExecution>),
     Stale,
 }
@@ -336,6 +336,11 @@ impl TurnScheduler {
         self.owned_tasks.is_accepting()
     }
 
+    pub fn has_active_turn(&self, session_id: &SessionId) -> bool {
+        self.registry.has_active(session_id)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub fn registry(&self) -> &Arc<TurnRegistry> {
         &self.registry
     }
@@ -355,7 +360,7 @@ impl TurnScheduler {
     }
 
     /// 统一的 execution 状态查询。
-    pub async fn execution_view(
+    pub(crate) async fn execution_view(
         &self,
         session_id: &SessionId,
     ) -> Result<SessionExecutionView, TurnScheduleError> {
@@ -433,54 +438,60 @@ impl TurnScheduler {
     }
 
     /// 启动由 scheduler 持有 completion watcher 的 turn，并返回首轮完成通知。
-    pub async fn start_tracked_with_completion(
+    pub(crate) async fn start_tracked_with_completion(
         &self,
         session_id: SessionId,
         input: UserInput,
     ) -> Result<(TurnId, oneshot::Receiver<TurnCompletion>), TurnScheduleError> {
-        let admission = self.admit_owned()?;
-        let StartedExecution { turn_id, handle } = self
-            .start_with_completion_admitted(session_id.clone(), input)
-            .await?;
         let (completion_tx, completion_rx) = oneshot::channel();
-        self.watch_owned_turn(
-            admission,
-            session_id,
-            turn_id.clone(),
-            handle,
-            CompletionWatch {
-                source: "tracked",
-                completion_tx: Some(completion_tx),
-                output_tx: None,
-            },
-        );
+        let turn_id = self
+            .start_tracked(
+                session_id,
+                input,
+                CompletionWatch {
+                    source: "tracked",
+                    completion_tx: Some(completion_tx),
+                    output_tx: None,
+                },
+            )
+            .await?;
         Ok((turn_id, completion_rx))
     }
 
     /// 启动由 scheduler 持有 completion owner 的 turn，并在 durable 收口后返回文本输出。
-    pub async fn start_tracked_with_output(
+    pub(crate) async fn start_tracked_with_output(
         &self,
         session_id: SessionId,
         input: UserInput,
     ) -> Result<(TurnId, oneshot::Receiver<Result<String, TurnScheduleError>>), TurnScheduleError>
     {
+        let (output_tx, output_rx) = oneshot::channel();
+        let turn_id = self
+            .start_tracked(
+                session_id,
+                input,
+                CompletionWatch {
+                    source: "tracked-output",
+                    completion_tx: None,
+                    output_tx: Some(output_tx),
+                },
+            )
+            .await?;
+        Ok((turn_id, output_rx))
+    }
+
+    async fn start_tracked(
+        &self,
+        session_id: SessionId,
+        input: UserInput,
+        watch: CompletionWatch,
+    ) -> Result<TurnId, TurnScheduleError> {
         let admission = self.admit_owned()?;
         let StartedExecution { turn_id, handle } = self
             .start_with_completion_admitted(session_id.clone(), input)
             .await?;
-        let (output_tx, output_rx) = oneshot::channel();
-        self.watch_owned_turn(
-            admission,
-            session_id,
-            turn_id.clone(),
-            handle,
-            CompletionWatch {
-                source: "tracked-output",
-                completion_tx: None,
-                output_tx: Some(output_tx),
-            },
-        );
-        Ok((turn_id, output_rx))
+        self.watch_owned_turn(admission, session_id, turn_id.clone(), handle, watch);
+        Ok(turn_id)
     }
 
     fn reserve_execution(
@@ -566,7 +577,7 @@ impl TurnScheduler {
 
     /// Turn 收尾：registry 清理、sync、子 session drain；若队列非空且 session 空闲则启动下一条
     /// turn。
-    pub async fn finish_and_maybe_start_next(
+    pub(crate) async fn finish_and_maybe_start_next(
         &self,
         session_id: &SessionId,
         turn_id: &TurnId,

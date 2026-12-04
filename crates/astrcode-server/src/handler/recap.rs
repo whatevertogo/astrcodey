@@ -20,7 +20,7 @@ impl CommandHandler {
     pub(super) async fn recap_session(&mut self) -> Result<(), HandlerError> {
         let sid = self.ensure_session().await?;
 
-        if self.scheduler.registry().has_active(&sid) {
+        if self.scheduler.has_active_turn(&sid) {
             self.send_error(40900, "Cannot recap during active turn");
             return Err(HandlerError::TurnAlreadyRunning);
         }
@@ -39,14 +39,17 @@ impl CommandHandler {
             return Ok(());
         }
 
-        let snapshot = ContextSnapshot::new(
+        let snapshot = ContextSnapshot::from_shared_transcript(
             state.stats.last_seq,
             state.system_prompt.text.clone(),
             state
                 .model_context
                 .messages
                 .iter()
-                .map(|message| (*message.message).clone())
+                .map(|message| astrcode_core::llm::SharedTranscriptMessage {
+                    message: std::sync::Arc::clone(&message.message),
+                    origin: message.origin,
+                })
                 .collect(),
         );
         let mut transcript = snapshot.messages.clone();
@@ -80,15 +83,7 @@ impl CommandHandler {
             .map_err(HandlerError::Session)?;
 
         // PostRecap hook (non-blocking)
-        if let Err(e) = astrcode_session::emit_lifecycle_for_read_model(
-            self.runtime.runtime_services(),
-            &sid,
-            &state,
-            session.session_store_dir().await,
-            LifecycleEvent::PostRecap,
-        )
-        .await
-        {
+        if let Err(e) = session.emit_lifecycle(LifecycleEvent::PostRecap).await {
             tracing::warn!(error = %e, "PostRecap hook failed");
         }
 

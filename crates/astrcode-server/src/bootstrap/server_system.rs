@@ -63,7 +63,7 @@ impl ServerApp {
         self.runtime_app.scheduler()
     }
 
-    pub fn request_shutdown(&self) {
+    pub(crate) fn request_shutdown(&self) {
         self.runtime_app.request_shutdown();
     }
 

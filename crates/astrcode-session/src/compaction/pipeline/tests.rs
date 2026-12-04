@@ -169,7 +169,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
         let hook_call = hook_call_context_for_read_model(
             session.id(),
             &model,
-            session.session_store_dir().await,
+            session.session_store_dir().await.unwrap(),
         );
         let pre_hook_messages = crate::projection_context::context_snapshot(&model).messages;
         let (runtime_generation, _) = session
@@ -180,7 +180,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
         let outcome = CompactionPipeline {
             session: &session,
             llm: session.runtime_services().llm(),
-            context_assembler: Arc::clone(runtime_generation.context_assembler()),
+            context_settings: &runtime_generation.effective().context,
             extension_runner: hooks.as_ref(),
             hook_call,
             pre_hook_messages,
@@ -325,9 +325,12 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
     });
     let cancellation = CancellationToken::new();
     let model = session.read_model().await.unwrap();
-    let hook_call =
-        hook_call_context_for_read_model(session.id(), &model, session.session_store_dir().await)
-            .with_cancellation(cancellation.clone());
+    let hook_call = hook_call_context_for_read_model(
+        session.id(),
+        &model,
+        session.session_store_dir().await.unwrap(),
+    )
+    .with_cancellation(cancellation.clone());
     let pre_hook_messages = crate::projection_context::context_snapshot(&model).messages;
     let (runtime_generation, _) = session
         .runtime_services()
@@ -348,7 +351,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
         CompactionPipeline {
             session: &session,
             llm: hanging_llm,
-            context_assembler: Arc::clone(runtime_generation.context_assembler()),
+            context_settings: &runtime_generation.effective().context,
             extension_runner: &hooks,
             hook_call,
             pre_hook_messages,

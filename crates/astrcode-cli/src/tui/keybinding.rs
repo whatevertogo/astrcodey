@@ -2,13 +2,13 @@
 
 /// 从服务端获取的已注册快捷键绑定。
 #[derive(Debug, Clone)]
-pub struct RegisteredKeybinding {
+pub(crate) struct RegisteredKeybinding {
     /// 快捷键标识（如 "shift+tab", "ctrl+p"）。
-    pub key: String,
+    pub(crate) key: String,
     /// 触发的命令名（不含 `/`）。
-    pub command: String,
+    pub(crate) command: String,
     /// 命令参数。
-    pub arguments: String,
+    pub(crate) arguments: String,
 }
 
 fn canonical_key_id(key: &str) -> String {
@@ -25,7 +25,7 @@ fn canonical_key_id(key: &str) -> String {
 }
 
 /// 在已注册的 keybindings 中查找匹配的命令。
-pub fn find_command_for_key<'a>(
+pub(crate) fn find_command_for_key<'a>(
     keybindings: &'a [RegisteredKeybinding],
     key_id: &str,
 ) -> Option<(&'a str, &'a str)> {

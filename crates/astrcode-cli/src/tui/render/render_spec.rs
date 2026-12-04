@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::tui::theme::Theme;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum RenderTone {
+pub(crate) enum RenderTone {
     #[default]
     Default,
     Muted,
@@ -21,14 +21,14 @@ pub enum RenderTone {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenderKeyValue {
-    pub key: String,
-    pub value: String,
-    pub tone: RenderTone,
+pub(crate) struct RenderKeyValue {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) tone: RenderTone,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum RenderSpec {
+pub(crate) enum RenderSpec {
     Text {
         text: String,
         tone: RenderTone,
@@ -58,7 +58,7 @@ pub enum RenderSpec {
 }
 
 impl RenderSpec {
-    pub fn plain_text_fallback(&self) -> String {
+    pub(crate) fn plain_text_fallback(&self) -> String {
         match self {
             Self::Text { text, .. }
             | Self::Markdown { text, .. }
@@ -431,7 +431,7 @@ fn push_wrapped_line_with_prefix_style(
     }
 }
 
-pub fn visual_lines(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn visual_lines(text: &str, width: usize) -> Vec<String> {
     layout_visual_text(text, width, None).lines
 }
 
@@ -454,13 +454,13 @@ fn text_width(text: &str) -> usize {
 // ─── Visual layout engine (for composer) ─────────────────────────────────
 
 #[derive(Debug, Default)]
-pub struct VisualLayout {
-    pub lines: Vec<String>,
-    pub cursor_row: Option<usize>,
-    pub cursor_column: Option<usize>,
+pub(crate) struct VisualLayout {
+    pub(crate) lines: Vec<String>,
+    pub(crate) cursor_row: Option<usize>,
+    pub(crate) cursor_column: Option<usize>,
 }
 
-pub fn layout_visual_text(text: &str, width: usize, cursor: Option<usize>) -> VisualLayout {
+pub(crate) fn layout_visual_text(text: &str, width: usize, cursor: Option<usize>) -> VisualLayout {
     if width == 0 {
         return VisualLayout {
             lines: vec![],

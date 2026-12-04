@@ -34,11 +34,11 @@ pub async fn compact_manual_session(
         session.id().to_string(),
         state.identity.working_dir.clone(),
         selection,
-        session.session_store_dir().await,
+        session.session_store_dir().await?,
     )
     .with_llm_provider(Arc::clone(&llm));
     let pre_hook_messages = context_snapshot(&state).messages;
-    let tool_registry = session
+    let (tool_registry, _) = session
         .tool_registry_snapshot_for_model(&runtime_view, &state)
         .await?;
     let snapshots = tool_registry.list_tool_snapshots();
@@ -48,7 +48,7 @@ pub async fn compact_manual_session(
     let outcome = CompactionPipeline {
         session,
         llm,
-        context_assembler: Arc::clone(runtime_generation.context_assembler()),
+        context_settings: &runtime_generation.effective().context,
         extension_runner: extension_runner.as_ref(),
         hook_call,
         pre_hook_messages,

@@ -45,10 +45,10 @@ assert.equal(toolOutput.delta.callId, 'tool-1')
 assert.equal(toolOutput.delta.stream, 'stdout')
 assert.equal(toolOutput.delta.delta, 'tool output')
 
-const patchArguments = decodeConversationStreamEnvelope(fixture[4])
-assert.equal(patchArguments.delta.kind, 'patchArguments')
-assert.equal(patchArguments.delta.blockId, 'tool-1')
-assert.equal(patchArguments.delta.arguments, 'Cargo.toml')
+const toolArgumentsDelta = decodeConversationStreamEnvelope(fixture[4])
+assert.equal(toolArgumentsDelta.delta.kind, 'toolArgumentsDelta')
+assert.equal(toolArgumentsDelta.delta.callId, 'tool-1')
+assert.equal(toolArgumentsDelta.delta.delta, 'Cargo.toml')
 
 const transientTool = decodeConversationDelta({
   kind: 'appendTransientBlock',
@@ -378,11 +378,14 @@ for (const [description, decode] of [
   [
     'non-object tool arguments',
     () =>
-      decodeConversationDelta({
-        kind: 'patchArguments',
-        blockId: 'tool-1',
+      decodeConversationBlock({
+        kind: 'toolCall',
+        id: 'tool-1',
+        name: 'read',
         arguments: '[]',
         argumentsJson: [],
+        text: '',
+        status: 'pending',
       }),
   ],
   [

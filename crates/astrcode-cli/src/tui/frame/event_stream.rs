@@ -20,12 +20,12 @@ enum BrokerState {
 }
 
 /// Shared crossterm EventStream wrapper.
-pub struct EventBroker {
+pub(crate) struct EventBroker {
     state: Mutex<BrokerState>,
 }
 
 impl EventBroker {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(BrokerState::Start),
         }
@@ -48,7 +48,7 @@ impl EventBroker {
 // ─── TuiEvent ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-pub enum TuiEvent {
+pub(crate) enum TuiEvent {
     Key(KeyEvent),
     Paste(String),
     Draw,
@@ -56,7 +56,7 @@ pub enum TuiEvent {
 
 // ─── EventStream ─────────────────────────────────────────────────────────────
 
-pub struct EventStream {
+pub(crate) struct EventStream {
     broker: Option<EventBroker>,
     _pin: std::marker::PhantomPinned,
 }
@@ -64,7 +64,7 @@ pub struct EventStream {
 impl Unpin for EventStream {}
 
 impl EventStream {
-    pub fn new(broker: EventBroker) -> Self {
+    pub(crate) fn new(broker: EventBroker) -> Self {
         Self {
             broker: Some(broker),
             _pin: std::marker::PhantomPinned,

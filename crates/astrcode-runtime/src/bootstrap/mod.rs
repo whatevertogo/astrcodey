@@ -214,6 +214,7 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
             runner: Arc::downgrade(&extension_runner),
         })],
     ));
+    config_manager.bind_event_bus(session_manager.event_bus());
     session_manager.bind_custom_event_runner(Arc::clone(&extension_runner));
     bind_extension_runtime_change_publisher(&extension_runner, &runtime_services, &session_manager);
 
@@ -276,7 +277,7 @@ pub enum BootstrapError {
 
 impl ServerRuntime {
     /// 停止所有扩展运行态任务。可重复调用。
-    pub async fn shutdown_extensions(&self) {
+    pub(crate) async fn shutdown_extensions(&self) {
         self.config_manager().drain_transactions().await;
         for error in self.extension_runner().shutdown().await {
             tracing::warn!("extension shutdown error: {error}");
@@ -331,7 +332,7 @@ pub fn bind_runtime_change_publisher_for_test(
 }
 
 /// 将扩展加载到已有的 runner 中。
-pub fn bind_extension_host_router(
+pub(crate) fn bind_extension_host_router(
     runner: &Arc<ExtensionRunner>,
     runtime_services: &SessionRuntimeServices,
     session_store: Arc<dyn SessionStore>,

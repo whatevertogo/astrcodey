@@ -240,7 +240,7 @@ impl TurnScheduler {
     }
 
     /// 清理 session 的 execution 与待处理输入；仍在运行的 turn 会被中止。
-    pub async fn cleanup_execution(&self, session_id: &SessionId) {
+    pub(crate) async fn cleanup_execution(&self, session_id: &SessionId) {
         let operation = self.delivery_gates.lock(session_id).await;
         operation.wait_for_starts().await;
         if let Err(error) = self.cleanup_execution_locked(session_id).await {
@@ -853,7 +853,7 @@ async fn repair_stale_runs_for_state(
         .filter(|link| link.status == AgentSessionStatus::Running)
     {
         let child_session_id = &link.child_session_id;
-        if scheduler.registry().has_active(child_session_id) {
+        if scheduler.has_active_turn(child_session_id) {
             scheduler.cleanup_execution(child_session_id).await;
             continue;
         }

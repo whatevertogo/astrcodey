@@ -14,7 +14,7 @@ pub use crate::{
     turn_registry::TurnRegistry,
     turn_scheduler::{
         DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
-        StartedExecution, TurnScheduleError, TurnScheduler,
+        SessionExecutionView, StartedExecution, TurnScheduleError, TurnScheduler,
     },
 };
 
@@ -27,6 +27,19 @@ pub fn bind_extension_host_router_for_test(
     cwd: &std::path::Path,
 ) {
     crate::bootstrap::bind_extension_host_router(runner, runtime_services, session_store, cwd);
+}
+
+/// Wires [`ConfigManager`] to the session manager's [`RuntimeEventBus`] for integration tests
+/// that assemble `ServerRuntime` manually instead of calling `bootstrap_with`.
+pub fn bind_config_event_bus_for_test(
+    config_manager: &ConfigManager,
+    session_manager: &SessionManager,
+) {
+    config_manager.bind_event_bus(session_manager.event_bus());
+}
+
+pub async fn shutdown_extensions_for_test(runtime: &ServerRuntime) {
+    runtime.shutdown_extensions().await;
 }
 
 /// Builds a runtime from already assembled test components.
@@ -176,13 +189,27 @@ pub async fn start_with_completion_for_test(
     scheduler.start_with_completion(session_id, input).await
 }
 
+pub async fn cleanup_execution_for_test(
+    scheduler: &TurnScheduler,
+    session_id: &astrcode_core::types::SessionId,
+) {
+    scheduler.cleanup_execution(session_id).await;
+}
+
+pub async fn execution_view_for_test(
+    scheduler: &TurnScheduler,
+    session_id: &astrcode_core::types::SessionId,
+) -> Result<SessionExecutionView, TurnScheduleError> {
+    scheduler.execution_view(session_id).await
+}
+
 pub fn pause_next_completion_guard_registration_for_test(
     coordinator: &ChildSessionCoordinator,
 ) -> (
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    coordinator.pause_next_registration()
+    coordinator.pause_next(crate::child_session::TestPauseKind::Registration)
 }
 
 pub fn pause_next_completion_guard_claim_for_test(
@@ -191,7 +218,7 @@ pub fn pause_next_completion_guard_claim_for_test(
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    coordinator.pause_next_claim()
+    coordinator.pause_next(crate::child_session::TestPauseKind::Claim)
 }
 
 pub fn pause_next_sync_completion_settled_for_test(
@@ -200,7 +227,7 @@ pub fn pause_next_sync_completion_settled_for_test(
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
 ) {
-    coordinator.pause_next_sync_settled()
+    coordinator.pause_next(crate::child_session::TestPauseKind::SyncSettled)
 }
 
 pub fn registered_completion_guard_count_for_test(

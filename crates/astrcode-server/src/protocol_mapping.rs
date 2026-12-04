@@ -13,10 +13,7 @@ use astrcode_extension_sdk::extension::{
 };
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
-    events::{
-        ClientNotification, KeybindingDto, MessageDto, SessionSnapshot, SlashCommandInfoDto,
-        StatusItemInfoDto,
-    },
+    events::{ClientNotification, KeybindingDto, MessageDto, SessionSnapshot, SlashCommandInfoDto},
     http::{
         CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
         CustomEventSubscriptionDto, StatusItemDto, TransportFeatureDto, WorkbenchViewDto,
@@ -27,10 +24,7 @@ use astrcode_protocol::{
         ExtensionHttpMethodDto, MessageRoleDto, SessionCommandKindDto,
     },
 };
-use astrcode_runtime::{
-    RuntimeNotification, runtime_event_bus::AgentSessionProgressView,
-    session_command_contract::CommandInfo,
-};
+use astrcode_runtime::{RuntimeNotification, runtime_event_bus::AgentSessionProgressView};
 use astrcode_session_projection::{AgentSessionLinkView, AgentSessionStatus, SessionReadModel};
 
 pub(crate) fn agent_session_progress_to_dto(
@@ -231,14 +225,6 @@ pub(crate) fn status_item_to_dto(item: StatusItem) -> StatusItemDto {
     }
 }
 
-pub(crate) fn status_item_to_info_dto(item: StatusItem) -> StatusItemInfoDto {
-    StatusItemInfoDto {
-        id: item.id,
-        text: item.text,
-        priority: item.priority,
-    }
-}
-
 pub(crate) fn workbench_view_to_dto(view: WorkbenchView) -> WorkbenchViewDto {
     WorkbenchViewDto {
         id: view.id,
@@ -265,21 +251,6 @@ pub(crate) fn slash_command_to_dto(
         description: command.description,
         args_schema: command.args_schema,
         needs_argument,
-        requires_idle: command.requires_idle,
-        argument_completions: command.argument_completions,
-        priority: command.priority,
-        availability: command_availability_to_dto(command.availability),
-        execution: command_execution_to_dto(command.execution),
-    }
-}
-
-pub(crate) fn command_info_to_dto(command: CommandInfo) -> SlashCommandInfoDto {
-    SlashCommandInfoDto {
-        name: command.name,
-        extension_id: command.extension_id,
-        description: command.description,
-        args_schema: command.args_schema,
-        needs_argument: command.needs_argument,
         requires_idle: command.requires_idle,
         argument_completions: command.argument_completions,
         priority: command.priority,
@@ -406,12 +377,10 @@ mod tests {
 
     #[test]
     fn command_mapping_preserves_full_fidelity() {
-        let command = CommandInfo {
+        let command = SlashCommand {
             name: "review".into(),
-            extension_id: "review-extension".into(),
             description: "Review the current changes".into(),
             args_schema: Some(serde_json::json!({ "type": "string" })),
-            needs_argument: true,
             requires_idle: true,
             argument_completions: true,
             priority: 7,
@@ -419,12 +388,12 @@ mod tests {
             execution: CommandExecution::Extension,
         };
 
-        let dto = command_info_to_dto(command.clone());
+        let dto = slash_command_to_dto("review-extension", command.clone());
         assert_eq!(dto.name, command.name);
-        assert_eq!(dto.extension_id, command.extension_id);
+        assert_eq!(dto.extension_id, "review-extension");
         assert_eq!(dto.description, command.description);
         assert_eq!(dto.args_schema, command.args_schema);
-        assert_eq!(dto.needs_argument, command.needs_argument);
+        assert!(dto.needs_argument);
         assert_eq!(dto.requires_idle, command.requires_idle);
         assert_eq!(dto.argument_completions, command.argument_completions);
         assert_eq!(dto.priority, command.priority);

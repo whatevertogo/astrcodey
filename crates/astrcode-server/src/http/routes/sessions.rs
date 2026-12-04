@@ -2,7 +2,7 @@
 
 use astrcode_core::{
     config::{SessionModelOverride, SessionModelTarget},
-    tool::{SessionApiError, SessionToolSelection},
+    tool::SessionToolSelection,
     types::SessionId,
     user_input::UserInput,
 };
@@ -33,7 +33,7 @@ use axum::{
 use serde::Deserialize;
 
 use super::super::{
-    HttpState, bad_request_response, conflict_response,
+    HttpState, bad_request_response,
     conversation_timeline::{
         ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES, MAX_PAGE_ITEMS, PageBudget,
         TimelineCursor,
@@ -45,7 +45,7 @@ use super::super::{
     },
     session_read_error_response,
 };
-use crate::protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_dto};
+use crate::protocol_mapping::{keybinding_to_dto, slash_command_to_dto, status_item_to_dto};
 
 const MAX_SESSION_LIST_LIMIT: usize = 500;
 
@@ -188,14 +188,7 @@ pub(in crate::http) async fn get_session_model(
                 snapshot.identity.model_override.as_ref(),
                 &snapshot.identity.model_id,
             );
-            Json(SessionModelResponseDto {
-                profile_name: info.profile_name,
-                model_id: info.model_id,
-                provider_kind: info.provider_kind,
-                wire_format: info.wire_format.into(),
-                is_override: info.is_override,
-            })
-            .into_response()
+            session_model_response(info)
         },
         Err(error) => session_read_error_response(error),
     }
@@ -217,27 +210,23 @@ pub(in crate::http) async fn configure_session_model(
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
-    let (target, _override_hint) = if request.inherit_default {
+    let target = if request.inherit_default {
         if profile.is_some() || model.is_some() {
             return bad_request_response(
                 "invalid_model_selection",
                 "inheritDefault cannot be combined with profileName or modelId",
             );
         }
-        (SessionModelTarget::InheritDefault, None)
+        SessionModelTarget::InheritDefault
     } else {
         match (profile, model) {
             (Some(profile_name), Some(model_id)) => {
-                let selection = SessionModelOverride {
+                SessionModelTarget::Explicit(SessionModelOverride {
                     profile_name: profile_name.to_owned(),
                     model_id: model_id.to_owned(),
-                };
-                (
-                    SessionModelTarget::Explicit(selection.clone()),
-                    Some(selection),
-                )
+                })
             },
-            (None, Some(model_id)) => (SessionModelTarget::Preference(model_id.to_owned()), None),
+            (None, Some(model_id)) => SessionModelTarget::Preference(model_id.to_owned()),
             _ => {
                 return bad_request_response(
                     "invalid_model_selection",
@@ -254,16 +243,20 @@ pub(in crate::http) async fn configure_session_model(
         .configure_session_model(&session_id, target)
         .await
     {
-        Ok(info) => Json(SessionModelResponseDto {
-            profile_name: info.profile_name,
-            model_id: info.model_id,
-            provider_kind: info.provider_kind,
-            wire_format: info.wire_format.into(),
-            is_override: info.is_override,
-        })
-        .into_response(),
+        Ok(info) => session_model_response(info),
         Err(error) => handler_error_response(error, "configure_model_failed"),
     }
+}
+
+fn session_model_response(info: astrcode_runtime::config_manager::SessionModelInfo) -> Response {
+    Json(SessionModelResponseDto {
+        profile_name: info.profile_name,
+        model_id: info.model_id,
+        provider_kind: info.provider_kind,
+        wire_format: info.wire_format.into(),
+        is_override: info.is_override,
+    })
+    .into_response()
 }
 
 fn map_tool_selection(selection: ToolSelectionDto) -> Result<SessionToolSelection, String> {
@@ -420,25 +413,13 @@ pub(in crate::http) async fn inject_message(
         "POST inject"
     );
     let session_id = SessionId::from(session_id);
-    match state
+    let result = state
         .app
         .session_commands()
         .inject_input(session_id.clone(), input)
-        .await
-    {
-        Ok(PromptSubmission::Handled { message }) => Json(PromptSubmitResponse::Handled {
-            session_id: session_id.into_string(),
-            message,
-        })
-        .into_response(),
-        Ok(PromptSubmission::Accepted { turn_id }) => {
-            tracing::info!(session_id = %session_id, turn_id = %turn_id, "inject started turn");
-            Json(PromptSubmitResponse::Accepted {
-                session_id: session_id.into_string(),
-                turn_id: turn_id.into_string(),
-            })
-            .into_response()
-        },
+        .await;
+    match result {
+        Ok(submission) => prompt_submission_response(session_id, submission, "inject started turn"),
         Err(HandlerError::NoActiveTurn) => {
             tracing::warn!(session_id = %session_id, "inject rejected: no active turn");
             handler_error_response(HandlerError::NoActiveTurn, "inject_failed")
@@ -455,26 +436,23 @@ pub(in crate::http) async fn resolve_tool_approval(
     Path(session_id): Path<String>,
     Json(request): Json<ToolApprovalRequest>,
 ) -> Response {
-    let Some(ops) = state.app.runtime().runtime_services().session_ops() else {
-        return internal_error_response(
-            "session_ops_unavailable",
-            "session operations unavailable",
-        );
-    };
-    match ops
+    let session_id = SessionId::from(session_id);
+    let result = state
+        .app
+        .session_commands()
         .resolve_tool_approval(&session_id, &request.call_id, request.decision.into())
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => approval_error_response(error),
-    }
+        .await;
+    tool_approval_response(&request.call_id, result)
 }
 
-fn approval_error_response(error: SessionApiError) -> Response {
-    match error {
-        SessionApiError::NotFound(message) => not_found_response("approval_not_pending", message),
-        SessionApiError::SessionBusy(message) => conflict_response("approval_unavailable", message),
-        error => internal_error_response("approval_failed", error),
+fn tool_approval_response(call_id: &str, result: Result<bool, HandlerError>) -> Response {
+    match result {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found_response(
+            "approval_not_pending",
+            format!("no pending approval for call_id {call_id}"),
+        ),
+        Err(error) => handler_error_response(error, "approval_failed"),
     }
 }
 
@@ -483,6 +461,28 @@ fn user_input_from_prompt(request: PromptRequest) -> UserInput {
     UserInput {
         text: request.text,
         attachments: request.attachments.into_iter().map(Into::into).collect(),
+    }
+}
+
+fn prompt_submission_response(
+    session_id: SessionId,
+    submission: PromptSubmission,
+    accepted_log: &'static str,
+) -> Response {
+    match submission {
+        PromptSubmission::Accepted { turn_id } => {
+            tracing::info!(session_id = %session_id, turn_id = %turn_id, "{accepted_log}");
+            Json(PromptSubmitResponse::Accepted {
+                session_id: session_id.into_string(),
+                turn_id: turn_id.into_string(),
+            })
+            .into_response()
+        },
+        PromptSubmission::Handled { message } => Json(PromptSubmitResponse::Handled {
+            session_id: session_id.into_string(),
+            message,
+        })
+        .into_response(),
     }
 }
 
@@ -505,19 +505,7 @@ pub(in crate::http) async fn submit_prompt(
         .submit_input(session_id.clone(), input)
         .await;
     match result {
-        Ok(PromptSubmission::Accepted { turn_id }) => {
-            tracing::info!(session_id = %session_id, turn_id = %turn_id, "prompt accepted");
-            Json(PromptSubmitResponse::Accepted {
-                session_id: session_id.into_string(),
-                turn_id: turn_id.into_string(),
-            })
-            .into_response()
-        },
-        Ok(PromptSubmission::Handled { message }) => Json(PromptSubmitResponse::Handled {
-            session_id: session_id.into_string(),
-            message,
-        })
-        .into_response(),
+        Ok(submission) => prompt_submission_response(session_id, submission, "prompt accepted"),
         Err(HandlerError::TurnAlreadyRunning) => {
             tracing::warn!(session_id = %session_id, "prompt rejected: turn already running");
             handler_error_response(HandlerError::TurnAlreadyRunning, "prompt_failed")
@@ -622,14 +610,14 @@ pub(in crate::http) async fn list_commands(
                 commands: command_list
                     .commands
                     .into_iter()
-                    .map(command_info_to_dto)
+                    .map(|resolved| slash_command_to_dto(&resolved.extension_id, resolved.command))
                     .collect(),
                 keybindings,
                 status_items,
             })
             .into_response()
         },
-        Err(error) => not_found_response("session_not_found", error),
+        Err(error) => handler_error_response(error, "command_list_failed"),
     }
 }
 
@@ -689,7 +677,7 @@ pub(in crate::http) async fn delete_session(
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => not_found_response("delete_failed", error),
+        Err(error) => handler_error_response(error, "delete_failed"),
     }
 }
 
@@ -798,11 +786,23 @@ mod tests {
     #[test]
     fn approval_errors_preserve_not_found_and_busy_statuses() {
         assert_eq!(
-            approval_error_response(SessionApiError::NotFound("missing".into())).status(),
+            tool_approval_response("call-1", Ok(false)).status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            approval_error_response(SessionApiError::SessionBusy("dropped".into())).status(),
+            tool_approval_response(
+                "call-1",
+                Err(HandlerError::SessionNotFound("missing".into()))
+            )
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            tool_approval_response(
+                "call-1",
+                Err(HandlerError::ApprovalUnavailable("dropped".into()))
+            )
+            .status(),
             StatusCode::CONFLICT
         );
     }

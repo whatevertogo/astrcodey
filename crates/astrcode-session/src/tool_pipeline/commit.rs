@@ -73,11 +73,11 @@ impl ToolCalls {
         if !matches!(&call.disposition, PreparedToolDisposition::ReuseSameStep) {
             if call.mode == astrcode_core::tool::ExecutionMode::Parallel {
                 state
-                    .tool_deduplicator_mut()
+                    .tool_deduplicator
                     .finalize_outcome(&call.call_id, &outcome);
             } else {
                 state
-                    .tool_deduplicator_mut()
+                    .tool_deduplicator
                     .record_step_call(&call.name, &call.tool_input);
             }
         }
@@ -110,15 +110,14 @@ impl ToolCalls {
                     crate::turn_context::emit_lifecycle_best_effort(
                         self.extension_runner.as_ref(),
                         astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
-                        astrcode_core::hooks::runtime_lifecycle_context_with_metadata(
-                            self.turn.shared.cleanup_lifecycle_ctx().call().clone(),
-                            serde_json::json!({
+                        self.turn
+                            .shared
+                            .cleanup_lifecycle_ctx_with_metadata(serde_json::json!({
                                 "callId": call.call_id,
                                 "toolName": call.name,
                                 "outcome": "cancelled",
                                 "error": reason,
-                            }),
-                        ),
+                            })),
                     )
                     .await;
                 },

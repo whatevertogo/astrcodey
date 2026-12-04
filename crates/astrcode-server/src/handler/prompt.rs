@@ -51,21 +51,14 @@ impl CommandHandler {
         text: String,
     ) -> Result<(), HandlerError> {
         let sid = self.ensure_session().await?;
-        self.inject_mid_turn_message_for_session(&sid, UserInput::text_only(text))
+        match self
+            .inject_input_for_session(sid, UserInput::text_only(text))
             .await
-    }
-
-    pub(super) async fn inject_mid_turn_message_for_session(
-        &self,
-        sid: &SessionId,
-        input: UserInput,
-    ) -> Result<(), HandlerError> {
-        if !self.scheduler.registry().has_active(sid) {
-            return Err(self.report_error(40400, HandlerError::NoActiveTurn));
+        {
+            Ok(_) => Ok(()),
+            Err(error @ HandlerError::NoActiveTurn) => Err(self.report_error(40400, error)),
+            Err(error) => Err(error),
         }
-        self.inject_input_for_session(sid.clone(), input)
-            .await
-            .map(|_| ())
     }
 
     /// Mid-turn 注入：要求当前 session 有活跃 turn，经 [`InputDelivery::InjectOnly`]

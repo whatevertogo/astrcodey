@@ -10,7 +10,7 @@ const MAX_HISTORY_ENTRIES: usize = 1000;
 
 /// 输入框内部状态。
 #[derive(Debug, Clone, Default)]
-pub struct ComposerState {
+pub(crate) struct ComposerState {
     text: String,
     cursor: usize,
     history: Vec<String>,
@@ -26,19 +26,19 @@ struct PastedContent {
 }
 
 impl ComposerState {
-    pub fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn cursor(&self) -> usize {
+    pub(crate) fn cursor(&self) -> usize {
         self.cursor
     }
 
-    pub fn attachments(&self) -> &[MessageAttachment] {
+    pub(crate) fn attachments(&self) -> &[MessageAttachment] {
         &self.attachments
     }
 
-    pub fn add_attachment(&mut self, attachment: MessageAttachment) -> bool {
+    pub(crate) fn add_attachment(&mut self, attachment: MessageAttachment) -> bool {
         if self.attachments.len() >= MAX_ATTACHMENTS {
             return false;
         }
@@ -46,18 +46,18 @@ impl ComposerState {
         true
     }
 
-    pub fn remove_last_attachment(&mut self) -> bool {
+    pub(crate) fn remove_last_attachment(&mut self) -> bool {
         if self.attachments.pop().is_some() {
             return true;
         }
         false
     }
 
-    pub fn take_attachments(&mut self) -> Vec<MessageAttachment> {
+    pub(crate) fn take_attachments(&mut self) -> Vec<MessageAttachment> {
         std::mem::take(&mut self.attachments)
     }
 
-    pub fn set_text(&mut self, text: String) {
+    pub(crate) fn set_text(&mut self, text: String) {
         self.cursor = text.chars().count();
         self.text = text;
         self.history_idx = None;
@@ -65,7 +65,7 @@ impl ComposerState {
         self.attachments.clear();
     }
 
-    pub fn insert_char(&mut self, ch: char) -> bool {
+    pub(crate) fn insert_char(&mut self, ch: char) -> bool {
         let byte_idx = self.cursor_byte_index();
         self.text.insert(byte_idx, ch);
         self.cursor += 1;
@@ -84,7 +84,7 @@ impl ComposerState {
         true
     }
 
-    pub fn insert_paste(&mut self, text: &str) -> bool {
+    pub(crate) fn insert_paste(&mut self, text: &str) -> bool {
         if text.chars().count() <= PASTE_PLACEHOLDER_THRESHOLD {
             return self.insert_str(text);
         }
@@ -98,7 +98,7 @@ impl ComposerState {
         self.insert_str(&placeholder)
     }
 
-    pub fn backspace(&mut self) -> bool {
+    pub(crate) fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
@@ -109,7 +109,7 @@ impl ComposerState {
         true
     }
 
-    pub fn delete(&mut self) -> bool {
+    pub(crate) fn delete(&mut self) -> bool {
         let char_count = self.char_count();
         if self.cursor >= char_count {
             return false;
@@ -119,7 +119,7 @@ impl ComposerState {
         true
     }
 
-    pub fn move_left(&mut self) -> bool {
+    pub(crate) fn move_left(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
@@ -127,7 +127,7 @@ impl ComposerState {
         true
     }
 
-    pub fn move_right(&mut self) -> bool {
+    pub(crate) fn move_right(&mut self) -> bool {
         let char_count = self.char_count();
         if self.cursor >= char_count {
             return false;
@@ -136,7 +136,7 @@ impl ComposerState {
         true
     }
 
-    pub fn move_home(&mut self) -> bool {
+    pub(crate) fn move_home(&mut self) -> bool {
         let new_cursor = self.current_line_start();
         if new_cursor == self.cursor {
             return false;
@@ -145,7 +145,7 @@ impl ComposerState {
         true
     }
 
-    pub fn move_end(&mut self) -> bool {
+    pub(crate) fn move_end(&mut self) -> bool {
         let new_cursor = self.current_line_end();
         if new_cursor == self.cursor {
             return false;
@@ -154,15 +154,15 @@ impl ComposerState {
         true
     }
 
-    pub fn move_visual_up(&mut self, width: usize) -> bool {
+    pub(crate) fn move_visual_up(&mut self, width: usize) -> bool {
         self.move_visual(width, -1)
     }
 
-    pub fn move_visual_down(&mut self, width: usize) -> bool {
+    pub(crate) fn move_visual_down(&mut self, width: usize) -> bool {
         self.move_visual(width, 1)
     }
 
-    pub fn delete_before_cursor(&mut self) -> bool {
+    pub(crate) fn delete_before_cursor(&mut self) -> bool {
         let start = self.current_line_start();
         if self.cursor == start {
             return false;
@@ -173,7 +173,7 @@ impl ComposerState {
         true
     }
 
-    pub fn delete_after_cursor(&mut self) -> bool {
+    pub(crate) fn delete_after_cursor(&mut self) -> bool {
         let end = self.current_line_end();
         if self.cursor >= end {
             return false;
@@ -183,7 +183,7 @@ impl ComposerState {
         true
     }
 
-    pub fn delete_previous_word(&mut self) -> bool {
+    pub(crate) fn delete_previous_word(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
@@ -206,7 +206,7 @@ impl ComposerState {
         true
     }
 
-    pub fn take_submit_text(&mut self) -> String {
+    pub(crate) fn take_submit_text(&mut self) -> String {
         let expanded = self.expanded_text();
         self.text.clear();
         self.cursor = 0;
@@ -215,11 +215,11 @@ impl ComposerState {
         expanded
     }
 
-    pub fn can_submit(&self) -> bool {
+    pub(crate) fn can_submit(&self) -> bool {
         !self.text.trim().is_empty() || !self.attachments.is_empty()
     }
 
-    pub fn remember_input(&mut self, input: &str) {
+    pub(crate) fn remember_input(&mut self, input: &str) {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return;
@@ -233,7 +233,7 @@ impl ComposerState {
         }
     }
 
-    pub fn history_previous(&mut self) -> bool {
+    pub(crate) fn history_previous(&mut self) -> bool {
         if self.history.is_empty() {
             return false;
         }
@@ -249,7 +249,7 @@ impl ComposerState {
         true
     }
 
-    pub fn history_next(&mut self) -> bool {
+    pub(crate) fn history_next(&mut self) -> bool {
         let Some(idx) = self.history_idx else {
             return false;
         };

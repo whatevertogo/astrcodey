@@ -23,11 +23,11 @@ use astrcode_core::{
 use astrcode_session_projection::SessionReadModel;
 
 use crate::{
-    ToolRegistry,
     runtime_stability::{RuntimeStabilityBudget, retry_runtime_snapshot},
     session::Session,
     session_error::SessionError,
     session_lifecycle::resolve_effective_tool_selection,
+    tool_registry::ToolRegistry,
 };
 
 fn normalize_extra_system_prompt(extra_system_prompt: Option<&str>) -> Option<String> {
@@ -59,7 +59,7 @@ impl Session {
         &self,
         runtime_view: &TurnExtensionView,
         model: &SessionReadModel,
-    ) -> Result<Arc<ToolRegistry>, SessionError> {
+    ) -> Result<(Arc<ToolRegistry>, Option<SessionToolSelection>), SessionError> {
         let tool_selection =
             resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), model)
                 .await?;
@@ -68,14 +68,14 @@ impl Session {
             working_dir: model.identity.working_dir.clone(),
             mode: ToolCatalogMode::WithDiscovery,
         };
-        Ok(resolve_tool_registry_snapshot(
+        let snapshot = resolve_tool_registry_snapshot(
             runtime_view,
             scope,
             tool_selection.as_ref(),
             &mut stability,
         )
-        .await?
-        .registry)
+        .await?;
+        Ok((snapshot.registry, tool_selection))
     }
 
     pub(crate) async fn prepare_initial_system_prompt(

@@ -814,12 +814,12 @@ fn test_runtime_with_runner(
         extensions: ExtensionSettings::default(),
     };
     let event_store = Arc::new(InMemoryEventStore::new()) as Arc<dyn SessionStore>;
-    let runtime_services = astrcode_runtime::config_manager::assemble_session_runtime_services(
+    let runtime_services = crate::test_support::assemble_session_runtime_services_for_test(
         llm_provider,
         effective,
         extension_runner.clone(),
     );
-    let config = Arc::new(astrcode_runtime::ConfigManager::new(
+    let config = Arc::new(crate::test_support::ConfigManager::new(
         Arc::new(astrcode_storage::config_store::FileConfigStore::new(
             std::path::PathBuf::from("target/test-config.toml"),
         )),
@@ -828,17 +828,18 @@ fn test_runtime_with_runner(
         Arc::clone(&runtime_services),
         std::path::PathBuf::from("."),
     ));
-    let session_manager = Arc::new(astrcode_runtime::SessionManager::new(
+    let session_manager = Arc::new(crate::test_support::SessionManager::new(
         Arc::clone(&event_store),
         Arc::clone(&runtime_services),
         vec![],
     ));
-    let child_sessions = Arc::new(
-        astrcode_runtime::child_session::ChildSessionCoordinator::new(Arc::clone(&session_manager)),
-    );
-    let scheduler = Arc::new(astrcode_runtime::TurnScheduler::new(
+    crate::test_support::bind_config_event_bus_for_test(&config, &session_manager);
+    let child_sessions = Arc::new(crate::test_support::ChildSessionCoordinator::new(
         Arc::clone(&session_manager),
-        Arc::new(astrcode_runtime::TurnRegistry::new()),
+    ));
+    let scheduler = Arc::new(crate::test_support::TurnScheduler::new(
+        Arc::clone(&session_manager),
+        Arc::new(crate::test_support::TurnRegistry::new()),
         child_sessions,
     ));
     Arc::new(crate::test_support::assemble_server_runtime(
@@ -872,18 +873,6 @@ fn session_commands_extension() -> Arc<dyn Extension> {
         .into_iter()
         .find(|extension| extension.manifest().id() == "astrcode-session-commands")
         .expect("session command extension is included in server test features")
-}
-
-fn test_scheduler(runtime: &Arc<ServerRuntime>) -> Arc<astrcode_runtime::TurnScheduler> {
-    let session_manager = runtime.session_manager().clone();
-    let child_sessions = Arc::new(
-        astrcode_runtime::child_session::ChildSessionCoordinator::new(Arc::clone(&session_manager)),
-    );
-    Arc::new(astrcode_runtime::TurnScheduler::new(
-        session_manager,
-        Arc::new(astrcode_runtime::TurnRegistry::new()),
-        child_sessions,
-    ))
 }
 
 fn write_project_skill(workspace: &Path, id: &str, content: &str) {
@@ -1032,13 +1021,9 @@ fn spawn_test_actor(
     runtime: Arc<crate::bootstrap::ServerRuntime>,
     event_tx: broadcast::Sender<ClientNotification>,
 ) -> TestCommandActor {
-    let scheduler = test_scheduler(&runtime);
+    let scheduler = Arc::clone(runtime.scheduler());
     let event_bus = test_event_bus(&runtime, event_tx);
-    let session_commands = astrcode_runtime::SessionCommandService::new(
-        Arc::clone(&runtime),
-        Arc::clone(&scheduler),
-        Arc::clone(event_bus.runtime_bus()),
-    );
+    let session_commands = astrcode_runtime::SessionCommandService::new(Arc::clone(&runtime));
     let handle = CommandHandler::spawn_actor(
         Arc::clone(&runtime),
         scheduler,
@@ -1190,7 +1175,7 @@ async fn wait_until_no_active_turn(
     session_id: &SessionId,
 ) {
     for _ in 0..50 {
-        if !scheduler.registry().has_active(session_id) {
+        if !scheduler.has_active_turn(session_id) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1348,12 +1333,10 @@ async fn untouched_fork_refreshes_discovered_tools_on_first_turn() {
     .await;
     let handler = spawn_test_actor(Arc::clone(&runtime), event_channel(1024));
     let source_id = handler.create_session(".".into()).await.unwrap();
-    let fork = runtime
-        .session_manager()
-        .fork(&source_id, None, None)
+    let fork_id = SessionCommandService::new(Arc::clone(&runtime))
+        .fork_session(source_id, None)
         .await
         .unwrap();
-    let fork_id = fork.id().clone();
     let initial = runtime
         .event_store()
         .session_read_model(&fork_id)
@@ -1748,22 +1731,8 @@ async fn repair_stale_session_settles_dangling_tool_call_after_aborted_turn() {
     assert_eq!(stale_state.execution.phase, Phase::Idle);
     assert!(stale_state.execution.pending_tool_calls.is_empty());
 
-    let event_tx = event_channel(1024);
-    let scheduler = test_scheduler(&runtime);
-    let event_bus = test_event_bus(&runtime, event_tx);
-    let session_commands = astrcode_runtime::SessionCommandService::new(
-        Arc::clone(&runtime),
-        Arc::clone(&scheduler),
-        Arc::clone(event_bus.runtime_bus()),
-    );
-    let handler = CommandHandler::new(
-        Arc::clone(&runtime),
-        Arc::clone(&scheduler),
-        event_bus,
-        session_commands,
-    );
-
-    handler.repair_stale_session(&sid).await.unwrap();
+    let scheduler = Arc::clone(runtime.scheduler());
+    scheduler.repair_stale(&sid).await.unwrap();
 
     let state = runtime
         .event_store()
@@ -1832,22 +1801,8 @@ async fn repair_stale_runs_marks_child_without_active_execution_interrupted() {
         .await
         .unwrap();
 
-    let event_tx = event_channel(1024);
-    let scheduler = test_scheduler(&runtime);
-    let event_bus = test_event_bus(&runtime, event_tx);
-    let session_commands = astrcode_runtime::SessionCommandService::new(
-        Arc::clone(&runtime),
-        Arc::clone(&scheduler),
-        Arc::clone(event_bus.runtime_bus()),
-    );
-    let handler = CommandHandler::new(
-        Arc::clone(&runtime),
-        Arc::clone(&scheduler),
-        event_bus,
-        session_commands,
-    );
-
-    handler.repair_stale_session(&parent_id).await.unwrap();
+    let scheduler = Arc::clone(runtime.scheduler());
+    scheduler.repair_stale(&parent_id).await.unwrap();
 
     let state = runtime
         .event_store()
@@ -1905,7 +1860,7 @@ async fn submit_prompt_queues_second_running_turn_for_next_turn() {
 #[tokio::test]
 async fn queue_input_started_from_idle_is_cleaned_up() {
     let runtime = test_runtime_with_llm(Arc::new(mock_llm()));
-    let scheduler = test_scheduler(&runtime);
+    let scheduler = Arc::clone(runtime.scheduler());
     let created = runtime.session_manager().create(".").await.unwrap();
     let sid = created.id().clone();
 
@@ -2564,7 +2519,7 @@ async fn session_commands_share_extension_resolution_and_transport_admission() {
 
     let compact_commands = interactive_commands
         .iter()
-        .filter(|command| command.name == "compact")
+        .filter(|command| command.command.name == "compact")
         .collect::<Vec<_>>();
     assert_eq!(compact_commands.len(), 1);
     assert_eq!(
@@ -2573,28 +2528,26 @@ async fn session_commands_share_extension_resolution_and_transport_admission() {
     );
     let reviewnow = interactive_commands
         .iter()
-        .find(|command| command.name == "reviewnow")
+        .find(|command| command.command.name == "reviewnow")
         .expect("reviewnow command");
     assert_eq!(reviewnow.extension_id, "test-extension");
     assert!(
         interactive_commands
             .iter()
-            .any(|command| command.name == "model")
+            .any(|command| command.command.name == "model")
     );
     assert!(
         interactive_commands
             .iter()
-            .any(|command| command.name == "interactive-probe")
+            .any(|command| command.command.name == "interactive-probe")
     );
+    assert!(noninteractive_commands.iter().all(|command| {
+        command.command.name != "model" && command.command.name != "interactive-probe"
+    }));
     assert!(
         noninteractive_commands
             .iter()
-            .all(|command| command.name != "model" && command.name != "interactive-probe")
-    );
-    assert!(
-        noninteractive_commands
-            .iter()
-            .any(|command| command.name == "compact")
+            .any(|command| command.command.name == "compact")
     );
 
     for command_name in ["model", "interactive-probe"] {

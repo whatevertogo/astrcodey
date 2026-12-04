@@ -1,4 +1,4 @@
 //! Transcript data store.
-pub mod child_agent;
-pub mod session_picker;
-pub mod transcript;
+pub(crate) mod child_agent;
+pub(crate) mod session_picker;
+pub(crate) mod transcript;

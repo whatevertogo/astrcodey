@@ -9,7 +9,7 @@
 //! publisher。工具执行结束后 [`TurnEventSender::flush`] 保证此前入队事件已处理。
 
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -21,7 +21,6 @@ use astrcode_core::{
     types::{EventId, TurnId},
 };
 use astrcode_session_projection::SessionReadModel;
-use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -39,7 +38,7 @@ pub(crate) struct TurnEvents {
     session: Session,
     turn_id: TurnId,
     emitted_durable_error: AtomicBool,
-    ingress_error: Mutex<Option<String>>,
+    ingress_error: OnceLock<String>,
 }
 
 impl TurnEvents {
@@ -48,7 +47,7 @@ impl TurnEvents {
             session,
             turn_id,
             emitted_durable_error: AtomicBool::new(false),
-            ingress_error: Mutex::new(None),
+            ingress_error: OnceLock::new(),
         }
     }
 
@@ -57,18 +56,15 @@ impl TurnEvents {
     }
 
     fn record_ingress_error(&self, error: &TurnError) {
-        let mut ingress_error = self.ingress_error.lock();
-        if ingress_error.is_none() {
+        if self.ingress_error.set(error.to_string()).is_err() {
             // first-wins：后续错误只记日志，避免覆盖首个根因。
-            *ingress_error = Some(error.to_string());
-        } else {
             tracing::warn!(error = %error, "turn event ingress failed again after first error");
         }
     }
 
     fn ingress_result(&self) -> Result<(), TurnError> {
-        match self.ingress_error.lock().clone() {
-            Some(error) => Err(TurnError::EventIngress(error)),
+        match self.ingress_error.get() {
+            Some(error) => Err(TurnError::EventIngress(error.clone())),
             None => Ok(()),
         }
     }
@@ -312,7 +308,16 @@ pub(crate) struct TurnEventIngress {
 }
 
 impl TurnEventIngress {
-    pub(crate) fn start(publisher: Arc<TurnEvents>) -> (TurnEventSender, Self) {
+    pub(crate) fn start(
+        publisher: Arc<TurnEvents>,
+        shared: &mut crate::turn_context::SharedTurnContext,
+    ) -> Self {
+        let (sender, ingress) = Self::start_worker(publisher);
+        shared.turn_event_sender = Some(sender);
+        ingress
+    }
+
+    fn start_worker(publisher: Arc<TurnEvents>) -> (TurnEventSender, Self) {
         let (command_tx, mut command_rx) = mpsc::channel(TURN_EVENT_INGRESS_CAPACITY);
         let event_tx = TurnEventTx::from_publisher(Arc::new(TurnEventPublisher {
             command_tx: command_tx.clone(),
@@ -365,7 +370,15 @@ impl TurnEventIngress {
         )
     }
 
-    pub(crate) async fn shutdown(self) -> Result<(), TurnError> {
+    pub(crate) async fn shutdown(
+        self,
+        shared: &mut crate::turn_context::SharedTurnContext,
+    ) -> Result<(), TurnError> {
+        shared.turn_event_sender = None;
+        self.shutdown_worker().await
+    }
+
+    async fn shutdown_worker(self) -> Result<(), TurnError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.command_tx
             .send(IngressCommand::Shutdown(ack_tx))
@@ -378,30 +391,6 @@ impl TurnEventIngress {
             .await
             .map_err(|error| TurnError::EventIngress(format!("worker panicked: {error}")))?;
         self.publisher.ingress_result()
-    }
-}
-
-/// Turn 级事件桥：在 `process_prompt` 期间为 hook / 工具提供 `event_tx`。
-pub(crate) struct TurnEventBridge {
-    ingress: TurnEventIngress,
-}
-
-impl TurnEventBridge {
-    pub(crate) fn start(
-        publisher: Arc<TurnEvents>,
-        shared: &mut crate::turn_context::SharedTurnContext,
-    ) -> Self {
-        let (sender, ingress) = TurnEventIngress::start(publisher);
-        shared.turn_event_sender = Some(sender);
-        Self { ingress }
-    }
-
-    pub(crate) async fn shutdown(
-        self,
-        shared: &mut crate::turn_context::SharedTurnContext,
-    ) -> Result<(), TurnError> {
-        shared.turn_event_sender = None;
-        self.ingress.shutdown().await
     }
 }
 
@@ -497,14 +486,14 @@ mod tests {
             .event
             .payload;
         let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));
-        let (sender, ingress) = TurnEventIngress::start(publisher);
+        let (sender, ingress) = TurnEventIngress::start_worker(publisher);
         sender
             .event_tx()
             .send(EventPayload::Durable(duplicate_session_started))
             .unwrap();
         assert!(sender.flush().await.is_err());
         drop(sender);
-        assert!(ingress.shutdown().await.is_err());
+        assert!(ingress.shutdown_worker().await.is_err());
         session
             .runtime
             .event_sink()
@@ -555,7 +544,7 @@ mod tests {
     async fn event_sender_reports_publication_and_admission_state() {
         let session = test_session().await;
         let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));
-        let (sender, ingress) = TurnEventIngress::start(publisher);
+        let (sender, ingress) = TurnEventIngress::start_worker(publisher);
         let event = CustomEventData {
             extension_id: "receipt-probe".into(),
             event_type: "receipt.published".into(),
@@ -587,7 +576,7 @@ mod tests {
         assert!(stored.iter().any(|event| event.id == event_id));
 
         drop(sender);
-        ingress.shutdown().await.unwrap();
+        ingress.shutdown_worker().await.unwrap();
 
         let (command_tx, mut command_rx) = mpsc::channel(1);
         let publisher = TurnEventPublisher {
@@ -804,16 +793,15 @@ mod tests {
         let mut tool_context = crate::tool_exec::TurnToolContext::for_turn(
             &session,
             &runtime_generation,
-            &model,
-            crate::tool_exec::TurnModelBinding { llm, selection },
-            crate::tool_exec::TurnToolScope {
-                turn_id,
-                tool_selection: model.identity.tool_selection.clone(),
-                session_store_dir: session.session_store_dir().await,
-                cancellation_token: tokio_util::sync::CancellationToken::new(),
-            },
+            model.identity.working_dir.clone(),
+            llm,
+            selection,
+            turn_id,
+            model.identity.tool_selection.clone(),
+            session.session_store_dir().await.unwrap(),
+            tokio_util::sync::CancellationToken::new(),
         );
-        let bridge = TurnEventBridge::start(Arc::clone(&publisher), &mut tool_context.shared);
+        let ingress = TurnEventIngress::start(Arc::clone(&publisher), &mut tool_context.shared);
 
         let call = tool_context.shared.hook_call_context();
         let ctx = runtime_pre_tool_use_context(
@@ -833,7 +821,7 @@ mod tests {
             .await
             .unwrap();
 
-        bridge.shutdown(&mut tool_context.shared).await.unwrap();
+        ingress.shutdown(&mut tool_context.shared).await.unwrap();
 
         let events = session
             .runtime
@@ -897,7 +885,7 @@ mod tests {
         let session = test_session().await;
         let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));
 
-        let (sender, ingress) = TurnEventIngress::start(Arc::clone(&publisher));
+        let (sender, ingress) = TurnEventIngress::start_worker(Arc::clone(&publisher));
         let retained_tx = sender.event_tx();
 
         let mut workers = Vec::new();

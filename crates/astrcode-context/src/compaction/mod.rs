@@ -82,7 +82,6 @@ async fn compact_messages_with_request<F, Fut>(
     messages: &[LlmMessage],
     system_prompt: Option<&str>,
     settings: &ContextSettings,
-    custom_instructions: &[String],
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
     mut request_text: F,
@@ -109,7 +108,7 @@ where
             system_prompt,
             settings,
             repair_feedback.as_deref(),
-            custom_instructions,
+            &render_options.custom_instructions,
         );
         let output = match request_text(compact_messages).await {
             Ok(output) => output,
@@ -159,7 +158,6 @@ pub async fn compact_messages_with_fallback<F, Fut>(
     messages: &[LlmMessage],
     system_prompt: Option<&str>,
     settings: &ContextSettings,
-    custom_instructions: &[String],
     render_options: &CompactSummaryRenderOptions,
     keep_recent_turns: Option<usize>,
     request_text: F,
@@ -172,7 +170,6 @@ where
         messages,
         system_prompt,
         settings,
-        custom_instructions,
         render_options,
         keep_recent_turns,
         request_text,
@@ -817,8 +814,10 @@ scratchpad that should not survive
             &messages,
             Some("main system prompt"),
             &settings,
-            &[String::from("preserve compact instruction")],
-            &CompactSummaryRenderOptions::default(),
+            &CompactSummaryRenderOptions {
+                custom_instructions: vec![String::from("preserve compact instruction")],
+                ..CompactSummaryRenderOptions::default()
+            },
             None,
             move |request| {
                 *captured_for_request.lock().unwrap() = request;
@@ -871,7 +870,6 @@ scratchpad that should not survive
             &messages,
             None,
             &settings,
-            &[],
             &CompactSummaryRenderOptions::default(),
             None,
             move |request| {
@@ -914,7 +912,6 @@ scratchpad that should not survive
             &messages,
             None,
             &settings,
-            &[],
             &CompactSummaryRenderOptions::default(),
             None,
             move |request| {

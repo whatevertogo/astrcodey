@@ -34,22 +34,7 @@ fn try_set_completion(tx: &watch::Sender<Option<ChildCompletion>>, completion: C
 }
 
 impl ChildSessionCompletionGuard {
-    pub(super) fn new(handle: &TurnHandle, config: ChildSessionCompletionConfig) -> Self {
-        Self::with_terminal_sender(handle, config, None)
-    }
-
-    pub(super) fn new_sync(
-        handle: &TurnHandle,
-        config: ChildSessionCompletionConfig,
-    ) -> (Self, oneshot::Receiver<Result<(), String>>) {
-        let (terminal_tx, terminal_rx) = oneshot::channel();
-        (
-            Self::with_terminal_sender(handle, config, Some(terminal_tx)),
-            terminal_rx,
-        )
-    }
-
-    fn with_terminal_sender(
+    pub(super) fn new(
         handle: &TurnHandle,
         config: ChildSessionCompletionConfig,
         terminal_tx: Option<oneshot::Sender<Result<(), String>>>,

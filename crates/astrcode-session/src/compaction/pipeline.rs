@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use astrcode_context::{
-    CompactError, CompactResult, CompactRetainedContext as ContextRetainedContext,
-    CompactSummaryRenderOptions, ContextAssembler, ContextSnapshot,
+    CompactError, CompactResult, CompactSummaryRenderOptions, ContextSettings, ContextSnapshot,
     compaction::{
         LlmCompactAttempt, append_compact_retained_context, compact_messages_deterministic,
         compact_messages_with_fallback,
@@ -15,11 +14,11 @@ use astrcode_core::{
     config::ModelSelection,
     event::LiveEventPayload,
     hooks::{
-        CompactContributions, CompactRetainedContext, PreCompactResult, RuntimeHookCallContext,
+        CompactContributions, PreCompactResult, RuntimeHookCallContext,
         runtime_post_compact_context, runtime_pre_compact_context,
     },
     llm::{self, LlmError, LlmMessage, LlmProvider, LlmRequest},
-    runtime_ports::{RuntimePortError, TurnHooks},
+    runtime_ports::RuntimePortError,
     tool::ToolDefinition,
 };
 use astrcode_storage::CompactSnapshotInput;
@@ -31,8 +30,8 @@ use crate::{SessionError, projection_context::context_snapshot, session::Session
 pub(crate) struct CompactionPipeline<'a> {
     pub session: &'a Session,
     pub llm: Arc<dyn LlmProvider>,
-    pub context_assembler: Arc<dyn ContextAssembler>,
-    pub extension_runner: &'a dyn TurnHooks,
+    pub context_settings: &'a ContextSettings,
+    pub extension_runner: &'a dyn astrcode_core::runtime_ports::TurnHooks,
     pub hook_call: RuntimeHookCallContext,
     pub pre_hook_messages: Vec<Arc<LlmMessage>>,
     pub tools: &'a [ToolDefinition],
@@ -122,7 +121,7 @@ impl CompactionPipeline<'_> {
                 .iter()
                 .map(|message| (**message).clone())
                 .collect(),
-            self.context_assembler.settings().post_compact_max_files,
+            self.context_settings.post_compact_max_files,
         )
         .await
         {
@@ -187,14 +186,13 @@ impl CompactionPipeline<'_> {
             None
         };
 
-        let context_assembler = &self.context_assembler;
         let keep_recent_turns = self
             .strategy
             .keep_recent_turns()
-            .or(context_assembler.settings().compact_keep_recent_turns);
+            .or(self.context_settings.compact_keep_recent_turns);
         let render_options = CompactSummaryRenderOptions {
             transcript_path,
-            custom_instructions: contributions.instructions.clone(),
+            custom_instructions: contributions.instructions,
         };
         // compact 的摘要输入、durable rewrite 均为按值契约,compaction 路径一次性 deref clone。
         let source_messages: Vec<LlmMessage> = source_snapshot
@@ -203,13 +201,12 @@ impl CompactionPipeline<'_> {
             .map(|message| (**message).clone())
             .collect();
         let execution = if self.use_llm {
-            let max_output_tokens = context_assembler.settings().compact_max_output_tokens;
+            let max_output_tokens = self.context_settings.compact_max_output_tokens;
             let cancel_for_llm = cancellation.clone();
             compact_messages_with_fallback(
                 &source_messages,
                 Some(&source_snapshot.system_prompt),
-                context_assembler.settings(),
-                &contributions.instructions,
+                self.context_settings,
                 &render_options,
                 keep_recent_turns,
                 |messages| {
@@ -247,12 +244,8 @@ impl CompactionPipeline<'_> {
         let mut compaction = execution.result;
         append_compact_retained_context(
             &mut compaction,
-            contributions
-                .retained_context
-                .into_iter()
-                .map(map_retained_context)
-                .collect(),
-            context_assembler.settings(),
+            contributions.retained_context,
+            self.context_settings,
         );
         // 若 PreCompact 未改动消息数且上游已测得 provider pre_tokens，直接复用避免二次 HTTP 调用。
         let reusable_pre_tokens = (source_snapshot.messages.len() == self.pre_hook_messages.len())
@@ -410,7 +403,7 @@ enum PreCompactOutcome {
 }
 
 async fn collect_compact_contributions(
-    extension_runner: &dyn TurnHooks,
+    extension_runner: &dyn astrcode_core::runtime_ports::TurnHooks,
     call: RuntimeHookCallContext,
     trigger: CompactTrigger,
     source_messages: Vec<LlmMessage>,
@@ -440,7 +433,7 @@ async fn collect_compact_contributions(
 }
 
 async fn dispatch_post_compact(
-    extension_runner: &dyn TurnHooks,
+    extension_runner: &dyn astrcode_core::runtime_ports::TurnHooks,
     call: RuntimeHookCallContext,
     trigger: CompactTrigger,
     message_count: usize,
@@ -456,17 +449,6 @@ async fn dispatch_post_compact(
             compaction.summary.clone(),
         ))
         .await
-}
-
-fn map_retained_context(contribution: CompactRetainedContext) -> ContextRetainedContext {
-    match contribution {
-        CompactRetainedContext::File { path, content } => {
-            ContextRetainedContext::File { path, content }
-        },
-        CompactRetainedContext::Note { title, body } => {
-            ContextRetainedContext::Note { title, body }
-        },
-    }
 }
 
 async fn request_compact_summary(

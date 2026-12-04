@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::transport::{ClientError, InProcessClient, StreamError};
 
 #[derive(Debug, Error)]
-pub enum ExecError {
+pub(crate) enum ExecError {
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error(transparent)]
@@ -31,8 +31,15 @@ enum NotificationAction {
     Finish,
 }
 
+enum NotificationKind<'a> {
+    AssistantTextDelta(&'a str),
+    TurnEnded,
+    Error(&'a str),
+    Ignore,
+}
+
 /// 执行单次提示并等待响应完成。
-pub async fn run(
+pub(crate) async fn run(
     prompt: &str,
     jsonl: bool,
     timeout_secs: u64,
@@ -92,37 +99,24 @@ fn render_notification(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<NotificationAction, ExecError> {
+    let kind = classify_notification(notification);
     if jsonl {
         write_jsonl(notification, out)?;
-        return Ok(notification_action(notification));
+    } else {
+        match kind {
+            NotificationKind::AssistantTextDelta(delta) => write!(out, "{delta}")?,
+            NotificationKind::TurnEnded => writeln!(out)?,
+            NotificationKind::Error(message) => writeln!(err, "Error: {message}")?,
+            NotificationKind::Ignore => {},
+        }
     }
 
-    match notification {
-        ClientNotification::Event(core_event) => match &core_event.payload {
-            EventPayload::Live(LiveEventPayload::AssistantMessageDelta {
-                delta: astrcode_core::event::AssistantDelta::Text(delta),
-                ..
-            }) => {
-                write!(out, "{delta}")?;
-                Ok(NotificationAction::Continue)
-            },
-            EventPayload::Durable(DurableEventPayload::TurnEnded { .. }) => {
-                writeln!(out)?;
-                Ok(NotificationAction::Finish)
-            },
-            EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
-            | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
-                writeln!(err, "Error: {message}")?;
-                Ok(NotificationAction::Finish)
-            },
-            _ => Ok(NotificationAction::Continue),
+    Ok(match kind {
+        NotificationKind::TurnEnded | NotificationKind::Error(_) => NotificationAction::Finish,
+        NotificationKind::AssistantTextDelta(_) | NotificationKind::Ignore => {
+            NotificationAction::Continue
         },
-        ClientNotification::Error { message, .. } => {
-            writeln!(err, "Error: {message}")?;
-            Ok(NotificationAction::Finish)
-        },
-        _ => Ok(NotificationAction::Continue),
-    }
+    })
 }
 
 fn write_jsonl(notification: &ClientNotification, out: &mut impl Write) -> Result<(), ExecError> {
@@ -131,19 +125,24 @@ fn write_jsonl(notification: &ClientNotification, out: &mut impl Write) -> Resul
     Ok(())
 }
 
-fn notification_action(notification: &ClientNotification) -> NotificationAction {
+fn classify_notification(notification: &ClientNotification) -> NotificationKind<'_> {
     match notification {
-        ClientNotification::Event(core_event) => match core_event.payload {
-            EventPayload::Durable(
-                DurableEventPayload::TurnEnded { .. } | DurableEventPayload::ErrorOccurred { .. },
-            )
-            | EventPayload::Live(LiveEventPayload::ErrorOccurred { .. }) => {
-                NotificationAction::Finish
+        ClientNotification::Event(core_event) => match &core_event.payload {
+            EventPayload::Live(LiveEventPayload::AssistantMessageDelta {
+                delta: astrcode_core::event::AssistantDelta::Text(delta),
+                ..
+            }) => NotificationKind::AssistantTextDelta(delta),
+            EventPayload::Durable(DurableEventPayload::TurnEnded { .. }) => {
+                NotificationKind::TurnEnded
             },
-            _ => NotificationAction::Continue,
+            EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
+            | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
+                NotificationKind::Error(message)
+            },
+            _ => NotificationKind::Ignore,
         },
-        ClientNotification::Error { .. } => NotificationAction::Finish,
-        _ => NotificationAction::Continue,
+        ClientNotification::Error { message, .. } => NotificationKind::Error(message),
+        _ => NotificationKind::Ignore,
     }
 }
 

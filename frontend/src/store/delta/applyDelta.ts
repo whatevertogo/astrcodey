@@ -413,7 +413,6 @@ export function reduceConversationDeltas(
 
       case 'patchBlock':
       case 'thinkingDelta':
-      case 'patchArguments':
       case 'toolOutput':
       case 'toolArgumentsDelta':
         // These variants were converted to BlockDelta by coalesceDeltas.

@@ -46,7 +46,7 @@ impl SessionManager {
     /// - `at_cursor`: 可选 fork 点 cursor（event seq 的十进制字符串），为 None 则从末尾 fork
     ///
     /// 返回新 session 及其初始事件。
-    pub async fn fork(
+    pub(crate) async fn fork(
         &self,
         source_id: &SessionId,
         at_cursor: Option<&Cursor>,

@@ -6,11 +6,8 @@ use std::collections::BTreeMap;
 
 use astrcode_core::{
     permission::ApprovalSource,
-    tool::{ExecutionMode, ToolDefinition, ToolExecutionResult, ToolResult, access::ToolPlan},
+    tool::{ExecutionMode, ToolExecutionResult, ToolResult, access::ToolPlan},
 };
-
-use super::turn_publish::TurnEvents;
-use crate::turn_stages::TurnState;
 
 /// Provider stream 中解析出的工具调用草稿，参数可能仍是逐段拼接的原始 JSON 字符串。
 #[derive(Debug)]
@@ -33,24 +30,6 @@ pub(crate) struct PreparedToolInvocation {
     pub(crate) mode: ExecutionMode,
     pub(crate) discovery_gate: Option<String>,
     pub(crate) disposition: PreparedToolDisposition,
-}
-
-/// 一个 agent step 中已完成预处理、待执行的工具调用集合（prepare 阶段的纯数据产物）。
-///
-/// `calls` 保持 provider 原始顺序。该批次被 `execute_and_commit` 消费后即失效。
-pub(crate) struct ToolBatch {
-    pub(crate) calls: Vec<PreparedToolInvocation>,
-}
-
-/// 执行阶段的批次包装：批数据 + 执行所需的运行期依赖。
-///
-/// 与 [`ToolBatch`] 的区别：`ToolBatch` 只承载数据，`ExecuteToolBatch` 额外附加
-/// 工具定义、turn 状态与事件发布器，生命周期仅限单次 `execute_and_commit` 调用。
-pub(crate) struct ExecuteToolBatch<'a> {
-    pub(crate) batch: ToolBatch,
-    pub(crate) tools: std::sync::Arc<[ToolDefinition]>,
-    pub(crate) state: &'a mut TurnState,
-    pub(crate) publisher: std::sync::Arc<TurnEvents>,
 }
 
 #[derive(Clone)]

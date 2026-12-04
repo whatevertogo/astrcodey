@@ -2,12 +2,12 @@
 
 use astrcode_core::types::SessionId;
 use astrcode_protocol::events::ClientNotification;
-use astrcode_runtime::session_command_contract::{CommandList, ParsedSlashCommand};
+use astrcode_runtime::session_command_contract::ParsedSlashCommand;
 
 use super::{
     CommandHandler, CommandInvocation, CommandOutcome, HandlerError, PromptSubmission, slash,
 };
-use crate::protocol_mapping::{command_info_to_dto, keybinding_to_dto, status_item_to_info_dto};
+use crate::protocol_mapping::{keybinding_to_dto, slash_command_to_dto, status_item_to_dto};
 
 impl CommandHandler {
     pub(super) async fn send_extension_command_list(&self) {
@@ -18,11 +18,14 @@ impl CommandHandler {
                 return;
             },
         };
-        let command_list = self.command_list_for_working_dir(&working_dir).await;
+        let command_list = self
+            .session_commands
+            .command_list_for_working_dir(&working_dir, true)
+            .await;
         let commands = command_list
             .commands
             .into_iter()
-            .map(command_info_to_dto)
+            .map(|resolved| slash_command_to_dto(&resolved.extension_id, resolved.command))
             .collect();
         let keybindings = command_list
             .keybindings
@@ -32,7 +35,7 @@ impl CommandHandler {
         let status_items = command_list
             .status_items
             .into_iter()
-            .map(status_item_to_info_dto)
+            .map(status_item_to_dto)
             .collect();
         self.event_bus
             .send_notification(ClientNotification::ExtensionCommandList {
@@ -86,14 +89,5 @@ impl CommandHandler {
         Ok(CommandInvocation::into_prompt_submission(
             self.invoke_command_for_session(session_id, command).await?,
         ))
-    }
-
-    pub(in crate::handler) async fn command_list_for_working_dir(
-        &self,
-        working_dir: &str,
-    ) -> CommandList {
-        self.session_commands
-            .command_list_for_working_dir(working_dir, true)
-            .await
     }
 }

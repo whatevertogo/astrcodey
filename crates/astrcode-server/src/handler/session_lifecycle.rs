@@ -11,7 +11,7 @@ impl CommandHandler {
             Ok(summaries) => summaries,
             Err(error) => {
                 self.send_error(-32603, &error.to_string());
-                return Err(HandlerError::SessionManager(error));
+                return Err(error.into());
             },
         };
         let sessions = summaries
@@ -83,7 +83,7 @@ impl CommandHandler {
             .await
         {
             Ok(_) => {
-                if let Err(e) = self.repair_stale_session(&session_id).await {
+                if let Err(e) = self.scheduler.repair_stale(&session_id).await {
                     self.send_error(-32603, &e.to_string());
                     return;
                 }

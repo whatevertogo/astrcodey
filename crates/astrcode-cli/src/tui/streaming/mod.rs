@@ -4,9 +4,9 @@
 //! StreamState holds a queue of committed lines; AdaptiveChunkingPolicy
 //! decides how many to drain per commit-tick (Smooth=1, CatchUp=all).
 
-pub mod chunking;
-pub mod commit_tick;
-pub mod controller;
+pub(crate) mod chunking;
+pub(crate) mod commit_tick;
+pub(crate) mod controller;
 
 use std::{collections::VecDeque, time::Instant};
 
@@ -19,20 +19,20 @@ pub(super) struct QueuedLine {
 }
 
 /// In-flight stream state: queued committed lines + seen-delta flag.
-pub struct StreamState {
+pub(crate) struct StreamState {
     queued_lines: VecDeque<QueuedLine>,
-    pub has_seen_delta: bool,
+    pub(crate) has_seen_delta: bool,
 }
 
 impl StreamState {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             queued_lines: VecDeque::new(),
             has_seen_delta: false,
         }
     }
 
-    pub fn enqueue(&mut self, lines: Vec<Line<'static>>) {
+    pub(crate) fn enqueue(&mut self, lines: Vec<Line<'static>>) {
         let now = Instant::now();
         self.queued_lines
             .extend(lines.into_iter().map(|line| QueuedLine {
@@ -42,29 +42,29 @@ impl StreamState {
     }
 
     /// Drain one line from the front.
-    pub fn step(&mut self) -> Option<Line<'static>> {
+    pub(crate) fn step(&mut self) -> Option<Line<'static>> {
         self.queued_lines.pop_front().map(|q| q.line)
     }
 
     /// Drain up to `max_lines` from the front.
-    pub fn drain_n(&mut self, max_lines: usize) -> Vec<Line<'static>> {
+    pub(crate) fn drain_n(&mut self, max_lines: usize) -> Vec<Line<'static>> {
         let end = max_lines.min(self.queued_lines.len());
         self.queued_lines.drain(..end).map(|q| q.line).collect()
     }
 
-    pub fn drain_all(&mut self) -> Vec<Line<'static>> {
+    pub(crate) fn drain_all(&mut self) -> Vec<Line<'static>> {
         self.queued_lines.drain(..).map(|q| q.line).collect()
     }
 
-    pub fn is_idle(&self) -> bool {
+    pub(crate) fn is_idle(&self) -> bool {
         self.queued_lines.is_empty()
     }
 
-    pub fn queued_len(&self) -> usize {
+    pub(crate) fn queued_len(&self) -> usize {
         self.queued_lines.len()
     }
 
-    pub fn oldest_queued_age(&self, now: Instant) -> Option<std::time::Duration> {
+    pub(crate) fn oldest_queued_age(&self, now: Instant) -> Option<std::time::Duration> {
         self.queued_lines
             .front()
             .map(|q| now.saturating_duration_since(q.enqueued_at))

@@ -1,29 +1,11 @@
 use astrcode_core::types::TurnId;
-use astrcode_extension_sdk::extension::{CommandAvailability, CommandExecution};
+use astrcode_extensions::runner::ResolvedSlashCommand;
 
 use crate::{session_manager::SessionManagerError, turn_scheduler::TurnScheduleError};
 
-/// Full-fidelity command view derived from the resolved command surface.
-///
-/// `needs_argument` is derived from `args_schema` for UI convenience; the
-/// schema itself is preserved so clients can render argument forms.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandInfo {
-    pub name: String,
-    pub extension_id: String,
-    pub description: String,
-    pub args_schema: Option<serde_json::Value>,
-    pub needs_argument: bool,
-    pub requires_idle: bool,
-    pub argument_completions: bool,
-    pub priority: i32,
-    pub availability: CommandAvailability,
-    pub execution: CommandExecution,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CommandList {
-    pub commands: Vec<CommandInfo>,
+    pub commands: Vec<ResolvedSlashCommand>,
     pub keybindings: Vec<astrcode_extension_sdk::extension::Keybinding>,
     pub status_items: Vec<astrcode_extension_sdk::extension::StatusItem>,
 }
@@ -97,8 +79,10 @@ pub enum HandlerError {
     UnknownCommand(String),
     #[error("Cannot compact while a turn is running")]
     CompactBlocked,
+    #[error("Approval unavailable: {0}")]
+    ApprovalUnavailable(String),
     #[error(transparent)]
-    SessionManager(#[from] SessionManagerError),
+    SessionManager(SessionManagerError),
     #[error(transparent)]
     Session(astrcode_session::SessionError),
     #[error(transparent)]
@@ -119,6 +103,17 @@ pub enum HandlerError {
     InvalidRequest(String),
 }
 
+impl From<SessionManagerError> for HandlerError {
+    fn from(error: SessionManagerError) -> Self {
+        match error {
+            error if error.is_not_found() => Self::SessionNotFound(error.to_string()),
+            SessionManagerError::InvalidCursor(message)
+            | SessionManagerError::InvalidRequest(message) => Self::InvalidRequest(message),
+            error => Self::SessionManager(error),
+        }
+    }
+}
+
 impl From<TurnScheduleError> for HandlerError {
     fn from(error: TurnScheduleError) -> Self {
         match error {
@@ -128,7 +123,7 @@ impl From<TurnScheduleError> for HandlerError {
             | TurnScheduleError::EmptyInput
             | TurnScheduleError::InputTooLarge { .. } => Self::InvalidRequest(error.to_string()),
             TurnScheduleError::SessionNotFound(message) => Self::SessionNotFound(message),
-            TurnScheduleError::SessionManager(error) => Self::SessionManager(error),
+            TurnScheduleError::SessionManager(error) => Self::from(error),
             TurnScheduleError::Session(error) | TurnScheduleError::EventEmit(error) => {
                 Self::Session(error)
             },

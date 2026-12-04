@@ -11,12 +11,8 @@
 
 use std::sync::Arc;
 
-use astrcode_core::types::TurnId;
 use parking_lot::Mutex;
-use tokio::{
-    sync::oneshot,
-    task::{AbortHandle, JoinHandle},
-};
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::turn_runner::{RunTurnResult, TurnFinalization};
@@ -32,6 +28,7 @@ pub struct TurnShutdownHandle {
 }
 
 impl TurnShutdownHandle {
+    #[doc(hidden)]
     pub fn new(cancellation: CancellationToken, abort_handle: AbortHandle) -> Self {
         Self::with_finalization(cancellation, abort_handle, Arc::new(Mutex::new(None)))
     }
@@ -70,36 +67,22 @@ impl TurnShutdownHandle {
 
 /// 一次 turn 的运行时句柄。
 pub struct TurnHandle {
-    turn_id: TurnId,
-    join: JoinHandle<()>,
+    join: JoinHandle<RunTurnResult>,
     shutdown_handle: TurnShutdownHandle,
-    completion_rx: oneshot::Receiver<RunTurnResult>,
 }
 
 impl TurnHandle {
     pub(crate) fn new(
-        turn_id: TurnId,
-        join: JoinHandle<()>,
+        join: JoinHandle<RunTurnResult>,
         cancellation: CancellationToken,
-        completion_rx: oneshot::Receiver<RunTurnResult>,
         finalization: SharedTurnFinalization,
     ) -> Self {
         let shutdown_handle =
             TurnShutdownHandle::with_finalization(cancellation, join.abort_handle(), finalization);
         Self {
-            turn_id,
             join,
             shutdown_handle,
-            completion_rx,
         }
-    }
-
-    pub fn turn_id(&self) -> &TurnId {
-        &self.turn_id
-    }
-
-    pub fn is_running(&self) -> bool {
-        !self.join.is_finished()
     }
 
     pub fn shutdown_handle(&self) -> TurnShutdownHandle {
@@ -118,8 +101,8 @@ impl TurnHandle {
 
     /// 等待 turn 结束并返回结果。
     ///
-    /// 通道被关闭（例如 task panicked）时返回 `None`。
+    /// 后台任务被中止或 panic 时返回 `None`。
     pub async fn wait(self) -> Option<RunTurnResult> {
-        self.completion_rx.await.ok()
+        self.join.await.ok()
     }
 }

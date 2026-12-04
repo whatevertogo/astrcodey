@@ -9,7 +9,7 @@ use jiff::Timestamp;
 /// 优先调用 `canonicalize` 解析符号链接和相对路径，失败时回退到去尾部斜杠的形式。
 /// 这样即使 session 元数据中的路径风格略有差异（结尾斜杠、相对路径），
 /// 也能正确匹配到当前进程的 cwd。
-pub fn canonicalize_working_dir(path: &str) -> String {
+pub(crate) fn canonicalize_working_dir(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
@@ -29,7 +29,7 @@ pub fn canonicalize_working_dir(path: &str) -> String {
 ///
 /// 示例输出：`now`、`5m`、`2h`、`3d`、`2w`、`6mo`、`1y`。
 /// 解析失败时返回空字符串，调用方可据此决定是否展示。
-pub fn format_relative_time(timestamp: &str, now: Timestamp) -> String {
+pub(crate) fn format_relative_time(timestamp: &str, now: Timestamp) -> String {
     let parsed = match timestamp.parse::<Timestamp>() {
         Ok(t) => t,
         Err(_) => return String::new(),

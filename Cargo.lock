@@ -318,7 +318,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -328,6 +327,7 @@ dependencies = [
  "astrcode-core",
  "astrcode-infra",
  "astrcode-protocol",
+ "astrcode-storage",
  "clap",
  "futures-util",
  "reqwest 0.12.28",

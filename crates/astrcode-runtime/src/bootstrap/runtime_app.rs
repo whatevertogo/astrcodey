@@ -26,11 +26,7 @@ pub struct RuntimeApp {
 impl RuntimeApp {
     pub fn new(runtime: Arc<ServerRuntime>) -> Arc<Self> {
         let event_bus = Arc::clone(runtime.session_manager().event_bus());
-        let session_commands = SessionCommandService::new(
-            Arc::clone(&runtime),
-            Arc::clone(runtime.scheduler()),
-            Arc::clone(&event_bus),
-        );
+        let session_commands = SessionCommandService::new(Arc::clone(&runtime));
         Arc::new(Self {
             runtime,
             event_bus,
@@ -87,11 +83,7 @@ impl RuntimeApp {
                     if !state.needs_startup_repair() {
                         continue;
                     }
-                    if let Err(error) = self
-                        .session_commands
-                        .repair_stale_session(&session_id)
-                        .await
-                    {
+                    if let Err(error) = self.scheduler().repair_stale(&session_id).await {
                         tracing::warn!(
                             %session_id,
                             %error,

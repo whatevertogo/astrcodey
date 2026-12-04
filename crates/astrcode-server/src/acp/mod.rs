@@ -319,6 +319,7 @@ fn handler_error_to_acp(error: HandlerError) -> Error {
         | HandlerError::ActorUnavailable
         | HandlerError::ConfigPublication(_)
         | HandlerError::InvalidRequest(_)
+        | HandlerError::ApprovalUnavailable(_)
         | HandlerError::SessionClose(_) => Error::internal_error().data(error.to_string()),
     }
 }

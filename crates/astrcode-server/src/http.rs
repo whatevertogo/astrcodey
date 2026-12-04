@@ -93,6 +93,9 @@ pub(crate) fn handler_error_response(error: HandlerError, default_code: &'static
         HandlerError::TurnAlreadyRunning | HandlerError::CompactBlocked => {
             conflict_response("turn_running", "A turn is already running")
         },
+        HandlerError::ApprovalUnavailable(message) => {
+            conflict_response("approval_unavailable", message)
+        },
         HandlerError::UnknownCommand(cmd) => {
             bad_request_response("unknown_command", format!("Unknown command: /{cmd}"))
         },

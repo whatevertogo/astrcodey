@@ -82,3 +82,147 @@ impl Metrics {
         metrics
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use astrcode_core::{
+        compaction::CompactStrategy,
+        event::{
+            CompactionDetails, DurableEvent, DurableEventPayload, StoredEvent, ToolCallOutcome,
+            TranscriptRewriteReason, TurnCompletionReason, TurnEndReason,
+        },
+        tool::ToolResult,
+        types::SessionId,
+    };
+
+    use super::*;
+
+    fn stored_event_at(seq: u64, timestamp: &str, payload: DurableEventPayload) -> StoredEvent {
+        let event = StoredEvent::new(seq, DurableEvent::session(SessionId::from("s1"), payload));
+        let mut value = serde_json::to_value(&event).unwrap();
+        value["timestamp"] = serde_json::json!(timestamp);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn ok_result() -> ToolResult {
+        ToolResult {
+            content: "ok".into(),
+            is_error: false,
+            error: None,
+            metadata: BTreeMap::new(),
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn from_events_extracts_turns_tools_errors_compactions_and_duration() {
+        let events = vec![
+            stored_event_at(1, "2026-01-01T00:00:00Z", DurableEventPayload::TurnStarted),
+            stored_event_at(
+                2,
+                "2026-01-01T00:00:00.100Z",
+                DurableEventPayload::ToolCallRequested {
+                    call_id: "c1".into(),
+                    provider_call_id: "p1".into(),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            stored_event_at(
+                3,
+                "2026-01-01T00:00:00.200Z",
+                DurableEventPayload::ToolCallSettled {
+                    call_id: "c1".into(),
+                    outcome: ToolCallOutcome::Completed,
+                    result: ok_result(),
+                },
+            ),
+            stored_event_at(
+                4,
+                "2026-01-01T00:00:00.300Z",
+                DurableEventPayload::ToolCallRequested {
+                    call_id: "c2".into(),
+                    provider_call_id: "p2".into(),
+                    tool_name: "shell".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            stored_event_at(
+                5,
+                "2026-01-01T00:00:00.400Z",
+                DurableEventPayload::ToolCallSettled {
+                    call_id: "c2".into(),
+                    outcome: ToolCallOutcome::Failed,
+                    result: ok_result(),
+                },
+            ),
+            stored_event_at(
+                6,
+                "2026-01-01T00:00:00.500Z",
+                DurableEventPayload::ErrorOccurred {
+                    code: 500,
+                    message: "boom".into(),
+                    recoverable: true,
+                },
+            ),
+            stored_event_at(
+                7,
+                "2026-01-01T00:00:00.600Z",
+                DurableEventPayload::TranscriptRewritten {
+                    source_seq: 6,
+                    source_fingerprint: "fp".into(),
+                    messages: Vec::new(),
+                    reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                        trigger: "auto_threshold".into(),
+                        pre_tokens: 1000,
+                        post_tokens: 200,
+                        summary: "sum".into(),
+                        transcript_path: None,
+                        strategy: CompactStrategy::Auto,
+                    }),
+                },
+            ),
+            stored_event_at(
+                8,
+                "2026-01-01T00:00:01Z",
+                DurableEventPayload::TurnEnded {
+                    reason: TurnEndReason::Completed {
+                        finish_reason: TurnCompletionReason::Stop,
+                    },
+                },
+            ),
+            stored_event_at(9, "2026-01-01T00:00:02Z", DurableEventPayload::TurnStarted),
+            stored_event_at(
+                10,
+                "2026-01-01T00:00:02.500Z",
+                DurableEventPayload::TurnEnded {
+                    reason: TurnEndReason::Cancelled {
+                        reason: "user".into(),
+                    },
+                },
+            ),
+        ];
+
+        let metrics = Metrics::from_events(&events);
+        assert_eq!(metrics.total_turns, 2);
+        assert_eq!(metrics.tool_calls.get("read"), Some(&1));
+        assert_eq!(metrics.tool_calls.get("shell"), Some(&1));
+        assert_eq!(metrics.errors, 2);
+        assert_eq!(metrics.compactions, 1);
+        assert_eq!(metrics.total_duration_ms, 2500);
+        assert_eq!(metrics.finish_reason, "aborted");
+    }
+
+    #[test]
+    fn from_events_empty_returns_defaults() {
+        let metrics = Metrics::from_events(&[]);
+        assert_eq!(metrics.total_turns, 0);
+        assert!(metrics.tool_calls.is_empty());
+        assert_eq!(metrics.errors, 0);
+        assert_eq!(metrics.compactions, 0);
+        assert_eq!(metrics.total_duration_ms, 0);
+        assert!(metrics.finish_reason.is_empty());
+    }
+}

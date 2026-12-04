@@ -46,9 +46,8 @@ use crate::{
     steer::absorbable_inputs_for_turn,
     tool_exec::TurnToolContext,
     tool_pipeline::ToolCalls,
-    tool_types::ExecuteToolBatch,
     turn_context::{SharedTurnContext, TurnError, emit_lifecycle_best_effort},
-    turn_publish::{TurnEventBridge, TurnEvents},
+    turn_publish::{TurnEventIngress, TurnEvents},
     turn_stages::{PreparedProviderRequest, TurnState},
 };
 
@@ -76,12 +75,6 @@ pub(crate) struct TurnLoop {
     tools: ToolCalls,
 }
 
-/// Step 阶段间共享的 hook/publisher 上下文。
-struct StepHooks<'a> {
-    extension_runner: &'a dyn TurnHooks,
-    publisher: &'a Arc<TurnEvents>,
-}
-
 /// 连续相同 `input_tokens` 达到该步数时告警(frozen provider 视图检测)。
 const FROZEN_INPUT_TOKENS_STREAK_WARN: u32 = 3;
 
@@ -98,37 +91,32 @@ impl TurnLoop {
         self.tools.shared()
     }
 
-    fn compaction_host<'a>(&'a self, extension_runner: &'a dyn TurnHooks) -> CompactionHost<'a> {
+    fn compaction_host(&self) -> CompactionHost<'_> {
         CompactionHost {
             session: &self.session,
             llm: &self.llm,
-            context_assembler: self.runtime_generation.context_assembler(),
+            context_settings: &self.runtime_generation.effective().context,
             hook_call: self.shared().hook_call_context(),
-            extension_runner,
+            extension_runner: self.extension_hooks.as_ref(),
             breaker: self.session.runtime().compact_circuit_breaker(),
         }
     }
 
-    async fn recover_context_overflow(
-        &self,
-        extension_runner: &dyn TurnHooks,
-        state: &mut TurnState,
-        publisher: &TurnEvents,
-    ) -> Result<bool, TurnError> {
+    async fn recover_context_overflow(&self, state: &mut TurnState) -> Result<bool, TurnError> {
         if state.reactive_compact_used() {
             return Ok(false);
         }
 
         state.mark_reactive_compact_used();
-        let host = self.compaction_host(extension_runner);
-        run_reactive_compaction(&host, state, publisher).await
+        let host = self.compaction_host();
+        run_reactive_compaction(&host, state).await
     }
 
     pub(crate) fn new_with_llm(
         session: Session,
         llm: Arc<dyn astrcode_core::llm::LlmProvider>,
         turn: TurnToolContext,
-        tool_registry: Arc<crate::ToolRegistry>,
+        tool_registry: Arc<crate::tool_registry::ToolRegistry>,
         extension_hooks: Arc<dyn TurnHooks>,
         runtime_generation: RuntimeGenerationView,
     ) -> Result<Self, TurnError> {
@@ -140,7 +128,7 @@ impl TurnLoop {
             session.clone(),
             runtime_generation.max_parallel_tool_calls(),
         );
-        let context_settings = runtime_generation.context_assembler().settings();
+        let context_settings = &runtime_generation.effective().context;
         session
             .runtime()
             .compact_circuit_breaker()
@@ -166,8 +154,7 @@ impl TurnLoop {
         user_text: &str,
         publisher: &Arc<TurnEvents>,
     ) -> Result<TurnOutput, TurnError> {
-        let extension_runner = Arc::clone(&self.extension_hooks);
-        let event_bridge = TurnEventBridge::start(Arc::clone(publisher), self.tools.shared_mut());
+        let event_ingress = TurnEventIngress::start(Arc::clone(publisher), self.tools.shared_mut());
         let result = self.process_prompt_inner(publisher).await;
         match &result {
             Ok(output) => {
@@ -176,7 +163,7 @@ impl TurnLoop {
                     output.text.clone(),
                 );
                 emit_lifecycle_best_effort(
-                    extension_runner.as_ref(),
+                    self.extension_hooks.as_ref(),
                     LifecycleEvent::TurnEnd,
                     end_ctx,
                 )
@@ -184,13 +171,13 @@ impl TurnLoop {
             },
             Err(TurnError::Aborted) => {
                 emit_lifecycle_best_effort(
-                    extension_runner.as_ref(),
+                    self.extension_hooks.as_ref(),
                     LifecycleEvent::TurnAborted,
                     self.shared().cleanup_lifecycle_ctx(),
                 )
                 .await;
                 emit_lifecycle_best_effort(
-                    extension_runner.as_ref(),
+                    self.extension_hooks.as_ref(),
                     LifecycleEvent::TurnEnd,
                     self.shared().cleanup_lifecycle_ctx(),
                 )
@@ -198,14 +185,14 @@ impl TurnLoop {
             },
             Err(_) => {
                 emit_lifecycle_best_effort(
-                    extension_runner.as_ref(),
+                    self.extension_hooks.as_ref(),
                     LifecycleEvent::TurnEnd,
                     self.shared().cleanup_lifecycle_ctx(),
                 )
                 .await;
             },
         }
-        let ingress_result = event_bridge.shutdown(self.tools.shared_mut()).await;
+        let ingress_result = event_ingress.shutdown(self.tools.shared_mut()).await;
         match (result, ingress_result) {
             (Ok(output), Ok(())) => Ok(output),
             (Ok(_), Err(error)) => Err(error),
@@ -225,15 +212,13 @@ impl TurnLoop {
         publisher: &Arc<TurnEvents>,
     ) -> Result<TurnOutput, TurnError> {
         let all_tools = self.tools.list_tool_snapshots();
-        let extension_runner = Arc::clone(&self.extension_hooks);
-
         let lifecycle_ctx = self.shared().lifecycle_ctx();
         // TurnStart 与 UserPromptSubmit 均允许 Blocking，必须按序串行派发，确保 TurnStart
         // 先完成初始化。
-        extension_runner
+        self.extension_hooks
             .emit_lifecycle(LifecycleEvent::TurnStart, lifecycle_ctx.clone())
             .await?;
-        extension_runner
+        self.extension_hooks
             .emit_lifecycle(LifecycleEvent::UserPromptSubmit, lifecycle_ctx.clone())
             .await?;
 
@@ -257,12 +242,7 @@ impl TurnLoop {
         loop {
             self.check_aborted()?;
             match self
-                .run_one_step(
-                    &mut state,
-                    extension_runner.as_ref(),
-                    &lifecycle_ctx,
-                    publisher,
-                )
+                .run_one_step(&mut state, &lifecycle_ctx, publisher)
                 .await?
             {
                 StepOutcome::Continue => continue,
@@ -275,7 +255,6 @@ impl TurnLoop {
     async fn run_one_step(
         &mut self,
         state: &mut TurnState,
-        extension_runner: &dyn TurnHooks,
         lifecycle_ctx: &RuntimeLifecycleContext,
         publisher: &Arc<TurnEvents>,
     ) -> Result<StepOutcome, TurnError> {
@@ -290,7 +269,6 @@ impl TurnLoop {
         let result = self
             .step_body(
                 state,
-                extension_runner,
                 lifecycle_ctx,
                 publisher,
                 &mut step_started_hook_emitted,
@@ -298,13 +276,13 @@ impl TurnLoop {
             .await;
         if step_started_hook_emitted {
             emit_lifecycle_best_effort(
-                extension_runner,
+                self.extension_hooks.as_ref(),
                 LifecycleEvent::StepEnd,
                 self.shared().cleanup_lifecycle_ctx(),
             )
             .await;
         }
-        state.tool_deduplicator_mut().end_step();
+        state.tool_deduplicator.end_step();
         let reason = match &result {
             Ok(StepOutcome::Continue) => StepEndReason::Continue,
             Ok(StepOutcome::Finished(output)) => StepEndReason::Completed {
@@ -334,17 +312,14 @@ impl TurnLoop {
     async fn step_body(
         &mut self,
         state: &mut TurnState,
-        extension_runner: &dyn TurnHooks,
         lifecycle_ctx: &RuntimeLifecycleContext,
         publisher: &Arc<TurnEvents>,
         step_started_hook_emitted: &mut bool,
     ) -> Result<StepOutcome, TurnError> {
-        let mid_turn_synced = self
-            .sync_mid_turn_user_messages(extension_runner, publisher)
-            .await?;
+        let mid_turn_synced = self.sync_mid_turn_user_messages(publisher).await?;
         let step_ctx = runtime_lifecycle_for_step_start(lifecycle_ctx.clone(), mid_turn_synced);
 
-        extension_runner
+        self.extension_hooks
             .emit_lifecycle(LifecycleEvent::StepStart, step_ctx)
             .await?;
         *step_started_hook_emitted = true;
@@ -352,15 +327,13 @@ impl TurnLoop {
         let visible_tools = state.visible_tools_shared();
         let prepared = match timed_stage(
             "prepare",
-            self.prepare_stage(extension_runner, state, &visible_tools, publisher),
+            self.prepare_stage(state, &visible_tools, publisher),
         )
         .await
         {
             Ok(prepared) => prepared,
             Err(TurnError::Llm(LlmError::ContextWindowExceeded { .. })) => {
-                return self
-                    .recover_or_fail(extension_runner, state, publisher)
-                    .await;
+                return self.recover_or_fail(state).await;
             },
             Err(error) => return Err(error),
         };
@@ -369,45 +342,31 @@ impl TurnLoop {
         // 提交后执行，避免进程退出后无法判断副作用是否发生。
         let outcome = match timed_stage(
             "llm",
-            self.llm_stage(
-                &prepared,
-                &visible_tools,
-                publisher,
-                state,
-                extension_runner,
-            ),
+            self.llm_stage(&prepared, &visible_tools, publisher, state),
         )
         .await
         {
             Ok(outcome) => outcome,
             Err(TurnError::Llm(LlmError::ContextWindowExceeded { .. })) => {
-                return self
-                    .recover_or_fail(extension_runner, state, publisher)
-                    .await;
+                return self.recover_or_fail(state).await;
             },
             Err(error) => return Err(error),
         };
 
         if outcome.needs_context_recovery() {
-            return self
-                .recover_or_fail(extension_runner, state, publisher)
-                .await;
+            return self.recover_or_fail(state).await;
         }
 
-        let hooks = StepHooks {
-            extension_runner,
-            publisher,
-        };
         if outcome.response.tool_calls.is_empty() {
             timed_stage(
                 "complete",
-                self.complete_stage(&hooks, state, outcome, prepared),
+                self.complete_stage(publisher, state, outcome, prepared),
             )
             .await
         } else {
             timed_stage(
                 "tool_calls",
-                self.tool_calls_stage(&hooks, state, outcome, prepared),
+                self.tool_calls_stage(publisher, state, outcome, prepared),
             )
             .await
         }
@@ -415,7 +374,7 @@ impl TurnLoop {
 
     async fn complete_stage(
         &self,
-        hooks: &StepHooks<'_>,
+        publisher: &TurnEvents,
         state: &mut TurnState,
         outcome: StreamOutcome,
         prepared: PreparedProviderRequest,
@@ -431,10 +390,11 @@ impl TurnLoop {
         } = response;
         let reasoning_content = non_empty_reasoning_content(reasoning_content);
         let assistant_text_for_continue = text.clone();
-        state.record_assistant_text(&text, reasoning_content);
+        state
+            .transcript
+            .record_assistant_text(&text, reasoning_content);
         self.acknowledge_provider_request(
-            hooks.extension_runner,
-            hooks.publisher,
+            publisher,
             &prepared.request_id,
             &prepared.acknowledgements,
         )
@@ -442,36 +402,25 @@ impl TurnLoop {
 
         // 先派发 AfterProviderResponse，再决定是否 ContinueOneStep / 吸收 mid-turn steer / 结束；
         // StepEnd 由外层 run_one_step 在本函数返回后统一派发，与 tool_calls_stage 顺序一致。
-        let hook_messages = state.provider_response_messages(prepared.messages);
-        self.dispatch_after_provider_response(
-            hooks.extension_runner,
-            prepared.request_id,
-            hook_messages,
-            state,
-        )
-        .await?;
+        let hook_messages = state
+            .transcript
+            .provider_response_messages(prepared.messages);
+        self.dispatch_after_provider_response(prepared.request_id, hook_messages, state)
+            .await?;
 
         if self
-            .should_continue_after_stop(
-                hooks.extension_runner,
-                &assistant_text_for_continue,
-                finish_reason.as_str(),
-                state,
-            )
+            .should_continue_after_stop(&assistant_text_for_continue, finish_reason.as_str(), state)
             .await?
         {
             return Ok(StepOutcome::Continue);
         }
 
-        if self
-            .has_pending_mid_turn_user_messages(hooks.publisher)
-            .await?
-        {
+        if self.has_pending_mid_turn_user_messages(publisher).await? {
             tracing::debug!("pending mid-turn user messages; running one more agent step");
             return Ok(StepOutcome::Continue);
         }
 
-        let text = state.take_output_text();
+        let text = state.transcript.take_output_text();
         Ok(StepOutcome::Finished(TurnOutput {
             text,
             finish_reason,
@@ -480,7 +429,7 @@ impl TurnLoop {
 
     async fn tool_calls_stage(
         &self,
-        hooks: &StepHooks<'_>,
+        publisher: &TurnEvents,
         state: &mut TurnState,
         outcome: StreamOutcome,
         prepared: PreparedProviderRequest,
@@ -491,27 +440,19 @@ impl TurnLoop {
             tool_calls,
             ..
         } = outcome.response;
-        state.record_assistant_tool_calls(
+        state.transcript.record_assistant_tool_calls(
             &text,
             non_empty_reasoning_content(reasoning_content),
             &tool_calls,
         );
-        self.tools_stage(hooks, prepared, state, &tool_calls)
+        self.tools_stage(publisher, prepared, state, &tool_calls)
             .await?;
         Ok(StepOutcome::Continue)
     }
 
     /// 上下文溢出恢复：reactive compaction 成功则继续 step，否则返回 `CompactExhausted`。
-    async fn recover_or_fail(
-        &self,
-        extension_runner: &dyn TurnHooks,
-        state: &mut TurnState,
-        publisher: &TurnEvents,
-    ) -> Result<StepOutcome, TurnError> {
-        if self
-            .recover_context_overflow(extension_runner, state, publisher)
-            .await?
-        {
+    async fn recover_or_fail(&self, state: &mut TurnState) -> Result<StepOutcome, TurnError> {
+        if self.recover_context_overflow(state).await? {
             Ok(StepOutcome::Continue)
         } else {
             Err(TurnError::CompactExhausted)
@@ -520,39 +461,31 @@ impl TurnLoop {
 
     async fn prepare_stage(
         &mut self,
-        extension_runner: &dyn TurnHooks,
         state: &TurnState,
         visible_tools: &[ToolDefinition],
-        publisher: &Arc<TurnEvents>,
+        publisher: &TurnEvents,
     ) -> Result<PreparedProviderRequest, TurnError> {
-        let host = self.compaction_host(extension_runner);
+        let host = self.compaction_host();
         let model = publisher.snapshot_model().await?;
         let snapshot = context_snapshot(&model);
-        let llm = Arc::clone(host.llm);
         let tools_tokens = state.tools_token_estimate();
         let compaction_plan =
             plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;
 
-        let PreparedProviderHistory { snapshot, messages } = prepare_provider_history(
-            &host,
-            state,
-            snapshot,
-            compaction_plan,
-            visible_tools,
-            publisher,
-        )
-        .await?;
+        let PreparedProviderHistory { snapshot, messages } =
+            prepare_provider_history(&host, state, snapshot, compaction_plan, visible_tools)
+                .await?;
 
         let mut messages = snapshot.request_messages(messages);
-        if let Some(reminder) = state.tool_deduplicator().check_reminder() {
+        if let Some(reminder) = state.tool_deduplicator.check_reminder() {
             tracing::debug!("injecting tool deduplication system-reminder");
             messages.push(Arc::new(LlmMessage::user(reminder)));
         }
         let request_id = ProviderRequestId::new(uuid::Uuid::new_v4().to_string());
         let (messages, acknowledgements) = self
-            .apply_before_provider_request_hook(extension_runner, request_id.clone(), messages)
+            .apply_before_provider_request_hook(request_id.clone(), messages)
             .await?;
-        let model_limits = llm.model_limits();
+        let model_limits = self.llm.model_limits();
         let model_context_window = model_limits.max_input_tokens;
         let token_snapshot = PromptTokenSnapshot {
             context_tokens: snapshot.estimate_input_tokens(
@@ -563,23 +496,21 @@ impl TurnLoop {
             threshold_tokens: compact_threshold_tokens(
                 model_context_window,
                 self.runtime_generation
-                    .context_assembler()
-                    .settings()
+                    .effective()
+                    .context
                     .compact_threshold_percent,
             ),
             max_input_tokens: model_context_window,
             max_output_tokens: model_limits.max_output_tokens,
         };
         let max_output_tokens =
-            request_max_output_tokens(token_snapshot, llm.minimum_output_tokens()).ok_or_else(
-                || {
+            request_max_output_tokens(token_snapshot, self.llm.minimum_output_tokens())
+                .ok_or_else(|| {
                     TurnError::Llm(LlmError::ContextWindowExceeded {
                         message: "local context budget leaves no output capacity".into(),
                     })
-                },
-            )?;
+                })?;
         Ok(PreparedProviderRequest {
-            llm,
             request_id,
             messages,
             max_output_tokens,
@@ -593,16 +524,11 @@ impl TurnLoop {
         tools: &[ToolDefinition],
         publisher: &TurnEvents,
         state: &mut TurnState,
-        extension_runner: &dyn TurnHooks,
     ) -> Result<StreamOutcome, TurnError> {
         let response = StreamResponse::empty(new_message_id());
+        let model_context_window = self.llm.model_limits().max_input_tokens;
         let result = match self
-            .start_provider_stream(
-                &prepared.llm,
-                prepared.messages.clone(),
-                tools,
-                prepared.max_output_tokens,
-            )
+            .start_provider_stream(prepared.messages.clone(), tools, prepared.max_output_tokens)
             .await
         {
             Ok(rx) => {
@@ -611,8 +537,8 @@ impl TurnLoop {
                     publisher,
                     response,
                     &self.cancellation_token,
-                    prepared.llm.model_limits().max_input_tokens,
-                    Some((extension_runner, self.shared())),
+                    model_context_window,
+                    Some((self.extension_hooks.as_ref(), self.shared())),
                 )
                 .await
             },
@@ -631,7 +557,6 @@ impl TurnLoop {
                     (
                         self.with_usage_fallback(
                             outcome,
-                            &prepared.llm,
                             &prepared.messages,
                             tools,
                             state.tools_token_estimate(),
@@ -642,11 +567,7 @@ impl TurnLoop {
                 };
                 outcome
                     .response
-                    .settle(
-                        publisher,
-                        attempt,
-                        prepared.llm.model_limits().max_input_tokens,
-                    )
+                    .settle(publisher, attempt, model_context_window)
                     .await?;
                 self.record_input_tokens(outcome.response.usage.as_ref(), state);
                 Ok(outcome)
@@ -660,11 +581,7 @@ impl TurnLoop {
                 };
                 if let Err(error) = failure
                     .response
-                    .settle(
-                        publisher,
-                        outcome,
-                        prepared.llm.model_limits().max_input_tokens,
-                    )
+                    .settle(publisher, outcome, model_context_window)
                     .await
                 {
                     tracing::warn!(%error, "could not settle failed model attempt");
@@ -705,7 +622,6 @@ impl TurnLoop {
 
     async fn acknowledge_provider_request(
         &self,
-        extension_runner: &dyn TurnHooks,
         publisher: &TurnEvents,
         request_id: &ProviderRequestId,
         acknowledgements: &ProviderRequestAcknowledgements,
@@ -718,7 +634,8 @@ impl TurnLoop {
             self.shared().hook_call_context(),
             request_id.clone(),
         );
-        if let Err(error) = extension_runner
+        if let Err(error) = self
+            .extension_hooks
             .acknowledge_provider_request(context, acknowledgements.clone())
             .await
         {
@@ -734,14 +651,13 @@ impl TurnLoop {
     async fn with_usage_fallback(
         &self,
         mut outcome: StreamOutcome,
-        llm: &Arc<dyn astrcode_core::llm::LlmProvider>,
         request_messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
         tools_token_estimate: usize,
     ) -> StreamOutcome {
         if outcome.response.usage.is_none() {
             outcome.response.usage = self
-                .fallback_token_usage(llm, request_messages, tools, tools_token_estimate)
+                .fallback_token_usage(request_messages, tools, tools_token_estimate)
                 .await;
         }
         outcome
@@ -749,13 +665,13 @@ impl TurnLoop {
 
     async fn fallback_token_usage(
         &self,
-        llm: &Arc<dyn astrcode_core::llm::LlmProvider>,
         request_messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
         tools_token_estimate: usize,
     ) -> Option<LlmTokenUsage> {
         let model = &self.shared().model_selection;
-        let (input_tokens, source) = match llm
+        let (input_tokens, source) = match self
+            .llm
             .count_input_tokens(request_messages.to_vec(), tools.to_vec())
             .await
         {
@@ -780,7 +696,7 @@ impl TurnLoop {
                     "provider stream did not include usage and provider count failed; recording \
                      local estimate fallback"
                 );
-                let local_tokens = token_estimate::estimate_request_tokens(request_messages, None)
+                let local_tokens = token_estimate::estimate_request_tokens(request_messages)
                     .saturating_add(tools_token_estimate);
                 (
                     Some(local_tokens as u64),
@@ -802,7 +718,7 @@ impl TurnLoop {
 
     async fn tools_stage(
         &self,
-        hooks: &StepHooks<'_>,
+        publisher: &TurnEvents,
         prepared: PreparedProviderRequest,
         state: &mut TurnState,
         tool_calls: &[crate::tool_types::StreamedToolCall],
@@ -813,14 +729,9 @@ impl TurnLoop {
             acknowledgements,
             ..
         } = prepared;
-        let hook_messages = state.provider_response_messages(messages);
-        self.dispatch_after_provider_response(
-            hooks.extension_runner,
-            request_id.clone(),
-            hook_messages,
-            state,
-        )
-        .await?;
+        let hook_messages = state.transcript.provider_response_messages(messages);
+        self.dispatch_after_provider_response(request_id.clone(), hook_messages, state)
+            .await?;
 
         let visible_tools = state.visible_tools_shared();
 
@@ -828,25 +739,13 @@ impl TurnLoop {
             .tools
             .prepare_tool_batch(tool_calls, &visible_tools, state)
             .await?;
-        self.tools
-            .declare_tool_batch(&plan, hooks.publisher)
+        self.tools.declare_tool_batch(&plan, publisher).await?;
+        self.acknowledge_provider_request(publisher, &request_id, &acknowledgements)
             .await?;
-        self.acknowledge_provider_request(
-            hooks.extension_runner,
-            hooks.publisher,
-            &request_id,
-            &acknowledgements,
-        )
-        .await?;
 
         let discovered_tools = self
             .tools
-            .execute_and_commit(ExecuteToolBatch {
-                batch: plan,
-                tools: visible_tools,
-                state,
-                publisher: Arc::clone(hooks.publisher),
-            })
+            .execute_and_commit(plan, visible_tools, state, publisher)
             .await?;
         state.activate_deferred_tools(discovered_tools);
         Ok(())
@@ -858,11 +757,11 @@ impl TurnLoop {
     /// 扩展的 Replace/Append 输出保持 owned 契约，在边界处包 `Arc`。
     async fn apply_before_provider_request_hook(
         &self,
-        extension_runner: &dyn TurnHooks,
         request_id: ProviderRequestId,
         send_messages: Vec<Arc<LlmMessage>>,
     ) -> Result<(Vec<Arc<LlmMessage>>, ProviderRequestAcknowledgements), TurnError> {
-        let preparation = extension_runner
+        let preparation = self
+            .extension_hooks
             .prepare_provider_request(
                 self.shared()
                     .provider_ctx(request_id, send_messages.clone()),
@@ -899,7 +798,6 @@ impl TurnLoop {
 
     async fn start_provider_stream(
         &self,
-        llm: &Arc<dyn astrcode_core::llm::LlmProvider>,
         send_messages: Vec<Arc<LlmMessage>>,
         tools: &[ToolDefinition],
         max_output_tokens: usize,
@@ -907,7 +805,7 @@ impl TurnLoop {
         let result = tokio::select! {
             biased;
             _ = self.cancellation_token.cancelled() => return Err(TurnError::Aborted),
-            result = llm.generate_request(
+            result = self.llm.generate_request(
                 LlmRequest::new(send_messages, tools.to_vec())
                     .with_max_output_tokens(max_output_tokens)
             ) => result,
@@ -917,13 +815,13 @@ impl TurnLoop {
 
     async fn dispatch_after_provider_response(
         &self,
-        extension_runner: &dyn TurnHooks,
         request_id: ProviderRequestId,
         messages: Vec<Arc<LlmMessage>>,
         state: &mut TurnState,
     ) -> Result<(), TurnError> {
         let ctx = self.shared().provider_ctx(request_id, messages);
-        match extension_runner
+        match self
+            .extension_hooks
             .emit_provider(ProviderEvent::AfterResponse, ctx)
             .await?
         {
@@ -932,18 +830,18 @@ impl TurnLoop {
             },
             ProviderResult::ReplaceMessages { messages } => {
                 if let Some(text) = extract_last_assistant_text(&messages) {
-                    state.set_final_text(text);
+                    state.transcript.set_final_text(text);
                 }
             },
             ProviderResult::AppendMessages { messages } => {
                 let extra = extract_text_from_messages(&messages);
                 if !extra.is_empty() {
-                    state.append_final_text(&extra);
+                    state.transcript.append_final_text(&extra);
                 }
             },
             ProviderResult::Allow => {},
         }
-        extension_runner
+        self.extension_hooks
             .emit_lifecycle(
                 LifecycleEvent::AfterProviderResponse,
                 self.shared().lifecycle_ctx(),
@@ -965,11 +863,7 @@ impl TurnLoop {
     ///
     /// 被 `UserMessageEnvelope` 拦截的插话会落盘为 `UserInputDiscarded`；返回值（实际吸收条数）
     /// 随 `LifecycleEvent::StepStart` 作为 `mid_turn_user_messages_synced` 派发。
-    async fn sync_mid_turn_user_messages(
-        &self,
-        extension_runner: &dyn TurnHooks,
-        publisher: &TurnEvents,
-    ) -> Result<u32, TurnError> {
+    async fn sync_mid_turn_user_messages(&self, publisher: &TurnEvents) -> Result<u32, TurnError> {
         let model = publisher.snapshot_model().await?;
         let absorbable: Vec<_> = absorbable_inputs_for_turn(&model, publisher.turn_id())
             .map(|input| (input.accepted_seq, input.input.clone()))
@@ -977,7 +871,7 @@ impl TurnLoop {
         let mut synced = 0u32;
         for (accepted_seq, input) in absorbable {
             let text = match crate::session_turn::apply_user_message_envelope(
-                extension_runner,
+                self.extension_hooks.as_ref(),
                 input.text,
                 &input.attachments,
                 self.shared().hook_call_context(),
@@ -1004,7 +898,7 @@ impl TurnLoop {
                     accepted_seq: Some(accepted_seq),
                 })
                 .await?;
-            extension_runner
+            self.extension_hooks
                 .emit_lifecycle(
                     LifecycleEvent::UserPromptSubmit,
                     self.shared().lifecycle_ctx(),
@@ -1035,7 +929,6 @@ impl TurnLoop {
 
     async fn should_continue_after_stop(
         &self,
-        extension_runner: &dyn TurnHooks,
         assistant_text: &str,
         finish_reason: &str,
         state: &mut TurnState,
@@ -1050,7 +943,7 @@ impl TurnLoop {
         .map_payload(|payload| {
             payload.with_per_hook_continuations(state.continue_after_stop_by_hook())
         });
-        let decision = extension_runner.emit_continue_after_stop(ctx).await?;
+        let decision = self.extension_hooks.emit_continue_after_stop(ctx).await?;
         if decision == ContinueAfterStopResult::ContinueOneStep {
             state.record_continue_after_stop();
             tracing::debug!("ContinueAfterStop: running one more agent step");

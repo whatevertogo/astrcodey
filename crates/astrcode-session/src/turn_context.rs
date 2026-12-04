@@ -40,15 +40,15 @@ pub(crate) async fn emit_lifecycle_best_effort(
 #[derive(Clone)]
 pub(crate) struct SharedTurnContext {
     pub(crate) session_id: SessionId,
-    pub(crate) turn_id: Option<TurnId>,
+    pub(crate) turn_id: TurnId,
     pub(crate) working_dir: String,
     pub(crate) model_selection: ModelSelection,
     pub(crate) llm_provider: Arc<dyn LlmProvider>,
     pub(crate) session_store_dir: Option<std::path::PathBuf>,
-    /// 当前 turn 的事件 ingress（`TurnEventBridge` 在 `process_prompt` 期间注入）。
+    /// 当前 turn 的事件 ingress（`TurnEventIngress` 在 `process_prompt` 期间注入）。
     pub(crate) turn_event_sender: Option<crate::turn_publish::TurnEventSender>,
     pub(crate) approval_mode: astrcode_core::permission::ApprovalMode,
-    pub(crate) tool_selection: Option<astrcode_core::tool::SessionToolSelection>,
+    pub(crate) tool_selection: astrcode_core::tool::SessionToolSelection,
     pub(crate) permission_chain: std::sync::Arc<crate::permission::PermissionChain>,
     pub(crate) approval_history: std::sync::Arc<crate::permission::ApprovalHistoryStore>,
     pub(crate) cancellation_token: CancellationToken,
@@ -81,6 +81,13 @@ impl SharedTurnContext {
         runtime_lifecycle_context(self.cleanup_hook_call_context(), None, 0)
     }
 
+    pub(crate) fn cleanup_lifecycle_ctx_with_metadata(
+        &self,
+        metadata: serde_json::Value,
+    ) -> RuntimeLifecycleContext {
+        runtime_lifecycle_context_with_metadata(self.cleanup_hook_call_context(), metadata)
+    }
+
     /// 构造带当轮消息摘要的终态 lifecycle hook ctx（用于正常完成的 TurnEnd）。
     pub(crate) fn cleanup_lifecycle_ctx_with_exchange(
         &self,
@@ -109,7 +116,7 @@ impl SharedTurnContext {
         &self,
         cancellation: CancellationToken,
     ) -> RuntimeHookCallContext {
-        let call = RuntimeHookCallContext::new(
+        RuntimeHookCallContext::new(
             self.session_id.to_string(),
             self.working_dir.clone(),
             self.model_selection.clone(),
@@ -117,11 +124,8 @@ impl SharedTurnContext {
         )
         .with_event_tx(self.turn_event_tx())
         .with_llm_provider(Arc::clone(&self.llm_provider))
-        .with_cancellation(cancellation);
-        match &self.turn_id {
-            Some(turn_id) => call.with_turn_id(turn_id.to_string()),
-            None => call,
-        }
+        .with_cancellation(cancellation)
+        .with_turn_id(self.turn_id.to_string())
     }
 
     /// 构造 provider hook 的 ctx，附带本次 LLM 请求的 messages（共享 `Arc`，零拷贝）。
@@ -162,14 +166,10 @@ pub(crate) fn hook_call_context_for_read_model(
 pub enum TurnError {
     #[error("{0}")]
     Llm(#[from] astrcode_core::llm::LlmError),
-    #[error("Tool error: {0}")]
-    Tool(#[from] astrcode_core::tool::ToolError),
     #[error("Extension error: {0}")]
     Extension(#[from] RuntimePortError),
     #[error("{0}")]
     Session(#[from] crate::SessionError),
-    #[error("session projection error: {0}")]
-    Projection(#[from] astrcode_session_projection::ProjectionError),
     #[error("tool approval registration error: {0}")]
     ApprovalRegistration(#[from] crate::ToolApprovalRegistrationError),
     #[error("approval history error: {0}")]
@@ -186,8 +186,6 @@ pub enum TurnError {
     ProviderBlocked { reason: String },
     #[error("tool task join failed: {0}")]
     TaskJoin(#[from] tokio::task::JoinError),
-    #[error("turn model cache not populated")]
-    ModelCacheEmpty,
     #[error("session model resolution failed: {0}")]
     ModelResolution(String),
     #[error("turn event ingress failed: {0}")]

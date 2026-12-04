@@ -52,7 +52,6 @@ pub use session_turn::{
     InterruptedToolOutcome, emit_interrupted_tool_results, emit_turn_aborted_context,
     finalize_aborted_turn, finalize_turn,
 };
-pub use tool_registry::{ToolRegistry, ToolRegistryError};
 pub use turn_context::TurnError;
 pub use turn_handle::{TurnHandle, TurnShutdownHandle};
 pub use turn_runner::{RunTurnResult, TurnFinalization, TurnOutput};

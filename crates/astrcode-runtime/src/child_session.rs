@@ -169,6 +169,57 @@ struct CompletionGuardPause {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone, Copy)]
+pub(crate) enum TestPauseKind {
+    Registration,
+    Claim,
+    SyncSettled,
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+struct TestPausePoints {
+    registration: Mutex<Option<CompletionGuardPause>>,
+    claim: Mutex<Option<CompletionGuardPause>>,
+    sync_settled: Mutex<Option<CompletionGuardPause>>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl TestPausePoints {
+    fn slot(&self, kind: TestPauseKind) -> &Mutex<Option<CompletionGuardPause>> {
+        match kind {
+            TestPauseKind::Registration => &self.registration,
+            TestPauseKind::Claim => &self.claim,
+            TestPauseKind::SyncSettled => &self.sync_settled,
+        }
+    }
+
+    fn arm(
+        &self,
+        kind: TestPauseKind,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.slot(kind).lock() = Some(CompletionGuardPause {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
+    async fn wait(&self, kind: TestPauseKind) {
+        let Some(pause) = self.slot(kind).lock().take() else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+}
+
 pub(crate) struct ChildTreeShutdown {
     guards: Vec<TreeCompletionClaim>,
 }
@@ -189,6 +240,21 @@ struct ClaimedCompletionGuard {
 enum ClaimedCompletionAction {
     DrainCompleted,
     AbortRunning,
+}
+
+enum ClaimedGuardContext<'a> {
+    Drain {
+        scheduler: &'a TurnScheduler,
+        operation: SessionOperationGuard,
+    },
+    Cascade {
+        scheduler: &'a TurnScheduler,
+        operation: SessionOperationGuard,
+        action: ClaimedCompletionAction,
+    },
+    TreeShutdown {
+        settled_sessions: &'a HashSet<SessionId>,
+    },
 }
 
 struct ClaimedCompletionGuards {
@@ -233,6 +299,13 @@ impl CompletionClaimLease {
     fn commit(&mut self) {
         self.restore = None;
     }
+
+    /// 显式放弃 lease 并在退避后重入队，避免 Drop 立即重发造成紧循环。
+    fn retry(&mut self, coordinator: &ChildSessionCoordinator) {
+        if let Some(restore) = self.restore.take() {
+            coordinator.restore_completion_guard(restore.guard);
+        }
+    }
 }
 
 impl Drop for CompletionClaimLease {
@@ -263,11 +336,7 @@ pub struct ChildSessionCoordinator {
     watcher_shutdown: CancellationToken,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(any(test, feature = "testing"))]
-    registration_pause: Mutex<Option<CompletionGuardPause>>,
-    #[cfg(any(test, feature = "testing"))]
-    claim_pause: Mutex<Option<CompletionGuardPause>>,
-    #[cfg(any(test, feature = "testing"))]
-    sync_settled_pause: Mutex<Option<CompletionGuardPause>>,
+    test_pauses: TestPausePoints,
 }
 
 impl ChildSessionCoordinator {
@@ -282,11 +351,7 @@ impl ChildSessionCoordinator {
             watcher_shutdown: CancellationToken::new(),
             watcher: Mutex::new(None),
             #[cfg(any(test, feature = "testing"))]
-            registration_pause: Mutex::new(None),
-            #[cfg(any(test, feature = "testing"))]
-            claim_pause: Mutex::new(None),
-            #[cfg(any(test, feature = "testing"))]
-            sync_settled_pause: Mutex::new(None),
+            test_pauses: TestPausePoints::default(),
         }
     }
 
@@ -418,11 +483,11 @@ impl ChildSessionCoordinator {
             Err(error) if matches!(scope, SessionAccessScope::Active) => {
                 Err(SessionApiError::NotFound(error.to_string()))
             },
-            Err(SessionManagerError::Storage(astrcode_storage::StorageError::NotFound(_))) => self
+            Err(error) if error.is_not_found() => self
                 .session_manager
                 .read_recycled_model(session_id)
                 .await
-                .map_err(map_recycled_access_error),
+                .map_err(map_session_storage_error),
             Err(error) => Err(SessionApiError::internal(error)),
         }
     }
@@ -528,29 +593,20 @@ impl ChildSessionCoordinator {
         target_sid: &SessionId,
         user_prompt: String,
     ) -> Result<String, SessionApiError> {
-        let guard_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
         let owner_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
-        let operation = scheduler
-            .begin_session_operation(target_sid)
-            .await
-            .map_err(SessionApiError::internal)?;
-        let started = scheduler
-            .start_with_completion_in_admitted_operation(
-                &operation,
-                astrcode_core::user_input::UserInput::text_only(user_prompt),
+        let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
+        let (_turn_id, guard) = self
+            .start_guarded_child_turn(
+                scheduler.as_ref(),
+                caller_sid,
+                target_sid,
+                user_prompt,
+                ChildCleanup::Keep,
+                None,
+                None,
+                Some(terminal_tx),
             )
-            .await
-            .map_err(map_start_turn_error)?;
-        let config = ChildSessionCompletionConfig {
-            child_session_id: target_sid.clone(),
-            parent_session_id: caller_sid.clone(),
-            turn_id: started.turn_id.clone(),
-            cleanup: ChildCleanup::Keep,
-            notify_on_complete: None,
-            tool_call_id: None,
-        };
-        let (guard, terminal_rx) =
-            self.register_sync_completion_guard(guard_admission, started.handle, config);
+            .await?;
         let coordinator = Arc::clone(self);
         let owner_scheduler = Arc::clone(&scheduler);
         let owner_guard = Arc::clone(&guard);
@@ -561,7 +617,6 @@ impl ChildSessionCoordinator {
                 .drain_completed(owner_scheduler.as_ref(), &parent_sid)
                 .await;
         });
-        drop(operation);
         self.drain_completed(scheduler.as_ref(), caller_sid).await;
         let completion = guard.completion().await;
         terminal_rx
@@ -588,6 +643,34 @@ impl ChildSessionCoordinator {
         notify_on_complete: Option<String>,
         tool_call_id: Option<String>,
     ) -> Result<(TurnId, SessionId), SessionApiError> {
+        let (turn_id, _guard) = self
+            .start_guarded_child_turn(
+                scheduler,
+                caller_sid,
+                target_sid,
+                user_prompt,
+                cleanup,
+                notify_on_complete,
+                tool_call_id,
+                None,
+            )
+            .await?;
+        self.drain_completed(scheduler, caller_sid).await;
+        Ok((turn_id, target_sid.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_guarded_child_turn(
+        &self,
+        scheduler: &TurnScheduler,
+        caller_sid: &SessionId,
+        target_sid: &SessionId,
+        user_prompt: String,
+        cleanup: ChildCleanup,
+        notify_on_complete: Option<String>,
+        tool_call_id: Option<String>,
+        terminal_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ) -> Result<(TurnId, Arc<ChildSessionCompletionGuard>), SessionApiError> {
         let guard_admission = scheduler.admit_owned().map_err(SessionApiError::internal)?;
         let operation = scheduler
             .begin_session_operation(target_sid)
@@ -600,7 +683,6 @@ impl ChildSessionCoordinator {
             )
             .await
             .map_err(map_start_turn_error)?;
-
         let turn_id = started.turn_id.clone();
         let config = ChildSessionCompletionConfig {
             child_session_id: target_sid.clone(),
@@ -610,11 +692,11 @@ impl ChildSessionCoordinator {
             notify_on_complete,
             tool_call_id,
         };
-        self.register_completion_guard(guard_admission, started.handle, config)
+        let guard = self
+            .register_completion_guard(guard_admission, started.handle, config, terminal_tx)
             .await;
         drop(operation);
-        self.drain_completed(scheduler, caller_sid).await;
-        Ok((turn_id, target_sid.clone()))
+        Ok((turn_id, guard))
     }
 
     pub(crate) async fn reattach_recycled_child(
@@ -688,7 +770,7 @@ impl ChildSessionCoordinator {
             parent_sid,
             ChildRelationUpdate::Completed {
                 child_session_id: child_sid.clone(),
-                summary: crate::presentation::inline_preview(summary, 159),
+                summary: astrcode_core::types::inline_preview(summary, 159),
             },
         )
         .await
@@ -832,137 +914,22 @@ impl ChildSessionCoordinator {
                 continue;
             };
             #[cfg(any(test, feature = "testing"))]
-            self.pause_completion_claim_for_test().await;
+            self.test_pauses.wait(TestPauseKind::Claim).await;
 
-            let completion = guard.completion().await;
-            if !guard.child_is_settled() {
-                let settled = scheduler
-                    .release_completed_execution_in_operation(
-                        &operation,
-                        guard.turn_id(),
-                        completion.finalization.as_ref(),
-                    )
-                    .await;
-                match settled {
-                    Ok(true) => {
-                        guard.mark_child_settled();
-                        #[cfg(any(test, feature = "testing"))]
-                        if guard.has_terminal_waiter() {
-                            self.pause_sync_settled_for_test().await;
-                        }
+            if self
+                .settle_claimed_guard(
+                    &guard,
+                    &mut claim,
+                    ClaimedGuardContext::Drain {
+                        scheduler,
+                        operation,
                     },
-                    Ok(false) => {
-                        if self.completion_turn_is_durably_settled(&guard).await {
-                            guard.mark_child_settled();
-                            #[cfg(any(test, feature = "testing"))]
-                            if guard.has_terminal_waiter() {
-                                self.pause_sync_settled_for_test().await;
-                            }
-                        } else {
-                            let superseded = self.completion_was_superseded_by_close(&guard).await;
-                            if superseded {
-                                claim.commit();
-                            } else {
-                                self.restore_completion_guard(Arc::clone(&guard));
-                                claim.commit();
-                            }
-                            guard.finish_terminal(Err(format!(
-                                "completion ownership was lost for session {}, turn {}",
-                                guard.child_session_id(),
-                                guard.turn_id()
-                            )));
-                            drop(operation);
-                            tracing::warn!(
-                                child_session_id = %guard.child_session_id(),
-                                turn_id = %guard.turn_id(),
-                                superseded,
-                                "child completion lost registry ownership"
-                            );
-                            continue;
-                        }
-                    },
-                    Err(error) => {
-                        let superseded = self.completion_was_superseded_by_close(&guard).await;
-                        if superseded {
-                            claim.commit();
-                        } else {
-                            self.restore_completion_guard(Arc::clone(&guard));
-                            claim.commit();
-                        }
-                        guard.finish_terminal(Err(error.to_string()));
-                        drop(operation);
-                        tracing::error!(
-                            child_session_id = %guard.child_session_id(),
-                            turn_id = %guard.turn_id(),
-                            %error,
-                            superseded,
-                            "failed to settle child completion"
-                        );
-                        continue;
-                    },
-                }
-            }
-
-            if let Err(error) = self.write_terminal_for_guard(&guard, &completion).await {
-                let conflict = matches!(&error, TurnScheduleError::ChildRelationConflict { .. });
-                if conflict {
-                    claim.commit();
-                } else {
-                    self.restore_completion_guard(Arc::clone(&guard));
-                    claim.commit();
-                }
-                guard.finish_terminal(Err(error.to_string()));
-                drop(operation);
-                tracing::warn!(
-                    parent_session_id = %guard.parent_session_id(),
-                    child_session_id = %guard.child_session_id(),
-                    %error,
-                    conflict,
-                    "failed to persist child terminal"
-                );
+                )
+                .await
+                .is_err()
+            {
                 continue;
             }
-            if guard.cleanup_policy() == ChildCleanup::Recycle {
-                if let Err(error) = scheduler
-                    .recycle_settled_session_in_operation(operation)
-                    .await
-                {
-                    guard.force_recycle_on_completion();
-                    self.restore_completion_guard(Arc::clone(&guard));
-                    claim.commit();
-                    guard.finish_terminal(Err(error.to_string()));
-                    tracing::warn!(
-                        parent_session_id = %guard.parent_session_id(),
-                        session_id = %guard.child_session_id(),
-                        %error,
-                        "failed to recycle settled child session; guard ownership retained"
-                    );
-                    continue;
-                }
-            } else {
-                match scheduler
-                    .start_next_after_settle_in_operation(operation)
-                    .await
-                {
-                    Ok(next) => {
-                        scheduler.watch_queued_if_any(guard.child_session_id().clone(), next);
-                    },
-                    Err(error) => {
-                        self.restore_completion_guard(Arc::clone(&guard));
-                        claim.commit();
-                        guard.finish_terminal(Err(error.to_string()));
-                        tracing::warn!(
-                            parent_session_id = %guard.parent_session_id(),
-                            child_session_id = %guard.child_session_id(),
-                            %error,
-                            "failed to start queued child input; guard ownership retained"
-                        );
-                        continue;
-                    },
-                }
-            }
-            guard.finish_terminal(Ok(()));
-            claim.commit();
 
             if guard.notify_text().is_some() {
                 let message = build_background_agent_notification(&guard).await;
@@ -990,68 +957,34 @@ impl ChildSessionCoordinator {
         admission: crate::task_utils::OwnedTaskAdmission,
         handle: TurnHandle,
         config: ChildSessionCompletionConfig,
-    ) {
+        terminal_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ) -> Arc<ChildSessionCompletionGuard> {
         let parent_sid = config.parent_session_id.clone();
-        let guard = Arc::new(ChildSessionCompletionGuard::new(&handle, config));
+        let guard = Arc::new(ChildSessionCompletionGuard::new(
+            &handle,
+            config,
+            terminal_tx,
+        ));
         self.by_parent
             .lock()
             .entry(parent_sid)
             .or_default()
             .push(Arc::clone(&guard));
         #[cfg(any(test, feature = "testing"))]
-        self.pause_registration_for_test().await;
+        self.test_pauses.wait(TestPauseKind::Registration).await;
         guard.start(admission, handle, self.completed_tx.clone());
-    }
-
-    fn register_sync_completion_guard(
-        &self,
-        admission: crate::task_utils::OwnedTaskAdmission,
-        handle: TurnHandle,
-        config: ChildSessionCompletionConfig,
-    ) -> (
-        Arc<ChildSessionCompletionGuard>,
-        tokio::sync::oneshot::Receiver<Result<(), String>>,
-    ) {
-        let parent_sid = config.parent_session_id.clone();
-        let (guard, terminal_rx) = ChildSessionCompletionGuard::new_sync(&handle, config);
-        let guard = Arc::new(guard);
-        self.by_parent
-            .lock()
-            .entry(parent_sid)
-            .or_default()
-            .push(Arc::clone(&guard));
-        guard.start(admission, handle, self.completed_tx.clone());
-        (guard, terminal_rx)
+        guard
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn pause_next_registration(
+    pub(crate) fn pause_next(
         &self,
+        kind: TestPauseKind,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        Self::install_pause(&self.registration_pause)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn pause_next_claim(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        Self::install_pause(&self.claim_pause)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn pause_next_sync_settled(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        Self::install_pause(&self.sync_settled_pause)
+        self.test_pauses.arm(kind)
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1062,46 +995,6 @@ impl ChildSessionCoordinator {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn completed_guard_count(&self, parent_sid: &SessionId) -> usize {
         self.completed_guard_candidates(parent_sid).len()
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    fn install_pause(
-        target: &Mutex<Option<CompletionGuardPause>>,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *target.lock() = Some(CompletionGuardPause {
-            reached: reached_tx,
-            release: release_rx,
-        });
-        (reached_rx, release_tx)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    async fn pause_registration_for_test(&self) {
-        Self::wait_for_pause(&self.registration_pause).await;
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    async fn pause_completion_claim_for_test(&self) {
-        Self::wait_for_pause(&self.claim_pause).await;
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    async fn pause_sync_settled_for_test(&self) {
-        Self::wait_for_pause(&self.sync_settled_pause).await;
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    async fn wait_for_pause(target: &Mutex<Option<CompletionGuardPause>>) {
-        let Some(pause) = target.lock().take() else {
-            return;
-        };
-        let _ = pause.reached.send(());
-        let _ = pause.release.await;
     }
 
     fn completed_guard_candidates(&self, parent_sid: &SessionId) -> CompletionGuards {
@@ -1203,8 +1096,251 @@ impl ChildSessionCoordinator {
 
     fn restore_claimed_guards(&self, guards: Vec<ClaimedCompletionGuard>) {
         for mut claimed in guards {
-            self.restore_completion_guard(Arc::clone(&claimed.guard));
-            claimed.claim.commit();
+            claimed.claim.retry(self);
+        }
+    }
+
+    fn release_claim_on_error(
+        &self,
+        guard: &ChildSessionCompletionGuard,
+        claim: &mut CompletionClaimLease,
+        discard_guard: bool,
+        error: &str,
+    ) {
+        if discard_guard {
+            claim.commit();
+        } else {
+            claim.retry(self);
+        }
+        guard.finish_terminal(Err(error.to_owned()));
+    }
+
+    async fn settle_claimed_guard(
+        &self,
+        guard: &Arc<ChildSessionCompletionGuard>,
+        claim: &mut CompletionClaimLease,
+        ctx: ClaimedGuardContext<'_>,
+    ) -> Result<(), TurnScheduleError> {
+        let completion = guard.completion().await;
+        self.ensure_guard_child_settled(guard, claim, &completion, &ctx)
+            .await?;
+        self.persist_guard_terminal(guard, claim, &completion, &ctx)
+            .await?;
+        match ctx {
+            ClaimedGuardContext::Drain {
+                scheduler,
+                operation,
+            } => {
+                self.advance_or_recycle_after_settle(
+                    guard,
+                    claim,
+                    scheduler,
+                    operation,
+                    ClaimedCompletionAction::DrainCompleted,
+                )
+                .await?;
+            },
+            ClaimedGuardContext::Cascade {
+                scheduler,
+                operation,
+                action,
+            } => {
+                self.advance_or_recycle_after_settle(guard, claim, scheduler, operation, action)
+                    .await?;
+            },
+            ClaimedGuardContext::TreeShutdown { .. } => {},
+        }
+        guard.finish_terminal(Ok(()));
+        claim.commit();
+        Ok(())
+    }
+
+    async fn ensure_guard_child_settled(
+        &self,
+        guard: &ChildSessionCompletionGuard,
+        claim: &mut CompletionClaimLease,
+        completion: &ChildCompletion,
+        ctx: &ClaimedGuardContext<'_>,
+    ) -> Result<(), TurnScheduleError> {
+        if guard.child_is_settled() {
+            return Ok(());
+        }
+        match ctx {
+            ClaimedGuardContext::TreeShutdown { settled_sessions } => {
+                if settled_sessions.contains(guard.child_session_id())
+                    || self.completion_turn_is_durably_settled(guard).await
+                {
+                    guard.mark_child_settled();
+                    return Ok(());
+                }
+                let error = TurnScheduleError::CompletionOwnershipLost {
+                    session_id: guard.child_session_id().clone(),
+                    turn_id: guard.turn_id().clone(),
+                };
+                self.release_claim_on_error(guard, claim, false, &error.to_string());
+                Err(error)
+            },
+            ClaimedGuardContext::Drain {
+                scheduler,
+                operation,
+            }
+            | ClaimedGuardContext::Cascade {
+                scheduler,
+                operation,
+                ..
+            } => {
+                let is_drain = matches!(ctx, ClaimedGuardContext::Drain { .. });
+                match scheduler
+                    .release_completed_execution_in_operation(
+                        operation,
+                        guard.turn_id(),
+                        completion.finalization.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        guard.mark_child_settled();
+                        #[cfg(any(test, feature = "testing"))]
+                        if is_drain && guard.has_terminal_waiter() {
+                            self.test_pauses.wait(TestPauseKind::SyncSettled).await;
+                        }
+                        Ok(())
+                    },
+                    Ok(false) => {
+                        if self.completion_turn_is_durably_settled(guard).await {
+                            guard.mark_child_settled();
+                            #[cfg(any(test, feature = "testing"))]
+                            if is_drain && guard.has_terminal_waiter() {
+                                self.test_pauses.wait(TestPauseKind::SyncSettled).await;
+                            }
+                            return Ok(());
+                        }
+                        let superseded =
+                            is_drain && self.completion_was_superseded_by_close(guard).await;
+                        let error = TurnScheduleError::CompletionOwnershipLost {
+                            session_id: guard.child_session_id().clone(),
+                            turn_id: guard.turn_id().clone(),
+                        };
+                        self.release_claim_on_error(guard, claim, superseded, &error.to_string());
+                        if is_drain {
+                            tracing::warn!(
+                                child_session_id = %guard.child_session_id(),
+                                turn_id = %guard.turn_id(),
+                                superseded,
+                                "child completion lost registry ownership"
+                            );
+                        }
+                        Err(error)
+                    },
+                    Err(error) => {
+                        let superseded =
+                            is_drain && self.completion_was_superseded_by_close(guard).await;
+                        self.release_claim_on_error(guard, claim, superseded, &error.to_string());
+                        if is_drain {
+                            tracing::error!(
+                                child_session_id = %guard.child_session_id(),
+                                turn_id = %guard.turn_id(),
+                                %error,
+                                superseded,
+                                "failed to settle child completion"
+                            );
+                        }
+                        Err(error)
+                    },
+                }
+            },
+        }
+    }
+
+    async fn persist_guard_terminal(
+        &self,
+        guard: &ChildSessionCompletionGuard,
+        claim: &mut CompletionClaimLease,
+        completion: &ChildCompletion,
+        ctx: &ClaimedGuardContext<'_>,
+    ) -> Result<(), TurnScheduleError> {
+        let action = match ctx {
+            ClaimedGuardContext::Cascade { action, .. } => *action,
+            _ => ClaimedCompletionAction::DrainCompleted,
+        };
+        let result = if action == ClaimedCompletionAction::DrainCompleted {
+            self.write_terminal_for_guard(guard, completion).await
+        } else {
+            let terminal_error = if completion.outcome == ChildOutcome::TimedOut {
+                "abort timed out"
+            } else {
+                "aborted"
+            };
+            self.record_failed(
+                guard.parent_session_id(),
+                guard.child_session_id(),
+                terminal_error,
+            )
+            .await
+        };
+        if let Err(error) = result {
+            let is_drain = matches!(ctx, ClaimedGuardContext::Drain { .. });
+            let discard =
+                is_drain && matches!(&error, TurnScheduleError::ChildRelationConflict { .. });
+            self.release_claim_on_error(guard, claim, discard, &error.to_string());
+            if is_drain {
+                tracing::warn!(
+                    parent_session_id = %guard.parent_session_id(),
+                    child_session_id = %guard.child_session_id(),
+                    %error,
+                    conflict = discard,
+                    "failed to persist child terminal"
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn advance_or_recycle_after_settle(
+        &self,
+        guard: &ChildSessionCompletionGuard,
+        claim: &mut CompletionClaimLease,
+        scheduler: &TurnScheduler,
+        operation: SessionOperationGuard,
+        action: ClaimedCompletionAction,
+    ) -> Result<(), TurnScheduleError> {
+        if action == ClaimedCompletionAction::DrainCompleted
+            && guard.cleanup_policy() == ChildCleanup::Keep
+        {
+            match scheduler
+                .start_next_after_settle_in_operation(operation)
+                .await
+            {
+                Ok(next) => {
+                    scheduler.watch_queued_if_any(guard.child_session_id().clone(), next);
+                    Ok(())
+                },
+                Err(error) => {
+                    self.release_claim_on_error(guard, claim, false, &error.to_string());
+                    tracing::warn!(
+                        parent_session_id = %guard.parent_session_id(),
+                        child_session_id = %guard.child_session_id(),
+                        %error,
+                        "failed to start queued child input; guard ownership retained"
+                    );
+                    Err(error)
+                },
+            }
+        } else if let Err(error) =
+            Box::pin(scheduler.recycle_settled_session_in_operation(operation)).await
+        {
+            guard.force_recycle_on_completion();
+            self.release_claim_on_error(guard, claim, false, &error.to_string());
+            tracing::warn!(
+                parent_session_id = %guard.parent_session_id(),
+                session_id = %guard.child_session_id(),
+                %error,
+                "failed to recycle settled child session; guard ownership retained"
+            );
+            Err(error)
+        } else {
+            Ok(())
         }
     }
 
@@ -1303,36 +1439,14 @@ impl ChildSessionCoordinator {
         let mut first_error = None;
         for claimed in shutdown.guards.iter_mut().rev() {
             let guard = &claimed.guard;
-            if settled_sessions.contains(guard.child_session_id()) {
-                guard.mark_child_settled();
-            }
-            if !guard.child_is_settled() && self.completion_turn_is_durably_settled(guard).await {
-                guard.mark_child_settled();
-            }
-            if !guard.child_is_settled() {
-                let error = TurnScheduleError::CompletionOwnershipLost {
-                    session_id: guard.child_session_id().clone(),
-                    turn_id: guard.turn_id().clone(),
-                };
-                guard.finish_terminal(Err(error.to_string()));
-                self.restore_completion_guard(Arc::clone(guard));
-                claimed.claim.commit();
-                if first_error.is_none() {
-                    first_error = Some(error);
-                } else {
-                    tracing::warn!(
-                        child_session_id = %guard.child_session_id(),
-                        turn_id = %guard.turn_id(),
-                        "additional session tree completion ownership failure"
-                    );
-                }
-                continue;
-            }
-            let completion = guard.completion().await;
-            if let Err(error) = self.write_terminal_for_guard(guard, &completion).await {
-                guard.finish_terminal(Err(error.to_string()));
-                self.restore_completion_guard(Arc::clone(guard));
-                claimed.claim.commit();
+            if let Err(error) = self
+                .settle_claimed_guard(
+                    guard,
+                    &mut claimed.claim,
+                    ClaimedGuardContext::TreeShutdown { settled_sessions },
+                )
+                .await
+            {
                 if first_error.is_none() {
                     first_error = Some(error);
                 } else {
@@ -1340,12 +1454,9 @@ impl ChildSessionCoordinator {
                         parent_session_id = %guard.parent_session_id(),
                         child_session_id = %guard.child_session_id(),
                         %error,
-                        "additional child terminal persistence failure"
+                        "additional child settlement failure during session tree shutdown"
                     );
                 }
-            } else {
-                guard.finish_terminal(Ok(()));
-                claimed.claim.commit();
             }
         }
         if let Some(error) = first_error {
@@ -1422,7 +1533,7 @@ impl ChildSessionCoordinator {
                     any_shutdown_requested_by_cascade = true;
                     candidate.request_shutdown();
                     #[cfg(any(test, feature = "testing"))]
-                    self.pause_completion_claim_for_test().await;
+                    self.test_pauses.wait(TestPauseKind::Claim).await;
                 }
                 if visited.insert(child_session_id.clone()) {
                     stack.push(child_session_id.clone());
@@ -1503,92 +1614,29 @@ impl ChildSessionCoordinator {
                 mut claim,
                 action,
             } = claimed;
-            let child_sid = guard.child_session_id();
-            let parent_sid = guard.parent_session_id();
-            let completion = guard.completion().await;
-            if !guard.child_is_settled() {
-                match scheduler
-                    .release_completed_execution_in_operation(
-                        &operation,
-                        guard.turn_id(),
-                        completion.finalization.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(true) => guard.mark_child_settled(),
-                    Ok(false) => {
-                        let error = TurnScheduleError::CompletionOwnershipLost {
-                            session_id: child_sid.clone(),
-                            turn_id: guard.turn_id().clone(),
-                        };
-                        guard.finish_terminal(Err(error.to_string()));
-                        self.restore_completion_guard(Arc::clone(&guard));
-                        claim.commit();
-                        self.restore_claimed_guards(guards);
-                        return Err(error);
+            if let Err(error) = self
+                .settle_claimed_guard(
+                    &guard,
+                    &mut claim,
+                    ClaimedGuardContext::Cascade {
+                        scheduler,
+                        operation,
+                        action,
                     },
-                    Err(error) => {
-                        guard.finish_terminal(Err(error.to_string()));
-                        self.restore_completion_guard(Arc::clone(&guard));
-                        claim.commit();
-                        self.restore_claimed_guards(guards);
-                        return Err(error);
-                    },
-                }
-            }
-            let terminal_result = if action == ClaimedCompletionAction::DrainCompleted {
-                self.write_terminal_for_guard(&guard, &completion).await
-            } else {
-                let terminal_error = if completion.outcome == ChildOutcome::TimedOut {
-                    "abort timed out"
-                } else {
-                    "aborted"
-                };
-                self.record_failed(parent_sid, child_sid, terminal_error)
-                    .await
-            };
-            if let Err(error) = terminal_result {
-                guard.finish_terminal(Err(error.to_string()));
-                self.restore_completion_guard(Arc::clone(&guard));
-                claim.commit();
-                self.restore_claimed_guards(guards);
-                return Err(error);
-            }
-            if action == ClaimedCompletionAction::DrainCompleted
-                && guard.cleanup_policy() == ChildCleanup::Keep
-            {
-                match scheduler
-                    .start_next_after_settle_in_operation(operation)
-                    .await
-                {
-                    Ok(next) => scheduler.watch_queued_if_any(child_sid.clone(), next),
-                    Err(error) => {
-                        guard.finish_terminal(Err(error.to_string()));
-                        self.restore_completion_guard(Arc::clone(&guard));
-                        claim.commit();
-                        self.restore_claimed_guards(guards);
-                        return Err(error);
-                    },
-                }
-            } else if let Err(error) = scheduler
-                .recycle_settled_session_in_operation(operation)
+                )
                 .await
             {
-                guard.force_recycle_on_completion();
-                guard.finish_terminal(Err(error.to_string()));
-                self.restore_completion_guard(Arc::clone(&guard));
-                claim.commit();
                 self.restore_claimed_guards(guards);
                 return Err(error);
             }
-            guard.finish_terminal(Ok(()));
-            claim.commit();
 
             if action == ClaimedCompletionAction::DrainCompleted && guard.notify_text().is_some() {
                 let message = build_background_agent_notification(&guard).await;
                 let notification_scheduler = TurnScheduler::clone(scheduler);
-                let parent_session_id = parent_sid.clone();
-                let child_session_id = child_sid.clone();
+                let parent_session_id = guard.parent_session_id().clone();
+                let child_session_id = guard.child_session_id().clone();
+                let parent_sid = parent_session_id.clone();
+                let child_sid = child_session_id.clone();
                 if let Err(error) =
                     scheduler.spawn_owned_named("child_completion_notification", async move {
                         if let Err(error) = notification_scheduler
@@ -1697,11 +1745,9 @@ fn map_start_turn_error(error: TurnScheduleError) -> SessionApiError {
     }
 }
 
-fn map_recycled_access_error(error: SessionManagerError) -> SessionApiError {
+pub(crate) fn map_session_storage_error(error: SessionManagerError) -> SessionApiError {
     match error {
-        SessionManagerError::Storage(astrcode_storage::StorageError::NotFound(_)) => {
-            SessionApiError::NotFound(error.to_string())
-        },
+        error if error.is_not_found() => SessionApiError::NotFound(error.to_string()),
         SessionManagerError::Storage(astrcode_storage::StorageError::Unsupported(reason)) => {
             SessionApiError::Unsupported(reason)
         },

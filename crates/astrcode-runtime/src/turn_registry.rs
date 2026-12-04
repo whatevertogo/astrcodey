@@ -69,7 +69,7 @@ impl TurnRegistry {
     }
 
     /// 仅在 turn_id 匹配时移除。
-    pub fn remove_if_matches(&self, session_id: &SessionId, turn_id: &TurnId) -> Option<()> {
+    pub(crate) fn remove_if_matches(&self, session_id: &SessionId, turn_id: &TurnId) -> Option<()> {
         let mut entries = self.entries.lock();
         if entries
             .get(session_id)
@@ -82,7 +82,7 @@ impl TurnRegistry {
     }
 
     /// 请求活跃 turn 协作式 shutdown，不移除 registry。
-    pub fn request_shutdown(&self, session_id: &SessionId) -> Option<TurnId> {
+    pub(crate) fn request_shutdown(&self, session_id: &SessionId) -> Option<TurnId> {
         let (turn_id, shutdown_handle) = {
             let entries = self.entries.lock();
             let entry = entries.get(session_id)?;
@@ -99,7 +99,7 @@ impl TurnRegistry {
     }
 
     /// 强制终止匹配的运行中 turn，但保留 registry ownership，直到 durable 收尾成功。
-    pub fn force_kill_if_running(
+    pub(crate) fn force_kill_if_running(
         &self,
         session_id: &SessionId,
         expected_turn_id: &TurnId,
@@ -132,7 +132,7 @@ impl TurnRegistry {
         })
     }
 
-    pub fn active_finalization(&self, session_id: &SessionId) -> Option<TurnFinalization> {
+    pub(crate) fn active_finalization(&self, session_id: &SessionId) -> Option<TurnFinalization> {
         self.entries
             .lock()
             .get(session_id)
@@ -161,7 +161,10 @@ impl TurnRegistry {
     }
 
     /// 获取指定 session 的活跃 turn 与 session。
-    pub fn active_execution(&self, session_id: &SessionId) -> Option<(TurnId, Arc<Session>)> {
+    pub(crate) fn active_execution(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(TurnId, Arc<Session>)> {
         self.entries
             .lock()
             .get(session_id)

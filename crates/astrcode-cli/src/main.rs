@@ -91,11 +91,7 @@ async fn bootstrap_server_app(transport_profile: TransportProfile) -> Arc<Server
     })
     .await
     {
-        Ok(runtime) => {
-            let app = ServerApp::new(Arc::new(runtime));
-            app.initialize().await;
-            app
-        },
+        Ok(runtime) => ServerApp::new(Arc::new(runtime)),
         Err(e) => {
             tracing::error!("Bootstrap failed: {e}");
             std::process::exit(1);

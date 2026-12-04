@@ -292,12 +292,6 @@ export type ConversationDelta =
       delta: string
     }
   | { kind: 'thinkingDelta'; blockId: string; delta: string }
-  | {
-      kind: 'patchArguments'
-      blockId: string
-      arguments: string
-      argumentsJson?: Record<string, unknown>
-    }
   | { kind: 'agentSessionUpdated'; agentSession: AgentSessionUpdate }
   | { kind: 'agentSessionRemoved'; childSessionId: string }
   | { kind: 'statusItemUpdate'; id: string; text: string }

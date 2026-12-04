@@ -291,18 +291,6 @@ pub struct SlashCommandInfoDto {
     pub execution: crate::wire::CommandExecutionDto,
 }
 
-/// 被遮蔽的命令诊断。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShadowedSlashCommandDto {
-    pub name: String,
-    pub active_extension_id: String,
-    pub active_priority: i32,
-    pub shadowed_extension_id: String,
-    pub shadowed_priority: i32,
-}
-
 /// Fork a session from the latest durable event or an explicit durable sequence.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[cfg_attr(feature = "typescript", ts(optional_fields))]
@@ -586,14 +574,6 @@ pub enum ConversationDeltaDto {
     },
     /// 服务端检测到 receiver lag，客户端应重新拉全量 snapshot。
     RehydrateRequired,
-    /// 更新 toolCall block 的 arguments 字段（用于折叠摘要行显示参数）。
-    PatchArguments {
-        block_id: String,
-        arguments: String,
-        /// 原始 JSON 参数，供前端结构化解析（如 agent 工具的 task/agent 提取）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        arguments_json: Option<serde_json::Value>,
-    },
     ToolArgumentsDelta {
         call_id: String,
         delta: String,

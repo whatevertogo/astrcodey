@@ -15,7 +15,7 @@ pub use context::{
     CompactError, CompactResult, CompactRetainedContext, CompactSkipReason,
     CompactSummaryRenderOptions, ContextSnapshot, is_prompt_too_long_message,
 };
-pub use context_assembler::{ContextAssembler, ContextPrepareInput, PreparedContext};
+pub use context_assembler::{ContextPrepareInput, should_auto_compact};
 
 pub mod compaction;
 mod context;

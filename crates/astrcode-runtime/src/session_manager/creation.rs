@@ -35,7 +35,7 @@ impl SessionManager {
         self.create_with_tool_selection(working_dir, None).await
     }
 
-    pub async fn create_with_tool_selection(
+    pub(crate) async fn create_with_tool_selection(
         &self,
         working_dir: &str,
         tool_selection: Option<&SessionToolSelection>,
@@ -45,7 +45,7 @@ impl SessionManager {
     }
 
     /// 创建扩展持有的顶层会话(宿主入口:`SessionOperations::create_root_session`)。
-    pub async fn create_for_extension(
+    pub(crate) async fn create_for_extension(
         &self,
         request: CreateRootSessionRequest,
     ) -> Result<Session, SessionManagerError> {

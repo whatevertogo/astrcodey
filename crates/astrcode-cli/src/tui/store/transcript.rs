@@ -3,7 +3,7 @@
 use crate::tui::render::RenderSpec;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MessageRole {
+pub(crate) enum MessageRole {
     User,
     Assistant,
     Tool,
@@ -12,75 +12,50 @@ pub enum MessageRole {
 }
 
 #[derive(Debug, Clone)]
-pub struct MessageBody {
+pub(crate) struct MessageBody {
     plain: String,
     render: Option<RenderSpec>,
-    /// 扩展自定义消息类型标识，用于分发到 MessageRendererRegistry。
-    pub custom_type: Option<String>,
-    /// 扩展自定义消息 payload（JSON），供 MessageRenderer 消费。
-    pub payload: Option<serde_json::Value>,
 }
 
 impl MessageBody {
-    pub fn text(text: String) -> Self {
+    pub(crate) fn text(text: String) -> Self {
         Self {
             plain: text,
             render: None,
-            custom_type: None,
-            payload: None,
         }
     }
 
-    pub fn plain_text(&self) -> &str {
-        &self.plain
-    }
-
-    pub fn render_spec(&self) -> Option<&RenderSpec> {
-        self.render.as_ref()
-    }
-
-    pub fn set_text(&mut self, text: String) {
-        self.plain = text;
-        self.render = None;
-        self.custom_type = None;
-        self.payload = None;
-    }
-
-    pub fn set_render(&mut self, spec: RenderSpec, fallback: String) {
-        self.plain = if fallback.is_empty() {
+    pub(crate) fn render(spec: RenderSpec, fallback: String) -> Self {
+        let plain = if fallback.is_empty() {
             spec.plain_text_fallback()
         } else {
             fallback
         };
-        self.render = Some(spec);
-    }
-
-    /// 创建携带自定义类型的消息体，供 `MessageRendererRegistry` 分发渲染。
-    ///
-    /// `custom_type` 对应 [`MessageRendererRegistry`] 中注册的键。
-    /// `payload` 是传给渲染器的 JSON 数据。
-    /// `fallback` 是渲染器不可用时的纯文本降级内容。
-    pub fn with_custom(custom_type: String, payload: serde_json::Value, fallback: String) -> Self {
         Self {
-            plain: fallback,
-            render: None,
-            custom_type: Some(custom_type),
-            payload: Some(payload),
+            plain,
+            render: Some(spec),
         }
     }
+
+    pub(crate) fn plain_text(&self) -> &str {
+        &self.plain
+    }
+
+    pub(crate) fn render_spec(&self) -> Option<&RenderSpec> {
+        self.render.as_ref()
+    }
 }
 
 #[derive(Debug, Clone)]
-pub struct Message {
-    pub role: MessageRole,
-    pub label: String,
-    pub body: MessageBody,
-    pub is_streaming: bool,
-    pub key: Option<String>,
+pub(crate) struct Message {
+    pub(crate) role: MessageRole,
+    pub(crate) label: String,
+    pub(crate) body: MessageBody,
+    pub(crate) is_streaming: bool,
 }
 
 #[derive(Debug, Clone)]
-pub enum ScrollbackEntry {
+pub(crate) enum ScrollbackEntry {
     Message(Box<Message>),
     StreamHeader,
     StreamText { role: MessageRole, text: String },

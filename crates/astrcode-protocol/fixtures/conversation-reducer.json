@@ -55,12 +55,9 @@
         "value": "5"
       },
       "delta": {
-        "kind": "patchArguments",
-        "blockId": "tool-contract",
-        "arguments": "Cargo.toml",
-        "argumentsJson": {
-          "path": "Cargo.toml"
-        }
+        "kind": "toolArgumentsDelta",
+        "callId": "tool-contract",
+        "delta": "{\"path\":\"Cargo.toml\"}"
       }
     },
     {

@@ -25,11 +25,4 @@ impl CommandHandler {
         };
         self.abort_session(session_id).await
     }
-
-    pub(in crate::handler) async fn repair_stale_session(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<(), HandlerError> {
-        self.session_commands.repair_stale_session(session_id).await
-    }
 }

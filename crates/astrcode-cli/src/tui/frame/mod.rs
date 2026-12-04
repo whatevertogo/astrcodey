@@ -1,3 +1,3 @@
 //! TUI input/draw event stream.
 
-pub mod event_stream;
+pub(crate) mod event_stream;

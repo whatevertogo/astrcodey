@@ -103,7 +103,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         KeybindingDto,
         StatusItemDto,
         SlashCommandInfoDto,
-        ShadowedSlashCommandDto,
         ForkSessionRequest,
         SessionListItemDto,
         SessionListResponseDto,
@@ -188,12 +187,10 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ExtensionHttpMethodDto,
         ProviderWireFormatDto,
         ProviderAuthSchemeDto,
-        ThinkingLevelDto,
         AgentSessionStatusDto,
         ExtensionCapabilityDto,
         SessionCommandKindDto,
         ToolOriginDto,
-        ExecutionModeDto,
         DirectoryEntryDto,
         DirectoryRootDto,
         ListDirectoriesResponseDto,
@@ -241,7 +238,6 @@ fn write_wire_values(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         "PROVIDER_AUTH_SCHEMES",
         ProviderAuthSchemeDto::ALL,
     )?;
-    push_wire_values(&mut output, "THINKING_LEVELS", ThinkingLevelDto::ALL)?;
     push_wire_values(
         &mut output,
         "AGENT_SESSION_STATUSES",
@@ -253,7 +249,6 @@ fn write_wire_values(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ExtensionCapabilityDto::ALL,
     )?;
     push_wire_values(&mut output, "TOOL_ORIGINS", ToolOriginDto::ALL)?;
-    push_wire_values(&mut output, "EXECUTION_MODES", ExecutionModeDto::ALL)?;
     push_wire_values(
         &mut output,
         "BLOCK_STATUSES",

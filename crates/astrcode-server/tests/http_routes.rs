@@ -43,8 +43,8 @@ use astrcode_server::{
     http::router as app_router,
     test_support::{
         ChildSessionCoordinator, ConfigManager, MAX_PROMPT_TEXT_BYTES, SessionManager,
-        TurnRegistry, TurnScheduler, assemble_server_runtime, router_with_event_bus,
-        session_started_event_for_test,
+        TurnRegistry, TurnScheduler, assemble_server_runtime, bind_config_event_bus_for_test,
+        router_with_event_bus, session_started_event_for_test, shutdown_extensions_for_test,
     },
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
@@ -63,7 +63,7 @@ use http_body_util::BodyExt;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
-fn router(runtime: Arc<ServerRuntime>) -> Result<Router, astrcode_server::http::HttpServerError> {
+fn router(runtime: Arc<ServerRuntime>) -> Router {
     app_router(ServerApp::new(runtime))
 }
 
@@ -211,7 +211,7 @@ fn summary_llm() -> ScriptedLlm {
 #[tokio::test]
 async fn http_routes_do_not_require_auth_token() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let no_auth = app
         .clone()
@@ -230,7 +230,7 @@ async fn http_routes_do_not_require_auth_token() {
 #[tokio::test]
 async fn cors_allows_supported_tauri_origins_only() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(runtime).unwrap();
+    let app = router(runtime);
 
     for origin in [
         "tauri://localhost",
@@ -291,7 +291,7 @@ async fn cors_allows_supported_tauri_origins_only() {
 #[tokio::test]
 async fn session_tools_are_applied_at_creation_reconfigured_and_validated() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let created = post_json_owned(
         app.clone(),
         "/api/sessions",
@@ -380,7 +380,7 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
         vec![Arc::new(HttpRoutesExtension)],
     )
     .await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let public = app
         .clone()
@@ -467,7 +467,7 @@ async fn extension_http_routes_allow_only_declared_public_routes() {
 #[tokio::test]
 async fn provider_catalog_route_returns_endpoint_presets() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let catalog = get_json::<ProviderCatalogResponseDto>(app, "/api/config/provider-catalog").await;
 
@@ -515,7 +515,7 @@ async fn provider_catalog_route_returns_endpoint_presets() {
 #[tokio::test]
 async fn profile_upsert_and_remove_persist_and_clear_active_profile() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let body = serde_json::json!({
         "name": "qwen-test",
         "providerKind": "qwen",
@@ -556,7 +556,7 @@ async fn profile_upsert_and_remove_persist_and_clear_active_profile() {
 #[tokio::test]
 async fn concurrent_config_updates_preserve_both_profiles() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let first = post_json_owned(
         app.clone(),
         "/api/config/profiles/upsert",
@@ -606,7 +606,7 @@ async fn concurrent_config_updates_preserve_both_profiles() {
 #[tokio::test]
 async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let body = serde_json::json!({
         "name": "openai-compatible",
         "providerKind": "openai-compatible",
@@ -686,7 +686,7 @@ async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
 #[tokio::test]
 async fn model_options_rejects_unknown_profile() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let body = serde_json::json!({
         "profileName": "nonexistent",
         "modelId": "test",
@@ -705,7 +705,7 @@ async fn model_options_rejects_unknown_profile() {
 #[tokio::test]
 async fn model_options_rejects_unknown_model() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // First create a profile
     let body = serde_json::json!({
@@ -738,7 +738,7 @@ async fn model_options_rejects_unknown_model() {
 #[tokio::test]
 async fn model_options_rejects_thinking_without_capability() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // openai-compatible has no built-in thinking capability
     let body = serde_json::json!({
@@ -771,7 +771,7 @@ async fn model_options_rejects_thinking_without_capability() {
 #[tokio::test]
 async fn model_options_persists_thinking() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // deepseek has built-in thinking capability (OpenAiChat, toggle-only)
     let deepseek_default_model = "deepseek-v4-flash";
@@ -821,7 +821,7 @@ async fn model_options_persists_thinking() {
 #[tokio::test]
 async fn model_options_can_disable_thinking() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // Use deepseek which has a built-in thinking capability
     let deepseek_default_model = "deepseek-v4-flash";
@@ -905,7 +905,7 @@ async fn model_options_can_disable_thinking() {
 #[tokio::test]
 async fn model_options_null_thinking_restores_model_default() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let deepseek_default_model = "deepseek-v4-flash";
     let body = serde_json::json!({
@@ -946,7 +946,7 @@ async fn model_options_null_thinking_restores_model_default() {
 #[tokio::test]
 async fn get_config_exposes_thinking_and_capability() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // deepseek has built-in thinking capability (OpenAiChat mapping)
     let deepseek_default_model = "deepseek-v4-flash";
@@ -999,7 +999,7 @@ async fn get_config_exposes_thinking_and_capability() {
 #[tokio::test]
 async fn profile_upsert_supports_multiple_models_preserves_options_and_renames() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // 1. 新增包含多个模型和显式限制参数的 profile，并激活其中一个模型
     let create_body = serde_json::json!({
@@ -1136,7 +1136,7 @@ async fn profile_upsert_supports_multiple_models_preserves_options_and_renames()
 #[tokio::test]
 async fn get_and_configure_session_model_roundtrip_and_errors() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let upsert_body = serde_json::json!({
         "name": "ds-session",
@@ -1281,7 +1281,7 @@ async fn profile_fetch_models_and_targeted_model_test_work_against_mock_upstream
     });
 
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let upsert_body = serde_json::json!({
         "name": "mock-openai",
@@ -1346,7 +1346,7 @@ cacheTtlSecs = 600
 "#,
     )
     .unwrap();
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let reload_resp = post_json(app.clone(), "/api/config/reload", "{}").await;
     assert_eq!(reload_resp.status(), StatusCode::OK);
 
@@ -1498,7 +1498,7 @@ cacheTtlSecs = 600
 #[tokio::test]
 async fn coding_and_memory_extension_config_and_ui_routes_work() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // 1. astrcode-coding (default enabled): config CRUD, validation, and self-hosted UI assets.
     let coding_initial =
@@ -1672,7 +1672,7 @@ async fn coding_and_memory_extension_config_and_ui_routes_work() {
 #[tokio::test]
 async fn channels_config_routes_persist_validate_redact_secrets_and_support_partial_updates() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let initial_channels =
         get_json::<serde_json::Value>(app.clone(), "/api/extensions/astrcode-channels/config")
@@ -1834,7 +1834,7 @@ id = "test-model"
         .await
         .expect("bootstrap_with should succeed"),
     );
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     // Reserve an ephemeral free port for the QQ Official webhook listener.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1965,13 +1965,13 @@ id = "test-model"
         .unwrap();
     assert_eq!(after_disable.status(), StatusCode::NOT_FOUND);
 
-    runtime.shutdown_extensions().await;
+    shutdown_extensions_for_test(&runtime).await;
 }
 
 #[tokio::test]
 async fn concurrent_prompt_accepts_one_and_queues_one() {
     let runtime = runtime(Arc::new(PendingLlm)).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let prompt_uri = format!("/api/sessions/{session_id}/prompt");
 
@@ -2016,7 +2016,7 @@ async fn concurrent_prompt_accepts_one_and_queues_one() {
 #[tokio::test]
 async fn prompt_route_accepts_valid_attachments_and_rejects_oversized_text() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let attachment_session_id = create_session(app.clone()).await;
     let attachment_prompt_uri = format!("/api/sessions/{attachment_session_id}/prompt");
     let valid_attachment_body = serde_json::json!({
@@ -2064,7 +2064,7 @@ async fn prompt_route_accepts_valid_attachments_and_rejects_oversized_text() {
 #[tokio::test]
 async fn prompt_route_resizes_large_image_before_persisting_user_message() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let prompt_uri = format!("/api/sessions/{session_id}/prompt");
 
@@ -2110,7 +2110,7 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
 #[tokio::test]
 async fn inject_route_writes_mid_turn_user_message() {
     let runtime = runtime(Arc::new(PendingLlm)).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let prompt_uri = format!("/api/sessions/{session_id}/prompt");
@@ -2161,7 +2161,7 @@ async fn inject_route_writes_mid_turn_user_message() {
 #[tokio::test]
 async fn inject_route_without_active_turn_returns_client_error() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let inject_uri = format!("/api/sessions/{session_id}/inject");
 
@@ -2172,7 +2172,7 @@ async fn inject_route_without_active_turn_returns_client_error() {
 #[tokio::test]
 async fn create_snapshot_then_stream_receives_live_prompt_delta() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let snapshot = get_json::<ConversationSnapshotResponseDto>(
@@ -2221,7 +2221,7 @@ async fn create_snapshot_then_stream_receives_live_prompt_delta() {
     assert!(body.contains("hello from http"));
     assert!(body.contains(r#""status":"complete""#));
 
-    let after_app = router(runtime).unwrap();
+    let after_app = router(runtime);
     let after = get_json::<ConversationSnapshotResponseDto>(
         after_app,
         &format!("/api/sessions/{session_id}/conversation"),
@@ -2281,8 +2281,7 @@ async fn session_routes_distinguish_incompatible_corrupt_and_missing_event_logs(
             Vec::new(),
         )
         .await,
-    )
-    .unwrap();
+    );
     let listing = get_json::<SessionListResponseDto>(app.clone(), "/api/sessions").await;
     assert_eq!(listing.unsupported_log_count, 1);
     assert_eq!(listing.corrupt_log_count, 1);
@@ -2436,8 +2435,7 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
             Vec::new(),
         )
         .await,
-    )
-    .unwrap();
+    );
 
     let ids = |listing: &SessionListResponseDto| -> Vec<String> {
         listing
@@ -2526,7 +2524,7 @@ async fn sessions_route_supports_fts_filters_subagents_and_pagination() {
 #[tokio::test]
 async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapshot_contract() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let session_id_value = SessionId::new(&session_id);
 
@@ -2653,7 +2651,7 @@ fn visible_texts(blocks: &[ConversationBlockDto]) -> Vec<&str> {
 #[tokio::test]
 async fn prompt_stream_returns_control_to_idle_when_turn_finishes() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let stream_response = app
@@ -2684,7 +2682,7 @@ async fn prompt_stream_returns_control_to_idle_when_turn_finishes() {
 #[tokio::test]
 async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
     runtime
@@ -2763,7 +2761,7 @@ async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
 #[tokio::test]
 async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_sent() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
     let store = runtime.event_store();
@@ -2845,7 +2843,7 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
 #[tokio::test]
 async fn stream_preserves_global_updates_during_replay_drain() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -2885,9 +2883,34 @@ async fn stream_preserves_global_updates_during_replay_drain() {
 }
 
 #[tokio::test]
+async fn config_reload_emits_extension_registry_changed_on_stream() {
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime));
+    let session_id = create_session(app.clone()).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let reload = post_json(app, "/api/config/reload", "{}").await;
+    assert_eq!(reload.status(), StatusCode::OK);
+
+    let body = read_sse_until(response.into_body(), "extensionRegistryChanged").await;
+    assert!(body.contains("extensionRegistryChanged"));
+}
+
+#[tokio::test]
 async fn stream_preserves_ask_user_events_during_replay_drain() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -2946,7 +2969,7 @@ async fn stream_preserves_ask_user_events_during_replay_drain() {
 #[tokio::test]
 async fn stream_suppresses_current_session_ask_user_global_copy() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
     let session_id = create_session(app.clone()).await;
 
     let response = app
@@ -3002,7 +3025,7 @@ async fn event_consumer_http_control_reports_pending_events_and_updates_persiste
         vec![Arc::new(EventConsumerHttpExtension)],
     )
     .await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     runtime
         .event_store()
@@ -3115,7 +3138,7 @@ async fn event_consumer_http_control_reports_pending_events_and_updates_persiste
 #[tokio::test]
 async fn stream_replays_events_after_snapshot_cursor() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -3193,7 +3216,7 @@ async fn stream_replays_events_after_snapshot_cursor() {
 #[tokio::test]
 async fn snapshot_and_replay_preserve_durable_errors() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -3302,7 +3325,7 @@ async fn snapshot_and_replay_preserve_durable_errors() {
 #[tokio::test]
 async fn stream_invalid_cursors_request_rehydrate_and_close() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     for cursor in ["invalid", "999999"] {
@@ -3333,7 +3356,7 @@ async fn stream_invalid_cursors_request_rehydrate_and_close() {
 #[tokio::test]
 async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -3374,7 +3397,7 @@ async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
 #[tokio::test]
 async fn stream_live_lag_requests_rehydrate_and_closes() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -3409,7 +3432,7 @@ async fn stream_live_lag_requests_rehydrate_and_closes() {
 #[tokio::test]
 async fn stream_ignores_events_from_other_sessions() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_a = create_session(app.clone()).await;
     let session_b = create_session(app.clone()).await;
 
@@ -3449,7 +3472,7 @@ async fn stream_ignores_events_from_other_sessions() {
 #[tokio::test]
 async fn stream_projects_tracked_child_events_to_parent_stream() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime))).unwrap();
+    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
     let session_id = create_session(app.clone()).await;
     let parent_sid = SessionId::from(session_id.clone());
     let child_sid = SessionId::from(format!("{session_id}-child"));
@@ -3515,7 +3538,7 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
 #[tokio::test]
 async fn command_list_route_exposes_backend_slash_commands() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let body = get_json::<SlashCommandListResponseDto>(
@@ -3552,7 +3575,7 @@ async fn command_list_route_exposes_backend_slash_commands() {
 #[tokio::test]
 async fn invoke_command_route_toggles_mode() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let http_response = post_json(
@@ -3576,7 +3599,7 @@ async fn invoke_command_route_toggles_mode() {
 #[tokio::test]
 async fn command_completion_route_returns_empty_for_commands_without_completion() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let http_response = post_json(
@@ -3596,7 +3619,7 @@ async fn command_completion_route_returns_empty_for_commands_without_completion(
 #[tokio::test]
 async fn prompt_route_compact_returns_handled_and_rewrites_transcript() {
     let runtime = runtime(Arc::new(summary_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
 
@@ -3662,7 +3685,7 @@ async fn prompt_route_compact_returns_handled_and_rewrites_transcript() {
 async fn compact_route_returns_same_session_and_hydrates_post_compact_context() {
     // bundled set(含 astrcode-coding)已由 runtime helper 经 source generation 加载。
     let runtime = runtime(Arc::new(summary_llm())).await;
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
     let sid = SessionId::from(session_id.clone());
     let read_fixture = "target/post-compact-read-fixture.txt";
@@ -3797,7 +3820,7 @@ async fn filesystem_directory_routes_list_create_and_validate_paths() {
     }
 
     let runtime = runtime(Arc::new(ScriptedLlm::new(vec![]))).await;
-    let app = router(runtime).unwrap();
+    let app = router(runtime);
 
     let temp = tempfile::tempdir().unwrap();
     let root_path = temp.path().to_string_lossy().into_owned();
@@ -3882,7 +3905,7 @@ id = "test-model"
         .await
         .expect("bootstrap_with should succeed"),
     );
-    let app = router(Arc::clone(&runtime)).unwrap();
+    let app = router(Arc::clone(&runtime));
 
     let css_resp = app
         .clone()
@@ -4395,6 +4418,7 @@ async fn runtime_with_event_store(
         Arc::clone(&capabilities),
         vec![],
     ));
+    bind_config_event_bus_for_test(&config, &session_manager);
     astrcode_server::bootstrap::bind_runtime_change_publisher_for_test(
         &extension_runner,
         &capabilities,

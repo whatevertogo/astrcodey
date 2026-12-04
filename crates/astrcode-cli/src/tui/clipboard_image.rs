@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageBuffer, Rgba};
 
 /// 若剪贴板含图片，返回 PNG Base64 附件。
-pub fn read_image_attachment() -> Option<MessageAttachment> {
+pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
     let mut clipboard = Clipboard::new().ok()?;
     let data = clipboard.get_image().ok()?;
     if data.bytes.is_empty() {

@@ -25,6 +25,7 @@ pub struct ServerEventBus {
 impl ServerEventBus {
     const EVENT_CHANNEL_CAPACITY: usize = RuntimeEventBus::EVENT_CHANNEL_CAPACITY;
 
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::from_runtime(Arc::new(RuntimeEventBus::new()))
     }
@@ -45,6 +46,7 @@ impl ServerEventBus {
         Self { runtime, channels }
     }
 
+    #[cfg(test)]
     pub fn runtime_bus(&self) -> &Arc<RuntimeEventBus> {
         &self.runtime
     }
@@ -152,6 +154,7 @@ fn send_to_channels(
     }
 }
 
+#[cfg(test)]
 impl Default for ServerEventBus {
     fn default() -> Self {
         Self::new()
@@ -243,7 +246,8 @@ mod tests {
         let mut all_rx = bus.subscribe_all_notifications();
 
         bus.publish_event(turn_started(&session_id));
-        bus.runtime_bus().notify_extension_registry_changed();
+        bus.runtime_bus()
+            .send_notification(RuntimeNotification::ExtensionRegistryChanged);
 
         let notification = all_rx.try_recv().expect("event notification");
         match notification {
@@ -263,9 +267,16 @@ mod tests {
 
         bus.send_session_resumed(&session_read_model("session-1"));
         bus.runtime_bus()
-            .send_status_item_update("mode".into(), "plan".into());
+            .send_notification(RuntimeNotification::StatusItemUpdate {
+                id: "mode".into(),
+                text: "plan".into(),
+            });
         bus.runtime_bus()
-            .send_extension_command_result("review".into(), "done".into(), false);
+            .send_notification(RuntimeNotification::ExtensionCommandResult {
+                command_name: "review".into(),
+                content: "done".into(),
+                is_error: false,
+            });
 
         let resumed = serde_json::to_value(rx.try_recv().expect("session resumed")).unwrap();
         assert_eq!(resumed["event"], "session_resumed");

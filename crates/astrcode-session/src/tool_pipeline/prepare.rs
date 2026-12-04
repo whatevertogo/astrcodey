@@ -13,7 +13,6 @@ use crate::{
     tool_deduplicator::{SameStepCheck, ToolCallDeduplicator},
     tool_types::{
         PreparedToolApproval, PreparedToolDisposition, PreparedToolInvocation, StreamedToolCall,
-        ToolBatch,
     },
     turn_context::TurnError,
     turn_publish::TurnEvents,
@@ -197,7 +196,7 @@ impl ToolCalls {
         tool_calls: &[StreamedToolCall],
         visible_tools: &[ToolDefinition],
         state: &mut TurnState,
-    ) -> Result<ToolBatch, TurnError> {
+    ) -> Result<Vec<PreparedToolInvocation>, TurnError> {
         let mut prepared = Vec::with_capacity(tool_calls.len());
 
         for (index, tool_call) in tool_calls.iter().enumerate() {
@@ -206,13 +205,13 @@ impl ToolCalls {
                     tool_call,
                     index,
                     visible_tools,
-                    state.tool_deduplicator_mut(),
+                    &mut state.tool_deduplicator,
                 )
                 .await?;
             prepared.push(prepared_call);
         }
 
-        Ok(ToolBatch { calls: prepared })
+        Ok(prepared)
     }
 
     /// Persist provider tool requests after the assistant message has been durably recorded.
@@ -221,7 +220,7 @@ impl ToolCalls {
     /// assistant(tool_calls) -> tool requests -> tool results.
     pub(crate) async fn declare_tool_batch(
         &self,
-        batch: &ToolBatch,
+        batch: &[PreparedToolInvocation],
         publisher: &TurnEvents,
     ) -> Result<(), TurnError> {
         declare_tool_batch(publisher, batch).await
@@ -239,7 +238,7 @@ impl ToolCalls {
             Path::new(&self.turn.shared.working_dir),
             plan.resources(),
             self.turn.shared.approval_mode,
-            self.turn.shared.tool_selection.as_ref(),
+            Some(&self.turn.shared.tool_selection),
         );
         self.turn
             .shared
@@ -308,16 +307,13 @@ fn tool_planning_context(
     tool_call_id: &str,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> ToolPlanningContext {
-    let mut context = ToolPlanningContext::new(
+    ToolPlanningContext::new(
         turn.session_id.clone(),
         turn.working_dir.clone(),
         Some(tool_call_id.to_owned()),
     )
-    .with_cancellation(cancellation);
-    if let Some(turn_id) = &turn.turn_id {
-        context = context.with_turn_id(turn_id.clone());
-    }
-    context
+    .with_cancellation(cancellation)
+    .with_turn_id(turn.turn_id.clone())
 }
 
 fn reject_malformed_tool_call(
@@ -364,7 +360,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        ToolRegistry,
         permission::{
             PermissionChain, PermissionContext, PermissionPolicy, PermissionRequirement,
             PolicyDecision,
@@ -374,6 +369,7 @@ mod tests {
         test_support::test_runtime_services_with_hooks,
         tool_deduplicator::ToolCallDeduplicator,
         tool_exec::TurnToolContext,
+        tool_registry::ToolRegistry,
     };
 
     #[derive(Default)]
@@ -526,17 +522,13 @@ mod tests {
         let mut turn = TurnToolContext::for_turn(
             &session,
             &runtime_generation,
-            &state,
-            crate::tool_exec::TurnModelBinding {
-                llm,
-                selection: model_selection,
-            },
-            crate::tool_exec::TurnToolScope {
-                turn_id: new_turn_id(),
-                tool_selection: Default::default(),
-                session_store_dir: None,
-                cancellation_token: cancellation.clone(),
-            },
+            state.identity.working_dir.clone(),
+            llm,
+            model_selection,
+            new_turn_id(),
+            Default::default(),
+            None,
+            cancellation.clone(),
         );
         turn.shared.permission_chain = Arc::new(PermissionChain::new(vec![Box::new(
             RecordingPermission(Arc::clone(&observations)),

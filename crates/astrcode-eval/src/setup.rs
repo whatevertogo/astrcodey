@@ -10,10 +10,8 @@ pub async fn setup_workspace(setup: &Setup, cases_base_dir: &Path) -> Result<Pat
         Setup::Empty => {
             let dir = tempfile::tempdir()
                 .map_err(|e| EvalError::Setup(format!("create tempdir: {e}")))?;
-            let path = dir.path().to_path_buf();
-            // 阻止 TempDir 析构时删除目录（由 runner 根据 keep_workdir 决定清理）
-            std::mem::forget(dir);
-            Ok(path)
+            // 由 runner 根据 keep_workdir 决定清理，保留目录所有权不触发 TempDir 析构删除
+            Ok(dir.keep())
         },
         Setup::Template { path } => {
             let src = cases_base_dir.join(path);
@@ -25,16 +23,14 @@ pub async fn setup_workspace(setup: &Setup, cases_base_dir: &Path) -> Result<Pat
             }
             let dir = tempfile::tempdir()
                 .map_err(|e| EvalError::Setup(format!("create tempdir: {e}")))?;
-            let dest = dir.path().to_path_buf();
-            std::mem::forget(dir);
+            let dest = dir.keep();
             copy_dir_recursive(&src, &dest)?;
             Ok(dest)
         },
         Setup::Git { repo, commit } => {
             let dir = tempfile::tempdir()
                 .map_err(|e| EvalError::Setup(format!("create tempdir: {e}")))?;
-            let dest = dir.path().to_path_buf();
-            std::mem::forget(dir);
+            let dest = dir.keep();
             let status = isolated_git_command()
                 .args(["clone", "--no-checkout", repo, &dest.display().to_string()])
                 .status()

@@ -17,17 +17,16 @@ use ratatui::backend::Backend;
 use ratatui::{backend::CrosstermBackend, layout::Position, text::Line};
 
 use crate::tui::{
-    custom_terminal::Terminal as CustomTerminal, ext::message::MessageRendererRegistry,
-    insert_history::insert_history_lines, render::scrollback_entry_to_lines,
-    store::transcript::ScrollbackEntry, theme::Theme,
+    custom_terminal::Terminal as CustomTerminal, insert_history::insert_history_lines,
+    render::scrollback_entry_to_lines, store::transcript::ScrollbackEntry, theme::Theme,
 };
 
 const INLINE_VIEWPORT_HEIGHT: u16 = 4;
 /// Maximum number of history lines to replay on resize (prevents lag on huge sessions).
 const REFLOW_MAX_LINES: usize = 500;
 
-pub struct TerminalSession {
-    pub terminal: CustomTerminal<CrosstermBackend<Stdout>>,
+pub(crate) struct TerminalSession {
+    pub(crate) terminal: CustomTerminal<CrosstermBackend<Stdout>>,
     /// All history lines ever written, kept for resize reflow.
     history_source: Vec<Line<'static>>,
     /// Last known terminal width (to detect width changes that need reflow).
@@ -35,7 +34,7 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn enter() -> io::Result<Self> {
+    pub(crate) fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnableBracketedPaste)?;
@@ -69,37 +68,28 @@ impl TerminalSession {
     }
 
     /// Clear screen, scrollback, and history for session switch (e.g. /resume).
-    pub fn reset_for_session_switch(&mut self) -> io::Result<()> {
+    pub(crate) fn reset_for_session_switch(&mut self) -> io::Result<()> {
         self.history_source.clear();
-        let writer = self.terminal.backend_mut();
-        std::io::Write::write_all(writer, b"\x1b[2J\x1b[3J\x1b[H")?;
-        std::io::Write::flush(writer)?;
         let size = self.terminal.size()?;
-        self.terminal.last_known_screen_size = size;
-        self.terminal.last_known_cursor_pos = Position { x: 0, y: 0 };
-        let new_area = ratatui::layout::Rect::new(0, 0, size.width, 0);
-        self.terminal.set_viewport_area(new_area);
-        self.terminal.invalidate_viewport();
-        Ok(())
+        self.clear_screen_and_reset_viewport(size, true)
     }
 
-    pub fn composer_width(&self) -> usize {
+    pub(crate) fn composer_width(&self) -> usize {
         self.terminal.composer_width()
     }
 
     /// Flush scrollback entries. Stores lines in history_source for reflow.
-    pub fn flush_scrollback(
+    pub(crate) fn flush_scrollback(
         &mut self,
         entries: Vec<ScrollbackEntry>,
         theme: &Theme,
-        message_renderers: &MessageRendererRegistry,
     ) -> io::Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
         let width = self.terminal.viewport_area.width;
         for entry in entries {
-            let lines = scrollback_entry_to_lines(&entry, width, theme, message_renderers);
+            let lines = scrollback_entry_to_lines(&entry, width, theme);
             // Store in memory for reflow.
             self.history_source.extend(lines.iter().cloned());
             // Insert into terminal scrollback.
@@ -109,7 +99,7 @@ impl TerminalSession {
     }
 
     /// Draw the bottom inline viewport. Handles resize + reflow.
-    pub fn draw_frame_with_height<F>(&mut self, height: u16, render_fn: F) -> io::Result<()>
+    pub(crate) fn draw_frame_with_height<F>(&mut self, height: u16, render_fn: F) -> io::Result<()>
     where
         F: FnOnce(&mut crate::tui::custom_terminal::Frame<'_>),
     {
@@ -137,81 +127,51 @@ impl TerminalSession {
         }
 
         let _ = io::stdout().sync_update(|_| {
-            let needs_full_repaint = self.terminal.update_inline_viewport(height)?;
-            if needs_full_repaint {
-                self.terminal.invalidate_viewport();
-            }
+            self.terminal.update_inline_viewport(height)?;
             self.terminal.draw(render_fn)
         })?;
         Ok(())
     }
 
     /// Draw the bottom inline viewport. Handles resize + reflow.
-    pub fn draw_frame<F>(&mut self, render_fn: F) -> io::Result<()>
+    pub(crate) fn draw_frame<F>(&mut self, render_fn: F) -> io::Result<()>
     where
         F: FnOnce(&mut crate::tui::custom_terminal::Frame<'_>),
     {
         self.draw_frame_with_height(INLINE_VIEWPORT_HEIGHT, render_fn)
     }
 
+    fn clear_screen_and_reset_viewport(
+        &mut self,
+        screen_size: ratatui::layout::Size,
+        update_screen_size: bool,
+    ) -> io::Result<()> {
+        // CSI 2J = clear visible screen, CSI 3J = purge scrollback, CSI H = home cursor.
+        let writer = self.terminal.backend_mut();
+        std::io::Write::write_all(writer, b"\x1b[2J\x1b[3J\x1b[H")?;
+        std::io::Write::flush(writer)?;
+        if update_screen_size {
+            self.terminal.last_known_screen_size = screen_size;
+        }
+        self.terminal.last_known_cursor_pos = Position { x: 0, y: 0 };
+        let new_area = ratatui::layout::Rect::new(0, 0, screen_size.width, 0);
+        self.terminal.set_viewport_area(new_area);
+        self.terminal.invalidate_viewport();
+        Ok(())
+    }
+
     /// Clear all visible history and re-insert from history_source at the new width.
     fn reflow_history(&mut self, screen_size: ratatui::layout::Size) -> io::Result<()> {
-        let available_rows = screen_size.height.saturating_sub(INLINE_VIEWPORT_HEIGHT) as usize;
-        let replay_count = self
-            .history_source
-            .len()
-            .min(available_rows)
-            .min(REFLOW_MAX_LINES);
-        self.clear_and_replay_history(screen_size, replay_count)
+        self.clear_and_replay_history(screen_size, INLINE_VIEWPORT_HEIGHT, true)
     }
 
     fn clear_and_replay_history(
         &mut self,
         screen_size: ratatui::layout::Size,
-        replay_count: usize,
-    ) -> io::Result<()> {
-        let new_area = ratatui::layout::Rect::new(0, 0, screen_size.width, 0);
-        self.terminal.set_viewport_area(new_area);
-
-        // CSI 2J = clear visible screen, CSI 3J = purge scrollback, CSI H = home cursor.
-        let writer = self.terminal.backend_mut();
-        std::io::Write::write_all(writer, b"\x1b[2J\x1b[3J\x1b[H")?;
-        std::io::Write::flush(writer)?;
-        self.terminal.last_known_screen_size = screen_size;
-        self.terminal.last_known_cursor_pos = Position { x: 0, y: 0 };
-        self.terminal.invalidate_viewport();
-
-        let start = self.history_source.len().saturating_sub(replay_count);
-        let lines_to_replay: Vec<Line<'static>> = self.history_source[start..].to_vec();
-
-        if !lines_to_replay.is_empty() {
-            insert_history_lines(&mut self.terminal, lines_to_replay)?;
-        }
-
-        Ok(())
-    }
-
-    /// Re-fill visible history after the inline panel shrinks.
-    ///
-    /// When the panel grows (e.g. slash palette opens), `scroll_region_up` pushes
-    /// history off the top of the screen. When the panel shrinks again, the gap
-    /// can't be restored by scrolling back down (content is gone). Instead, we
-    /// clear only the visible screen (preserving terminal scrollback) and re-insert
-    /// from `history_source`, then let `update_inline_viewport` position correctly.
-    fn refill_after_shrink(
-        &mut self,
-        screen_size: ratatui::layout::Size,
         panel_height: u16,
+        update_screen_size: bool,
     ) -> io::Result<()> {
-        let new_area = ratatui::layout::Rect::new(0, 0, screen_size.width, 0);
-        self.terminal.set_viewport_area(new_area);
-
-        // Clear visible screen AND scrollback to avoid duplicates on repeated shrink.
-        let writer = self.terminal.backend_mut();
-        std::io::Write::write_all(writer, b"\x1b[2J\x1b[3J\x1b[H")?;
-        std::io::Write::flush(writer)?;
-        self.terminal.last_known_cursor_pos = Position { x: 0, y: 0 };
-        self.terminal.invalidate_viewport();
+        self.clear_screen_and_reset_viewport(screen_size, update_screen_size)?;
 
         let available_rows = screen_size.height.saturating_sub(panel_height) as usize;
         let replay_count = self
@@ -227,6 +187,21 @@ impl TerminalSession {
         }
 
         Ok(())
+    }
+
+    /// Re-fill visible history after the inline panel shrinks.
+    ///
+    /// When the panel grows (e.g. slash palette opens), `scroll_region_up` pushes
+    /// history off the top of the screen. When the panel shrinks again, the gap
+    /// can't be restored by scrolling back down (content is gone). Instead, we
+    /// clear the visible screen and scrollback to avoid duplicates and re-insert
+    /// from `history_source`, then let `update_inline_viewport` position correctly.
+    fn refill_after_shrink(
+        &mut self,
+        screen_size: ratatui::layout::Size,
+        panel_height: u16,
+    ) -> io::Result<()> {
+        self.clear_and_replay_history(screen_size, panel_height, false)
     }
 
     fn pending_viewport_area(&mut self) -> io::Result<Option<ratatui::layout::Rect>> {

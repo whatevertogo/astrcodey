@@ -1,5 +1,3 @@
-//! Extension renderer traits and registries.
-pub mod builtin;
-pub mod fallback;
-pub mod message;
-pub mod tool;
+//! Built-in tool result renderers and default fallback.
+pub(crate) mod builtin;
+pub(crate) mod fallback;

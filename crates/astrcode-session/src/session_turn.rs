@@ -15,7 +15,6 @@ use astrcode_core::{
 };
 use astrcode_session_projection::SessionReadModel;
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -80,7 +79,7 @@ impl Session {
         turn_id: &TurnId,
         cancellation_token: CancellationToken,
         session_store_dir: Option<PathBuf>,
-        initial_state: Option<Arc<SessionReadModel>>,
+        initial_state: &SessionReadModel,
     ) -> Result<TurnLoop, TurnError> {
         let approval_history = self.runtime.approval_history();
         let approval_history_path = session_store_dir
@@ -91,14 +90,10 @@ impl Session {
             .await
             .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
 
-        let mut pre_state = match initial_state {
-            Some(state) => state,
-            None => self.read_model().await?,
-        };
         let (llm, model_selection) = runtime_generation
-            .resolve_session_llm(&pre_state.identity)
+            .resolve_session_llm(&initial_state.identity)
             .map_err(TurnError::ModelResolution)?;
-        if pre_state.identity.model_id != model_selection.model {
+        if initial_state.identity.model_id != model_selection.model {
             self.emit_durable(
                 None,
                 DurableEventPayload::ModelIdChanged {
@@ -106,25 +101,16 @@ impl Session {
                 },
             )
             .await?;
-            pre_state = self.read_model().await?;
         }
-        let (registry, tool_selection, prompt_changed) = if pre_state.system_prompt.source
+        let (registry, tool_selection) = if initial_state.system_prompt.source
             == astrcode_core::event::SystemPromptSource::Inherited
         {
-            let tool_selection = crate::session_lifecycle::resolve_effective_tool_selection(
-                self.runtime.store().as_ref(),
-                self.id(),
-                &pre_state,
-            )
-            .await?;
-            let registry = self
-                .tool_registry_snapshot_for_model(runtime_view, &pre_state)
-                .await?;
-            (registry, tool_selection, false)
+            self.tool_registry_snapshot_for_model(runtime_view, initial_state)
+                .await?
         } else {
-            let stored_fingerprint = pre_state.system_prompt.fingerprint.clone();
+            let stored_fingerprint = initial_state.system_prompt.fingerprint.clone();
             let hook_call = self.build_turn_hook_call_context(
-                &pre_state.identity.working_dir,
+                &initial_state.identity.working_dir,
                 model_selection.clone(),
                 Arc::clone(&llm),
                 session_store_dir.clone(),
@@ -132,34 +118,23 @@ impl Session {
                 &cancellation_token,
             );
             let prepared = self
-                .prepare_runtime_snapshot(runtime_view, &pre_state, hook_call)
+                .prepare_runtime_snapshot(runtime_view, initial_state, hook_call)
                 .await?;
-            let prompt_changed = self
-                .persist_system_prompt(prepared.prompt, Some(&stored_fingerprint))
+            self.persist_system_prompt(prepared.prompt, Some(&stored_fingerprint))
                 .await?;
-            (prepared.registry, prepared.tool_selection, prompt_changed)
+            (prepared.registry, prepared.tool_selection)
         };
 
-        let session_state = if prompt_changed {
-            // Prompt 刷新可能写入 durable event，需重读 projection。
-            self.read_model().await?
-        } else {
-            pre_state
-        };
         let turn = TurnToolContext::for_turn(
             self,
             &runtime_generation,
-            &session_state,
-            crate::tool_exec::TurnModelBinding {
-                llm: Arc::clone(&llm),
-                selection: model_selection,
-            },
-            crate::tool_exec::TurnToolScope {
-                turn_id: turn_id.clone(),
-                tool_selection: tool_selection.unwrap_or_default(),
-                session_store_dir,
-                cancellation_token,
-            },
+            initial_state.identity.working_dir.clone(),
+            Arc::clone(&llm),
+            model_selection,
+            turn_id.clone(),
+            tool_selection.unwrap_or_default(),
+            session_store_dir,
+            cancellation_token,
         );
         TurnLoop::new_with_llm(
             self.clone(),
@@ -177,9 +152,8 @@ impl Session {
         text: String,
         turn_id: TurnId,
         cancellation_token: CancellationToken,
-        completion_tx: oneshot::Sender<RunTurnResult>,
         finalization_state: SharedTurnFinalization,
-    ) {
+    ) -> RunTurnResult {
         let mut result = run_turn(&mut agent, &text, &turn_id).await;
         match finalize_turn(&session, &turn_id, &result.finalization).await {
             Ok(()) => result.finalization.mark_persisted(),
@@ -195,37 +169,25 @@ impl Session {
         }
         cancellation_token.cancel();
         *finalization_state.lock() = Some(result.finalization.clone());
-        let _ = completion_tx.send(result);
+        result
     }
 
     fn spawn_prepared_turn(&self, agent: TurnLoop, text: String, turn_id: TurnId) -> TurnHandle {
         let cancellation_token = agent.cancellation_token();
-        let (completion_tx, completion_rx) = oneshot::channel();
-        let turn_id_for_task = turn_id.clone();
         let session_for_completion = self.clone();
         let cancellation_for_task = cancellation_token.clone();
         let finalization_state = Arc::new(Mutex::new(None));
         let finalization_for_task = Arc::clone(&finalization_state);
-        let join = tokio::spawn(async move {
-            Self::run_and_finalize_turn(
-                session_for_completion,
-                agent,
-                text,
-                turn_id_for_task,
-                cancellation_for_task,
-                completion_tx,
-                finalization_for_task,
-            )
-            .await;
-        });
-
-        TurnHandle::new(
+        let join = tokio::spawn(Self::run_and_finalize_turn(
+            session_for_completion,
+            agent,
+            text,
             turn_id,
-            join,
-            cancellation_token,
-            completion_rx,
-            finalization_state,
-        )
+            cancellation_for_task,
+            finalization_for_task,
+        ));
+
+        TurnHandle::new(join, cancellation_token, finalization_state)
     }
 
     pub async fn submit(
@@ -238,12 +200,7 @@ impl Session {
         let setup_cancellation = cancellation_token.clone().drop_guard();
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
-        let session_store_dir = self
-            .runtime
-            .store()
-            .session_store_dir(self.id())
-            .await
-            .map_err(SessionError::from)?;
+        let session_store_dir = self.session_store_dir().await?;
         let UserInput { text, attachments } = input;
         let envelope_state = self.read_model().await?;
         let (envelope_llm, envelope_selection) = runtime_generation
@@ -296,7 +253,7 @@ impl Session {
                 &turn_id,
                 cancellation_token.clone(),
                 session_store_dir,
-                None,
+                &envelope_state,
             )
             .await
         {
@@ -323,12 +280,7 @@ impl Session {
             .find(|message| message.origin.is_none() && message.message.role == LlmRole::User)
             .map(|message| message.message.joined_display_text("\n"))
             .unwrap_or_default();
-        let session_store_dir = self
-            .runtime
-            .store()
-            .session_store_dir(self.id())
-            .await
-            .map_err(SessionError::from)?;
+        let session_store_dir = self.session_store_dir().await?;
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
         let agent = match self
@@ -338,7 +290,7 @@ impl Session {
                 &turn_id,
                 cancellation_token,
                 session_store_dir,
-                Some(state),
+                &state,
             )
             .await
         {

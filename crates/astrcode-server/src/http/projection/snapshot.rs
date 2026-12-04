@@ -23,10 +23,7 @@ pub(in crate::http) fn conversation_to_dto(
     session: &SessionReadModel,
     streaming: Option<&StreamingSnapshot>,
 ) -> ConversationSnapshotResponseDto {
-    let title = session
-        .first_user_message()
-        .map(str::to_owned)
-        .unwrap_or_else(|| session_title_from_working_dir(&session.identity.working_dir));
+    let state = conversation_state_to_dto(session, streaming);
 
     // 与 provider_messages 一致：最新 compact 摘要紧挨保留消息之前（被压掉的历史不在 UI 展示）
     let mut blocks: Vec<ConversationBlockDto> = Vec::new();
@@ -44,40 +41,16 @@ pub(in crate::http) fn conversation_to_dto(
     }
     apply_pending_tool_approvals(&mut blocks, &session.execution.pending_tool_approvals);
 
-    // 如果有正在流式传输的 assistant 消息，追加一个 streaming block。
-    // durable 投影不含 streaming 消息（`AssistantTextDelta` 是 live 事件），
-    // 需要从 runtime 的 live 投影补充，让重连客户端看到已流出的文本。
-    if session.execution.unsettled_turn_id.is_some()
-        && let Some(msg) = streaming
-    {
-        blocks.push(streaming_assistant_block(
-            msg.message_id.clone(),
-            msg.text.clone(),
-            msg.reasoning_content.clone(),
-        ));
-    }
+    // durable 投影不含 streaming 消息，补充来自 live 投影的瞬态块让重连客户端看到已流出文本。
+    blocks.extend(state.transient_blocks);
 
     ConversationSnapshotResponseDto {
-        session_id: session.identity.session_id.to_string(),
-        session_title: title,
-        cursor: ConversationCursorDto {
-            value: session.cursor(),
-        },
-        control: control_from_state(
-            session.execution.phase,
-            !session.model_context.messages.is_empty(),
-            session
-                .execution
-                .unsettled_turn_id
-                .as_ref()
-                .map(ToString::to_string),
-        ),
+        session_id: state.session_id,
+        session_title: state.session_title,
+        cursor: state.cursor,
+        control: state.control,
         blocks,
-        agent_sessions: session
-            .agent_sessions
-            .iter()
-            .map(agent_session_link_to_dto)
-            .collect(),
+        agent_sessions: state.agent_sessions,
     }
 }
 

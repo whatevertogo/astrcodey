@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-astrcode-infra = { path = "../crates/astrcode-infra" }
+astrcode-infra = { path = "../crates/astrcode-infra", features = ["log"] }
 tauri = { workspace = true }
 tauri-plugin-shell = { workspace = true }
 tauri-plugin-dialog = { workspace = true }
@@ -18,7 +18,6 @@ getrandom = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [build-dependencies]
 tauri-build = { workspace = true }

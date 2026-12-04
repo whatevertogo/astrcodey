@@ -7,15 +7,19 @@ use std::sync::Arc;
 
 use astrcode_core::{
     config::ModelSelection,
+    permission::ApprovalDecision,
     tool::SessionToolSelection,
-    types::{SessionId, TurnId},
+    types::{SessionId, ToolCallId, TurnId},
     user_input::UserInput,
 };
 use astrcode_extension_sdk::extension::{
     CommandAvailability, CommandCompletions, CommandExecution, ExtensionCommandResult,
     ExtensionError, SessionCommandKind, internal::RuntimeHookCallContext,
 };
-use astrcode_session::compaction::{ManualCompactionOutcome, compact_manual_session};
+use astrcode_session::{
+    ToolApprovalResolveError,
+    compaction::{ManualCompactionOutcome, compact_manual_session},
+};
 
 use crate::{
     attachment_preparation::normalize_image_attachments,
@@ -23,8 +27,8 @@ use crate::{
     delivery_gates::SessionOperationGuard,
     runtime_event_bus::RuntimeEventBus,
     session_command_contract::{
-        CommandInfo, CommandInvocation, CommandList, CommandOutcome, HandlerError,
-        ParsedSlashCommand, PromptSubmission, parse_slash_command,
+        CommandInvocation, CommandList, CommandOutcome, HandlerError, ParsedSlashCommand,
+        PromptSubmission, parse_slash_command,
     },
     turn_scheduler::{DeliveryOutcome, InputDelivery, TurnCompletion, TurnScheduler},
 };
@@ -48,11 +52,9 @@ enum CommandTransport {
 }
 
 impl SessionCommandService {
-    pub fn new(
-        runtime: Arc<ServerRuntime>,
-        scheduler: Arc<TurnScheduler>,
-        event_bus: Arc<RuntimeEventBus>,
-    ) -> Self {
+    pub fn new(runtime: Arc<ServerRuntime>) -> Self {
+        let scheduler = Arc::clone(runtime.scheduler());
+        let event_bus = Arc::clone(runtime.session_manager().event_bus());
         Self {
             runtime,
             scheduler,
@@ -70,8 +72,7 @@ impl SessionCommandService {
             .runtime
             .session_manager()
             .create_with_tool_selection(&working_dir, tool_selection.as_ref())
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         let session_id = session.id().clone();
         tracing::info!(%session_id, "session fully initialized");
         Ok(session_id)
@@ -133,43 +134,11 @@ impl SessionCommandService {
         session_id: SessionId,
         selection: SessionToolSelection,
     ) -> Result<SessionToolSelection, HandlerError> {
-        let session = self
-            .runtime
-            .session_manager()
-            .open(session_id.clone())
-            .await
-            .map_err(|error| match error {
-                error if error.is_not_found() => {
-                    HandlerError::SessionNotFound(session_id.to_string())
-                },
-                error => HandlerError::SessionManager(error),
-            })?;
         self.runtime
             .session_manager()
-            .configure_session_tools(&session, selection)
+            .configure_session_tools(&session_id, selection)
             .await
-            .map_err(HandlerError::Session)
-    }
-
-    pub async fn get_session_model(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<crate::config_manager::SessionModelInfo, HandlerError> {
-        let state = self
-            .runtime
-            .session_manager()
-            .read_model(session_id)
-            .await
-            .map_err(|error| match error {
-                error if error.is_not_found() => {
-                    HandlerError::SessionNotFound(session_id.to_string())
-                },
-                error => HandlerError::SessionManager(error),
-            })?;
-        Ok(self.runtime.config_manager().session_model_info(
-            state.identity.model_override.as_ref(),
-            &state.identity.model_id,
-        ))
+            .map_err(HandlerError::from)
     }
 
     pub async fn configure_session_model(
@@ -177,32 +146,42 @@ impl SessionCommandService {
         session_id: &SessionId,
         target: astrcode_core::config::SessionModelTarget,
     ) -> Result<crate::config_manager::SessionModelInfo, HandlerError> {
-        let session = self
-            .runtime
-            .session_manager()
-            .open(session_id.clone())
-            .await
-            .map_err(|error| match error {
-                error if error.is_not_found() => {
-                    HandlerError::SessionNotFound(session_id.to_string())
-                },
-                error => HandlerError::SessionManager(error),
-            })?;
         self.runtime
             .session_manager()
-            .configure_session_model(&session, target)
-            .await
-            .map_err(|error| match error {
-                crate::session_manager::SessionManagerError::InvalidRequest(message) => {
-                    HandlerError::InvalidRequest(message)
-                },
-                error => HandlerError::SessionManager(error),
-            })?;
-        let state = session.read_model().await.map_err(HandlerError::Session)?;
+            .configure_session_model(session_id, target)
+            .await?;
+        let state = self
+            .runtime
+            .session_manager()
+            .read_model(session_id)
+            .await?;
         Ok(self.runtime.config_manager().session_model_info(
             state.identity.model_override.as_ref(),
             &state.identity.model_id,
         ))
+    }
+
+    pub async fn resolve_tool_approval(
+        &self,
+        session_id: &SessionId,
+        call_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<bool, HandlerError> {
+        let session = self
+            .runtime
+            .session_manager()
+            .open(session_id.clone())
+            .await?;
+        match session
+            .runtime()
+            .resolve_tool_approval(&ToolCallId::from(call_id), decision)
+        {
+            Ok(()) => Ok(true),
+            Err(ToolApprovalResolveError::NotPending { .. }) => Ok(false),
+            Err(error @ ToolApprovalResolveError::ReceiverDropped { .. }) => {
+                Err(HandlerError::ApprovalUnavailable(error.to_string()))
+            },
+        }
     }
 
     pub async fn submit_input_with_completion(
@@ -253,7 +232,7 @@ impl SessionCommandService {
         keep_recent_turns: Option<usize>,
     ) -> Result<ManualCompactionOutcome, HandlerError> {
         let session_id = operation.session_id();
-        if self.scheduler.registry().has_active(session_id) {
+        if self.scheduler.has_active_turn(session_id) {
             return Err(HandlerError::CompactBlocked);
         }
 
@@ -261,8 +240,7 @@ impl SessionCommandService {
             .runtime
             .session_manager()
             .open(session_id.clone())
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         let outcome = compact_manual_session(&session, keep_recent_turns)
             .await
             .map_err(HandlerError::Session)?;
@@ -281,13 +259,6 @@ impl SessionCommandService {
             .map_err(HandlerError::from)
     }
 
-    pub async fn repair_stale_session(&self, session_id: &SessionId) -> Result<(), HandlerError> {
-        self.scheduler
-            .repair_stale(session_id)
-            .await
-            .map_err(HandlerError::from)
-    }
-
     pub async fn delete_session(&self, session_id: &SessionId) -> Result<(), HandlerError> {
         self.scheduler
             .delete_session(session_id)
@@ -303,8 +274,7 @@ impl SessionCommandService {
                 working_dir: Some(working_dir.to_owned()),
                 ..astrcode_storage::SessionQuery::default()
             })
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         let mut deleted_count = 0;
         for summary in catalog.summaries {
             match self.delete_session(&summary.session_id).await {
@@ -328,15 +298,13 @@ impl SessionCommandService {
             .runtime
             .session_manager()
             .fork(&source_id, at_cursor.as_ref(), None)
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         let new_session_id = session.id().clone();
         let state = self
             .runtime
             .session_manager()
             .read_model(&new_session_id)
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         self.event_bus.send_session_resumed(&state);
         tracing::info!(
             source_session_id = %source_id,
@@ -597,8 +565,7 @@ impl SessionCommandService {
             .runtime
             .session_manager()
             .read_model(session_id)
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         Ok(self
             .command_list_for_working_dir(&state.identity.working_dir, include_interactive)
             .await)
@@ -623,18 +590,6 @@ impl SessionCommandService {
             .commands
             .into_iter()
             .filter(|resolved| command_is_available(resolved, transport))
-            .map(|resolved| CommandInfo {
-                needs_argument: resolved.command.args_schema.is_some(),
-                name: resolved.command.name,
-                extension_id: resolved.extension_id,
-                description: resolved.command.description,
-                args_schema: resolved.command.args_schema,
-                requires_idle: resolved.command.requires_idle,
-                argument_completions: resolved.command.argument_completions,
-                priority: resolved.command.priority,
-                availability: resolved.command.availability,
-                execution: resolved.command.execution,
-            })
             .collect();
         CommandList {
             commands,
@@ -651,8 +606,7 @@ impl SessionCommandService {
             .runtime
             .session_manager()
             .read_model(session_id)
-            .await
-            .map_err(HandlerError::SessionManager)?;
+            .await?;
         let working_dir = state.identity.working_dir.clone();
         Ok(RuntimeHookCallContext::new(
             session_id.to_string(),

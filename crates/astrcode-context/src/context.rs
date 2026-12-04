@@ -10,8 +10,7 @@ use astrcode_core::{
 };
 
 use crate::{
-    prompt_engine::system_messages_from_prompt,
-    token_estimate::{estimate_provider_message_tokens, estimate_text_tokens},
+    prompt_engine::system_messages_from_prompt, token_estimate::estimate_provider_message_tokens,
 };
 
 /// 同一 durable revision 下的完整 provider context。
@@ -227,25 +226,7 @@ pub struct CompactSummaryRenderOptions {
     pub custom_instructions: Vec<String>,
 }
 
-/// Extension-owned context retained alongside a compact summary.
-///
-/// The context crate intentionally treats both variants as opaque content. Extension-specific
-/// discovery and freshness rules are applied before values cross into this crate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompactRetainedContext {
-    File { path: String, content: String },
-    Note { title: String, body: String },
-}
-
-impl CompactRetainedContext {
-    pub(crate) fn estimated_tokens(&self) -> usize {
-        let (label, content) = match self {
-            Self::File { path, content } => (path, content),
-            Self::Note { title, body } => (title, body),
-        };
-        estimate_text_tokens(label).saturating_add(estimate_text_tokens(content))
-    }
-}
+pub use astrcode_core::hooks::CompactRetainedContext;
 
 /// 压缩操作的结果。
 ///

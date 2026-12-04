@@ -9,6 +9,8 @@ use std::{
     time::Instant,
 };
 
+use astrcode_core::types::SessionId;
+use astrcode_storage::{EventReader, session_repo::FileSystemSessionRepository};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::sync::Semaphore;
 
@@ -16,9 +18,9 @@ use crate::{
     EvalConfig, EvalError,
     case::EvalCase,
     client::EvalClient,
-    judge::{self, JudgeContext, SWE_BENCH_PREDICTION_FILE, Verdict},
+    judge::{self, JudgeContext, Verdict},
     metrics::Metrics,
-    report::{EvalReport, EvalResult, SweBenchPrediction},
+    report::{EvalReport, EvalResult},
     setup, swebench_instance,
 };
 
@@ -129,6 +131,7 @@ impl EvalRunner {
             }
             let permit = Arc::clone(&semaphore);
             let server_addr = self.server_addr.clone();
+            let use_local_storage = self.config.server_addr.is_none();
             let instance_config = self.config.swe_bench_instance.clone();
             let cases_dir = self.config.cases_dir.clone();
             let keep_workdir = self.config.keep_workdir;
@@ -151,7 +154,14 @@ impl EvalRunner {
                 if let Some(instance_config) = instance_config.as_ref() {
                     run_instance_case(&case, instance_config).await
                 } else if let Some(server_addr) = server_addr.as_deref() {
-                    run_single_case(&case, server_addr, &cases_dir, keep_workdir).await
+                    run_single_case(
+                        &case,
+                        server_addr,
+                        &cases_dir,
+                        keep_workdir,
+                        use_local_storage,
+                    )
+                    .await
                 } else {
                     failed_eval_result(
                         case.id.clone(),
@@ -258,8 +268,12 @@ async fn run_instance_case(case: &EvalCase, config: &crate::SweBenchInstanceConf
                 error.to_string(),
                 started.elapsed().as_millis() as u64,
             );
+            let model_name_or_path =
+                swebench_instance::prediction_model_name(&config.server_config)
+                    .unwrap_or_else(|_| "astrcode-eval".to_string());
             result.swe_bench_prediction = Some(swebench_instance::prediction(
                 case.id.clone(),
+                model_name_or_path,
                 String::new(),
             ));
             result
@@ -328,6 +342,7 @@ async fn run_single_case(
     server_addr: &str,
     cases_dir: &std::path::Path,
     keep_workdir: bool,
+    use_local_storage: bool,
 ) -> EvalResult {
     let started = Instant::now();
     let case_id = case.id.clone();
@@ -395,20 +410,15 @@ async fn run_single_case(
         }
     }
 
-    // TODO: 从 EventStore 读取 events 计算 metrics。
-    // 当前 eval crate 不直接访问 EventStore（通过 HTTP 操控），
-    // 暂用空 metrics。后续可通过 server API 暴露 events 端点。
-    let metrics = Metrics::default();
+    let metrics = collect_case_metrics(&session_id, use_local_storage).await;
 
     // Run judges
     let ctx = JudgeContext {
         work_dir: &work_dir,
-        events: &[],
         metrics: &metrics,
     };
-    let verdicts = judge::evaluate_judges(&case.judges, &ctx).await;
+    let (verdicts, swe_bench_prediction) = judge::evaluate_judges(&case.judges, &ctx).await;
     let passed = verdicts.iter().all(|v| v.is_pass());
-    let swe_bench_prediction = read_swe_bench_prediction(&work_dir);
 
     // Cleanup
     if !keep_workdir {
@@ -448,10 +458,25 @@ fn failed_eval_result(
     }
 }
 
-fn read_swe_bench_prediction(work_dir: &std::path::Path) -> Option<SweBenchPrediction> {
-    let path = work_dir.join(SWE_BENCH_PREDICTION_FILE);
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+async fn collect_case_metrics(session_id: &str, use_local_storage: bool) -> Metrics {
+    if !use_local_storage {
+        return Metrics::default();
+    }
+    let repo = FileSystemSessionRepository::new();
+    match repo
+        .replay_events(&SessionId::from(session_id.to_string()))
+        .await
+    {
+        Ok(events) => Metrics::from_events(&events),
+        Err(error) => {
+            tracing::debug!(
+                session_id,
+                %error,
+                "failed to replay local session events for metrics; using default metrics"
+            );
+            Metrics::default()
+        },
+    }
 }
 
 /// 从显式或进程默认的 Astrcode 数据目录读取 server 连接信息。
@@ -470,7 +495,7 @@ fn read_run_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::case::Setup;
+    use crate::{case::Setup, report::SweBenchPrediction};
 
     #[test]
     fn storage_root_locates_run_info_and_rejects_ignored_combinations() {

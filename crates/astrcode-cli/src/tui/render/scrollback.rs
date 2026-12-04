@@ -13,7 +13,6 @@ use super::render_spec::{
     MarkdownStyles, render_markdown_to_lines, render_spec_inner, visual_lines,
 };
 use crate::tui::{
-    ext::message::MessageRendererRegistry,
     store::transcript::{Message, MessageRole, ScrollbackEntry},
     theme::Theme,
 };
@@ -159,14 +158,13 @@ fn text_width(text: &str) -> usize {
 
 // ─── Main dispatchers ─────────────────────────────────────────────────────
 
-pub fn scrollback_entry_to_lines(
+pub(crate) fn scrollback_entry_to_lines(
     entry: &ScrollbackEntry,
     width: u16,
     theme: &Theme,
-    message_renderers: &MessageRendererRegistry,
 ) -> Vec<Line<'static>> {
     match entry {
-        ScrollbackEntry::Message(msg) => render_message(msg, width, theme, message_renderers),
+        ScrollbackEntry::Message(msg) => render_message(msg, width, theme),
         ScrollbackEntry::StreamHeader => vec![Line::from("")],
         ScrollbackEntry::StreamText { role, text } => {
             stream_text_to_lines(role, text, width, theme)
@@ -179,35 +177,10 @@ pub fn scrollback_entry_to_lines(
     }
 }
 
-/// Render a single `Message` into terminal lines.
-///
-/// Dispatches through `MessageRendererRegistry` for extension messages,
-/// then applies role-specific header/body/separator rendering.
-fn render_message(
-    msg: &Message,
-    width: u16,
-    theme: &Theme,
-    message_renderers: &MessageRendererRegistry,
-) -> Vec<Line<'static>> {
+/// Render a single `Message` into terminal lines, applying role-specific header/body/separator
+/// rendering.
+fn render_message(msg: &Message, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     let content_width = width.max(1) as usize;
-
-    // Extension messages: hand off to registered custom renderers.
-    if let Some(custom_type) = msg.body.custom_type.as_deref()
-        && let Some(renderer) = message_renderers.get(custom_type)
-    {
-        let payload = msg
-            .body
-            .payload
-            .as_ref()
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let opts = crate::tui::ext::message::MessageRenderOpts;
-        if let Some(spec) = renderer.render(&payload, &opts) {
-            let mut lines = Vec::new();
-            render_spec_inner(&spec, &mut lines, content_width, theme, "  ");
-            return lines;
-        }
-    }
 
     let style = role_style(&msg.role);
     let body_style = (style.body_style)(theme);

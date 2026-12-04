@@ -128,13 +128,14 @@ async fn download_source_file(source: &str) -> Result<PathBuf, EvalError> {
     let dir = tempfile::tempdir()
         .map_err(|e| EvalError::Setup(format!("create tempdir for SWE source: {e}")))?;
     let file_name = derive_file_name(source);
-    let path = dir.path().join(file_name);
+    let path = dir.path().join(&file_name);
 
     fs::write(&path, bytes)
         .map_err(|e| EvalError::Setup(format!("write temporary SWE source: {e}")))?;
-    std::mem::forget(dir); // keep temp dir for process lifetime
+    // 进程生命周期内保留临时源目录；write 成功后再转移所有权以便失败时自动清理
+    let kept_dir = dir.keep();
 
-    Ok(path)
+    Ok(kept_dir.join(file_name))
 }
 
 fn derive_file_name(source: &str) -> String {

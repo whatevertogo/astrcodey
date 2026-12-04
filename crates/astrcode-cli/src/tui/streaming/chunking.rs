@@ -32,21 +32,21 @@ enum ChunkingMode {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum DrainPlan {
+pub(crate) enum DrainPlan {
     /// Drain exactly one line.
     Single,
     /// Drain all currently queued lines.
     Batch(usize),
 }
 
-pub struct AdaptiveChunkingPolicy {
+pub(crate) struct AdaptiveChunkingPolicy {
     mode: ChunkingMode,
     exit_hold_since: Option<Instant>,
     reenter_hold_since: Option<Instant>,
 }
 
 impl AdaptiveChunkingPolicy {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             mode: ChunkingMode::Smooth,
             exit_hold_since: None,
@@ -60,7 +60,7 @@ impl AdaptiveChunkingPolicy {
     }
 
     /// Decide how many lines to drain given current queue state.
-    pub fn decide(
+    pub(crate) fn decide(
         &mut self,
         queued_len: usize,
         oldest_age: Option<Duration>,

@@ -76,13 +76,10 @@ impl Session {
             .await
     }
 
-    pub async fn session_store_dir(&self) -> Option<std::path::PathBuf> {
-        self.runtime
-            .store()
-            .session_store_dir(self.id())
-            .await
-            .ok()
-            .flatten()
+    pub(crate) async fn session_store_dir(
+        &self,
+    ) -> Result<Option<std::path::PathBuf>, SessionError> {
+        Ok(self.runtime.store().session_store_dir(self.id()).await?)
     }
 }
 
@@ -221,7 +218,7 @@ impl Session {
             &self.runtime_services,
             self.id(),
             &model,
-            self.session_store_dir().await,
+            self.session_store_dir().await?,
             event,
         )
         .await
@@ -234,7 +231,7 @@ impl Session {
     ) -> Result<(), SessionError> {
         let model = self.read_model().await?;
         let ctx = astrcode_core::hooks::runtime_lifecycle_context_with_metadata(
-            hook_call_context_for_read_model(self.id(), &model, self.session_store_dir().await),
+            hook_call_context_for_read_model(self.id(), &model, self.session_store_dir().await?),
             metadata,
         );
         self.runtime_services
@@ -271,20 +268,15 @@ impl Session {
         requested: SessionToolSelection,
     ) -> Result<SessionToolSelection, SessionError> {
         let model = self.read_model().await?;
-        let parent_selection = match model.identity.parent.as_ref() {
-            Some(parent) => {
-                let parent_session_id = &parent.session_id;
-                let store = self.runtime.store().as_ref();
-                let parent_model = store.session_read_model(parent_session_id).await?;
-                crate::session_lifecycle::resolve_effective_tool_selection(
-                    store,
-                    parent_session_id,
-                    &parent_model,
-                )
-                .await?
-            },
-            None => None,
-        };
+        let parent_selection = crate::session_lifecycle::resolve_parent_tool_selection(
+            self.runtime.store().as_ref(),
+            model
+                .identity
+                .parent
+                .as_ref()
+                .map(|parent| &parent.session_id),
+        )
+        .await?;
         let tool_selection = SessionToolSelection::restrict(parent_selection.as_ref(), &requested);
         self.emit_durable(
             None,

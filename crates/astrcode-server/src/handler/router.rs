@@ -79,15 +79,21 @@ impl CommandHandler {
 
             ClientCommand::ResolveToolApproval { call_id, decision } => {
                 let sid = self.ensure_session().await?;
-                let Some(ops) = self.runtime.runtime_services().session_ops() else {
-                    self.send_error(-32603, "session operations unavailable");
-                    return Ok(());
-                };
-                if let Err(error) = ops
-                    .resolve_tool_approval(&sid.into_string(), &call_id, decision.into())
+                match self
+                    .session_commands
+                    .resolve_tool_approval(&sid, &call_id, decision.into())
                     .await
                 {
-                    self.send_error(40400, &error.to_string());
+                    Ok(true) => {},
+                    Ok(false) => {
+                        self.send_error(
+                            40400,
+                            &format!("no pending approval for call_id {call_id}"),
+                        );
+                    },
+                    Err(error) => {
+                        self.send_error(40400, &error.to_string());
+                    },
                 }
             },
         }

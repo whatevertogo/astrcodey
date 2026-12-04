@@ -6,7 +6,7 @@ use super::StreamState;
 use crate::tui::render::visual_lines;
 
 /// Manages one assistant message stream.
-pub struct StreamController {
+pub(crate) struct StreamController {
     state: StreamState,
     /// Accumulated raw text waiting for a newline boundary.
     pending: String,
@@ -15,7 +15,7 @@ pub struct StreamController {
 }
 
 impl StreamController {
-    pub fn new(width: Option<usize>) -> Self {
+    pub(crate) fn new(width: Option<usize>) -> Self {
         Self {
             state: StreamState::new(),
             pending: String::new(),
@@ -24,7 +24,7 @@ impl StreamController {
     }
 
     /// Push a text delta. Returns true if new lines were enqueued.
-    pub fn push_delta(&mut self, delta: &str) -> bool {
+    pub(crate) fn push_delta(&mut self, delta: &str) -> bool {
         if delta.is_empty() {
             return false;
         }
@@ -38,7 +38,7 @@ impl StreamController {
     }
 
     /// Finalize the stream: render remaining pending text and return all queued lines.
-    pub fn finalize(&mut self, completed_text: &str) -> Vec<Line<'static>> {
+    pub(crate) fn finalize(&mut self, completed_text: &str) -> Vec<Line<'static>> {
         if !self.state.has_seen_delta {
             // No deltas seen — render the completed text directly.
             self.pending.push_str(completed_text);
@@ -52,12 +52,12 @@ impl StreamController {
         self.state.drain_all()
     }
 
-    pub fn state_mut(&mut self) -> &mut StreamState {
+    pub(crate) fn state_mut(&mut self) -> &mut StreamState {
         &mut self.state
     }
 
     /// 是否已收到过非空 delta。
-    pub fn has_seen_delta(&self) -> bool {
+    pub(crate) fn has_seen_delta(&self) -> bool {
         self.state.has_seen_delta
     }
 

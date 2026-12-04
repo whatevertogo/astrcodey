@@ -274,7 +274,7 @@ impl StreamConsumer<'_> {
         name: String,
         arguments: String,
     ) -> Result<(), TurnError> {
-        if let Some(existing) = self
+        let runtime_call_id = if let Some(existing) = self
             .response
             .tool_calls
             .iter_mut()
@@ -288,21 +288,7 @@ impl StreamConsumer<'_> {
             ensure_tool_call_args_limit(arguments.len())?;
             existing.name = name.clone();
             existing.arguments = arguments.clone();
-            let runtime_call_id = existing.call_id.clone().into();
-            self.publisher
-                .live(LiveEventPayload::ToolCallPreviewStarted {
-                    message_id: self.response.message_id.clone(),
-                    call_id: runtime_call_id,
-                    tool_name: name,
-                });
-            if !arguments.is_empty() {
-                self.publisher
-                    .live(LiveEventPayload::ToolCallArgumentsDelta {
-                        message_id: self.response.message_id.clone(),
-                        call_id: existing.call_id.clone().into(),
-                        delta: arguments,
-                    });
-            }
+            existing.call_id.clone().into()
         } else {
             if self.response.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
                 return Err(stream_parse_limit_error(format!(
@@ -311,26 +297,27 @@ impl StreamConsumer<'_> {
             }
             ensure_tool_call_args_limit(arguments.len())?;
             let runtime_call_id = new_tool_call_id();
-            self.publisher
-                .live(LiveEventPayload::ToolCallPreviewStarted {
-                    message_id: self.response.message_id.clone(),
-                    call_id: runtime_call_id.clone(),
-                    tool_name: name.clone(),
-                });
-            if !arguments.is_empty() {
-                self.publisher
-                    .live(LiveEventPayload::ToolCallArgumentsDelta {
-                        message_id: self.response.message_id.clone(),
-                        call_id: runtime_call_id.clone(),
-                        delta: arguments.clone(),
-                    });
-            }
             self.response.tool_calls.push(StreamedToolCall {
                 call_id: runtime_call_id.to_string(),
                 provider_call_id: call_id,
-                name,
-                arguments,
+                name: name.clone(),
+                arguments: arguments.clone(),
             });
+            runtime_call_id
+        };
+        self.publisher
+            .live(LiveEventPayload::ToolCallPreviewStarted {
+                message_id: self.response.message_id.clone(),
+                call_id: runtime_call_id.clone(),
+                tool_name: name,
+            });
+        if !arguments.is_empty() {
+            self.publisher
+                .live(LiveEventPayload::ToolCallArgumentsDelta {
+                    message_id: self.response.message_id.clone(),
+                    call_id: runtime_call_id,
+                    delta: arguments,
+                });
         }
         Ok(())
     }

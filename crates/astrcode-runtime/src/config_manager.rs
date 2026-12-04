@@ -11,7 +11,7 @@ use std::{
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -39,6 +39,8 @@ use parking_lot::RwLock;
 use tokio::sync::{Notify, oneshot};
 use tracing::Instrument;
 
+use crate::runtime_event_bus::RuntimeEventBus;
+
 pub struct ConfigManager {
     config_store: Arc<dyn ConfigStore>,
     raw_config: Arc<RwLock<Config>>,
@@ -49,6 +51,8 @@ pub struct ConfigManager {
     ///
     /// `effective` 与 `llm_provider` 的真正存储位置在这里，避免双份事实。
     runtime_services: Arc<SessionRuntimeServices>,
+    /// 弱引用事件总线，避免与 ServerRuntime/SessionManager 形成引用环。
+    event_bus: Arc<RwLock<Weak<RuntimeEventBus>>>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
     transactions: ConfigTransactionTasks,
 }
@@ -342,7 +346,8 @@ fn build_provider_from_settings(
     )
 }
 
-pub fn assemble_session_runtime_services(
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn assemble_session_runtime_services(
     llm: Arc<dyn LlmProvider>,
     effective: EffectiveConfig,
     extension_runner: Arc<ExtensionRunner>,
@@ -359,7 +364,7 @@ impl ConfigManager {
     ///
     /// providers 从 `effective` 内部构建，不需要调用方传入。
     /// `extension_runner` 在调用时可以为空——后续由 bootstrap 加载扩展后填充。
-    pub fn from_loaded_config(
+    pub(crate) fn from_loaded_config(
         config_store: Arc<dyn ConfigStore>,
         raw_config: Config,
         effective: EffectiveConfig,
@@ -386,6 +391,7 @@ impl ConfigManager {
             extension_working_dir,
             transport_profile,
             runtime_services: Arc::clone(&runtime_services),
+            event_bus: Arc::new(RwLock::new(Weak::new())),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             transactions: ConfigTransactionTasks::default(),
         };
@@ -408,9 +414,14 @@ impl ConfigManager {
             extension_working_dir,
             transport_profile: TransportProfile::default(),
             runtime_services,
+            event_bus: Arc::new(RwLock::new(Weak::new())),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             transactions: ConfigTransactionTasks::default(),
         }
+    }
+
+    pub(crate) fn bind_event_bus(&self, event_bus: &Arc<RuntimeEventBus>) {
+        *self.event_bus.write() = Arc::downgrade(event_bus);
     }
 
     pub fn read_effective(&self) -> Arc<EffectiveConfig> {
@@ -592,6 +603,7 @@ impl ConfigManager {
         let config_store = Arc::clone(&self.config_store);
         let raw_config = Arc::clone(&self.raw_config);
         let runtime_services = Arc::clone(&self.runtime_services);
+        let event_bus = self.event_bus.read().clone();
         let extension_runner = Arc::clone(&self.extension_runner);
         let extension_working_dir = self.extension_working_dir.clone();
         let transport_profile = self.transport_profile.clone();
@@ -635,6 +647,9 @@ impl ConfigManager {
                         );
                     })
                     .await;
+                if let Some(event_bus) = event_bus.upgrade() {
+                    event_bus.notify_extension_registry_changed();
+                }
                 Ok(())
             })
             .catch_unwind()
@@ -695,7 +710,9 @@ impl ConfigManager {
         Self::await_publication(publication).await
     }
 
-    pub async fn initialize_extensions_from_effective(&self) -> Result<(), PreparedConfigError> {
+    pub(crate) async fn initialize_extensions_from_effective(
+        &self,
+    ) -> Result<(), PreparedConfigError> {
         let update = Arc::clone(&self.update_lock).lock_owned().await;
         let prepared = PreparedConfig {
             raw: self.raw_config_snapshot(),
@@ -710,7 +727,7 @@ impl ConfigManager {
         Self::await_publication(publication).await
     }
 
-    pub async fn initialize_extensions(&self) -> Result<(), PreparedConfigError> {
+    pub(crate) async fn reload_extensions(&self) -> Result<(), PreparedConfigError> {
         let update = Arc::clone(&self.update_lock).lock_owned().await;
         let prepared = Self::prepare(self.raw_config_snapshot())?;
         let publication = self.start_publication_transaction(
@@ -719,10 +736,6 @@ impl ConfigManager {
             ConfigPersistence::AlreadyPersisted,
         );
         Self::await_publication(publication).await
-    }
-
-    pub async fn reload_extensions(&self) -> Result<(), PreparedConfigError> {
-        self.initialize_extensions().await
     }
 
     async fn prepare_extension_candidate(
@@ -788,7 +801,7 @@ impl ConfigManager {
         *raw_config.write() = prepared.raw;
     }
 
-    pub async fn drain_transactions(&self) {
+    pub(crate) async fn drain_transactions(&self) {
         let _update = Arc::clone(&self.update_lock).lock_owned().await;
         self.transactions.drain().await;
     }

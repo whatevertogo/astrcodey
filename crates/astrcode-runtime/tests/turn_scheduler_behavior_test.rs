@@ -29,8 +29,10 @@ use astrcode_extensions::{runner::ExtensionRunner, testing::extension_runner_wit
 use astrcode_runtime::test_support::{
     ChildSessionCoordinator, DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION,
     MAX_PROMPT_TEXT_BYTES, SessionManager, StartedExecution, TurnRegistry, TurnScheduleError,
-    TurnScheduler, recycle_completed_session_for_test, release_completed_execution_for_test,
-    session_started_event_for_test, start_with_completion_for_test,
+    TurnScheduler, cleanup_execution_for_test, execution_view_for_test,
+    finish_and_watch_next_for_test, recycle_completed_session_for_test,
+    release_completed_execution_for_test, session_started_event_for_test,
+    start_with_completion_for_test,
 };
 use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
 use tokio::sync::{Semaphore, mpsc};
@@ -240,10 +242,14 @@ async fn idle_submit_emits_turn_started_and_user_message() {
         .await
         .unwrap();
     let result = started.handle.wait().await.unwrap();
-    scheduler
-        .finish_and_maybe_start_next(&sid, &started.turn_id, Some(&result.finalization))
-        .await
-        .unwrap();
+    finish_and_watch_next_for_test(
+        &scheduler,
+        &sid,
+        &started.turn_id,
+        Some(&result.finalization),
+    )
+    .await
+    .unwrap();
 
     let events = store.replay_events(&sid).await.unwrap();
     assert!(
@@ -871,10 +877,14 @@ async fn stale_completion_does_not_recycle_newer_turn() {
         .unwrap();
     let first_turn_id = first.turn_id;
     let first_result = first.handle.wait().await.unwrap();
-    scheduler
-        .finish_and_maybe_start_next(&sid, &first_turn_id, Some(&first_result.finalization))
-        .await
-        .unwrap();
+    finish_and_watch_next_for_test(
+        &scheduler,
+        &sid,
+        &first_turn_id,
+        Some(&first_result.finalization),
+    )
+    .await
+    .unwrap();
 
     let second = scheduler
         .start_with_completion(sid.clone(), "second".into())
@@ -889,10 +899,14 @@ async fn stale_completion_does_not_recycle_newer_turn() {
     assert!(store.list_sessions().await.unwrap().contains(&sid));
 
     let second_result = second.handle.wait().await.unwrap();
-    scheduler
-        .finish_and_maybe_start_next(&sid, &second.turn_id, Some(&second_result.finalization))
-        .await
-        .unwrap();
+    finish_and_watch_next_for_test(
+        &scheduler,
+        &sid,
+        &second.turn_id,
+        Some(&second_result.finalization),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -907,7 +921,7 @@ async fn cleanup_after_finished_registry_entry_does_not_emit_duplicate_terminal(
         .unwrap();
     let _ = started.handle.wait().await;
 
-    scheduler.cleanup_execution(&sid).await;
+    cleanup_execution_for_test(&scheduler, &sid).await;
 
     let reasons = turn_completed_reasons(&store.replay_events(&sid).await.unwrap());
     assert_eq!(
@@ -928,7 +942,7 @@ async fn execution_view_uses_registry_for_active_turn() {
         .await
         .unwrap();
     let turn_id = started.turn_id;
-    let view = scheduler.execution_view(&sid).await.unwrap();
+    let view = execution_view_for_test(&scheduler, &sid).await.unwrap();
     assert_eq!(view.active_turn_id, Some(turn_id));
 }
 

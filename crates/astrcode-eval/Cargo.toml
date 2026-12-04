@@ -13,6 +13,7 @@ path = "src/main.rs"
 astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
 astrcode-core = { path = "../astrcode-core" }
 astrcode-protocol = { path = "../astrcode-protocol" }
+astrcode-storage = { path = "../astrcode-storage" }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "process", "rt-multi-thread", "macros"] }
 serde = { workspace = true }

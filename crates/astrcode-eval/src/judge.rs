@@ -6,14 +6,13 @@ use std::{
     time::Duration,
 };
 
-use astrcode_core::event::Event;
-
-use crate::{case::JudgeConfig, git::isolated_git_command, metrics::Metrics};
+use crate::{
+    case::JudgeConfig, git::isolated_git_command, metrics::Metrics, report::SweBenchPrediction,
+};
 
 /// 判定上下文。
 pub struct JudgeContext<'a> {
     pub work_dir: &'a Path,
-    pub events: &'a [Event],
     pub metrics: &'a Metrics,
 }
 
@@ -32,36 +31,52 @@ impl Verdict {
     }
 }
 
-/// 执行所有 judges，返回判定结果列表。
-pub async fn evaluate_judges(configs: &[JudgeConfig], ctx: &JudgeContext<'_>) -> Vec<Verdict> {
+/// 执行所有 judges，返回判定结果列表及可选的 SWE-bench prediction。
+pub async fn evaluate_judges(
+    configs: &[JudgeConfig],
+    ctx: &JudgeContext<'_>,
+) -> (Vec<Verdict>, Option<SweBenchPrediction>) {
     let mut verdicts = Vec::with_capacity(configs.len());
+    let mut prediction = None;
     for config in configs {
-        let verdict = evaluate_single(config, ctx).await;
+        let (verdict, case_prediction) = evaluate_single(config, ctx).await;
+        if let Some(case_prediction) = case_prediction {
+            prediction = Some(case_prediction);
+        }
         verdicts.push(verdict);
     }
-    verdicts
+    (verdicts, prediction)
 }
 
-async fn evaluate_single(config: &JudgeConfig, ctx: &JudgeContext<'_>) -> Verdict {
+async fn evaluate_single(
+    config: &JudgeConfig,
+    ctx: &JudgeContext<'_>,
+) -> (Verdict, Option<SweBenchPrediction>) {
     match config {
         JudgeConfig::Command {
             command,
             expect_exit_code,
-        } => evaluate_command(command, expect_exit_code.unwrap_or(0), ctx.work_dir).await,
+        } => (
+            evaluate_command(command, expect_exit_code.unwrap_or(0), ctx.work_dir).await,
+            None,
+        ),
         JudgeConfig::FileContains {
             path,
             contains,
             not_contains,
-        } => evaluate_file_contains(
-            ctx.work_dir,
-            path,
-            contains.as_deref(),
-            not_contains.as_deref(),
+        } => (
+            evaluate_file_contains(
+                ctx.work_dir,
+                path,
+                contains.as_deref(),
+                not_contains.as_deref(),
+            ),
+            None,
         ),
         JudgeConfig::FileExists { path, exists } => {
-            evaluate_file_exists(ctx.work_dir, path, *exists)
+            (evaluate_file_exists(ctx.work_dir, path, *exists), None)
         },
-        JudgeConfig::EventLog { condition } => evaluate_event_log(condition, ctx.metrics),
+        JudgeConfig::EventLog { condition } => (evaluate_event_log(condition, ctx.metrics), None),
         JudgeConfig::SweBenchPatch { instance_id } => {
             evaluate_swe_bench_patch(ctx.work_dir, instance_id).await
         },
@@ -169,14 +184,23 @@ fn evaluate_file_exists(work_dir: &Path, file_path: &str, should_exist: bool) ->
 
 // ─── EventLogJudge ───────────────────────────────────────────────────────
 
+fn compare_usize(actual: usize, op: &str, expected: usize) -> Result<bool, String> {
+    match op {
+        "<" => Ok(actual < expected),
+        "<=" => Ok(actual <= expected),
+        "==" => Ok(actual == expected),
+        ">" => Ok(actual > expected),
+        ">=" => Ok(actual >= expected),
+        _ => Err(format!("unknown operator: {op}")),
+    }
+}
+
 /// 简单条件表达式：
 /// - "errors < N" / "errors <= N" / "errors == 0"
 /// - "no_tool <name>"
 /// - "tool_count <name> <= N"
 fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
-    // 当前 eval 通过 HTTP 操控 server，不直接访问 EventStore，
-    // 因此 metrics 可能为空。如果 metrics 未填充（全为默认值），
-    // 则跳过判定而非给出误导性结果。
+    // 远端 server 或未读取到本机事件日志时 metrics 保持默认值，此时跳过判定以免误判。
     if metrics.total_turns == 0 && metrics.errors == 0 && metrics.tool_calls.is_empty() {
         return Verdict::Partial {
             score: 0.0,
@@ -198,27 +222,15 @@ fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
                     };
                 },
             };
-            let pass = match *op {
-                "<" => metrics.errors < n,
-                "<=" => metrics.errors <= n,
-                "==" => metrics.errors == n,
-                ">" => metrics.errors > n,
-                ">=" => metrics.errors >= n,
-                _ => {
-                    return Verdict::Fail {
-                        reason: format!("unknown operator: {op}"),
-                    };
-                },
-            };
-            if pass {
-                Verdict::Pass
-            } else {
-                Verdict::Fail {
+            match compare_usize(metrics.errors, op, n) {
+                Ok(true) => Verdict::Pass,
+                Ok(false) => Verdict::Fail {
                     reason: format!(
                         "errors condition failed: {} errors, expected {op} {n}",
                         metrics.errors
                     ),
-                }
+                },
+                Err(reason) => Verdict::Fail { reason },
             }
         },
         ["no_tool", name] => {
@@ -240,27 +252,15 @@ fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
                 },
             };
             let count = metrics.tool_calls.get(*name).copied().unwrap_or(0);
-            let pass = match *op {
-                "<" => count < n,
-                "<=" => count <= n,
-                "==" => count == n,
-                ">" => count > n,
-                ">=" => count >= n,
-                _ => {
-                    return Verdict::Fail {
-                        reason: format!("unknown operator: {op}"),
-                    };
-                },
-            };
-            if pass {
-                Verdict::Pass
-            } else {
-                Verdict::Fail {
+            match compare_usize(count, op, n) {
+                Ok(true) => Verdict::Pass,
+                Ok(false) => Verdict::Fail {
                     reason: format!(
                         "tool_count condition failed: {name} called {count} times, expected {op} \
                          {n}"
                     ),
-                }
+                },
+                Err(reason) => Verdict::Fail { reason },
             }
         },
         _ => Verdict::Fail {
@@ -271,45 +271,39 @@ fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
 
 // ─── SWE-bench Prediction Judge ─────────────────────────────────────────
 
-pub(crate) const SWE_BENCH_PREDICTION_FILE: &str = ".astrcode-swebench-prediction.json";
-
-async fn evaluate_swe_bench_patch(work_dir: &Path, instance_id: &str) -> Verdict {
+async fn evaluate_swe_bench_patch(
+    work_dir: &Path,
+    instance_id: &str,
+) -> (Verdict, Option<SweBenchPrediction>) {
     let patch = match collect_model_patch(work_dir).await {
         Ok(patch) => patch,
         Err(e) => {
-            return Verdict::Fail {
-                reason: format!("cannot collect SWE-bench model patch: {e}"),
-            };
+            return (
+                Verdict::Fail {
+                    reason: format!("cannot collect SWE-bench model patch: {e}"),
+                },
+                None,
+            );
         },
     };
 
     if patch.trim().is_empty() {
-        return Verdict::Fail {
-            reason: "SWE-bench model patch is empty".to_string(),
-        };
+        return (
+            Verdict::Fail {
+                reason: "SWE-bench model patch is empty".to_string(),
+            },
+            None,
+        );
     }
 
-    let prediction = serde_json::json!({
-        "instance_id": instance_id,
-        "model_name_or_path": "astrcode-eval",
-        "model_patch": patch,
-    });
-    let prediction_path = work_dir.join(SWE_BENCH_PREDICTION_FILE);
-    let content = match serde_json::to_string_pretty(&prediction) {
-        Ok(content) => content,
-        Err(e) => {
-            return Verdict::Fail {
-                reason: format!("cannot serialize SWE-bench prediction: {e}"),
-            };
-        },
-    };
-
-    match std::fs::write(&prediction_path, content) {
-        Ok(()) => Verdict::Pass,
-        Err(e) => Verdict::Fail {
-            reason: format!("cannot write {}: {e}", prediction_path.display()),
-        },
-    }
+    (
+        Verdict::Pass,
+        Some(SweBenchPrediction {
+            instance_id: instance_id.to_string(),
+            model_name_or_path: "astrcode-eval".to_string(),
+            model_patch: patch,
+        }),
+    )
 }
 
 async fn collect_model_patch(work_dir: &Path) -> Result<String, std::io::Error> {
@@ -348,7 +342,6 @@ async fn collect_untracked_paths(work_dir: &Path) -> Result<Vec<PathBuf>, std::i
         .split(|byte| *byte == 0)
         .filter(|raw| !raw.is_empty())
         .map(|raw| PathBuf::from(String::from_utf8_lossy(raw).into_owned()))
-        .filter(|path| path != Path::new(SWE_BENCH_PREDICTION_FILE))
         .collect())
 }
 
@@ -417,15 +410,26 @@ mod tests {
         fs::write(dir.path().join("tracked.txt"), "after\n").unwrap();
         fs::write(dir.path().join("new.txt"), "new file\n").unwrap();
 
-        let verdict = evaluate_swe_bench_patch(dir.path(), "repo__project-1").await;
-        assert!(verdict.is_pass());
+        let metrics = Metrics::default();
+        let ctx = JudgeContext {
+            work_dir: dir.path(),
+            metrics: &metrics,
+        };
+        let (verdicts, prediction) = evaluate_judges(
+            &[JudgeConfig::SweBenchPatch {
+                instance_id: "repo__project-1".to_string(),
+            }],
+            &ctx,
+        )
+        .await;
+        assert_eq!(verdicts.len(), 1);
+        assert!(verdicts[0].is_pass());
 
-        let prediction_path = dir.path().join(SWE_BENCH_PREDICTION_FILE);
-        let prediction: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(prediction_path).unwrap()).unwrap();
-        let patch = prediction["model_patch"].as_str().unwrap();
+        let prediction = prediction.unwrap();
+        let patch = &prediction.model_patch;
 
-        assert_eq!(prediction["instance_id"], "repo__project-1");
+        assert_eq!(prediction.instance_id, "repo__project-1");
+        assert_eq!(prediction.model_name_or_path, "astrcode-eval");
         assert!(patch.contains("diff --git a/tracked.txt b/tracked.txt"));
         assert!(patch.contains("-before"));
         assert!(patch.contains("+after"));
@@ -433,8 +437,26 @@ mod tests {
         assert!(patch.contains("+new file"));
 
         let second_patch = collect_model_patch(dir.path()).await.unwrap();
-        assert_eq!(second_patch, patch);
-        assert!(!second_patch.contains(SWE_BENCH_PREDICTION_FILE));
+        assert_eq!(second_patch, *patch);
+    }
+
+    #[test]
+    fn event_log_judge_compares_counts_with_shared_operators() {
+        let mut metrics = Metrics {
+            total_turns: 1,
+            errors: 1,
+            ..Metrics::default()
+        };
+        metrics.tool_calls.insert("read".to_string(), 3);
+
+        assert!(evaluate_event_log("errors <= 1", &metrics).is_pass());
+        assert!(!evaluate_event_log("errors == 0", &metrics).is_pass());
+        assert!(evaluate_event_log("tool_count read >= 3", &metrics).is_pass());
+        assert!(evaluate_event_log("no_tool shell", &metrics).is_pass());
+        assert!(matches!(
+            evaluate_event_log("errors ~= 1", &metrics),
+            Verdict::Fail { reason } if reason.contains("unknown operator: ~=")
+        ));
     }
 
     fn run_git(work_dir: &Path, args: &[&str]) {

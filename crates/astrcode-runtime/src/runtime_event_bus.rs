@@ -85,8 +85,6 @@ impl SessionRoute {
 }
 
 pub struct RuntimeEventBus {
-    all_notifications: broadcast::Sender<RuntimeNotification>,
-    global_notifications: broadcast::Sender<RuntimeNotification>,
     conversation_events: Mutex<HashMap<SessionId, broadcast::Sender<Arc<Event>>>>,
     session_routes: Mutex<HashMap<SessionId, SessionRoute>>,
     streaming: Mutex<HashMap<SessionId, Arc<Mutex<StreamingState>>>>,
@@ -98,11 +96,7 @@ impl RuntimeEventBus {
     pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
     pub fn new() -> Self {
-        let (all_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
-        let (global_notifications, _) = broadcast::channel(Self::EVENT_CHANNEL_CAPACITY);
         Self {
-            all_notifications,
-            global_notifications,
             conversation_events: Mutex::new(HashMap::new()),
             session_routes: Mutex::new(HashMap::new()),
             streaming: Mutex::new(HashMap::new()),
@@ -111,7 +105,7 @@ impl RuntimeEventBus {
         }
     }
 
-    pub fn add_observer(&self, observer: Arc<dyn SessionEventObserver>) {
+    pub(crate) fn add_observer(&self, observer: Arc<dyn SessionEventObserver>) {
         self.downstream_observers.lock().push(observer);
     }
 
@@ -122,14 +116,6 @@ impl RuntimeEventBus {
         listener: impl Fn(&RuntimeNotification) + Send + Sync + 'static,
     ) {
         self.notification_listeners.lock().push(Arc::new(listener));
-    }
-
-    pub fn subscribe_all_notifications(&self) -> broadcast::Receiver<RuntimeNotification> {
-        self.all_notifications.subscribe()
-    }
-
-    pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<RuntimeNotification> {
-        self.global_notifications.subscribe()
     }
 
     pub fn subscribe_conversation_events(
@@ -164,24 +150,22 @@ impl RuntimeEventBus {
     }
 
     pub fn send_session_resumed(&self, state: &SessionReadModel) {
-        let has_direct_subscribers = self.all_notifications.receiver_count() > 0
-            || self.global_notifications.receiver_count() > 0;
         let listeners = self.notification_listeners.lock().clone();
-        if !has_direct_subscribers && listeners.is_empty() {
+        if listeners.is_empty() {
             return;
         }
         let notification = RuntimeNotification::SessionResumed {
             session_id: state.identity.session_id.clone(),
             state: Box::new(state.clone()),
         };
-        self.send_global_and_notify_listeners(notification, &listeners);
+        notify_listeners(&listeners, &notification);
     }
 
-    pub fn send_status_item_update(&self, id: String, text: String) {
+    pub(crate) fn send_status_item_update(&self, id: String, text: String) {
         self.send_notification(RuntimeNotification::StatusItemUpdate { id, text });
     }
 
-    pub fn send_extension_command_result(
+    pub(crate) fn send_extension_command_result(
         &self,
         command_name: String,
         content: String,
@@ -194,7 +178,7 @@ impl RuntimeEventBus {
         });
     }
 
-    pub fn notify_extension_registry_changed(&self) {
+    pub(crate) fn notify_extension_registry_changed(&self) {
         self.send_notification(RuntimeNotification::ExtensionRegistryChanged);
     }
 
@@ -203,28 +187,8 @@ impl RuntimeEventBus {
             RuntimeNotification::Event(event) => self.publish_event(event),
             notification => {
                 let listeners = self.notification_listeners.lock().clone();
-                self.send_global_and_notify_listeners(notification, &listeners);
+                notify_listeners(&listeners, &notification);
             },
-        }
-    }
-
-    fn send_global_and_notify_listeners(
-        &self,
-        notification: RuntimeNotification,
-        listeners: &[NotificationListener],
-    ) {
-        for listener in listeners {
-            listener(&notification);
-        }
-        let send_global = self.global_notifications.receiver_count() > 0;
-        let send_all = self.all_notifications.receiver_count() > 0;
-        if send_global && send_all {
-            let _ = self.global_notifications.send(notification.clone());
-            let _ = self.all_notifications.send(notification);
-        } else if send_global {
-            let _ = self.global_notifications.send(notification);
-        } else if send_all {
-            let _ = self.all_notifications.send(notification);
         }
     }
 
@@ -237,17 +201,10 @@ impl RuntimeEventBus {
         }
 
         let listeners = self.notification_listeners.lock().clone();
-        self.broadcast_global_custom_event(&event, &listeners);
-
-        let send_all = self.all_notifications.receiver_count() > 0;
-        if send_all || !listeners.is_empty() {
+        if !listeners.is_empty() {
+            broadcast_global_custom_event(&event, &listeners);
             let event_notification = RuntimeNotification::Event(Arc::clone(&event));
-            for listener in &listeners {
-                listener(&event_notification);
-            }
-            if send_all {
-                let _ = self.all_notifications.send(event_notification);
-            }
+            notify_listeners(&listeners, &event_notification);
         }
 
         let observers = self.downstream_observers.lock().clone();
@@ -256,33 +213,7 @@ impl RuntimeEventBus {
         }
     }
 
-    fn broadcast_global_custom_event(&self, event: &Event, listeners: &[NotificationListener]) {
-        let send_global = self.global_notifications.receiver_count() > 0;
-        if !send_global && listeners.is_empty() {
-            return;
-        }
-        let Some(LiveEventPayload::CustomEvent(custom_event)) = event.payload.as_live() else {
-            return;
-        };
-        if custom_event.audience != CustomEventAudience::Global {
-            return;
-        }
-        let notification = RuntimeNotification::GlobalCustomEvent {
-            session_id: event.session_id.clone(),
-            extension_id: custom_event.extension_id.clone(),
-            event_type: custom_event.event_type.clone(),
-            schema_version: custom_event.schema_version,
-            payload: custom_event.payload.clone(),
-        };
-        for listener in listeners {
-            listener(&notification);
-        }
-        if send_global {
-            let _ = self.global_notifications.send(notification);
-        }
-    }
-
-    pub fn detach(&self, session_id: &SessionId) {
+    pub(crate) fn detach(&self, session_id: &SessionId) {
         self.forget_session_routes(session_id);
     }
 
@@ -408,6 +339,29 @@ impl SessionEventObserver for RuntimeEventBus {
     fn publish(&self, event: Arc<Event>) {
         self.publish_event(event);
     }
+}
+
+fn notify_listeners(listeners: &[NotificationListener], notification: &RuntimeNotification) {
+    for listener in listeners {
+        listener(notification);
+    }
+}
+
+fn broadcast_global_custom_event(event: &Event, listeners: &[NotificationListener]) {
+    let Some(LiveEventPayload::CustomEvent(custom_event)) = event.payload.as_live() else {
+        return;
+    };
+    if custom_event.audience != CustomEventAudience::Global {
+        return;
+    }
+    let notification = RuntimeNotification::GlobalCustomEvent {
+        session_id: event.session_id.clone(),
+        extension_id: custom_event.extension_id.clone(),
+        event_type: custom_event.event_type.clone(),
+        schema_version: custom_event.schema_version,
+        payload: custom_event.payload.clone(),
+    };
+    notify_listeners(listeners, &notification);
 }
 
 pub fn agent_session_progress(payload: &EventPayload) -> Option<AgentSessionProgressView> {
@@ -592,7 +546,10 @@ mod tests {
     async fn all_notifications_include_events_and_global_notifications() {
         let bus = RuntimeEventBus::new();
         let session_id = SessionId::new("session-1");
-        let mut all_rx = bus.subscribe_all_notifications();
+        let (all_tx, mut all_rx) = tokio::sync::mpsc::unbounded_channel();
+        bus.add_notification_listener(move |notification| {
+            let _ = all_tx.send(notification.clone());
+        });
 
         bus.publish_event(turn_started(&session_id));
         bus.notify_extension_registry_changed();
@@ -604,7 +561,7 @@ mod tests {
         }
         assert!(matches!(
             all_rx.recv().await,
-            Ok(RuntimeNotification::ExtensionRegistryChanged)
+            Some(RuntimeNotification::ExtensionRegistryChanged)
         ));
     }
 
@@ -703,7 +660,12 @@ mod tests {
         let bus = RuntimeEventBus::new();
         let session_id = SessionId::new("session-1");
         let mut conversation_rx = bus.subscribe_conversation_events(&session_id);
-        let mut global_rx = bus.subscribe_global_notifications();
+        let (global_tx, mut global_rx) = tokio::sync::mpsc::unbounded_channel();
+        bus.add_notification_listener(move |notification| {
+            if matches!(notification, RuntimeNotification::GlobalCustomEvent { .. }) {
+                let _ = global_tx.send(notification.clone());
+            }
+        });
 
         bus.publish_event(durable(
             session_id.clone(),
@@ -723,7 +685,10 @@ mod tests {
                 DurableEventPayload::CustomEvent(_)
             ))
         ));
-        assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            global_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
 
         bus.publish_event(live(
             session_id.clone(),
@@ -743,7 +708,10 @@ mod tests {
                 LiveEventPayload::CustomEvent(_)
             ))
         ));
-        assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            global_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
 
         bus.publish_event(live(
             session_id.clone(),
@@ -760,7 +728,7 @@ mod tests {
         assert!(conversation_rx.recv().await.is_ok());
         assert!(matches!(
             global_rx.recv().await,
-            Ok(RuntimeNotification::GlobalCustomEvent {
+            Some(RuntimeNotification::GlobalCustomEvent {
                 session_id: broadcast_session,
                 extension_id,
                 event_type,

@@ -30,7 +30,6 @@ use crate::{
 
 const INSTANCE_WORKDIR: &str = "/testbed";
 const SERVER_PORT: &str = "3847/tcp";
-const PREDICTION_MODEL_NAME: &str = "astrcode-eval-deepseek-v4-flash";
 const PROVIDER_GATEWAY_URL: &str = "http://astrcode-swebench-egress:8080";
 const PROVIDER_GATEWAY_PLACEHOLDER_KEY: &str = "gateway-managed";
 const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -307,6 +306,7 @@ async fn run_case_in_image(
     relay_name: &str,
     network_name: &str,
 ) -> Result<InstanceOutcome, EvalError> {
+    let model_name_or_path = validate_server_config(&config.server_config)?;
     prepare_case_state(case_audit_dir, &config.server_config)?;
     create_isolated_network(network_name).await?;
     if let Err(error) = docker_checked([
@@ -344,7 +344,14 @@ async fn run_case_in_image(
             &mut containers,
         )
         .await?;
-        run_session(case, solver_name, relay_name, case_audit_dir).await
+        run_session(
+            case,
+            solver_name,
+            relay_name,
+            case_audit_dir,
+            &model_name_or_path,
+        )
+        .await
     }
     .await;
     containers.stop_solver().await;
@@ -359,6 +366,7 @@ async fn run_session(
     solver_name: &str,
     relay_name: &str,
     case_audit_dir: &Path,
+    model_name_or_path: &str,
 ) -> Result<InstanceOutcome, EvalError> {
     docker_checked(["start", solver_name]).await?;
     docker_checked(["start", relay_name]).await?;
@@ -379,7 +387,7 @@ async fn run_session(
     let has_patch = !model_patch.trim().is_empty();
     Ok(InstanceOutcome {
         session_id,
-        prediction: prediction(case.id.clone(), model_patch),
+        prediction: prediction(case.id.clone(), model_name_or_path.to_string(), model_patch),
         has_patch,
     })
 }
@@ -1120,14 +1128,19 @@ fn validate_file(path: &Path, label: &str) -> Result<(), EvalError> {
     }
 }
 
-fn validate_server_config(path: &Path) -> Result<(), EvalError> {
+pub(crate) fn prediction_model_name(server_config: &Path) -> Result<String, EvalError> {
+    validate_server_config(server_config)
+}
+
+fn validate_server_config(path: &Path) -> Result<String, EvalError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|error| EvalError::Setup(format!("read server config: {error}")))?;
     let config: astrcode_core::config::Config = toml::from_str(&raw)
         .map_err(|error| EvalError::Setup(format!("parse server config: {error}")))?;
-    if config.active_model != "deepseek-v4-flash" {
+    let active_model = config.active_model.trim();
+    if active_model.is_empty() {
         return Err(EvalError::Setup(
-            "server config activeModel must be deepseek-v4-flash".to_string(),
+            "server config activeModel must not be empty".to_string(),
         ));
     }
     if config.profiles.len() != 1 || config.extensions.is_some() {
@@ -1149,7 +1162,7 @@ fn validate_server_config(path: &Path) -> Result<(), EvalError> {
                 .to_string(),
         ));
     }
-    Ok(())
+    Ok(format!("astrcode-eval-{active_model}"))
 }
 
 async fn container_is_running(name: &str) -> Result<bool, EvalError> {
@@ -1250,17 +1263,17 @@ fn sha256_file(path: &Path) -> Result<String, EvalError> {
         hasher.update(&buffer[..count]);
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for &byte in digest.as_slice() {
-        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(astrcode_infra::encode_lower_hex(digest.as_slice()))
 }
 
-pub(crate) fn prediction(instance_id: String, model_patch: String) -> SweBenchPrediction {
+pub(crate) fn prediction(
+    instance_id: String,
+    model_name_or_path: String,
+    model_patch: String,
+) -> SweBenchPrediction {
     SweBenchPrediction {
         instance_id,
-        model_name_or_path: PREDICTION_MODEL_NAME.to_string(),
+        model_name_or_path,
         model_patch,
     }
 }
@@ -1316,7 +1329,11 @@ mod tests {
             run_id: "audit-run".to_string(),
             timeout_secs: 1800,
         };
-        let prediction = prediction("django__django-11620".to_string(), "patch".to_string());
+        let prediction = prediction(
+            "django__django-11620".to_string(),
+            "astrcode-eval-deepseek-v4-flash".to_string(),
+            "patch".to_string(),
+        );
         let report_path = streaming_harness_report_path(
             directory.path(),
             "django__django-11620",
@@ -1370,7 +1387,48 @@ apiKey = "gateway-managed"
 "#,
         )
         .unwrap();
-        validate_server_config(&path).unwrap();
+        assert_eq!(
+            validate_server_config(&path).unwrap(),
+            "astrcode-eval-deepseek-v4-flash"
+        );
+
+        std::fs::write(
+            &path,
+            r#"
+activeProfile = "openai"
+activeModel = "gpt-5-mini"
+[[profiles]]
+name = "openai"
+providerKind = "openai"
+wireFormat = "openai_chat_completions"
+authScheme = "bearer"
+baseUrl = "http://astrcode-swebench-egress:8080"
+apiKey = "gateway-managed"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_server_config(&path).unwrap(),
+            "astrcode-eval-gpt-5-mini"
+        );
+
+        std::fs::write(
+            &path,
+            r#"
+activeProfile = "deepseek"
+activeModel = "   "
+[[profiles]]
+name = "deepseek"
+providerKind = "openai"
+wireFormat = "openai_chat_completions"
+authScheme = "bearer"
+baseUrl = "http://astrcode-swebench-egress:8080"
+apiKey = "gateway-managed"
+"#,
+        )
+        .unwrap();
+        let error = validate_server_config(&path).unwrap_err();
+        assert!(error.to_string().contains("must not be empty"));
 
         std::fs::write(
             &path,

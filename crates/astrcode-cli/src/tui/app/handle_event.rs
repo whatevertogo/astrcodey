@@ -1,12 +1,15 @@
 //! Apply ClientNotification to App state.
 
-use astrcode_core::event::{
-    AgentSessionOutcome, AssistantDelta, CompactionOutcome, CustomEventData, DurableEventPayload,
-    Event, EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,
+use astrcode_core::{
+    event::{
+        AgentSessionOutcome, AssistantDelta, CompactionOutcome, CustomEventData,
+        DurableEventPayload, Event, EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,
+    },
+    types::inline_preview,
 };
 use astrcode_protocol::events::{
     ClientNotification, KeybindingDto, SessionListItemDto, SessionSnapshot, SlashCommandInfoDto,
-    UiRequestKind,
+    StatusItemDto, UiRequestKind,
 };
 
 mod child_events;
@@ -20,14 +23,12 @@ use tool_summary::{
 use super::App;
 use crate::tui::{
     command::slash::SlashCommandSpec,
-    ext::tool::ToolRenderCtx,
-    render::inline_preview,
-    store::transcript::{Message, MessageBody, MessageRole, ScrollbackEntry},
+    store::transcript::{MessageRole, ScrollbackEntry},
     streaming::controller::StreamController,
     tool_vocab::tool_display_name,
 };
 
-pub fn apply(app: &mut App, notification: &ClientNotification) {
+pub(crate) fn apply(app: &mut App, notification: &ClientNotification) {
     match notification {
         ClientNotification::Event(event) => apply_event(app, event),
         ClientNotification::SessionResumed {
@@ -69,7 +70,7 @@ pub fn apply(app: &mut App, notification: &ClientNotification) {
             } else {
                 command_name.as_str()
             };
-            app.push_message(role, label.into(), content.clone(), false, None);
+            app.push_message(role, label.into(), content.clone());
         },
         ClientNotification::StatusItemUpdate { id, text } => {
             if text.is_empty() {
@@ -136,14 +137,11 @@ fn apply_event(app: &mut App, event: &Event) {
                 MessageRole::System,
                 "Session".into(),
                 format!("Created session {}", short_id(event.session_id.as_str())),
-                false,
-                None,
             );
             app.status_text = "Ready".into();
         },
         EventPayload::Durable(DurableEventPayload::TurnStarted) => {
             app.is_streaming = true;
-            app.error = None;
             app.status_text = "Working".into();
         },
         EventPayload::Durable(DurableEventPayload::TurnEnded { reason }) => {
@@ -177,13 +175,6 @@ fn apply_event(app: &mut App, event: &Event) {
                 .insert(message_id.to_string(), StreamController::new(Some(width)));
             // 不立刻写 StreamHeader，延迟到第一个 AssistantTextDelta 时再写，
             // 避免模型直接走 tool_call 时留下空块。
-            app.push_message(
-                MessageRole::Assistant,
-                "Astrcode".into(),
-                String::new(),
-                true,
-                Some(message_id.to_string()),
-            );
             app.status_text = "Thinking".into();
             tracing::debug!(message_id = %message_id, "stream_open");
         },
@@ -223,10 +214,6 @@ fn apply_event(app: &mut App, event: &Event) {
             if has_visible_content {
                 app.scrollback_queue.push(ScrollbackEntry::BlankLine);
             }
-            if let Some(msg) = app.find_message_mut(message_id.as_str()) {
-                msg.body.set_text(text.clone());
-                msg.is_streaming = false;
-            }
             tracing::debug!(message_id = %message_id, "stream_close");
         },
         EventPayload::Live(LiveEventPayload::AssistantMessageDelta {
@@ -239,21 +226,7 @@ fn apply_event(app: &mut App, event: &Event) {
             call_id, tool_name, ..
         }) => {
             // Codex style: only update status bar. Don't push to scrollback yet.
-            // We track the tool internally for later completion display.
             app.status_text = format!("Preparing {}", tool_call_summary(tool_name, None));
-            // Store a placeholder in messages so child-agent detection works.
-            app.push_message(
-                MessageRole::Tool,
-                tool_display_name(tool_name).to_string(),
-                String::new(),
-                true,
-                Some(call_id.to_string()),
-            );
-            // Remove the auto-pushed scrollback entry (we don't want streaming tools in
-            // scrollback).
-            app.scrollback_queue.retain(|e| {
-                !matches!(e, ScrollbackEntry::Message(m) if m.key.as_deref() == Some(call_id.as_str()))
-            });
             tracing::debug!(call_id = %call_id, tool = %tool_name, "tool_open");
         },
         EventPayload::Durable(DurableEventPayload::ToolApprovalRequested {
@@ -274,8 +247,6 @@ fn apply_event(app: &mut App, event: &Event) {
                     "Tool `{tool_name}` requires approval:\n{prompt}\nPress y to allow once, n to \
                      deny."
                 ),
-                false,
-                None,
             );
         },
         EventPayload::Durable(DurableEventPayload::ToolApprovalResolved { call_id, .. }) => {
@@ -338,8 +309,6 @@ fn apply_event(app: &mut App, event: &Event) {
                     "✗ Execution failed: {}",
                     truncate_first_line(&result.content, 100)
                 ),
-                false,
-                None,
             );
             app.status_text = "Ready".into();
             tracing::debug!(call_id = %call_id, tool = %tool_name, "tool_failed");
@@ -355,8 +324,6 @@ fn apply_event(app: &mut App, event: &Event) {
                 MessageRole::Tool,
                 tool_display_name(tool_name).to_string(),
                 format!("○ Cancelled: {}", truncate_first_line(&result.content, 100)),
-                false,
-                None,
             );
             app.status_text = "Ready".into();
             tracing::debug!(call_id = %call_id, tool = %tool_name, "tool_cancelled");
@@ -390,8 +357,6 @@ fn apply_event(app: &mut App, event: &Event) {
                     },
                     "Task".into(),
                     summary,
-                    false,
-                    None,
                 );
             } else if result.is_error {
                 // Error: always show.
@@ -404,42 +369,27 @@ fn apply_event(app: &mut App, event: &Event) {
                     MessageRole::Error,
                     tool_display_name(tool_name).to_string(),
                     format!("✗ {}", truncate_first_line(&err, 100)),
-                    false,
-                    None,
                 );
+            } else if let Some(spec) =
+                crate::tui::ext::builtin::render_tool_result(tool_name, result)
+            {
+                let fallback = tool_completion_summary(tool_name, result, &MAIN_SUMMARY_FORMAT);
+                app.push_rendered_message(
+                    MessageRole::Tool,
+                    tool_display_name(tool_name).to_string(),
+                    spec,
+                    fallback,
+                );
+                app.status_text = "Ready".into();
+                tracing::debug!(call_id = %call_id, tool = %tool_name, "tool_rendered");
+                return;
             } else {
-                // Try custom tool renderer for rich display: exact tool name first,
-                // then the presentation intent declared in result metadata.
-                let renderer = app.tool_renderers.get(tool_name).or_else(|| {
-                    crate::tui::ext::builtin::intent_renderer_name(result)
-                        .and_then(|name| app.tool_renderers.get(name))
-                });
-                if let Some(renderer) = renderer {
-                    let ctx = ToolRenderCtx { tool_name };
-                    if let Some(spec) = renderer.render_result(result, &ctx) {
-                        let fallback =
-                            tool_completion_summary(tool_name, result, &MAIN_SUMMARY_FORMAT);
-                        app.push_rendered_message(
-                            MessageRole::Tool,
-                            tool_display_name(tool_name).to_string(),
-                            spec,
-                            fallback,
-                            false,
-                            None,
-                        );
-                        app.status_text = "Ready".into();
-                        tracing::debug!(call_id = %call_id, tool = %tool_name, "tool_rendered");
-                        return;
-                    }
-                }
                 // Fallback: compact one-line summary (codex style).
                 let summary = tool_completion_summary(tool_name, result, &MAIN_SUMMARY_FORMAT);
                 app.push_message(
                     MessageRole::Tool,
                     tool_display_name(tool_name).to_string(),
                     summary,
-                    false,
-                    None,
                 );
             }
 
@@ -447,78 +397,47 @@ fn apply_event(app: &mut App, event: &Event) {
             tracing::debug!(call_id = %call_id, tool = %tool_name, is_error = result.is_error, "tool_close");
         },
         EventPayload::Live(LiveEventPayload::CompactionStarted) => {
-            app.is_compacting = true;
-            app.push_message(
-                MessageRole::System,
-                "Compacting".into(),
-                "Compacting context...".into(),
-                true,
-                Some("compaction".into()),
-            );
             app.status_text = "Compacting...".into();
         },
-        EventPayload::Live(LiveEventPayload::CompactionEnded { outcome }) => {
-            app.is_compacting = false;
-
-            // 移除流式压缩占位消息
-            if let Some(idx) = app
-                .messages
-                .iter()
-                .position(|m| m.key.as_deref() == Some("compaction"))
-            {
-                app.messages.remove(idx);
-            }
-
-            match outcome {
-                CompactionOutcome::Completed { messages_removed } => {
-                    app.push_message(
-                        MessageRole::System,
-                        "Compacted".into(),
-                        format!("Compacted (removed {} messages)", messages_removed),
-                        false,
-                        None,
-                    );
-                    app.status_text = if app.is_streaming {
-                        "Thinking".into()
-                    } else {
-                        "Ready".into()
-                    };
-                },
-                CompactionOutcome::Skipped { reason } => {
-                    app.status_text = if app.is_streaming {
-                        "Thinking".into()
-                    } else {
-                        format!("Compaction skipped · {}", truncate_first_line(reason, 60))
-                    };
-                },
-                CompactionOutcome::Failed { reason } => {
-                    app.push_message(
-                        MessageRole::Error,
-                        "Compaction".into(),
-                        format!("Compaction failed: {}", truncate_first_line(reason, 100)),
-                        false,
-                        None,
-                    );
-                    app.status_text = if app.is_streaming {
-                        "Thinking".into()
-                    } else {
-                        "Ready · compaction failed".into()
-                    };
-                },
-            }
+        EventPayload::Live(LiveEventPayload::CompactionEnded { outcome }) => match outcome {
+            CompactionOutcome::Completed { messages_removed } => {
+                app.push_message(
+                    MessageRole::System,
+                    "Compacted".into(),
+                    format!("Compacted (removed {} messages)", messages_removed),
+                );
+                app.status_text = if app.is_streaming {
+                    "Thinking".into()
+                } else {
+                    "Ready".into()
+                };
+            },
+            CompactionOutcome::Skipped { reason } => {
+                app.status_text = if app.is_streaming {
+                    "Thinking".into()
+                } else {
+                    format!("Compaction skipped · {}", truncate_first_line(reason, 60))
+                };
+            },
+            CompactionOutcome::Failed { reason } => {
+                app.push_message(
+                    MessageRole::Error,
+                    "Compaction".into(),
+                    format!("Compaction failed: {}", truncate_first_line(reason, 100)),
+                );
+                app.status_text = if app.is_streaming {
+                    "Thinking".into()
+                } else {
+                    "Ready · compaction failed".into()
+                };
+            },
         },
         EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
         | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
             app.show_error(message);
         },
         EventPayload::Durable(DurableEventPayload::RecapGenerated { text, .. }) => {
-            app.push_message(
-                MessageRole::System,
-                "Recap".into(),
-                text.clone(),
-                false,
-                None,
-            );
+            app.push_message(MessageRole::System, "Recap".into(), text.clone());
             app.status_text = "Ready".into();
         },
         EventPayload::Durable(DurableEventPayload::ModelIdChanged { model_id }) => {
@@ -541,8 +460,6 @@ fn apply_event(app: &mut App, event: &Event) {
                 MessageRole::System,
                 format!("Agent({agent_name})"),
                 short_task,
-                false,
-                None,
             );
             app.status_text = format!("● Agent: {agent_name}");
 
@@ -562,8 +479,6 @@ fn apply_event(app: &mut App, event: &Event) {
                     MessageRole::Tool,
                     "Agent".into(),
                     format!("● Done — {short_summary}"),
-                    false,
-                    None,
                 );
             }
             app.child_session_map.remove(child_session_id.as_str());
@@ -579,8 +494,6 @@ fn apply_event(app: &mut App, event: &Event) {
                     MessageRole::Error,
                     "Agent".into(),
                     format!("✗ {}", truncate_first_line(error, 80)),
-                    false,
-                    None,
                 );
             }
             app.child_session_map.remove(child_session_id.as_str());
@@ -594,13 +507,6 @@ fn apply_event(app: &mut App, event: &Event) {
 }
 
 fn close_tool_call_state(app: &mut App, call_id: &str) {
-    if let Some(index) = app
-        .messages
-        .iter()
-        .rposition(|message| message.key.as_deref() == Some(call_id))
-    {
-        app.messages.remove(index);
-    }
     if let Some(mut tracker) = app.child_agents.remove(call_id) {
         tracker.flush_on_completion(&mut app.scrollback_queue);
     }
@@ -614,30 +520,17 @@ fn apply_custom_event(app: &mut App, custom_event: &CustomEventData) {
         "[{name}] {}",
         inline_preview(&custom_event.payload.to_string(), 80)
     );
-    let body = MessageBody::with_custom(name.clone(), custom_event.payload.clone(), fallback);
-    let message = Message {
-        role: MessageRole::System,
-        label: name.clone(),
-        body,
-        is_streaming: false,
-        key: None,
-    };
-    app.scrollback_queue
-        .push(ScrollbackEntry::Message(Box::new(message.clone())));
-    app.messages.push(message);
+    app.push_message(MessageRole::System, name.clone(), fallback);
 }
 
 fn apply_session_resumed(app: &mut App, session_id: &str, snapshot: &SessionSnapshot) {
     app.active_session_id = Some(session_id.to_string());
     app.working_dir = snapshot.working_dir.clone();
-    app.messages.clear();
     app.needs_terminal_reset = true;
     app.stream_states.clear();
     app.tool_names.clear();
     app.child_agents.clear();
     app.child_session_map.clear();
-    // 重置 compacting 状态，防止状态不一致
-    app.is_compacting = false;
 
     for message in &snapshot.messages {
         let role = match message.role {
@@ -659,7 +552,7 @@ fn apply_session_resumed(app: &mut App, session_id: &str, snapshot: &SessionSnap
             }
         };
 
-        app.push_message(role, label.into(), message.content.clone(), false, None);
+        app.push_message(role, label.into(), message.content.clone());
     }
     app.status_text = format!("Resumed {}", short_id(session_id));
     tracing::debug!(session_id = %session_id, messages = snapshot.messages.len(), "resume_snapshot");
@@ -718,7 +611,7 @@ fn apply_extension_command_list(
     app: &mut App,
     commands: &[SlashCommandInfoDto],
     keybindings: &[KeybindingDto],
-    status_items: &[astrcode_protocol::events::StatusItemInfoDto],
+    status_items: &[StatusItemDto],
 ) {
     app.extension_commands = commands
         .iter()
@@ -783,10 +676,20 @@ mod tests {
     use astrcode_protocol::{events::MessageDto, wire::MessageRoleDto};
 
     use super::*;
-    use crate::tui::store::transcript::{MessageRole, ScrollbackEntry};
+    use crate::tui::store::transcript::{Message, MessageRole, ScrollbackEntry};
 
     fn make_app() -> App {
         App::new()
+    }
+
+    fn scrollback_messages(app: &App) -> Vec<&Message> {
+        app.scrollback_queue
+            .iter()
+            .filter_map(|entry| match entry {
+                ScrollbackEntry::Message(message) => Some(message.as_ref()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn apply_payload(app: &mut App, payload: EventPayload) {
@@ -851,12 +754,19 @@ mod tests {
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             }),
         );
-        assert_eq!(app.messages.len(), 1);
-        assert_eq!(app.messages[0].body.plain_text(), "first line\nsecond");
         assert!(matches!(
             app.scrollback_queue.first(),
             Some(ScrollbackEntry::AssistantStreamHeader)
         ));
+        let streamed_lines: Vec<&str> = app
+            .scrollback_queue
+            .iter()
+            .filter_map(|entry| match entry {
+                ScrollbackEntry::AssistantStreamText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_lines, vec!["first line", "second"]);
         assert!(
             app.scrollback_queue
                 .last()
@@ -957,8 +867,10 @@ mod tests {
 
         apply_session_resumed(&mut app, "session", &snapshot);
 
-        assert_eq!(app.messages[0].label, "System");
-        assert_eq!(app.messages[1].label, "Compacted");
+        let messages = scrollback_messages(&app);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].label, "System");
+        assert_eq!(messages[1].label, "Compacted");
     }
 
     #[test]
@@ -981,8 +893,9 @@ mod tests {
                 outcome: astrcode_core::event::ToolCallOutcome::Completed,
             }),
         );
-        assert_eq!(app.messages.len(), 1);
-        assert!(app.messages[0].body.plain_text().contains("● 3 match"));
+        let messages = scrollback_messages(&app);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].body.plain_text().contains("● 3 match"));
 
         apply_payload(
             &mut app,
@@ -992,9 +905,10 @@ mod tests {
                 outcome: astrcode_core::event::ToolCallOutcome::Completed,
             }),
         );
-        assert_eq!(app.messages.len(), 2);
+        let messages = scrollback_messages(&app);
+        assert_eq!(messages.len(), 2);
         assert!(
-            app.messages[1]
+            messages[1]
                 .body
                 .plain_text()
                 .contains("plain extension output")
@@ -1021,9 +935,10 @@ mod tests {
                 outcome: astrcode_core::event::ToolCallOutcome::Completed,
             }),
         );
-        assert_eq!(app.messages.len(), 1);
-        assert_eq!(app.messages[0].role, MessageRole::Error);
-        assert!(app.messages[0].body.plain_text().contains("✗"));
+        let messages = scrollback_messages(&app);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, MessageRole::Error);
+        assert!(messages[0].body.plain_text().contains("✗"));
     }
 
     #[test]
@@ -1058,9 +973,10 @@ mod tests {
         for (payload, expected_role, expected_text) in cases {
             let mut app = make_app();
             apply_payload(&mut app, payload);
-            assert_eq!(app.messages.len(), 1);
-            assert_eq!(app.messages[0].role, expected_role);
-            assert!(app.messages[0].body.plain_text().contains(expected_text));
+            let messages = scrollback_messages(&app);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, expected_role);
+            assert!(messages[0].body.plain_text().contains(expected_text));
         }
     }
 
@@ -1108,13 +1024,9 @@ mod tests {
                 outcome: astrcode_core::event::ToolCallOutcome::Completed,
             }),
         );
-        assert_eq!(app.messages.len(), 1);
-        assert!(
-            app.messages[0]
-                .body
-                .plain_text()
-                .contains("● Task completed")
-        );
+        let messages = scrollback_messages(&app);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].body.plain_text().contains("● Task completed"));
     }
 
     #[test]
@@ -1183,19 +1095,18 @@ mod tests {
         apply_event(&mut app, &child_started);
         assert_eq!(app.active_session_id.as_deref(), Some("root-session"));
         assert_eq!(app.working_dir, "/root");
-        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.scrollback_queue.len(), 1);
     }
 
     #[test]
-    fn compaction_ended_skipped_and_failed_clear_compacting_state() {
+    fn compaction_ended_skipped_and_failed_updates_status_and_scrollback() {
         let mut app = make_app();
         apply_payload(
             &mut app,
             EventPayload::Live(LiveEventPayload::CompactionStarted),
         );
-        assert!(app.is_compacting);
-        assert_eq!(app.messages.len(), 1);
-        assert_eq!(app.messages[0].key.as_deref(), Some("compaction"));
+        assert_eq!(app.status_text, "Compacting...");
+        assert!(app.scrollback_queue.is_empty());
 
         apply_payload(
             &mut app,
@@ -1205,15 +1116,14 @@ mod tests {
                 },
             }),
         );
-        assert!(!app.is_compacting);
-        assert!(app.messages.is_empty());
+        assert!(app.scrollback_queue.is_empty());
         assert!(app.status_text.contains("Compaction skipped"));
 
         apply_payload(
             &mut app,
             EventPayload::Live(LiveEventPayload::CompactionStarted),
         );
-        assert!(app.is_compacting);
+        assert_eq!(app.status_text, "Compacting...");
         apply_payload(
             &mut app,
             EventPayload::Live(LiveEventPayload::CompactionEnded {
@@ -1222,11 +1132,10 @@ mod tests {
                 },
             }),
         );
-        assert!(!app.is_compacting);
-        assert_eq!(app.messages.len(), 1);
-        assert_eq!(app.messages[0].role, MessageRole::Error);
-        assert_eq!(app.messages[0].key, None);
-        let body = app.messages[0].body.plain_text();
+        let messages = scrollback_messages(&app);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, MessageRole::Error);
+        let body = messages[0].body.plain_text();
         assert!(body.contains("Compaction failed: provider timeout"));
         assert_eq!(app.status_text, "Ready · compaction failed");
     }

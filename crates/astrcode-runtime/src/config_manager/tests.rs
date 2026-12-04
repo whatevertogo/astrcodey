@@ -157,7 +157,7 @@ async fn extension_config_candidate_is_published_only_after_validation_and_save(
         Default::default(),
     )
     .unwrap();
-    manager.initialize_extensions().await.unwrap();
+    manager.reload_extensions().await.unwrap();
 
     let invalid: Result<(), ConfigUpdateError<()>> = manager
         .update_and_save(|candidate| {
@@ -243,7 +243,7 @@ async fn cancelled_config_request_is_owned_through_publication_and_shutdown() {
     )
     .unwrap();
     let manager = Arc::new(manager);
-    manager.initialize_extensions().await.unwrap();
+    manager.reload_extensions().await.unwrap();
 
     let save_entered = store.save_entered.notified();
     let update = tokio::spawn({
@@ -382,6 +382,43 @@ async fn initialize_extensions_from_effective_succeeds_when_raw_config_is_invali
         .expect("startup extension initialization must use effective fallback config");
     assert_eq!(manager.raw_config_snapshot().active_profile, "missing");
     assert_eq!(shell_timeout_secs(&runner, temp_dir.path()).await, None);
+
+    assert!(runner.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn committing_extension_generation_notifies_event_bus() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.toml");
+    let config_store: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(config_path));
+    let mut raw = test_config();
+    enable_only_coding(&mut raw);
+    let effective = raw.clone().into_effective().unwrap();
+    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
+    let (manager, _) = ConfigManager::from_loaded_config(
+        config_store,
+        raw,
+        effective,
+        Arc::clone(&runner),
+        temp_dir.path().to_path_buf(),
+        Default::default(),
+    )
+    .unwrap();
+    let bus = Arc::new(crate::runtime_event_bus::RuntimeEventBus::new());
+    let changed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let changed_clone = Arc::clone(&changed);
+    bus.add_notification_listener(move |notification| {
+        if matches!(
+            notification,
+            crate::runtime_event_bus::RuntimeNotification::ExtensionRegistryChanged
+        ) {
+            changed_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    manager.bind_event_bus(&bus);
+
+    manager.reload_extensions().await.unwrap();
+    assert_eq!(changed.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     assert!(runner.shutdown().await.is_empty());
 }

@@ -121,7 +121,7 @@ impl TurnTranscript {
 
 /// Mutable state carried across provider/tool iterations in a single turn.
 pub(crate) struct TurnState {
-    transcript: TurnTranscript,
+    pub(crate) transcript: TurnTranscript,
     reactive_compact_used: bool,
     continue_after_stop_count: u32,
     continue_after_stop_by_hook: Arc<Mutex<HashMap<String, u32>>>,
@@ -133,7 +133,7 @@ pub(crate) struct TurnState {
     visible_tool_defs: Arc<[ToolDefinition]>,
     /// `visible_tool_defs` 定义序列化估算;可见集变更时重算。
     tools_token_estimate: usize,
-    tool_deduplicator: ToolCallDeduplicator,
+    pub(crate) tool_deduplicator: ToolCallDeduplicator,
     next_step_index: u32,
     resumed_attempt: Option<u32>,
 }
@@ -179,14 +179,6 @@ impl TurnState {
         (step_index, attempt)
     }
 
-    pub(crate) fn tool_deduplicator(&self) -> &ToolCallDeduplicator {
-        &self.tool_deduplicator
-    }
-
-    pub(crate) fn tool_deduplicator_mut(&mut self) -> &mut ToolCallDeduplicator {
-        &mut self.tool_deduplicator
-    }
-
     pub(crate) fn continue_after_stop_count(&self) -> u32 {
         self.continue_after_stop_count
     }
@@ -210,46 +202,12 @@ impl TurnState {
         self.same_input_tokens_streak
     }
 
-    pub(crate) fn append_final_text(&mut self, text: &str) {
-        self.transcript.append_final_text(text);
-    }
-
-    pub(crate) fn set_final_text(&mut self, text: String) {
-        self.transcript.set_final_text(text);
-    }
-
-    pub(crate) fn record_assistant_text(&mut self, text: &str, reasoning_content: Option<String>) {
-        self.transcript
-            .record_assistant_text(text, reasoning_content);
-    }
-
-    pub(crate) fn record_assistant_tool_calls(
-        &mut self,
-        text: &str,
-        reasoning_content: Option<String>,
-        tool_calls: &[StreamedToolCall],
-    ) {
-        self.transcript
-            .record_assistant_tool_calls(text, reasoning_content, tool_calls);
-    }
-
-    pub(crate) fn provider_response_messages(
-        &self,
-        request_messages: Vec<Arc<LlmMessage>>,
-    ) -> Vec<Arc<LlmMessage>> {
-        self.transcript.provider_response_messages(request_messages)
-    }
-
     pub(crate) fn reactive_compact_used(&self) -> bool {
         self.reactive_compact_used
     }
 
     pub(crate) fn mark_reactive_compact_used(&mut self) {
         self.reactive_compact_used = true;
-    }
-
-    pub(crate) fn take_output_text(&mut self) -> String {
-        self.transcript.take_output_text()
     }
 
     pub(crate) fn all_tool_snapshots(&self) -> &[ToolSnapshot] {
@@ -303,7 +261,6 @@ fn build_visible_tool_defs(
 }
 
 pub(crate) struct PreparedProviderRequest {
-    pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
     pub(crate) request_id: ProviderRequestId,
     pub(crate) messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
     pub(crate) max_output_tokens: usize,

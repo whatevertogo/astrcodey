@@ -48,7 +48,7 @@ pub enum ClientNotification {
         /// 插件注册的快捷键绑定。
         keybindings: Vec<KeybindingDto>,
         /// 插件注册的状态栏项（含初始值）。
-        status_items: Vec<StatusItemInfoDto>,
+        status_items: Vec<StatusItemDto>,
     },
 
     /// 插件斜杠命令执行结果。
@@ -119,11 +119,11 @@ pub struct MessageDto {
     pub is_compact_summary: bool,
 }
 
-/// 插件注册的斜杠命令信息。
+/// 插件注册的斜杠命令与状态栏项信息。
 ///
 /// 与 HTTP 命令列表共用同一个全保真 DTO：stdio 与 HTTP 两端字段一致，
-/// 避免同一命令列表出现多个保真度不同的副本。
-pub use crate::http::SlashCommandInfoDto;
+/// 避免同一列表出现多个保真度不同的副本。
+pub use crate::http::{SlashCommandInfoDto, StatusItemDto};
 
 /// 插件注册的快捷键绑定。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -138,17 +138,6 @@ pub struct KeybindingDto {
     pub arguments: String,
     /// 人类可读描述。
     pub description: String,
-}
-
-/// 状态栏项信息 DTO（通过 ExtensionCommandList 下发到客户端）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusItemInfoDto {
-    /// 唯一标识。
-    pub id: String,
-    /// 初始显示文本。
-    pub text: String,
-    /// 排序优先级（越小越靠左）。
-    pub priority: i32,
 }
 
 #[cfg(test)]

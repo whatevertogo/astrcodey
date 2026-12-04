@@ -309,5 +309,5 @@ fn trigger_focus(
 fn random_hex_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("生成实例随机令牌失败: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(astrcode_infra::encode_lower_hex(&bytes))
 }

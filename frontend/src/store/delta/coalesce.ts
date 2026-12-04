@@ -10,12 +10,6 @@ export type CoalescedDelta =
   | { kind: 'patchBlock'; blockId: string; textDelta: string }
   | { kind: 'thinkingDelta'; blockId: string; delta: string }
   | {
-      kind: 'patchArguments'
-      blockId: string
-      arguments: string
-      argumentsJson?: Record<string, unknown>
-    }
-  | {
       kind: 'toolOutput'
       callId: string
       parts: { stream: ToolOutputStream; delta: string }[]
@@ -56,25 +50,6 @@ export function coalesceDeltas(deltas: ConversationDelta[]): CoalescedDelta[] {
             kind: 'thinkingDelta',
             blockId: delta.blockId,
             delta: delta.delta,
-          })
-        }
-        break
-      case 'patchArguments':
-        if (last?.kind === 'patchArguments' && last.blockId === delta.blockId) {
-          last.arguments = delta.arguments
-          if (delta.argumentsJson) {
-            last.argumentsJson = delta.argumentsJson
-          } else {
-            delete last.argumentsJson
-          }
-        } else {
-          result.push({
-            kind: 'patchArguments',
-            blockId: delta.blockId,
-            arguments: delta.arguments,
-            ...(delta.argumentsJson
-              ? { argumentsJson: delta.argumentsJson }
-              : {}),
           })
         }
         break
@@ -144,20 +119,6 @@ export function applyCoalescedDeltas(
         mutations.set(idx, {
           ...block,
           reasoningContent: (block.reasoningContent ?? '') + c.delta,
-        })
-        changed = true
-        break
-      }
-      case 'patchArguments': {
-        const idx = toolCallIndex.get(c.blockId)
-        if (idx === undefined) break
-        const block = mutations.get(idx) ?? blocks[idx]
-        if (block.kind !== 'toolCall' || toolCallIsTerminal(block.status)) break
-        if (!c.arguments.trim()) break
-        mutations.set(idx, {
-          ...block,
-          arguments: c.arguments,
-          ...(c.argumentsJson ? { argumentsJson: c.argumentsJson } : {}),
         })
         changed = true
         break

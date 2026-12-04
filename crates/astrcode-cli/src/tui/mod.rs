@@ -17,6 +17,7 @@ pub(crate) mod ext;
 pub(crate) mod frame;
 pub(crate) mod insert_history;
 pub(crate) mod keybinding;
+mod modifier_diff;
 pub(crate) mod render;
 pub(crate) mod store;
 pub(crate) mod streaming;
@@ -48,7 +49,9 @@ use crate::transport::{InProcessClient, NotificationStream};
 type Client = InProcessClient;
 
 /// TUI entry point — called from main.rs.
-pub async fn run(bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions) -> io::Result<()> {
+pub(crate) async fn run(
+    bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions,
+) -> io::Result<()> {
     let client = Arc::new(InProcessClient::start_with(bootstrap_opts));
     let server_stream = client.subscribe_events();
     let mut terminal = match TerminalSession::enter() {
@@ -172,7 +175,7 @@ async fn run_tui_loop(
             }
             // Flush scrollback entries into terminal native scrollback.
             let entries = std::mem::take(&mut app.scrollback_queue);
-            terminal.flush_scrollback(entries, &theme, &app.message_renderers)?;
+            terminal.flush_scrollback(entries, &theme)?;
             // Redraw the bottom panel (inline viewport).
             let panel = build_panel(&app, &theme);
             let panel_height = panel_total_height(&panel);
@@ -537,8 +540,6 @@ async fn execute_slash_command(
                 store::transcript::MessageRole::System,
                 "Help".into(),
                 lines.join("\n"),
-                false,
-                None,
             );
         },
         SlashCommand::Extension { name, arguments } => {

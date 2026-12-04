@@ -22,7 +22,6 @@ use astrcode_extension_sdk::{
 use astrcode_extensions::{
     Extension, runner::ExtensionRunner, testing::extension_runner_with_extensions,
 };
-use astrcode_session::ToolRegistry;
 use tokio::sync::Notify;
 
 fn test_manifest(id: impl Into<String>, capabilities: &[ExtensionCapability]) -> ExtensionManifest {
@@ -333,7 +332,7 @@ async fn extension_registration_and_count() {
 }
 
 #[tokio::test]
-async fn extension_tools_are_adapted_into_tool_registry() {
+async fn extension_tools_are_adapted_into_tool_trait_objects() {
     let runner = extension_runner_with_extensions(
         Duration::from_secs(5),
         None,
@@ -343,27 +342,19 @@ async fn extension_tools_are_adapted_into_tool_registry() {
     .unwrap();
 
     let tools = runner.tool_catalog_snapshot_typed("/workspace").await.tools;
-    let mut tool_registry = ToolRegistry::new();
-    for tool in tools {
-        tool_registry.register(tool).unwrap();
-    }
-
-    let definitions = tool_registry.list_definitions();
-    assert!(definitions.iter().any(|def| def.name == "extensionEcho"));
+    let tool = tools
+        .into_iter()
+        .find(|tool| tool.definition().name == "extensionEcho")
+        .expect("extensionEcho tool should be registered");
+    assert_eq!(tool.definition().name, "extensionEcho");
 
     let arguments = serde_json::json!({ "text": "hello" });
     let planning = ToolPlanningContext::new("test".into(), "/workspace", None);
-    let plan = tool_registry
-        .plan("extensionEcho", &arguments, &planning)
-        .await
-        .unwrap();
+    let plan = tool.plan(&arguments, &planning).await.unwrap();
     let ctx =
         ToolExecutionContext::new("test".into(), "/workspace", None, None, Default::default())
             .with_resource_lease(ResourceLease::from_plan(&plan));
-    let result = tool_registry
-        .execute("extensionEcho", arguments, &ctx)
-        .await
-        .unwrap();
+    let result = tool.execute(arguments, &ctx).await.unwrap();
     assert_eq!(result.content, "/workspace:hello");
     assert!(!result.is_error);
 }

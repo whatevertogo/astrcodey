@@ -343,13 +343,6 @@ export function decodeConversationDelta(value: unknown): ConversationDelta {
         blockId: requiredString(object, 'blockId'),
         delta: requiredString(object, 'delta'),
       }
-    case 'patchArguments':
-      return {
-        kind,
-        blockId: requiredString(object, 'blockId'),
-        arguments: requiredString(object, 'arguments'),
-        argumentsJson: optionalObject(object, 'argumentsJson'),
-      }
     case 'agentSessionUpdated':
       return {
         kind,

@@ -28,8 +28,7 @@ pub(super) fn apply_child_session_event(app: &mut App, call_id: &str, event: &Ev
                 .insert(call_id.to_string(), tool_name.clone());
         },
         EventPayload::Live(LiveEventPayload::ToolExecutionStarted { tool_name, .. }) => {
-            if let Some(tracker) = app.child_agents.get_mut(call_id) {
-                tracker.on_tool_started(tool_name);
+            if app.child_agents.contains_key(call_id) {
                 app.status_text = format!("● Task → {tool_name}");
             }
         },

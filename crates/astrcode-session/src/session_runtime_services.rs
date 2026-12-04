@@ -10,7 +10,6 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use astrcode_context::{ContextAssembler, context_assembler::LlmContextAssembler};
 use astrcode_core::{
     config::{EffectiveConfig, ModelSelection, SessionModelOverride},
     llm::{
@@ -37,7 +36,6 @@ pub struct SessionRuntimeServices {
 struct RuntimeGeneration {
     llm: Arc<dyn LlmProvider>,
     effective_config: Arc<EffectiveConfig>,
-    context_assembler: Arc<dyn ContextAssembler>,
     extension_generation: u64,
     provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
 }
@@ -109,10 +107,6 @@ impl RuntimeGenerationView {
                 provider_kind: self.effective().llm.provider_kind.clone(),
             });
         Ok((self.llm(), selection))
-    }
-
-    pub(crate) fn context_assembler(&self) -> &Arc<dyn ContextAssembler> {
-        &self.generation.context_assembler
     }
 
     pub(crate) fn max_parallel_tool_calls(&self) -> usize {
@@ -189,8 +183,6 @@ impl SessionRuntimeServices {
         extension_ports: SessionExtensionPorts,
         provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     ) -> Self {
-        let context_assembler =
-            Arc::new(LlmContextAssembler::new(effective_config.context.clone()));
         let extension_generation = match extension_ports.runtime_snapshot_state() {
             RuntimeSnapshotState::Stable(generation) => generation,
             RuntimeSnapshotState::Updating => 0,
@@ -199,7 +191,6 @@ impl SessionRuntimeServices {
             runtime_generation: Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
                 llm,
                 effective_config: Arc::new(effective_config),
-                context_assembler,
                 extension_generation,
                 provider_resolver,
             })),
@@ -288,7 +279,6 @@ impl SessionRuntimeServices {
         self.runtime_generation.store(Arc::new(RuntimeGeneration {
             llm: current.llm.clone(),
             effective_config: current.effective_config.clone(),
-            context_assembler: current.context_assembler.clone(),
             extension_generation,
             provider_resolver: current.provider_resolver.clone(),
         }));
@@ -325,12 +315,9 @@ impl SessionRuntimeServices {
         extension_generation: u64,
         provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     ) {
-        let context_assembler =
-            Arc::new(LlmContextAssembler::new(effective_config.context.clone()));
         self.runtime_generation.store(Arc::new(RuntimeGeneration {
             llm,
             effective_config: Arc::new(effective_config),
-            context_assembler,
             extension_generation,
             provider_resolver,
         }));
@@ -626,10 +613,7 @@ mod tests {
         assert_eq!(live_main.model_limits().max_input_tokens, 1);
         assert_eq!(old_generation.effective().llm.model_id, "old-main");
         assert_eq!(
-            old_generation
-                .context_assembler()
-                .settings()
-                .compact_threshold_percent,
+            old_generation.effective().context.compact_threshold_percent,
             40.0
         );
 
@@ -652,18 +636,12 @@ mod tests {
         assert_eq!(live_main.model_limits().max_input_tokens, 3);
         assert_eq!(old_generation.effective().llm.model_id, "old-main");
         assert_eq!(
-            old_generation
-                .context_assembler()
-                .settings()
-                .compact_threshold_percent,
+            old_generation.effective().context.compact_threshold_percent,
             40.0
         );
         assert_eq!(new_generation.effective().llm.model_id, "new-main");
         assert_eq!(
-            new_generation
-                .context_assembler()
-                .settings()
-                .compact_threshold_percent,
+            new_generation.effective().context.compact_threshold_percent,
             80.0
         );
     }

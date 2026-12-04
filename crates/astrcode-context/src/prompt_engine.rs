@@ -14,7 +14,7 @@
 //! Native session 会在下一轮把 MCP 断连/重连、skill 文件变化等反映到 prompt；
 //! fork 继承的 prompt 则保持创建时文本不变。
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata};
 
@@ -147,63 +147,19 @@ impl PromptEngine {
 ///
 /// 纯函数，无副作用。section 顺序固定，不可配置。
 fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
-    let mut sections = default_contributors()
-        .into_iter()
-        .flat_map(|contributor| contributor.contribute(input))
-        .filter(|section| !section.body.trim().is_empty())
-        .collect::<Vec<_>>();
-    sections.sort_by_key(|section| section.order);
-    sections
-        .into_iter()
-        .map(render_prompt_section)
+    PromptSectionOrder::ALL
+        .iter()
+        .copied()
+        .filter_map(|order| {
+            let body = section_body(order, input)?;
+            let trimmed = body.trim();
+            (!trimmed.is_empty()).then(|| format!("[{}]\n{}", order.title(), indent_body(trimmed)))
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
 
-fn default_contributors() -> [PromptContributor; 9] {
-    [
-        PromptContributor::Identity,
-        PromptContributor::System,
-        PromptContributor::TaskGuidelines,
-        PromptContributor::Environment,
-        PromptContributor::Communication,
-        PromptContributor::Rules,
-        PromptContributor::ToolSummary,
-        PromptContributor::ExtensionPrompt,
-        PromptContributor::ExtraInstructions,
-    ]
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PromptContributor {
-    Identity,
-    System,
-    TaskGuidelines,
-    Environment,
-    Communication,
-    Rules,
-    ToolSummary,
-    ExtensionPrompt,
-    ExtraInstructions,
-}
-
-impl PromptContributor {
-    fn contribute(self, input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
-        match self {
-            Self::Identity => identity_sections(input),
-            Self::System => system_sections(),
-            Self::TaskGuidelines => task_guidelines_sections(),
-            Self::Environment => environment_sections(input),
-            Self::Communication => communication_sections(),
-            Self::Rules => rules_sections(input),
-            Self::ToolSummary => tool_summary_sections(input),
-            Self::ExtensionPrompt => extension_prompt_sections(input),
-            Self::ExtraInstructions => extra_instruction_sections(input),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptSectionOrder {
     Identity,
     System,
@@ -269,101 +225,48 @@ impl PromptSectionOrder {
     }
 }
 
-#[derive(Debug)]
-struct PromptSection {
+fn section_body<'a>(
     order: PromptSectionOrder,
-    body: String,
-}
-
-impl PromptSection {
-    fn new(order: PromptSectionOrder, body: impl Into<String>) -> Self {
-        Self {
-            order,
-            body: body.into(),
-        }
-    }
-}
-
-fn identity_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
-    let identity = input.identity.as_deref().unwrap_or(DEFAULT_IDENTITY).trim();
-    vec![PromptSection::new(PromptSectionOrder::Identity, identity)]
-}
-
-fn environment_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
-    let mut body = format!(
-        "Working directory: {}\nOS: {}\nShell: {}",
-        input.working_dir, input.os, input.shell
-    );
-    if input.gh_cli_available {
-        body.push_str("\nGitHub CLI (gh): available");
-    }
-    vec![PromptSection::new(PromptSectionOrder::Environment, body)]
-}
-
-fn system_sections() -> Vec<PromptSection> {
-    vec![PromptSection::new(PromptSectionOrder::System, SYSTEM_RULES)]
-}
-
-fn task_guidelines_sections() -> Vec<PromptSection> {
-    vec![PromptSection::new(
-        PromptSectionOrder::TaskGuidelines,
-        TASK_GUIDELINES,
-    )]
-}
-
-fn communication_sections() -> Vec<PromptSection> {
-    vec![PromptSection::new(
-        PromptSectionOrder::Communication,
-        COMMUNICATION,
-    )]
-}
-
-fn rules_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
-    let mut sections = Vec::new();
-    if let Some(rules) = &input.user_rules {
-        sections.push(PromptSection::new(
-            PromptSectionOrder::UserRules,
-            rules.trim(),
-        ));
-    }
-    if let Some(project_rules) = &input.project_rules {
-        sections.push(PromptSection::new(
-            PromptSectionOrder::ProjectRules,
-            project_rules.trim(),
-        ));
-    }
-    sections
-}
-
-fn tool_summary_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
-    let mut sections = Vec::new();
-    if let Some(tool_summary) = tool_summary::tool_summary(input) {
-        sections.push(PromptSection::new(
-            PromptSectionOrder::ToolSummary,
-            tool_summary,
-        ));
-    }
-    sections
-}
-
-fn extension_prompt_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
-    [
-        (
-            PromptSectionOrder::SystemPromptInstruction,
+    input: &'a SystemPromptInput<'_>,
+) -> Option<Cow<'a, str>> {
+    match order {
+        PromptSectionOrder::Identity => Some(Cow::Borrowed(
+            input.identity.as_deref().unwrap_or(DEFAULT_IDENTITY),
+        )),
+        PromptSectionOrder::System => Some(Cow::Borrowed(SYSTEM_RULES)),
+        PromptSectionOrder::TaskGuidelines => Some(Cow::Borrowed(TASK_GUIDELINES)),
+        PromptSectionOrder::Communication => Some(Cow::Borrowed(COMMUNICATION)),
+        PromptSectionOrder::Environment => {
+            let mut body = format!(
+                "Working directory: {}\nOS: {}\nShell: {}",
+                input.working_dir, input.os, input.shell
+            );
+            if input.gh_cli_available {
+                body.push_str("\nGitHub CLI (gh): available");
+            }
+            Some(Cow::Owned(body))
+        },
+        PromptSectionOrder::UserRules => input.user_rules.as_deref().map(Cow::Borrowed),
+        PromptSectionOrder::ProjectRules => input.project_rules.as_deref().map(Cow::Borrowed),
+        PromptSectionOrder::ToolSummary => tool_summary::tool_summary(input).map(Cow::Owned),
+        PromptSectionOrder::SystemPromptInstruction => extension_section_body(
+            &input.extension_blocks,
             ExtensionSection::PlatformInstructions,
-        ),
-        (PromptSectionOrder::Skills, ExtensionSection::Skills),
-        (PromptSectionOrder::Agents, ExtensionSection::Agents),
-    ]
-    .into_iter()
-    .filter_map(|(order, kind)| {
-        extension_section_body(&input.extension_blocks, kind)
-            .map(|body| PromptSection::new(order, body))
-    })
-    .collect()
+        )
+        .map(Cow::Owned),
+        PromptSectionOrder::Skills => {
+            extension_section_body(&input.extension_blocks, ExtensionSection::Skills)
+                .map(Cow::Owned)
+        },
+        PromptSectionOrder::Agents => {
+            extension_section_body(&input.extension_blocks, ExtensionSection::Agents)
+                .map(Cow::Owned)
+        },
+        PromptSectionOrder::AdditionalInstructions => extra_instruction_body(input).map(Cow::Owned),
+    }
 }
 
-fn extra_instruction_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSection> {
+fn extra_instruction_body(input: &SystemPromptInput<'_>) -> Option<String> {
     let mut instructions = Vec::new();
     if let Some(body) = extension_section_body(
         &input.extension_blocks,
@@ -381,14 +284,7 @@ fn extra_instruction_sections(input: &SystemPromptInput<'_>) -> Vec<PromptSectio
     }
 
     let body = instructions.join("\n\n");
-    if body.is_empty() {
-        Vec::new()
-    } else {
-        vec![PromptSection::new(
-            PromptSectionOrder::AdditionalInstructions,
-            body,
-        )]
-    }
+    (!body.is_empty()).then_some(body)
 }
 
 fn extension_section_body(
@@ -403,11 +299,6 @@ fn extension_section_body(
         .collect::<Vec<_>>()
         .join("\n\n");
     (!body.is_empty()).then_some(body)
-}
-
-fn render_prompt_section(section: PromptSection) -> String {
-    let body = indent_body(section.body.trim());
-    format!("[{}]\n{body}", section.order.title())
 }
 
 fn indent_body(body: &str) -> String {

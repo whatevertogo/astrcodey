@@ -20,9 +20,7 @@ use crate::tui::store::transcript::{MessageRole, ScrollbackEntry};
 const MAX_VISIBLE_TOOLS: usize = 5;
 
 #[derive(Debug, Clone, Default)]
-pub struct ChildAgentTracker {
-    /// 当前正在执行的工具名称（驱动 status bar）。
-    pub current_tool: Option<String>,
+pub(crate) struct ChildAgentTracker {
     /// 已展开显示的工具完成次数。
     visible_completed: usize,
     /// 因超出窗口而被折叠的工具完成次数。
@@ -32,20 +30,14 @@ pub struct ChildAgentTracker {
 }
 
 impl ChildAgentTracker {
-    /// 子 session 工具调用开始：仅更新 `current_tool` 供 status bar 使用。
-    pub fn on_tool_started(&mut self, tool_name: &str) {
-        self.current_tool = Some(tool_name.to_string());
-    }
-
     /// 子 session 工具调用完成：窗口内写一行摘要，否则累加 omitted。
-    pub fn on_tool_completed(
+    pub(crate) fn on_tool_completed(
         &mut self,
         tool_name: &str,
         summary: &str,
         is_error: bool,
         scrollback_queue: &mut Vec<ScrollbackEntry>,
     ) {
-        self.current_tool = None;
         if self.visible_completed < MAX_VISIBLE_TOOLS {
             self.visible_completed += 1;
             self.has_visible_output = true;
@@ -60,8 +52,7 @@ impl ChildAgentTracker {
     }
 
     /// agent 整体结束时调用：写折叠提示和分隔空行。
-    pub fn flush_on_completion(&mut self, scrollback_queue: &mut Vec<ScrollbackEntry>) {
-        self.current_tool = None;
+    pub(crate) fn flush_on_completion(&mut self, scrollback_queue: &mut Vec<ScrollbackEntry>) {
         if self.omitted_completed > 0 {
             self.has_visible_output = true;
             scrollback_queue.push(ScrollbackEntry::StreamText {
@@ -78,13 +69,6 @@ impl ChildAgentTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn started_only_updates_current_tool() {
-        let mut tracker = ChildAgentTracker::default();
-        tracker.on_tool_started("grep");
-        assert_eq!(tracker.current_tool.as_deref(), Some("grep"));
-    }
 
     #[test]
     fn within_window_completions_show_in_scrollback() {

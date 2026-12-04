@@ -26,7 +26,7 @@ mod imp {
     ///
     /// Kept intentionally short — unsupported terminals should fall back quickly
     /// rather than blocking the TUI initialization.
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
+    pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
 
     /// Temporary terminal handle used while a startup probe owns terminal input.
     ///
@@ -193,7 +193,7 @@ mod imp {
     ///
     /// A timeout or a non-CPR response is not fatal. Callers should treat `Ok(None)` as "terminal
     /// did not answer this optional query" and choose a conservative fallback.
-    pub fn cursor_position(timeout: Duration) -> io::Result<Option<Position>> {
+    pub(crate) fn cursor_position(timeout: Duration) -> io::Result<Option<Position>> {
         let mut tty = Tty::open()?;
         tty.write_all(b"\x1B[6n")?;
         let Some(response) = read_until(&mut tty, timeout, parse_cursor_position)? else {
@@ -283,4 +283,4 @@ mod imp {
 }
 
 #[cfg(unix)]
-pub use imp::*;
+pub(crate) use imp::*;

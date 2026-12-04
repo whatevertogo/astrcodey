@@ -1,28 +1,19 @@
-//! Default fallback ToolRenderer — generic tool summary.
+//! Default fallback tool renderer — generic tool summary.
 
-use astrcode_core::tool::ToolResult;
+use astrcode_core::{tool::ToolResult, types::inline_preview};
 
-use super::tool::{ToolRenderCtx, ToolRenderer};
-use crate::tui::render::{RenderSpec, RenderTone, inline_preview};
+use crate::tui::render::{RenderSpec, RenderTone};
 
-/// Default renderer used when no specific ToolRenderer is registered.
-pub struct DefaultToolRenderer;
-
-impl ToolRenderer for DefaultToolRenderer {
-    fn tool_name(&self) -> &str {
-        "__default__"
-    }
-
-    fn render_result(&self, result: &ToolResult, ctx: &ToolRenderCtx<'_>) -> Option<RenderSpec> {
-        let body = result_body(ctx.tool_name, result);
-        Some(RenderSpec::Text {
-            text: body,
-            tone: if result.is_error {
-                RenderTone::Error
-            } else {
-                Default::default()
-            },
-        })
+/// Default renderer used when no specific built-in tool renderer matches.
+pub(crate) fn render_default_result(tool_name: &str, result: &ToolResult) -> RenderSpec {
+    let body = result_body(tool_name, result);
+    RenderSpec::Text {
+        text: body,
+        tone: if result.is_error {
+            RenderTone::Error
+        } else {
+            Default::default()
+        },
     }
 }
 

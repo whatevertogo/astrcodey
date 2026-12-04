@@ -128,7 +128,7 @@ impl SessionManager {
         &self.event_bus
     }
 
-    pub fn bind_custom_event_runner(self: &Arc<Self>, runner: Arc<ExtensionRunner>) {
+    pub(crate) fn bind_custom_event_runner(self: &Arc<Self>, runner: Arc<ExtensionRunner>) {
         let runner = Arc::downgrade(&runner);
         *self.custom_event_runner.write() = runner.clone();
         self.event_bus.add_observer(Arc::new(CustomEventObserver {
@@ -138,7 +138,7 @@ impl SessionManager {
     }
 
     /// Replays durable custom events so uncheckpointed subscriptions resume after restart/reload.
-    pub async fn replay_custom_events(
+    pub(crate) async fn replay_custom_events(
         &self,
         runner: &ExtensionRunner,
     ) -> Result<(), SessionManagerError> {
@@ -199,24 +199,26 @@ impl SessionManager {
         &self.runtime_services
     }
 
-    pub async fn configure_session_tools(
+    pub(crate) async fn configure_session_tools(
         &self,
-        session: &Session,
+        session_id: &SessionId,
         selection: SessionToolSelection,
-    ) -> Result<SessionToolSelection, SessionError> {
+    ) -> Result<SessionToolSelection, SessionManagerError> {
+        let session = self.open(session_id.clone()).await?;
         let effective = session.configure_tools(selection).await?;
-        self.sync_durable_events(session.id()).await;
+        self.sync_durable_events(session_id).await;
         Ok(effective)
     }
 
     /// 配置或清除会话级模型覆写并持久化到 Durable Event Log。
-    pub async fn configure_session_model(
+    pub(crate) async fn configure_session_model(
         &self,
-        session: &Session,
+        session_id: &SessionId,
         target: astrcode_core::config::SessionModelTarget,
     ) -> Result<(astrcode_core::config::ModelSelection, bool), SessionManagerError> {
         use astrcode_core::config::{ModelSelection, SessionModelOverride, SessionModelTarget};
 
+        let session = self.open(session_id.clone()).await?;
         let resolver = self.runtime_services.live_model_resolver();
         let (override_value, selection, is_override) = match target {
             SessionModelTarget::InheritDefault => {
@@ -256,7 +258,7 @@ impl SessionManager {
         };
 
         session.configure_model_override(override_value).await?;
-        self.sync_durable_events(session.id()).await;
+        self.sync_durable_events(session_id).await;
         Ok((selection, is_override))
     }
 
@@ -299,7 +301,7 @@ impl SessionManager {
         result
     }
 
-    pub async fn delete(&self, session_id: &SessionId) -> Result<(), SessionManagerError> {
+    pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionManagerError> {
         self.close_session(session_id, CloseSessionAction::Delete)
             .await
     }
@@ -333,7 +335,7 @@ impl SessionManager {
             .map_err(SessionManagerError::from)
     }
 
-    pub async fn read_recycled_model(
+    pub(crate) async fn read_recycled_model(
         &self,
         session_id: &SessionId,
     ) -> Result<Arc<SessionReadModel>, SessionManagerError> {
@@ -343,7 +345,7 @@ impl SessionManager {
             .map_err(SessionManagerError::from)
     }
 
-    pub async fn replay_events(
+    pub(crate) async fn replay_events(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<StoredEvent>, SessionManagerError> {
@@ -412,7 +414,7 @@ impl SessionManager {
             .map_err(SessionManagerError::from)
     }
 
-    pub async fn session_store_dir(
+    pub(crate) async fn session_store_dir(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<std::path::PathBuf>, SessionManagerError> {
@@ -423,7 +425,7 @@ impl SessionManager {
     }
 
     /// 强制 fsync 指定会话的 durable event log。
-    pub async fn sync_durable_events(&self, session_id: &SessionId) {
+    pub(crate) async fn sync_durable_events(&self, session_id: &SessionId) {
         if let Err(e) = self.sync_durable_events_required(session_id).await {
             tracing::error!(session_id = %session_id, error = %e, "failed to sync durable events");
         }
@@ -463,7 +465,7 @@ impl SessionManager {
         Ok(())
     }
 
-    pub async fn shutdown_event_sink(&self) {
+    pub(crate) async fn shutdown_event_sink(&self) {
         self.event_sink.shutdown().await;
     }
 
@@ -1513,7 +1515,12 @@ mod tests {
             Arc::clone(&root_services),
             vec![root_cleanup_port],
         );
-        let mut root_events = root_manager.event_bus().subscribe_all_notifications();
+        let (root_events_tx, mut root_events) = mpsc::unbounded_channel();
+        root_manager
+            .event_bus()
+            .add_notification_listener(move |notification| {
+                let _ = root_events_tx.send(notification.clone());
+            });
 
         let root_error = match root_manager.create(".").await {
             Ok(_) => panic!("root lifecycle start must fail"),

@@ -1,6 +1,6 @@
 //! Session lifecycle service — creation, open, and child session saga.
 
-use std::{collections::HashSet, panic::AssertUnwindSafe, sync::Arc};
+use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
     config::SessionModelOverride,
@@ -9,7 +9,10 @@ use astrcode_core::{
     tool::SessionToolSelection,
     types::*,
 };
-use astrcode_session_projection::SessionReadModel;
+use astrcode_session_projection::{
+    SessionReadModel,
+    session_lineage::{ParentChainWalkError, collect_parent_chain},
+};
 use futures_util::FutureExt;
 
 use crate::{
@@ -92,17 +95,23 @@ impl Session {
     }
 }
 
+pub(crate) async fn resolve_parent_tool_selection(
+    sessions: &dyn astrcode_storage::SessionReader,
+    parent_session_id: Option<&SessionId>,
+) -> Result<Option<SessionToolSelection>, SessionError> {
+    let Some(parent_session_id) = parent_session_id else {
+        return Ok(None);
+    };
+    let parent = sessions.session_read_model(parent_session_id).await?;
+    resolve_effective_tool_selection(sessions, parent_session_id, &parent).await
+}
+
 async fn resolve_initial_tool_selection(
     sessions: &dyn astrcode_storage::SessionReader,
     parent_session_id: Option<&SessionId>,
     requested: Option<&SessionToolSelection>,
 ) -> Result<Option<SessionToolSelection>, SessionError> {
-    let Some(parent_session_id) = parent_session_id else {
-        return Ok(SessionToolSelection::intersect(None, requested));
-    };
-    let parent = sessions.session_read_model(parent_session_id).await?;
-    let parent_selection =
-        resolve_effective_tool_selection(sessions, parent_session_id, &parent).await?;
+    let parent_selection = resolve_parent_tool_selection(sessions, parent_session_id).await?;
     Ok(SessionToolSelection::intersect(
         parent_selection.as_ref(),
         requested,
@@ -114,32 +123,48 @@ pub(crate) async fn resolve_effective_tool_selection(
     session_id: &SessionId,
     model: &SessionReadModel,
 ) -> Result<Option<SessionToolSelection>, SessionError> {
-    let mut visited = HashSet::from([session_id.clone()]);
-    let mut selection = Some(model.identity.tool_selection.clone());
-    let mut parent_session_id = model
+    let selections = std::sync::Arc::new(parking_lot::Mutex::new(HashMap::from([(
+        session_id.clone(),
+        model.identity.tool_selection.clone(),
+    )])));
+    let root_parent = model
         .identity
         .parent
         .as_ref()
         .map(|parent| parent.session_id.clone());
-
-    while let Some(parent_id) = parent_session_id {
-        if !visited.insert(parent_id.clone()) {
-            return Err(SessionError::ParentCycle {
-                session_id: parent_id,
-            });
+    let chain = collect_parent_chain(session_id, |current| {
+        let is_start = &current == session_id;
+        let root_parent = root_parent.clone();
+        let selections = std::sync::Arc::clone(&selections);
+        async move {
+            if is_start {
+                return Ok(root_parent);
+            }
+            let parent = sessions.session_read_model(&current).await?;
+            let next_parent = parent
+                .identity
+                .parent
+                .as_ref()
+                .map(|parent| parent.session_id.clone());
+            selections
+                .lock()
+                .insert(current, parent.identity.tool_selection.clone());
+            Ok::<Option<SessionId>, astrcode_storage::StorageError>(next_parent)
         }
-        let parent = sessions.session_read_model(&parent_id).await?;
-        selection = SessionToolSelection::intersect(
-            Some(&parent.identity.tool_selection),
-            selection.as_ref(),
-        );
-        parent_session_id = parent
-            .identity
-            .parent
-            .as_ref()
-            .map(|parent| parent.session_id.clone());
-    }
+    })
+    .await
+    .map_err(|error| match error {
+        ParentChainWalkError::Cycle(cycle) => SessionError::ParentCycle {
+            session_id: cycle.session_id,
+        },
+        ParentChainWalkError::Resolve(error) => SessionError::from(error),
+    })?;
 
+    let selections = selections.lock();
+    let mut selection = None;
+    for id in &chain {
+        selection = SessionToolSelection::intersect(selections.get(id), selection.as_ref());
+    }
     Ok(selection)
 }
 

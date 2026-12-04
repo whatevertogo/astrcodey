@@ -17,23 +17,9 @@ use super::{
     session::Session,
     tool_types::{ExecutableToolInvocation, ToolExecutionOutcome, ToolResultCommit},
 };
-use crate::{ToolRegistry, session_runtime_services::RuntimeGenerationView};
+use crate::{session_runtime_services::RuntimeGenerationView, tool_registry::ToolRegistry};
 
 // ─── Runtime context types ──────────────────────────────────────────────
-
-/// Turn 级模型绑定：Pin 住该 turn 使用的 provider 实例与对应选型元数据。
-pub(crate) struct TurnModelBinding {
-    pub llm: Arc<dyn astrcode_core::llm::LlmProvider>,
-    pub selection: astrcode_core::config::ModelSelection,
-}
-
-/// Turn 级执行作用域：身份、工具白名单、存储路径与取消令牌。
-pub(crate) struct TurnToolScope {
-    pub turn_id: TurnId,
-    pub tool_selection: astrcode_core::tool::SessionToolSelection,
-    pub session_store_dir: Option<std::path::PathBuf>,
-    pub cancellation_token: CancellationToken,
-}
 
 /// Turn 级工具上下文：hook 共享字段 + session 基础设施能力。
 #[derive(Clone)]
@@ -43,29 +29,34 @@ pub(crate) struct TurnToolContext {
 }
 
 impl TurnToolContext {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_turn(
         session: &Session,
         runtime_generation: &RuntimeGenerationView,
-        session_state: &astrcode_session_projection::SessionReadModel,
-        model: TurnModelBinding,
-        scope: TurnToolScope,
+        working_dir: String,
+        llm_provider: Arc<dyn astrcode_core::llm::LlmProvider>,
+        model_selection: astrcode_core::config::ModelSelection,
+        turn_id: TurnId,
+        tool_selection: astrcode_core::tool::SessionToolSelection,
+        session_store_dir: Option<std::path::PathBuf>,
+        cancellation_token: CancellationToken,
     ) -> Self {
         let effective = runtime_generation.effective();
         let approval_history = session.runtime().approval_history();
         let permission_chain = crate::permission::build_default_chain(effective);
         let shared = crate::turn_context::SharedTurnContext {
             session_id: session.id().clone(),
-            turn_id: Some(scope.turn_id),
-            working_dir: session_state.identity.working_dir.clone(),
-            model_selection: model.selection,
-            llm_provider: model.llm,
-            session_store_dir: scope.session_store_dir,
+            turn_id,
+            working_dir,
+            model_selection,
+            llm_provider,
+            session_store_dir,
             turn_event_sender: None,
             approval_mode: effective.agent.approval_mode,
-            tool_selection: Some(scope.tool_selection),
+            tool_selection,
             permission_chain,
             approval_history,
-            cancellation_token: scope.cancellation_token,
+            cancellation_token,
         };
         let capabilities = ToolRuntimeCapabilities::from_session(session);
         Self {
@@ -234,7 +225,7 @@ pub(crate) async fn execute_tool_call(
         tool_result_reader,
     } = runtime;
     let capabilities = tool_capabilities_from_runtime(&turn, tools, tool_result_reader);
-    let mut tool_ctx = ToolExecutionContext::new(
+    let tool_ctx = ToolExecutionContext::new(
         turn.shared.session_id.clone(),
         turn.shared.working_dir.clone(),
         Some(call_id.clone()),
@@ -242,10 +233,8 @@ pub(crate) async fn execute_tool_call(
         capabilities,
     )
     .with_resource_lease(ResourceLease::from_plan(&plan))
-    .with_cancellation(cancellation_token.clone());
-    if let Some(turn_id) = &turn.shared.turn_id {
-        tool_ctx = tool_ctx.with_turn_id(turn_id.clone());
-    }
+    .with_cancellation(cancellation_token.clone())
+    .with_turn_id(turn.shared.turn_id.clone());
 
     let outcome = tokio::select! {
         biased;
@@ -438,14 +427,14 @@ mod tests {
             turn: TurnToolContext {
                 shared: SharedTurnContext {
                     session_id: SessionId::new("session-source"),
-                    turn_id: Some(TurnId::new("turn-source")),
+                    turn_id: TurnId::new("turn-source"),
                     working_dir: "/workspace".into(),
                     model_selection: astrcode_core::config::ModelSelection::simple("model"),
                     llm_provider: Arc::new(NeverLlm::new("test does not call the LLM")),
                     session_store_dir: None,
                     turn_event_sender: None,
                     approval_mode: ApprovalMode::default(),
-                    tool_selection: Some(SessionToolSelection::default()),
+                    tool_selection: SessionToolSelection::default(),
                     permission_chain: Arc::new(PermissionChain::new(Vec::new())),
                     approval_history: Arc::new(ApprovalHistoryStore::default()),
                     cancellation_token: CancellationToken::new(),
