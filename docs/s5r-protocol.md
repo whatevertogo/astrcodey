@@ -50,11 +50,15 @@ required feature 必须同时出现在本方 supported 集合中。协商结果�
 | `nested_invoke_v1` | handler 内发起的反向调用携带 `parent_invoke_id` |
 | `model_stream_v1` | 增量 model stream 与唯一终态 |
 | `custom_event_v1` | typed custom-event 注册、投递与错误语义 |
+| `provider_rewrite_v1` | `BeforeProviderRequest` 扩展改写面（`tools`/`candidate_models`/`max_output_tokens` 及模型/工具/输出上限覆盖）与 `ProviderRequestError` 重试决策 |
 
-当前宿主把 `nested_invoke_v1` 设为 required；worker 不额外声明 required feature。
-`model_stream_v1` 在流式调用时校验，缺失时返回 `unsupported_feature`。声明 custom
-event 或 subscription 的 manifest 必须协商 `custom_event_v1`；不使用这两类能力的
-worker 不会因未协商它们而初始化失败。
+当前宿主把 `nested_invoke_v1` 设为 required；worker 仅在 manifest 声明了对应能力或钩子时把可选
+feature（如 `extension_services_v1`、`custom_event_v1`、`provider_rewrite_v1`）加入
+`required_features`。`model_stream_v1` 在流式调用时校验，缺失时返回 `unsupported_feature`。声明
+custom event 或 subscription 的 manifest 必须协商 `custom_event_v1`；声明 `provider_request_error`
+的 manifest 必须协商 `provider_rewrite_v1`（未协商时 `before_provider_request` 仍可按原有
+消息改写语义运行，宿主不发送新增的改写输入字段）。不使用对应能力的 worker 不会因未协商可选
+feature 而初始化失败。
 
 ## 消息
 
@@ -147,6 +151,6 @@ cargo run -p astrcode-s5r-runtime --features conformance --bin s5r-conformance -
 `--extension-id` 是 Host 在 Initialize 中指定的权威预期身份。套件覆盖 initialize、activate、
 unary、stream、cancel、nested invoke、未知错误码、clean shutdown，
 以及畸形/超大帧拒绝。Rust 参考 guest 位于
-`crates/astrcode-extensions/tests/s5r-guest/`。注意套件比运行时宿主更严格：它把三个 v1
-feature（`nested_invoke_v1`、`model_stream_v1`、`custom_event_v1`）全部设为 required，
-只声明 `nested_invoke_v1` 的 worker 能跑通真实宿主但过不了 conformance。
+`crates/astrcode-extensions/tests/s5r-guest/`。注意套件比运行时宿主更严格：它把
+`nested_invoke_v1`、`model_stream_v1`、`custom_event_v1` 设为 required（同时在
+`supported` 中协商 `provider_rewrite_v1`），只声明 `nested_invoke_v1` 的 worker 能跑通真实宿主但过不了 conformance。
