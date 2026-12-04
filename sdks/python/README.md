@@ -60,7 +60,9 @@ EOF(stdin 关闭)时干净退出。
 | `Worker(extension_id, version)` | extension_id 必须与 extension.json 一致 |
 | `tool(definition, handler, planner=None)` / `@worker.tool` | 支持显式 `ToolDefinition`、裸 `@worker.tool` 与关键字 `@worker.tool(name=..., mode=...)` 自动 schema 生成 |
 | `hook(on, mode, handler)` | 模式可选的 lifecycle hook(带 Rust 同规则校验) |
-| `on_pre_tool_use` / `on_tool_input_transform` / `on_prompt_build` / `on_provider_contribution` | 固定 blocking hook |
+| `on_pre_tool_use` / `on_tool_input_transform` / `on_prompt_build` / `on_provider_contribution` / `on_user_message_envelope` | 固定 blocking hook |
+| `on_before_provider_request(handler, *, mode="blocking", priority=None)` | 请求级消息/模型/工具/输出上限改写 hook |
+| `on_provider_request_error(handler, *, max_retries=1, priority=None)` | 固定 blocking 错误恢复 hook(需要协商 `provider_rewrite_v1`) |
 | `on_after_provider_response` | 固定 advisory hook |
 | `on_pre_compact` / `on_post_compact` | compact hook(blocking) |
 | `on_continue_after_stop(max_per_turn, handler)` | `-1` 表示无限 |

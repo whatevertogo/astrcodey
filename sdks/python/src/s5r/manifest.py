@@ -25,6 +25,7 @@ class LifecycleEvent:
     BEFORE_PROVIDER_REQUEST = "before_provider_request"
     PROVIDER_CONTRIBUTION = "provider_contribution"
     AFTER_PROVIDER_RESPONSE = "after_provider_response"
+    PROVIDER_REQUEST_ERROR = "provider_request_error"
     CONTINUE_AFTER_STOP = "continue_after_stop"
     USER_PROMPT_SUBMIT = "user_prompt_submit"
     USER_MESSAGE_ENVELOPE = "user_message_envelope"
@@ -149,6 +150,7 @@ FIXED_HOOK_MODES: dict[str, str] = {
     LifecycleEvent.TOOL_INPUT_TRANSFORM: HookMode.BLOCKING,
     LifecycleEvent.PRE_TOOL_USE: HookMode.BLOCKING,
     LifecycleEvent.PROVIDER_CONTRIBUTION: HookMode.BLOCKING,
+    LifecycleEvent.PROVIDER_REQUEST_ERROR: HookMode.BLOCKING,
     LifecycleEvent.CONTINUE_AFTER_STOP: HookMode.BLOCKING,
     LifecycleEvent.USER_MESSAGE_ENVELOPE: HookMode.BLOCKING,
     LifecycleEvent.PROMPT_BUILD: HookMode.BLOCKING,

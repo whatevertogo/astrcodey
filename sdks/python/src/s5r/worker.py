@@ -65,6 +65,7 @@ from .protocol import (
     FEATURE_EXTENSION_SERVICES_V1,
     FEATURE_MODEL_STREAM_V1,
     FEATURE_NESTED_INVOKE_V1,
+    FEATURE_PROVIDER_REWRITE_V1,
     S5R_VERSION,
     TERMINAL_STREAM_EVENTS,
     ActivateMsg,
@@ -103,6 +104,7 @@ _SUPPORTED_FEATURES = frozenset(
         FEATURE_MODEL_STREAM_V1,
         FEATURE_CUSTOM_EVENT_V1,
         FEATURE_EXTENSION_SERVICES_V1,
+        FEATURE_PROVIDER_REWRITE_V1,
     }
 )
 
@@ -123,7 +125,9 @@ _FIXED_HOOK_HINTS = {
     LifecycleEvent.PRE_TOOL_USE: "use Worker.on_pre_tool_use(...) instead",
     LifecycleEvent.AFTER_PROVIDER_RESPONSE: "use Worker.on_after_provider_response(...) instead",
     LifecycleEvent.PROVIDER_CONTRIBUTION: "use Worker.on_provider_contribution(...) instead",
+    LifecycleEvent.PROVIDER_REQUEST_ERROR: "use Worker.on_provider_request_error(...) instead",
     LifecycleEvent.CONTINUE_AFTER_STOP: "use Worker.on_continue_after_stop(...) instead",
+    LifecycleEvent.USER_MESSAGE_ENVELOPE: "use Worker.on_user_message_envelope(...) instead",
     LifecycleEvent.PROMPT_BUILD: "use Worker.on_prompt_build(...) instead",
 }
 
@@ -391,11 +395,6 @@ class Worker:
             return lambda fn: self.hook(on, mode, fn, priority=priority, tools=tools)  # type: ignore[return-value]
         if on not in ALL_LIFECYCLE_EVENTS:
             raise S5rError.of(WireErrorCode.UNSUPPORTED_HOOK, f"unknown lifecycle event {on!r}")
-        if on == LifecycleEvent.USER_MESSAGE_ENVELOPE:
-            raise S5rError.of(
-                WireErrorCode.UNSUPPORTED_HOOK,
-                "user_message_envelope is not supported by S5R workers",
-            )
         if mode not in ALL_HOOK_MODES:
             raise S5rError.of(WireErrorCode.INVALID_HOOK_MODE, f"unknown hook mode {mode!r}")
         fixed = FIXED_HOOK_MODES.get(on)
@@ -452,10 +451,51 @@ class Worker:
             LifecycleEvent.PROVIDER_CONTRIBUTION, handler, priority=priority
         )
 
+    def on_before_provider_request(
+        self,
+        handler: HookHandlerFn,
+        *,
+        mode: str = HookMode.BLOCKING,
+        priority: int | None = None,
+    ) -> HookHandlerFn:
+        return self.hook(
+            LifecycleEvent.BEFORE_PROVIDER_REQUEST,
+            mode,
+            handler,
+            priority=priority,
+        )
+
+    def on_provider_request_error(
+        self,
+        handler: HookHandlerFn,
+        *,
+        max_retries: int = 1,
+        priority: int | None = None,
+    ) -> HookHandlerFn:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise S5rError.of(
+                WireErrorCode.INVALID_INPUT,
+                "provider_request_error max_retries must be a non-negative integer",
+            )
+        declaration = _hook_declaration(
+            LifecycleEvent.PROVIDER_REQUEST_ERROR, HookMode.BLOCKING, priority
+        )
+        declaration["options"] = {"max_retries": max_retries}
+        self._insert_hook(LifecycleEvent.PROVIDER_REQUEST_ERROR, handler)
+        self._hook_manifest.append(declaration)
+        return handler
+
     def on_prompt_build(
         self, handler: HookHandlerFn, *, priority: int | None = None
     ) -> HookHandlerFn:
         return self._fixed_hook(LifecycleEvent.PROMPT_BUILD, handler, priority=priority)
+
+    def on_user_message_envelope(
+        self, handler: HookHandlerFn, *, priority: int | None = None
+    ) -> HookHandlerFn:
+        return self._fixed_hook(
+            LifecycleEvent.USER_MESSAGE_ENVELOPE, handler, priority=priority
+        )
 
     def on_pre_compact(
         self, handler: HookHandlerFn, *, priority: int | None = None
@@ -471,7 +511,7 @@ class Worker:
         self, max_per_turn: int, handler: HookHandlerFn, *, priority: int | None = None
     ) -> HookHandlerFn:
         """`max_per_turn = -1` means unlimited; otherwise a non-negative cap."""
-        if max_per_turn < -1:
+        if isinstance(max_per_turn, bool) or not isinstance(max_per_turn, int) or max_per_turn < -1:
             raise S5rError.of(
                 WireErrorCode.INVALID_INPUT,
                 "continue_after_stop max_per_turn must be -1 or a non-negative integer",
@@ -741,6 +781,14 @@ class Worker:
         if shutdown_error is not None:
             raise shutdown_error
 
+    def _required_features(self) -> list[str]:
+        required: list[str] = []
+        if self._uses_services():
+            required.append(FEATURE_EXTENSION_SERVICES_V1)
+        if LifecycleEvent.PROVIDER_REQUEST_ERROR in self._hooks:
+            required.append(FEATURE_PROVIDER_REWRITE_V1)
+        return required
+
     async def _accept_initialize(self, transport: FrameTransport) -> tuple[set[str], list[str]]:
         try:
             payload = await transport.read_frame()
@@ -760,9 +808,7 @@ class Worker:
             "worker": {"name": self._extension_id, "version": self._version},
             "protocol_version": S5R_VERSION,
             "supported_features": sorted(_SUPPORTED_FEATURES),
-            "required_features": (
-                [FEATURE_EXTENSION_SERVICES_V1] if self._uses_services() else []
-            ),
+            "required_features": self._required_features(),
             "negotiated_features": sorted(negotiated),
             "manifest": self._manifest_json(),
         }

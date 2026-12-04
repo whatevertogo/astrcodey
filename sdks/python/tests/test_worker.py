@@ -1502,6 +1502,148 @@ class HookPriorityTest(unittest.TestCase):
                 register()
             self.assertEqual(caught.exception.code, WireErrorCode.INVALID_HOOK_REGISTRATION)
 
+class ProviderAndEnvelopeHooksTest(unittest.TestCase):
+    @staticmethod
+    def _hook_event(extra: dict[str, object]) -> dict[str, object]:
+        return {
+            "session_id": "s-1",
+            "working_dir": "/workspace",
+            "input": {
+                "session_id": "s-1",
+                "working_dir": "/workspace",
+                "model": {
+                    "profile_name": "default",
+                    "model_id": "primary",
+                    "provider_kind": "openai",
+                },
+                **extra,
+            },
+        }
+
+    def test_typed_envelope_provider_rewrite_and_error_hooks_round_trip(self) -> None:
+        from s5r.results import HandlerEffect
+
+        worker = Worker(EXT_ID, "0.1.0")
+        seen: list[dict[str, object]] = []
+
+        async def envelope_handler(event, ctx):
+            seen.append(
+                {
+                    "session_id": ctx.session_id,
+                    "working_dir": ctx.working_dir,
+                    "text": event["input"]["text"],
+                }
+            )
+            return HandlerResult.of(
+                HandlerEffect.REPLACE_TEXT, {"text": f"[wrapped] {event['input']['text']}"}
+            )
+
+        async def before_req(event, ctx):
+            self.assertEqual(event["input"]["tools"][0]["name"], "read")
+            return HandlerResult.of(
+                HandlerEffect.OVERRIDE_MODEL,
+                {"profile_name": "fast", "model_id": "mini"},
+            )
+
+        async def on_err(event, ctx):
+            self.assertEqual(event["input"]["attempt"], 1)
+            return HandlerResult.of(
+                HandlerEffect.RETRY_WITH_EFFECT,
+                {
+                    "effect": {
+                        "effect": HandlerEffect.OVERRIDE_MODEL,
+                        "data": {"profile_name": "backup", "model_id": "fallback"},
+                    }
+                },
+            )
+
+        with self.assertRaises(S5rError) as caught:
+            worker.hook("user_message_envelope", "blocking", envelope_handler)
+        self.assertEqual(caught.exception.code, WireErrorCode.TYPED_HOOK_REQUIRED)
+
+        for bad_call in (
+            lambda: worker.on_provider_request_error(on_err, max_retries=True),  # type: ignore[arg-type]
+            lambda: worker.on_provider_request_error(on_err, max_retries=-1),
+            lambda: worker.on_continue_after_stop(True, on_err),  # type: ignore[arg-type]
+        ):
+            with self.assertRaises(S5rError) as caught:
+                bad_call()
+            self.assertEqual(caught.exception.code, WireErrorCode.INVALID_INPUT)
+
+        worker.on_user_message_envelope(envelope_handler, priority=5)
+        worker.on_before_provider_request(before_req, priority=3)
+        worker.on_provider_request_error(on_err, max_retries=2, priority=1)
+
+        hooks = worker._manifest_json()["hooks"]
+        self.assertEqual(
+            [(h["on"], h["mode"], h["priority"]) for h in hooks],
+            [
+                ("user_message_envelope", "blocking", 5),
+                ("before_provider_request", "blocking", 3),
+                ("provider_request_error", "blocking", 1),
+            ],
+        )
+        self.assertEqual(hooks[2]["options"], {"max_retries": 2})
+
+        async def scenario() -> None:
+            host = FakeHost(worker)
+            init = await host.initialize()
+            self.assertTrue(init.is_success)
+            self.assertEqual(init.output["required_features"], ["provider_rewrite_v1"])
+            self.assertTrue((await host.activate()).is_success)
+
+            await host.invoke_handler(
+                "r-env-1",
+                f"{EXT_ID}:hook:user_message_envelope",
+                self._hook_event({"text": "hello", "attachments": []}),
+            )
+            env_res = await host.recv()
+            self.assertTrue(env_res.is_success)
+            self.assertEqual(env_res.output["effect"], HandlerEffect.REPLACE_TEXT)
+            self.assertEqual(env_res.output["data"], {"text": "[wrapped] hello"})
+
+            await host.invoke_handler(
+                "r-req-1",
+                f"{EXT_ID}:hook:before_provider_request",
+                self._hook_event(
+                    {
+                        "request_id": "req-1",
+                        "messages": [],
+                        "tools": [{"name": "read", "description": "r", "parameters": {}}],
+                    }
+                ),
+            )
+            req_res = await host.recv()
+            self.assertTrue(req_res.is_success)
+            self.assertEqual(req_res.output["effect"], HandlerEffect.OVERRIDE_MODEL)
+
+            await host.invoke_handler(
+                "r-err-1",
+                f"{EXT_ID}:hook:provider_request_error",
+                self._hook_event(
+                    {
+                        "request_id": "req-1",
+                        "attempt": 1,
+                        "error": {
+                            "code": "server_error",
+                            "message": "503",
+                            "status": 503,
+                            "retryable": True,
+                        },
+                    }
+                ),
+            )
+            err_res = await host.recv()
+            await host.shutdown()
+            self.assertTrue(err_res.is_success)
+            self.assertEqual(err_res.output["effect"], HandlerEffect.RETRY_WITH_EFFECT)
+
+        asyncio.run(scenario())
+        self.assertEqual(
+            seen,
+            [{"session_id": "s-1", "working_dir": "/workspace", "text": "hello"}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
