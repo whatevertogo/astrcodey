@@ -3,10 +3,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 #[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 
+pub use super::host::llm::{
+    HostLlmContent as SessionInspectContent, HostLlmMessage as SessionInspectMessage,
+};
 use crate::wire::{
     host::deserialize_non_empty_string,
     session::{
@@ -68,38 +70,6 @@ pub struct SessionInspectSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct SessionInspectSnapshotOutput {
     pub snapshot: SessionInspectSnapshot,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SessionInspectMessage {
-    pub role: String,
-    pub content: Vec<SessionInspectContent>,
-    pub name: Option<String>,
-    pub reasoning_content: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SessionInspectContent {
-    Text {
-        text: String,
-    },
-    Image {
-        base64: String,
-        media_type: String,
-        filename: Option<String>,
-    },
-    ToolCall {
-        call_id: String,
-        name: String,
-        arguments: Value,
-    },
-    ToolResult {
-        tool_call_id: String,
-        content: String,
-        is_error: bool,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

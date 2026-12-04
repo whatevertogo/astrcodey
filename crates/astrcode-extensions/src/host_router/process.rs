@@ -4,9 +4,9 @@ use std::{ffi::OsString, process::Stdio, time::Duration};
 
 use astrcode_extension_sdk::{
     host::{
-        EmptyRequest, HOST_PROCESS_DEFAULT_TIMEOUT_MS, HOST_PROCESS_MAX_TIMEOUT_MS, HostOperation,
-        HostProcessInputRequest, HostProcessOutput, HostProcessReadRequest, HostProcessRequest,
-        HostProcessStartRequest, HostProcessTargetRequest, internal::HostOperationGroup,
+        HOST_PROCESS_DEFAULT_TIMEOUT_MS, HOST_PROCESS_MAX_TIMEOUT_MS, HostOperation,
+        HostProcessOutput, HostProcessRequest,
+        internal::{HostOperationGroup, operations},
     },
     wire::{ErrorPayload, WireErrorCode},
 };
@@ -19,8 +19,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    InvokeContext, acknowledgement, dispatch, invalid_group_operation,
-    path::canonicalize_host_path, process_handles::ProcessHandleStore, run_blocking_io,
+    InvokeContext, acknowledgement, path::canonicalize_host_path,
+    process_handles::ProcessHandleStore, route_ops, run_blocking_io,
 };
 use crate::process_supervision::{SupervisedChild, SupervisedCommand};
 
@@ -112,111 +112,60 @@ impl ProcessGroup {
             .working_dir
             .as_deref()
             .or(self.default_working_dir.as_deref());
-        let owner = || {
-            context
-                .session_id
-                .as_deref()
-                .map(|session_id| (session_id, context.extension_instance_id))
-                .ok_or_else(|| {
-                    ErrorPayload::new(
-                        WireErrorCode::ContextUnavailable,
-                        format!("{} requires a session", operation.wire_name()),
-                    )
-                })
-        };
-        match operation {
-            HostOperation::ProcessSpawn => {
-                dispatch(operation, &input, |request| {
-                    self.runner
-                        .spawn(request, working_dir, context.cancel_token.as_ref())
-                })
-                .await
-            },
-            HostOperation::ProcessStart => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<HostProcessStartRequest, _, _>(operation, &input, |request| {
-                    self.handles.start(
-                        request,
-                        working_dir,
-                        session_id,
-                        extension_instance_id,
-                        context.cancel_token.as_ref(),
-                    )
-                })
-                .await
-            },
-            HostOperation::ProcessRead => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<HostProcessReadRequest, _, _>(operation, &input, |request| {
-                    self.handles.read(
-                        request,
-                        session_id,
-                        extension_instance_id,
-                        context.cancel_token.as_ref(),
-                    )
-                })
-                .await
-            },
-            HostOperation::ProcessInput => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<HostProcessInputRequest, _, _>(operation, &input, |request| async move {
-                    self.handles
-                        .input(request, session_id, extension_instance_id)
-                        .await?;
-                    Ok(acknowledgement())
-                })
-                .await
-            },
-            HostOperation::ProcessStatus => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<HostProcessTargetRequest, _, _>(
-                    operation,
-                    &input,
-                    |request| async move {
-                        self.handles
-                            .status(request, session_id, extension_instance_id)
-                    },
-                )
-                .await
-            },
-            HostOperation::ProcessPromote => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<HostProcessTargetRequest, _, _>(
-                    operation,
-                    &input,
-                    |request| async move {
-                        self.handles
-                            .promote(request, session_id, extension_instance_id)?;
-                        Ok(acknowledgement())
-                    },
-                )
-                .await
-            },
-            HostOperation::ProcessKill => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<HostProcessTargetRequest, _, _>(
-                    operation,
-                    &input,
-                    |request| async move {
-                        self.handles
-                            .kill(request, session_id, extension_instance_id)?;
-                        Ok(acknowledgement())
-                    },
-                )
-                .await
-            },
-            HostOperation::ProcessList => {
-                let (session_id, extension_instance_id) = owner()?;
-                dispatch::<EmptyRequest, _, _>(operation, &input, |_| async move {
-                    Ok(self.handles.list(session_id, extension_instance_id))
-                })
-                .await
-            },
-            _ => Err(invalid_group_operation(
-                operation,
-                HostOperationGroup::Process,
-            )),
+        if operation == HostOperation::ProcessSpawn {
+            return super::dispatch_op::<operations::ProcessSpawn, _>(&input, |request| {
+                self.runner
+                    .spawn(request, working_dir, context.cancel_token.as_ref())
+            })
+            .await;
         }
+        let session_id = context.require_session_id(operation)?;
+        let extension_instance_id = context.extension_instance_id;
+        route_ops!(
+            operation,
+            &input,
+            HostOperationGroup::Process,
+            ProcessStart => operations::ProcessStart => |request| {
+                self.handles.start(
+                    request,
+                    working_dir,
+                    session_id,
+                    extension_instance_id,
+                    context.cancel_token.as_ref(),
+                )
+            },
+            ProcessRead => operations::ProcessRead => |request| {
+                self.handles.read(
+                    request,
+                    session_id,
+                    extension_instance_id,
+                    context.cancel_token.as_ref(),
+                )
+            },
+            ProcessInput => operations::ProcessInput => |request| async move {
+                self.handles
+                    .input(request, session_id, extension_instance_id)
+                    .await?;
+                Ok(acknowledgement())
+            },
+            ProcessStatus => operations::ProcessStatus => |request| async move {
+                self.handles
+                    .status(request, session_id, extension_instance_id)
+            },
+            ProcessPromote => operations::ProcessPromote => |request| async move {
+                self.handles
+                    .promote(request, session_id, extension_instance_id)?;
+                Ok(acknowledgement())
+            },
+            ProcessKill => operations::ProcessKill => |request| async move {
+                self.handles
+                    .kill(request, session_id, extension_instance_id)?;
+                Ok(acknowledgement())
+            },
+            ProcessList => operations::ProcessList => |_| async move {
+                Ok(self.handles.list(session_id, extension_instance_id))
+            },
+        )
     }
 
     pub(super) fn is_available(&self, working_dir: Option<&str>) -> bool {

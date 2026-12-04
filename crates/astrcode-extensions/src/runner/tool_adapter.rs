@@ -337,6 +337,7 @@ impl Tool for HandlerTool {
                 service_dispatcher: Some(self.service_dispatcher.clone()),
                 service_chain: Vec::new(),
                 cancellation: ctx.cancellation().child_token(),
+                external_transport: generation.external_transport,
             },
         );
         let _call_lifetime = call.cancellation().clone().drop_guard();

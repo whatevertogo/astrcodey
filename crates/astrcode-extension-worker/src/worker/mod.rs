@@ -17,46 +17,22 @@ pub use builder::{
     tool_input_transform_handler, tool_planner, tool_planner_args,
 };
 pub use host::{
-    BackgroundHost, BackgroundRootSessionClient, BackgroundStorageClient, EventClient,
-    ExtensionHttpClient, HostAvailableModel, HostClient, HostConfigureSessionModelOutput,
-    HostConfigureSessionModelRequest, HostConfigureSessionToolsOutput,
-    HostConfigureSessionToolsRequest, HostCreateRootSessionRequest, HostCreateSessionOutput,
-    HostCreateSessionRequest, HostEventEmitOutput, HostEventEmitRequest, HostListModelsOutput,
-    HostLlmChatOutput, HostLlmChatRequest, HostLlmContent, HostLlmMessage, HostLlmRole,
-    HostNetworkRedirectPolicy, HostNetworkRequest, HostNetworkResponse, HostOperation,
-    HostProcessHandleOutput, HostProcessInputAction, HostProcessInputRequest,
-    HostProcessListOutput, HostProcessOutput, HostProcessReadOutput, HostProcessReadRequest,
-    HostProcessRequest, HostProcessStartRequest, HostProcessState, HostProcessStatusOutput,
-    HostProcessTargetRequest, HostRecycleSessionRequest, HostRootSubmitTurnRequest,
-    HostSessionCancelOutput, HostSessionDeliveryOutput, HostSessionEvent,
-    HostSessionEventsPageOutput, HostSessionEventsPageRequest, HostSessionExecutionView,
-    HostSessionInputRequest, HostSessionProviderMessagesOutput, HostSessionReactivateOutput,
-    HostSessionStateOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
-    HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionSummary,
-    HostSessionTargetRequest, HostSessionTokenUsage, HostSessionTokenUsageOutput,
-    HostSessionTranscript, HostSessionTranscriptMessage, HostStorageDeleteOutput,
-    HostStorageDeleteRequest, HostStorageGetOutput, HostStorageGetRequest, HostStorageListOutput,
-    HostStorageListRequest, HostStorageSetRequest, HostSubmitTurnOutput, HostSubmitTurnRequest,
-    HostToolResultReadOutput, HostToolResultReadRequest, HostWorkspaceApplyPatchOutput,
-    HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput, HostWorkspaceEditRequest,
-    HostWorkspaceGlobOutput, HostWorkspaceGlobRequest, HostWorkspaceGrepContextLine,
-    HostWorkspaceGrepEntry, HostWorkspaceGrepMode, HostWorkspaceGrepOutput,
-    HostWorkspaceGrepRequest, HostWorkspaceListEntry, HostWorkspaceListOutput,
-    HostWorkspaceListRequest, HostWorkspaceReadOutput, HostWorkspaceReadRequest,
-    HostWorkspaceTextChange, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest, ModelClient,
-    NetworkClient, ProcessClient, SessionControlClient, SessionHistoryClient, SessionInspectClient,
-    SessionStateClient, StorageClient, ToolResultClient, WorkerHost, WorkspaceClient,
-    llm_chat_request,
+    BackgroundHost, BackgroundRootSessionClient, BackgroundServiceClient, BackgroundStorageClient,
+    EventClient, ExtensionHttpClient, HostClient, ModelClient, NetworkClient, ProcessClient,
+    SessionControlClient, SessionHistoryClient, SessionInspectClient, SessionStateClient,
+    StorageClient, ToolResultClient, WorkerHost, WorkspaceClient, llm_chat_request,
 };
 pub use registry::{
     CommandHandlerFn, ConfigUpdateHandlerFn, ConfigViewHandlerFn, CustomEventHandlerFn,
     HookHandlerFn, HttpHandlerFn, ServiceHandlerFn, ToolHandlerFn, ToolPlannerFn,
     WorkerCallContext, WorkerCommandContext, WorkerCommandInvocation, WorkerCustomEventContext,
-    WorkerInvocationContext, WorkerServiceContext, WorkerToolPlanContext,
+    WorkerInvocationContext, WorkerServiceContext, WorkerSessionWorkspaceContext,
+    WorkerToolPlanContext,
 };
 use serde_json::json;
 
 use crate::WireErrorCode;
+pub use crate::wire::{HostOperation, host::*, session::*};
 
 /// Explicit transport seam for worker integration tests. Not part of the author prelude.
 #[cfg(any(test, feature = "testing"))]
@@ -505,13 +481,8 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
         &self,
         invocation: astrcode_s5r_runtime::InboundInvoke,
     ) -> Result<astrcode_s5r_runtime::InvocationResponse, ErrorPayload> {
-        use astrcode_s5r_runtime::wire::{
-            ModelStreamEvent,
-            protocol::{
-                CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING,
-                CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED, CONFORMANCE_STREAM, CONFORMANCE_UNARY,
-                CONFORMANCE_UNKNOWN_ERROR, CONFORMANCE_WAIT_FOR_CANCEL,
-            },
+        use astrcode_s5r_runtime::wire::protocol::{
+            CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING,
         };
 
         if invocation.request.operation == CAP_RUNTIME_PING {
@@ -545,55 +516,66 @@ impl astrcode_s5r_runtime::PeerInvokeHandler for V3WorkerInvokeHandler {
             })?;
             return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(output));
         }
-        match invocation.request.operation.as_str() {
-            CONFORMANCE_UNARY => {
-                return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(
-                    invocation.request.input,
-                ));
-            },
-            CONFORMANCE_STREAM => {
-                let output = invocation.request.input;
-                let events = futures_util::stream::iter([
-                    ModelStreamEvent::Started,
-                    ModelStreamEvent::ContentDelta {
-                        content: "first".into(),
-                    },
-                    ModelStreamEvent::ContentDelta {
-                        content: "second".into(),
-                    },
-                    ModelStreamEvent::Completed { output },
-                ]);
-                return Ok(astrcode_s5r_runtime::InvocationResponse::Stream(Box::pin(
-                    events,
-                )));
-            },
-            CONFORMANCE_NESTED => {
-                let output = invocation
-                    .nested
-                    .invoke(CONFORMANCE_HOST_ECHO, invocation.request.input)
-                    .await
-                    .map_err(|error| {
-                        ErrorPayload::new(WireErrorCode::NestedFailed, error.to_string())
-                    })?;
-                return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(output));
-            },
-            CONFORMANCE_WAIT_FOR_CANCEL => {
-                invocation.cancellation.cancelled().await;
-                return Err(ErrorPayload::new(
-                    WireErrorCode::Cancelled,
-                    "conformance invocation cancelled",
-                ));
-            },
-            CONFORMANCE_UNKNOWN_ERROR => {
-                return Err(ErrorPayload {
-                    code: "future_conformance_error".into(),
-                    message: "unknown error code preservation probe".into(),
-                    hint: None,
-                    retryable: false,
-                    details: None,
-                });
-            },
-            _ => {},
+        #[cfg(any(test, feature = "testing"))]
+        {
+            use astrcode_s5r_runtime::wire::{
+                ModelStreamEvent,
+                protocol::{
+                    CONFORMANCE_HOST_ECHO, CONFORMANCE_NESTED, CONFORMANCE_STREAM,
+                    CONFORMANCE_UNARY, CONFORMANCE_UNKNOWN_ERROR, CONFORMANCE_WAIT_FOR_CANCEL,
+                },
+            };
+
+            match invocation.request.operation.as_str() {
+                CONFORMANCE_UNARY => {
+                    return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(
+                        invocation.request.input,
+                    ));
+                },
+                CONFORMANCE_STREAM => {
+                    let output = invocation.request.input;
+                    let events = futures_util::stream::iter([
+                        ModelStreamEvent::Started,
+                        ModelStreamEvent::ContentDelta {
+                            content: "first".into(),
+                        },
+                        ModelStreamEvent::ContentDelta {
+                            content: "second".into(),
+                        },
+                        ModelStreamEvent::Completed { output },
+                    ]);
+                    return Ok(astrcode_s5r_runtime::InvocationResponse::Stream(Box::pin(
+                        events,
+                    )));
+                },
+                CONFORMANCE_NESTED => {
+                    let output = invocation
+                        .nested
+                        .invoke(CONFORMANCE_HOST_ECHO, invocation.request.input)
+                        .await
+                        .map_err(|error| {
+                            ErrorPayload::new(WireErrorCode::NestedFailed, error.to_string())
+                        })?;
+                    return Ok(astrcode_s5r_runtime::InvocationResponse::Unary(output));
+                },
+                CONFORMANCE_WAIT_FOR_CANCEL => {
+                    invocation.cancellation.cancelled().await;
+                    return Err(ErrorPayload::new(
+                        WireErrorCode::Cancelled,
+                        "conformance invocation cancelled",
+                    ));
+                },
+                CONFORMANCE_UNKNOWN_ERROR => {
+                    return Err(ErrorPayload {
+                        code: "future_conformance_error".into(),
+                        message: "unknown error code preservation probe".into(),
+                        hint: None,
+                        retryable: false,
+                        details: None,
+                    });
+                },
+                _ => {},
+            }
         }
         if invocation.request.operation != CAP_HANDLER_INVOKE {
             return Err(ErrorPayload::new(

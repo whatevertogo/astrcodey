@@ -8,7 +8,7 @@ pub mod host_router;
 pub mod loader;
 mod process_supervision;
 pub mod runner;
-pub mod s5r_ext;
+pub(crate) mod s5r_ext;
 mod s5r_handler;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -17,13 +17,3 @@ pub use astrcode_extension_sdk::extension::Extension;
 pub use host_router::{
     HostBackends, HostRouter, PublicHttpDispatcher, build_host_router_with_public_http_dispatcher,
 };
-
-pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}

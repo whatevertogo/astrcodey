@@ -7,8 +7,7 @@ use astrcode_storage::{EventConsumerCheckpointReset, EventConsumerState, Storage
 use super::{
     ExtensionRunner,
     custom_event_delivery::{
-        CustomEventConsumerKey, CustomEventSession, custom_event_consumer_id,
-        custom_event_matches_subscription,
+        CustomEventSession, custom_event_consumer_id, custom_event_matches_subscription,
     },
 };
 
@@ -170,11 +169,8 @@ impl ExtensionRunner {
     ) -> CustomEventConsumerStatus {
         let consumer_id = custom_event_consumer_id(extension_id, subscription);
         let metrics = self
-            .custom_event_metrics
-            .lock()
-            .get(&CustomEventConsumerKey::new(session_id, &consumer_id))
-            .map(|metrics| metrics.snapshot())
-            .unwrap_or_default();
+            .custom_events
+            .consumer_metrics_snapshot(session_id, &consumer_id);
         let pending_events = u64::try_from(
             events
                 .iter()
@@ -211,7 +207,8 @@ impl ExtensionRunner {
         target: &CustomEventConsumerControlTarget<'_>,
     ) -> Result<(), CustomEventConsumerControlError> {
         let lane = self
-            .custom_event_lane(
+            .custom_events
+            .lane(
                 target.view,
                 target.extension_id,
                 target.subscription,
@@ -224,7 +221,11 @@ impl ExtensionRunner {
                     target.subscription,
                 ))
             })?;
-        if Self::signal_durable_custom_events(&lane, target.session.clone(), None) {
+        if crate::runner::custom_event_delivery::CustomEventBroker::signal_durable(
+            &lane,
+            target.session.clone(),
+            None,
+        ) {
             Ok(())
         } else {
             Err(CustomEventConsumerControlError::ConsumerUnavailable(
@@ -248,7 +249,9 @@ impl ExtensionRunner {
             .event_store
             .set_event_consumer_paused(target.session_id, target.consumer_id, true)
             .await?;
-        let metrics = self.custom_event_consumer_metrics(target.session_id, target.consumer_id);
+        let metrics = self
+            .custom_events
+            .consumer_metrics(target.session_id, target.consumer_id);
         let result = if metrics.wait_until_idle(self.operation_timeout).await {
             target
                 .session

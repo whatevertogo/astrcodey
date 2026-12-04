@@ -1,7 +1,7 @@
 //! Extension-scoped persistent KV storage (`astrcode.storage.*`).
 
 use std::{
-    io::{ErrorKind, Read as _},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -11,16 +11,17 @@ use astrcode_extension_sdk::{
         Acknowledgement, HOST_STORAGE_VALUE_MAX_BYTES, HostOperation, HostStorageDeleteOutput,
         HostStorageDeleteRequest, HostStorageGetOutput, HostStorageGetRequest,
         HostStorageListOutput, HostStorageListRequest, HostStorageSetRequest,
-        internal::HostOperationGroup, validate_storage_key,
+        internal::{HostOperationGroup, operations},
+        validate_storage_key,
     },
-    hostpaths::write_file_atomic,
     wire::{ErrorPayload, WireErrorCode},
 };
 use serde_json::Value;
 
 use super::{
-    InvokeContext, acknowledgement, backend_unavailable, context::SessionStateWriteGates, dispatch,
-    invalid_group_operation, io_error, run_blocking_io, run_blocking_io_to_completion,
+    InvokeContext, acknowledgement, backend_unavailable,
+    context::{SessionStateWriteGates, read_gated_bounded_bytes, write_gated_atomic},
+    io_error, route_ops, run_blocking_io, run_blocking_io_to_completion,
 };
 
 pub(super) async fn invoke(
@@ -30,36 +31,15 @@ pub(super) async fn invoke(
     global_store_dir: Option<&Path>,
     write_gates: &SessionStateWriteGates,
 ) -> Result<Value, ErrorPayload> {
-    match operation {
-        HostOperation::StorageGet => {
-            dispatch(operation, input, |request| {
-                get_value(request, ctx, global_store_dir, write_gates)
-            })
-            .await
-        },
-        HostOperation::StorageSet => {
-            dispatch(operation, input, |request| {
-                set_value(request, ctx, global_store_dir, write_gates)
-            })
-            .await
-        },
-        HostOperation::StorageDelete => {
-            dispatch(operation, input, |request| {
-                delete_value(request, ctx, global_store_dir, write_gates)
-            })
-            .await
-        },
-        HostOperation::StorageList => {
-            dispatch(operation, input, |request| {
-                list_keys(request, ctx, global_store_dir)
-            })
-            .await
-        },
-        _ => Err(invalid_group_operation(
-            operation,
-            HostOperationGroup::Storage,
-        )),
-    }
+    route_ops!(
+        operation,
+        input,
+        HostOperationGroup::Storage,
+        StorageGet => operations::StorageGet => |request| get_value(request, ctx, global_store_dir, write_gates),
+        StorageSet => operations::StorageSet => |request| set_value(request, ctx, global_store_dir, write_gates),
+        StorageDelete => operations::StorageDelete => |request| delete_value(request, ctx, global_store_dir, write_gates),
+        StorageList => operations::StorageList => |request| list_keys(request, ctx, global_store_dir),
+    )
 }
 
 fn validate_extension_id(extension_id: &str) -> Result<(), ErrorPayload> {
@@ -102,34 +82,22 @@ async fn get_value(
 ) -> Result<HostStorageGetOutput, ErrorPayload> {
     let key = request.key;
     let path = key_path(global_store_dir, &ctx.extension_id, &key)?;
-    let guard = write_gates.lock(&path).await;
-    let value = run_blocking_io(move || {
-        let _guard = guard;
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io_error(error)),
-        };
-        let mut bytes = Vec::new();
-        file.take((HOST_STORAGE_VALUE_MAX_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if bytes.len() > HOST_STORAGE_VALUE_MAX_BYTES {
-            return Err(ErrorPayload::new(
-                WireErrorCode::StateTooLarge,
-                format!("stored value exceeds {HOST_STORAGE_VALUE_MAX_BYTES} bytes"),
-            ));
-        }
-        serde_json::from_slice::<Value>(&bytes)
-            .map(Some)
-            .map_err(|error| {
-                ErrorPayload::new(
-                    WireErrorCode::IoError,
-                    format!("corrupt stored value for key `{key}`: {error}"),
-                )
-            })
+    let value = read_gated_bounded_bytes(
+        &path,
+        HOST_STORAGE_VALUE_MAX_BYTES,
+        "stored value",
+        write_gates,
+    )
+    .await?
+    .map(|bytes| {
+        serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+            ErrorPayload::new(
+                WireErrorCode::IoError,
+                format!("corrupt stored value for key `{key}`: {error}"),
+            )
+        })
     })
-    .await?;
+    .transpose()?;
     Ok(HostStorageGetOutput { value })
 }
 
@@ -152,11 +120,13 @@ async fn set_value(
         ));
     }
     let path = key_path(global_store_dir, &ctx.extension_id, &request.key)?;
-    let guard = write_gates.lock(&path).await;
-    run_blocking_io_to_completion(ctx.tasks.as_ref(), "plugin-storage-set", move || {
-        let _guard = guard;
-        write_file_atomic(&path, &serialized).map_err(io_error)
-    })
+    write_gated_atomic(
+        &path,
+        serialized,
+        "plugin-storage-set",
+        ctx.tasks.as_ref(),
+        write_gates,
+    )
     .await?;
     Ok(acknowledgement())
 }

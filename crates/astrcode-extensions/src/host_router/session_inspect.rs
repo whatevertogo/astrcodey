@@ -2,21 +2,18 @@
 
 use std::{future::Future, sync::Arc};
 
-use astrcode_core::{
-    compaction::CompactStrategy,
-    llm::{LlmContent, LlmMessage},
-    time::format_rfc3339,
-    types::SessionId,
-};
+use astrcode_core::{compaction::CompactStrategy, time::format_rfc3339, types::SessionId};
 use astrcode_extension_sdk::{
-    host::HostOperation,
+    host::{
+        HostOperation,
+        internal::{llm_message_to_wire, llm_messages_to_wire},
+    },
     session::tool_selection_to_dto,
     wire::{
         ErrorPayload, WireErrorCode,
         session_inspect::{
             SessionInspectAgentSession, SessionInspectAgentStatusDto, SessionInspectCompaction,
-            SessionInspectContent, SessionInspectListItem, SessionInspectListOutput,
-            SessionInspectMessage, SessionInspectPendingApproval,
+            SessionInspectListItem, SessionInspectListOutput, SessionInspectPendingApproval,
             SessionInspectProviderMessagesOutput, SessionInspectReadModel,
             SessionInspectReadModelOutput, SessionInspectSequencedMessage, SessionInspectSnapshot,
             SessionInspectSnapshotOutput,
@@ -116,7 +113,7 @@ pub(super) async fn provider_messages(
             .collect(),
     );
     Ok(SessionInspectProviderMessagesOutput {
-        messages: messages.into_iter().map(message_dto).collect(),
+        messages: llm_messages_to_wire(messages),
     })
 }
 
@@ -219,52 +216,9 @@ pub(super) fn read_model_dto(model: SessionReadModel) -> SessionInspectReadModel
 
 fn sequenced_message_dto(message: SequencedLlmMessage) -> SessionInspectSequencedMessage {
     SessionInspectSequencedMessage {
-        message: message_dto(Arc::unwrap_or_clone(message.message)),
+        message: llm_message_to_wire(Arc::unwrap_or_clone(message.message)),
         updated_seq: message.updated_seq,
         origin: message.origin.map(message_origin_dto),
-    }
-}
-
-fn message_dto(message: LlmMessage) -> SessionInspectMessage {
-    SessionInspectMessage {
-        role: message.role.as_str().into(),
-        content: message.content.into_iter().map(content_dto).collect(),
-        name: message.name,
-        reasoning_content: message.reasoning_content,
-    }
-}
-
-fn content_dto(content: LlmContent) -> SessionInspectContent {
-    match content {
-        LlmContent::Text { text } => SessionInspectContent::Text { text },
-        LlmContent::Image {
-            base64,
-            media_type,
-            filename,
-        } => SessionInspectContent::Image {
-            base64,
-            media_type,
-            filename,
-        },
-        LlmContent::ToolCall {
-            call_id,
-            name,
-            arguments,
-            ..
-        } => SessionInspectContent::ToolCall {
-            call_id,
-            name,
-            arguments,
-        },
-        LlmContent::ToolResult {
-            tool_call_id,
-            content,
-            is_error,
-        } => SessionInspectContent::ToolResult {
-            tool_call_id,
-            content,
-            is_error,
-        },
     }
 }
 

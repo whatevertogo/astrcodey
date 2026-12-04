@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     future::Future,
+    ops::Deref,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -81,31 +82,29 @@ pub struct WorkerServiceContext {
     working_dir: Option<PathBuf>,
     session_id: Option<String>,
 }
+
 impl WorkerServiceContext {
     pub fn caller_extension_id(&self) -> &str {
         &self.caller
     }
+
     pub fn working_dir(&self) -> Option<&Path> {
         self.working_dir.as_deref()
     }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
-    pub fn extension_id(&self) -> &str {
-        self.call.extension_id()
-    }
-    pub fn cancel_token(&self) -> &CancelToken {
-        self.call.cancel_token()
-    }
+}
 
-    pub const fn host(&self) -> crate::worker::WorkerHost {
-        self.call.host()
-    }
+impl Deref for WorkerServiceContext {
+    type Target = WorkerCallContext;
 
-    pub const fn storage(&self) -> crate::worker::StorageClient {
-        self.call.storage()
+    fn deref(&self) -> &Self::Target {
+        &self.call
     }
 }
+
 pub type HttpHandlerFn = Arc<
     dyn Fn(
             ExtensionHttpRequest,
@@ -156,6 +155,32 @@ impl WorkerCallContext {
     }
 }
 
+/// Shared host-attributed session and workspace facts for scoped worker calls.
+#[derive(Clone)]
+pub struct WorkerSessionWorkspaceContext {
+    call: WorkerCallContext,
+    session_id: String,
+    working_dir: PathBuf,
+}
+
+impl WorkerSessionWorkspaceContext {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
+    }
+}
+
+impl Deref for WorkerSessionWorkspaceContext {
+    type Target = WorkerCallContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.call
+    }
+}
+
 /// Host-attributed facts guaranteed for a session/workspace worker invocation.
 #[derive(Clone)]
 pub struct WorkerInvocationContext {
@@ -167,21 +192,18 @@ pub struct WorkerInvocationContext {
 /// Side-effect-free facts exposed to a worker tool planner.
 #[derive(Clone)]
 pub struct WorkerToolPlanContext {
-    extension_id: String,
-    session_id: String,
+    scoped: WorkerSessionWorkspaceContext,
     turn_id: Option<String>,
     tool_call_id: Option<String>,
-    working_dir: PathBuf,
-    cancel_token: CancelToken,
 }
 
 impl WorkerToolPlanContext {
     pub fn extension_id(&self) -> &str {
-        &self.extension_id
+        self.scoped.extension_id()
     }
 
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        self.scoped.session_id()
     }
 
     pub fn turn_id(&self) -> Option<&str> {
@@ -193,33 +215,21 @@ impl WorkerToolPlanContext {
     }
 
     pub fn working_dir(&self) -> &Path {
-        &self.working_dir
+        self.scoped.working_dir()
     }
 
     pub fn cancel_token(&self) -> &CancelToken {
-        &self.cancel_token
+        self.scoped.cancel_token()
     }
 }
 
 impl WorkerInvocationContext {
-    pub fn extension_id(&self) -> &str {
-        self.scoped.call.extension_id()
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.scoped.session_id
-    }
-
     pub fn turn_id(&self) -> Option<&str> {
         self.turn_id.as_deref()
     }
 
     pub fn tool_call_id(&self) -> Option<&str> {
         self.tool_call_id.as_deref()
-    }
-
-    pub fn working_dir(&self) -> &Path {
-        &self.scoped.working_dir
     }
 
     /// Appends a user message to the current session, to be absorbed into the model context
@@ -239,17 +249,13 @@ impl WorkerInvocationContext {
             })
             .await
     }
+}
 
-    pub fn cancel_token(&self) -> &CancelToken {
-        self.scoped.call.cancel_token()
-    }
+impl Deref for WorkerInvocationContext {
+    type Target = WorkerSessionWorkspaceContext;
 
-    pub const fn host(&self) -> crate::worker::WorkerHost {
-        self.scoped.call.host()
-    }
-
-    pub const fn storage(&self) -> crate::worker::StorageClient {
-        self.scoped.call.storage()
+    fn deref(&self) -> &Self::Target {
+        &self.scoped
     }
 }
 
@@ -310,18 +316,6 @@ struct WorkerCommandCompletionInput {
 }
 
 impl WorkerCommandContext {
-    pub fn extension_id(&self) -> &str {
-        self.scoped.call.extension_id()
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.scoped.session_id
-    }
-
-    pub fn working_dir(&self) -> &Path {
-        &self.scoped.working_dir
-    }
-
     pub fn command_name(&self) -> &str {
         &self.command_name
     }
@@ -337,17 +331,13 @@ impl WorkerCommandContext {
     pub const fn invocation(&self) -> WorkerCommandInvocation {
         self.invocation
     }
+}
 
-    pub fn cancel_token(&self) -> &CancelToken {
-        self.scoped.call.cancel_token()
-    }
+impl Deref for WorkerCommandContext {
+    type Target = WorkerSessionWorkspaceContext;
 
-    pub const fn host(&self) -> crate::worker::WorkerHost {
-        self.scoped.call.host()
-    }
-
-    pub const fn storage(&self) -> crate::worker::StorageClient {
-        self.scoped.call.storage()
+    fn deref(&self) -> &Self::Target {
+        &self.scoped
     }
 }
 
@@ -360,10 +350,6 @@ pub struct WorkerCustomEventContext {
 }
 
 impl WorkerCustomEventContext {
-    pub fn extension_id(&self) -> &str {
-        self.call.extension_id()
-    }
-
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -371,17 +357,13 @@ impl WorkerCustomEventContext {
     pub fn turn_id(&self) -> Option<&str> {
         self.turn_id.as_deref()
     }
+}
 
-    pub fn cancel_token(&self) -> &CancelToken {
-        self.call.cancel_token()
-    }
+impl Deref for WorkerCustomEventContext {
+    type Target = WorkerCallContext;
 
-    pub const fn host(&self) -> crate::worker::WorkerHost {
-        self.call.host()
-    }
-
-    pub const fn storage(&self) -> crate::worker::StorageClient {
-        self.call.storage()
+    fn deref(&self) -> &Self::Target {
+        &self.call
     }
 }
 
@@ -391,13 +373,6 @@ pub(crate) struct WorkerCallFacts {
     turn_id: Option<String>,
     tool_call_id: Option<String>,
     working_dir: Option<PathBuf>,
-}
-
-#[derive(Clone)]
-struct WorkerSessionWorkspaceContext {
-    call: WorkerCallContext,
-    session_id: String,
-    working_dir: PathBuf,
 }
 
 impl WorkerCallFacts {
@@ -437,12 +412,9 @@ impl WorkerCallFacts {
     fn into_tool_plan(self) -> Result<WorkerToolPlanContext, ErrorPayload> {
         let (scoped, turn_id, tool_call_id) = self.into_scoped("tool plan")?;
         Ok(WorkerToolPlanContext {
-            extension_id: scoped.call.extension_id,
-            session_id: scoped.session_id,
+            scoped,
             turn_id,
             tool_call_id,
-            working_dir: scoped.working_dir,
-            cancel_token: scoped.call.cancel_token,
         })
     }
 

@@ -1,6 +1,6 @@
 use astrcode_extension_sdk::extension::{
-    ExtensionError, ExtensionHttpAccess, ExtensionHttpMethod, ExtensionHttpRouteRegistration,
-    ExtensionRegistrations, internal::extension_http_route_patterns_conflict,
+    ExtensionError, ExtensionHttpAccess, ExtensionHttpRouteRegistration, ExtensionRegistrations,
+    internal::extension_http_route_patterns_conflict,
 };
 
 use super::manifest::ResolvedExtensionManifest;
@@ -79,20 +79,10 @@ fn validate_http_route_registrations(
         }) {
             return Err(invalid(format!(
                 "public route conflicts with an existing {} route: {}",
-                http_method_name(route.method),
+                route.method.as_str(),
                 route.path
             )));
         }
     }
     Ok(())
-}
-
-fn http_method_name(method: ExtensionHttpMethod) -> &'static str {
-    match method {
-        ExtensionHttpMethod::Get => "GET",
-        ExtensionHttpMethod::Post => "POST",
-        ExtensionHttpMethod::Put => "PUT",
-        ExtensionHttpMethod::Patch => "PATCH",
-        ExtensionHttpMethod::Delete => "DELETE",
-    }
 }

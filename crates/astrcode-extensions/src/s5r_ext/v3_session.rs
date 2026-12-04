@@ -34,11 +34,8 @@ use serde_json::{Value, json};
 use tokio::{process::Command, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    DEFAULT_INVOKE_TIMEOUT,
-    session_support::{
-        HostInvokeState, ReentrancyGuard, StderrTaskGuard, drain_stderr, prepare_host_invoke,
-    },
+use super::session_support::{
+    HostInvokeState, ReentrancyGuard, StderrTaskGuard, drain_stderr, prepare_host_invoke,
 };
 use crate::{
     extension_manifest::{registration_from_s5r_manifest, validate_registration_features},
@@ -322,6 +319,7 @@ impl S5rV3Session {
         let output = run_with_cancellation(
             handle.invoke(CAP_CONFIG_VIEW, input),
             None,
+            None,
             Some(CONFIG_HOOK_TIMEOUT),
         )
         .await
@@ -354,6 +352,7 @@ impl S5rV3Session {
         let output = run_with_cancellation(
             handle.invoke(CAP_CONFIG_UPDATE, input),
             None,
+            None,
             Some(CONFIG_HOOK_TIMEOUT),
         )
         .await
@@ -373,28 +372,14 @@ impl S5rV3Session {
         handler_id: &HandlerId,
         event: Value,
         invoke_context: &InvokeContext,
+        execution_mode: ExecutionMode,
+        timeout: Option<Duration>,
     ) -> Result<HandlerResult, ExtensionError> {
-        let permits = invocation_permit_count(ExecutionMode::Sequential);
+        let permits = invocation_permit_count(execution_mode);
         let _permit = Arc::clone(&self.admission)
             .acquire_many_owned(permits)
             .await
             .map_err(|_| self.draining_error())?;
-        self.invoke_handler_unadmitted(
-            handler_id,
-            event,
-            invoke_context,
-            Some(DEFAULT_INVOKE_TIMEOUT),
-        )
-        .await
-    }
-
-    async fn invoke_handler_unadmitted(
-        &self,
-        handler_id: &HandlerId,
-        event: Value,
-        invoke_context: &InvokeContext,
-        timeout: Option<Duration>,
-    ) -> Result<HandlerResult, ExtensionError> {
         let handle = self
             .handle
             .read()
@@ -417,27 +402,19 @@ impl S5rV3Session {
                 ExtensionError::Internal(format!("serialize handler request: {error}"))
             })?,
         );
-        let output =
-            run_with_cancellation(invoke, invoke_context.cancel_token.as_ref(), timeout).await?;
+        let extension_cancellation = invoke_context
+            .tasks
+            .as_ref()
+            .map(astrcode_extension_sdk::extension::ExtensionTasks::cancellation);
+        let output = run_with_cancellation(
+            invoke,
+            invoke_context.cancel_token.as_ref(),
+            extension_cancellation.as_ref(),
+            timeout,
+        )
+        .await?;
         serde_json::from_value(output)
             .map_err(|error| ExtensionError::Internal(format!("parse HandlerResult: {error}")))
-    }
-
-    pub(crate) async fn invoke_handler_once(
-        &self,
-        handler_id: &HandlerId,
-        event: Value,
-        invoke_context: &InvokeContext,
-        execution_mode: ExecutionMode,
-        timeout: Option<Duration>,
-    ) -> Result<HandlerResult, ExtensionError> {
-        let permits = invocation_permit_count(execution_mode);
-        let _permit = Arc::clone(&self.admission)
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|_| self.draining_error())?;
-        self.invoke_handler_unadmitted(handler_id, event, invoke_context, timeout)
-            .await
     }
 
     fn draining_error(&self) -> ExtensionError {
@@ -502,16 +479,33 @@ impl Drop for S5rV3Session {
     }
 }
 
+async fn wait_cancelled(
+    cancellation: Option<&CancellationToken>,
+    extension_cancellation: Option<&CancellationToken>,
+) {
+    match (cancellation, extension_cancellation) {
+        (Some(call), Some(ext)) => {
+            tokio::select! {
+                () = call.cancelled() => {},
+                () = ext.cancelled() => {},
+            }
+        },
+        (Some(token), None) | (None, Some(token)) => token.cancelled().await,
+        (None, None) => std::future::pending::<()>().await,
+    }
+}
+
 async fn run_with_cancellation(
     invoke: impl std::future::Future<Output = Result<Value, InvokeError>>,
     cancellation: Option<&CancellationToken>,
+    extension_cancellation: Option<&CancellationToken>,
     timeout: Option<Duration>,
 ) -> Result<Value, ExtensionError> {
     let invoke = async {
-        if let Some(cancellation) = cancellation {
+        if cancellation.is_some() || extension_cancellation.is_some() {
             tokio::select! {
                 biased;
-                () = cancellation.cancelled() => {
+                () = wait_cancelled(cancellation, extension_cancellation) => {
                     Err(ExtensionError::Cancelled)
                 },
                 result = invoke => result.map_err(invoke_error_to_extension_error),
@@ -583,7 +577,7 @@ mod tests {
             ),
             (InvokeError::PeerClosed, WireErrorCode::PeerClosed, false),
         ] {
-            let error = run_with_cancellation(async { Err(invoke_error) }, None, None)
+            let error = run_with_cancellation(async { Err(invoke_error) }, None, None, None)
                 .await
                 .unwrap_err();
 
@@ -606,6 +600,7 @@ mod tests {
             std::future::pending::<Result<Value, InvokeError>>(),
             Some(&cancellation),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -620,6 +615,7 @@ mod tests {
     async fn transport_timeout_is_reported_with_its_duration() {
         let error = run_with_cancellation(
             std::future::pending::<Result<Value, InvokeError>>(),
+            None,
             None,
             Some(Duration::from_millis(10)),
         )

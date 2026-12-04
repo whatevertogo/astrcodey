@@ -46,7 +46,7 @@ use astrcode_extension_sdk::{
     },
     host::{
         HostOperation,
-        internal::{HostOperationGroup, HostOperationSpec, OutboundNetworkService},
+        internal::{HostOp, HostOperationGroup, HostOperationSpec, OutboundNetworkService},
     },
     wire::{ErrorPayload, HostContextRequirement, WireErrorCode},
 };
@@ -91,27 +91,6 @@ where
     })
 }
 
-pub(super) enum ParsedInvokeInput {
-    Raw(Value),
-    WorkspaceWrite(astrcode_extension_sdk::host::HostWorkspaceWriteRequest),
-    WorkspaceEdit(astrcode_extension_sdk::host::HostWorkspaceEditRequest),
-    WorkspaceApplyPatch(astrcode_extension_sdk::host::HostWorkspaceApplyPatchRequest),
-}
-
-impl ParsedInvokeInput {
-    pub(super) fn into_raw(self) -> Result<Value, ErrorPayload> {
-        match self {
-            Self::Raw(input) => Ok(input),
-            Self::WorkspaceWrite(_) | Self::WorkspaceEdit(_) | Self::WorkspaceApplyPatch(_) => {
-                Err(ErrorPayload::new(
-                    WireErrorCode::InvalidCapabilityRegistry,
-                    "pre-parsed workspace request routed outside workspace operation",
-                ))
-            },
-        }
-    }
-}
-
 pub(super) fn serialize_wire_response<T>(output: T, capability: &str) -> Result<Value, ErrorPayload>
 where
     T: serde::Serialize,
@@ -129,21 +108,49 @@ pub(super) const fn acknowledgement() -> astrcode_extension_sdk::wire::host::Ack
     astrcode_extension_sdk::wire::host::Acknowledgement { ok: true }
 }
 
-/// 单次宿主操作的固定管线：按 spec 线缆名解析请求、调用 typed handler、序列化契约输出。
-pub(super) async fn dispatch<Request, Output, Fut>(
-    operation: HostOperation,
+/// 编译期锁死 `Op::Request` 与 `Op::Response` 的单次宿主操作分发管线。
+pub(super) async fn dispatch_op<Op, Fut>(
     input: &Value,
-    handler: impl FnOnce(Request) -> Fut,
+    handler: impl FnOnce(Op::Request) -> Fut,
 ) -> Result<Value, ErrorPayload>
 where
-    Request: serde::de::DeserializeOwned,
-    Output: serde::Serialize,
-    Fut: Future<Output = Result<Output, ErrorPayload>>,
+    Op: HostOp,
+    Fut: Future<Output = Result<Op::Response, ErrorPayload>>,
 {
-    let name = operation.wire_name();
-    let request = parse_wire_request::<Request>(input, name)?;
+    let name = Op::OPERATION.wire_name();
+    let request = parse_wire_request::<Op::Request>(input, name)?;
     serialize_wire_response(handler(request).await?, name)
 }
+
+macro_rules! route_ops {
+    (
+        $operation:expr, $input:expr, $group:expr,
+        $( $variant:ident => $op:ty => $handler:expr ),* $(,)?
+    ) => {
+        match $operation {
+            $(
+                HostOperation::$variant => {
+                    crate::host_router::dispatch_op::<$op, _>($input, $handler).await
+                },
+            )*
+            _ => Err(crate::host_router::invalid_group_operation($operation, $group)),
+        }
+    };
+    (
+        boxed: $operation:expr, $input:expr, $group:expr,
+        $( $variant:ident => $op:ty => $handler:expr ),* $(,)?
+    ) => {
+        match $operation {
+            $(
+                HostOperation::$variant => {
+                    Box::pin(crate::host_router::dispatch_op::<$op, _>($input, $handler)).await
+                },
+            )*
+            _ => Err(crate::host_router::invalid_group_operation($operation, $group)),
+        }
+    };
+}
+pub(super) use route_ops;
 
 pub(super) fn io_error(error: impl std::fmt::Display) -> ErrorPayload {
     ErrorPayload::new(WireErrorCode::IoError, error.to_string())
@@ -327,6 +334,49 @@ pub(crate) struct InvokeContext {
     pub(crate) on_peer_io_thread: bool,
 }
 
+impl InvokeContext {
+    pub(super) fn require_extension_id(&self) -> Result<&str, ErrorPayload> {
+        (!self.extension_id.is_empty())
+            .then_some(self.extension_id.as_str())
+            .ok_or_else(|| {
+                ErrorPayload::new(
+                    WireErrorCode::ContextUnavailable,
+                    "host operation requires an attributed extension context",
+                )
+            })
+    }
+
+    pub(super) fn require_session_id(
+        &self,
+        operation: HostOperation,
+    ) -> Result<&str, ErrorPayload> {
+        self.session_id.as_deref().ok_or_else(|| {
+            ErrorPayload::new(
+                WireErrorCode::ContextUnavailable,
+                format!(
+                    "{} requires a session-scoped call context",
+                    operation.wire_name()
+                ),
+            )
+        })
+    }
+
+    pub(super) fn require_working_dir(
+        &self,
+        operation: HostOperation,
+    ) -> Result<&str, ErrorPayload> {
+        self.working_dir.as_deref().ok_or_else(|| {
+            ErrorPayload::new(
+                WireErrorCode::ContextUnavailable,
+                format!(
+                    "{} requires a workspace-scoped call context",
+                    operation.wire_name()
+                ),
+            )
+        })
+    }
+}
+
 /// 宿主后端依赖。
 #[derive(Default)]
 pub struct HostBackends {
@@ -412,13 +462,9 @@ impl HostRouter {
         &self,
         group: HostOperationGroup,
         operation: HostOperation,
-        input: ParsedInvokeInput,
+        input: Value,
         context: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
-        if matches!(group, HostOperationGroup::Workspace) {
-            return self.workspace.invoke(operation, input, context).await;
-        }
-        let input = input.into_raw()?;
         match group {
             HostOperationGroup::Llm => {
                 self.llm
@@ -445,10 +491,7 @@ impl HostRouter {
                 )
                 .await
             },
-            HostOperationGroup::Workspace => Err(invalid_group_operation(
-                operation,
-                HostOperationGroup::Workspace,
-            )),
+            HostOperationGroup::Workspace => self.workspace.invoke(operation, input, context).await,
             HostOperationGroup::ToolResult => tool_result::invoke(operation, input, context).await,
             HostOperationGroup::Process => self.process.invoke(operation, input, context).await,
             HostOperationGroup::Network => {
@@ -478,7 +521,27 @@ impl HostRouter {
         input: Value,
         ctx: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
-        let (spec, input) = validate_invoke(cap, input, ctx)?;
+        let spec = capability::lookup(cap)?;
+        self.invoke_spec(spec, input, ctx).await
+    }
+
+    /// Executes one already-resolved host operation without string table lookup.
+    pub(crate) async fn invoke_operation(
+        &self,
+        operation: HostOperation,
+        input: Value,
+        ctx: &InvokeContext,
+    ) -> Result<Value, ErrorPayload> {
+        self.invoke_spec(operation.spec(), input, ctx).await
+    }
+
+    async fn invoke_spec(
+        &self,
+        spec: &'static HostOperationSpec,
+        input: Value,
+        ctx: &InvokeContext,
+    ) -> Result<Value, ErrorPayload> {
+        validate_invoke_spec(spec, ctx)?;
 
         // Boxing at the group boundary keeps the public invoke future independent of the
         // combined stack size of every backend dispatcher.
@@ -515,12 +578,31 @@ impl HostRouter {
         input: Value,
         context: &InvokeContext,
     ) -> Result<astrcode_s5r_runtime::ModelEventStream, ErrorPayload> {
-        let (spec, input) = validate_invoke(capability, input, context)?;
-        let input = input.into_raw()?;
+        let spec = capability::lookup(capability)?;
+        self.invoke_event_stream_spec(spec, input, context).await
+    }
+
+    pub(crate) async fn invoke_operation_stream(
+        &self,
+        operation: HostOperation,
+        input: Value,
+        context: &InvokeContext,
+    ) -> Result<astrcode_s5r_runtime::ModelEventStream, ErrorPayload> {
+        self.invoke_event_stream_spec(operation.spec(), input, context)
+            .await
+    }
+
+    async fn invoke_event_stream_spec(
+        &self,
+        spec: &'static HostOperationSpec,
+        input: Value,
+        context: &InvokeContext,
+    ) -> Result<astrcode_s5r_runtime::ModelEventStream, ErrorPayload> {
+        validate_invoke_spec(spec, context)?;
         if !spec.supports_stream {
             return Err(ErrorPayload::new(
                 WireErrorCode::StreamNotSupported,
-                format!("stream not supported for {capability}"),
+                format!("stream not supported for {}", spec.name),
             ));
         }
         match spec.group {
@@ -537,24 +619,21 @@ impl HostRouter {
             },
             _ => Err(ErrorPayload::new(
                 WireErrorCode::InvalidCapabilityRegistry,
-                format!("streaming capability {capability} has no stream handler"),
+                format!("streaming capability {} has no stream handler", spec.name),
             )),
         }
     }
 }
 
-fn validate_invoke(
-    capability: &str,
-    input: Value,
+fn validate_invoke_spec(
+    spec: &'static HostOperationSpec,
     context: &InvokeContext,
-) -> Result<(&'static HostOperationSpec, ParsedInvokeInput), ErrorPayload> {
+) -> Result<(), ErrorPayload> {
     ensure_invoke_active(context)?;
     ensure_not_planning(context)?;
-    let spec = capability::lookup(capability)?;
     capability::authorize(spec, &context.declared_capabilities)?;
     ensure_required_context(spec.operation, context)?;
-    let parsed = enforce_resource_lease(spec.operation, input, context)?;
-    Ok((spec, parsed))
+    enforce_static_resource_lease(spec.operation, context)
 }
 
 fn ensure_not_planning(ctx: &InvokeContext) -> Result<(), ErrorPayload> {
@@ -567,17 +646,16 @@ fn ensure_not_planning(ctx: &InvokeContext) -> Result<(), ErrorPayload> {
     Ok(())
 }
 
-fn enforce_resource_lease(
+pub(super) fn enforce_resource_lease(
     operation: HostOperation,
-    input: Value,
     ctx: &InvokeContext,
-) -> Result<ParsedInvokeInput, ErrorPayload> {
+    required: &[ResourceAccess],
+) -> Result<(), ErrorPayload> {
     let Some(lease) = &ctx.resource_lease else {
-        return Ok(ParsedInvokeInput::Raw(input));
+        return Ok(());
     };
-    let (required, parsed) = required_resource_accesses(operation, input, ctx)?;
-    if required.iter().all(|required| lease.permits(required)) {
-        return Ok(parsed);
+    if required.iter().all(|access| lease.permits(access)) {
+        return Ok(());
     }
     Err(ErrorPayload::new(
         WireErrorCode::PermissionDenied,
@@ -588,143 +666,38 @@ fn enforce_resource_lease(
     ))
 }
 
-fn required_resource_accesses(
+fn enforce_static_resource_lease(
     operation: HostOperation,
-    input: Value,
     ctx: &InvokeContext,
-) -> Result<(Vec<ResourceAccess>, ParsedInvokeInput), ErrorPayload> {
-    use astrcode_extension_sdk::host::{
-        HostToolResultReadRequest, HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest,
-        HostWorkspaceGlobRequest, HostWorkspaceGrepRequest, HostWorkspaceListRequest,
-        HostWorkspaceReadRequest, HostWorkspaceWriteRequest, analyze_unified_diff_paths,
-    };
-    let working_dir = || {
-        ctx.working_dir.as_deref().ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::ContextUnavailable,
-                format!("{} requires a workspace", operation.wire_name()),
-            )
-        })
-    };
-    let workspace_path = |path: &str| -> Result<PathBuf, ErrorPayload> {
-        Ok(PathBuf::from(working_dir()?).join(path))
-    };
-
-    match operation {
-        HostOperation::WorkspaceRead => {
-            let request: HostWorkspaceReadRequest =
-                parse_wire_request(&input, operation.wire_name())?;
-            Ok((
-                vec![ResourceAccess::read_file(workspace_path(&request.path)?)],
-                ParsedInvokeInput::Raw(input),
-            ))
-        },
-        HostOperation::ToolResultRead => {
-            let _: HostToolResultReadRequest = parse_wire_request(&input, operation.wire_name())?;
-            Ok((
-                vec![ResourceAccess::host(HostResource::ToolResultArtifact)],
-                ParsedInvokeInput::Raw(input),
-            ))
-        },
-        HostOperation::WorkspaceWrite => {
-            let request: HostWorkspaceWriteRequest =
-                parse_owned_wire_request(input, operation.wire_name())?;
-            let access = ResourceAccess::write_file(workspace_path(&request.path)?);
-            Ok((vec![access], ParsedInvokeInput::WorkspaceWrite(request)))
-        },
-        HostOperation::WorkspaceEdit => {
-            let request: HostWorkspaceEditRequest =
-                parse_owned_wire_request(input, operation.wire_name())?;
-            let access = ResourceAccess::read_write_file(workspace_path(&request.path)?);
-            Ok((vec![access], ParsedInvokeInput::WorkspaceEdit(request)))
-        },
-        HostOperation::WorkspaceApplyPatch => {
-            let request: HostWorkspaceApplyPatchRequest =
-                parse_owned_wire_request(input, operation.wire_name())?;
-            let paths = analyze_unified_diff_paths(&request.patch).map_err(|error| {
-                ErrorPayload::new(WireErrorCode::InvalidInput, error.to_string())
-            })?;
-            let accesses = paths
-                .into_iter()
-                .flat_map(|paths| [paths.old_path, paths.new_path])
-                .flatten()
-                .map(|path| workspace_path(&path).map(ResourceAccess::read_write_file))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((accesses, ParsedInvokeInput::WorkspaceApplyPatch(request)))
-        },
-        HostOperation::WorkspaceList => {
-            let request: HostWorkspaceListRequest =
-                parse_wire_request(&input, operation.wire_name())?;
-            Ok((
-                vec![ResourceAccess::search_file(
-                    workspace_path(&request.path)?,
-                    true,
-                )],
-                ParsedInvokeInput::Raw(input),
-            ))
-        },
-        HostOperation::WorkspaceGrep => {
-            let request: HostWorkspaceGrepRequest =
-                parse_wire_request(&input, operation.wire_name())?;
-            Ok((
-                vec![ResourceAccess::search_file(
-                    workspace_path(request.path.as_deref().unwrap_or("."))?,
-                    true,
-                )],
-                ParsedInvokeInput::Raw(input),
-            ))
-        },
-        HostOperation::WorkspaceGlob => {
-            let request: HostWorkspaceGlobRequest =
-                parse_wire_request(&input, operation.wire_name())?;
-            Ok((
-                vec![ResourceAccess::search_file(
-                    workspace_path(request.root.as_deref().unwrap_or("."))?,
-                    true,
-                )],
-                ParsedInvokeInput::Raw(input),
-            ))
-        },
-        HostOperation::ProcessSpawn
-        | HostOperation::ProcessStart
-        | HostOperation::ProcessRead
-        | HostOperation::ProcessInput
-        | HostOperation::ProcessStatus
-        | HostOperation::ProcessPromote
-        | HostOperation::ProcessKill
-        | HostOperation::ProcessList => Ok((
-            vec![ResourceAccess::host(HostResource::Process)],
-            ParsedInvokeInput::Raw(input),
-        )),
-        _ => {
-            let accesses = match operation.spec().group {
-                HostOperationGroup::Service => {
-                    vec![ResourceAccess::host(HostResource::ExtensionService)]
-                },
-                HostOperationGroup::Llm => vec![ResourceAccess::host(HostResource::Model)],
-                HostOperationGroup::Session => vec![ResourceAccess::host(HostResource::Session)],
-                HostOperationGroup::Network => vec![ResourceAccess::host(HostResource::Network)],
-                HostOperationGroup::ToolResult => {
-                    vec![ResourceAccess::host(HostResource::ToolResultArtifact)]
-                },
-                HostOperationGroup::ExtensionHttp => {
-                    vec![ResourceAccess::host(HostResource::ExtensionHttp)]
-                },
-                HostOperationGroup::Context if operation == HostOperation::EventEmit => {
-                    vec![ResourceAccess::host(HostResource::Event)]
-                },
-                HostOperationGroup::Context => vec![ResourceAccess::host(HostResource::Session)],
-                HostOperationGroup::Storage => Vec::new(),
-                HostOperationGroup::Workspace | HostOperationGroup::Process => {
-                    return Err(ErrorPayload::new(
-                        WireErrorCode::InvalidCapabilityRegistry,
-                        format!("{} has no resource mapping", operation.wire_name()),
-                    ));
-                },
-            };
-            Ok((accesses, ParsedInvokeInput::Raw(input)))
-        },
+) -> Result<(), ErrorPayload> {
+    if ctx.resource_lease.is_none() {
+        return Ok(());
     }
+    let accesses = match operation.spec().group {
+        // Workspace and ToolResultRead evaluate their lease right after single-pass request
+        // deserialization so `InvalidInput` precedes `PermissionDenied` without double parsing.
+        HostOperationGroup::Workspace => return Ok(()),
+        HostOperationGroup::ToolResult if operation == HostOperation::ToolResultRead => {
+            return Ok(());
+        },
+        HostOperationGroup::ToolResult => {
+            vec![ResourceAccess::host(HostResource::ToolResultArtifact)]
+        },
+        HostOperationGroup::Process => vec![ResourceAccess::host(HostResource::Process)],
+        HostOperationGroup::Service => vec![ResourceAccess::host(HostResource::ExtensionService)],
+        HostOperationGroup::Llm => vec![ResourceAccess::host(HostResource::Model)],
+        HostOperationGroup::Session => vec![ResourceAccess::host(HostResource::Session)],
+        HostOperationGroup::Network => vec![ResourceAccess::host(HostResource::Network)],
+        HostOperationGroup::ExtensionHttp => {
+            vec![ResourceAccess::host(HostResource::ExtensionHttp)]
+        },
+        HostOperationGroup::Context if operation == HostOperation::EventEmit => {
+            vec![ResourceAccess::host(HostResource::Event)]
+        },
+        HostOperationGroup::Context => vec![ResourceAccess::host(HostResource::Session)],
+        HostOperationGroup::Storage => Vec::new(),
+    };
+    enforce_resource_lease(operation, ctx, &accesses)
 }
 
 /// Group handlers are only reachable through the spec-driven group dispatch; a mismatch means the
@@ -746,25 +719,11 @@ fn ensure_required_context(
     operation: HostOperation,
     ctx: &InvokeContext,
 ) -> Result<(), ErrorPayload> {
-    if operation.spec().context == HostContextRequirement::Session && ctx.session_id.is_none() {
-        return Err(ErrorPayload::new(
-            WireErrorCode::ContextUnavailable,
-            format!(
-                "{} requires a session-scoped call context",
-                operation.wire_name()
-            ),
-        ));
+    match operation.spec().context {
+        HostContextRequirement::None => Ok(()),
+        HostContextRequirement::Session => ctx.require_session_id(operation).map(|_| ()),
+        HostContextRequirement::Workspace => ctx.require_working_dir(operation).map(|_| ()),
     }
-    if operation.spec().context == HostContextRequirement::Workspace && ctx.working_dir.is_none() {
-        return Err(ErrorPayload::new(
-            WireErrorCode::ContextUnavailable,
-            format!(
-                "{} requires a workspace-scoped call context",
-                operation.wire_name()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 pub(super) async fn emit_for_sink_confirmed(
@@ -1686,7 +1645,7 @@ mod tests {
             assert_eq!(captured.headers["x-test"], "typed");
             assert_eq!(captured.body, vec![0, 255, 1]);
             assert_eq!(captured.max_bytes, HOST_NETWORK_MAX_BYTES);
-            assert_eq!(captured.timeout, Duration::from_secs(55));
+            assert_eq!(captured.timeout_ms, 55_000);
             assert_eq!(
                 captured.redirect_policy,
                 astrcode_extension_sdk::host::internal::NetworkRedirectPolicy::Manual

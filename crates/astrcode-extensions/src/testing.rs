@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::extension::{Extension, ExtensionError};
 
+pub use crate::s5r_ext::S5rExtension;
 use crate::{host_router::HostRouter, runner::ExtensionRunner};
 
 /// 构造一个 runner，绑定可选的 host router,并按顺序注册全部扩展。

@@ -10,8 +10,8 @@ use astrcode_extension_sdk::extension::{
 };
 
 use super::{
-    CustomEventLanes, CustomEventQuiescing, ExtensionCallContextFactory, ExtensionCallContextInput,
-    ExtensionDiagnostics, ExtensionRunner, ExtensionView, HandlerIndex,
+    ExtensionCallContextFactory, ExtensionCallContextInput, ExtensionDiagnostics, ExtensionRunner,
+    ExtensionView, HandlerIndex,
 };
 
 pub(super) struct GenerationPublicHttpDispatcher {
@@ -19,9 +19,6 @@ pub(super) struct GenerationPublicHttpDispatcher {
     diagnostics: Arc<parking_lot::RwLock<BTreeMap<String, ExtensionDiagnostics>>>,
     operation_timeout: Duration,
     call_context_factory: ExtensionCallContextFactory,
-    custom_event_permits: Arc<tokio::sync::Semaphore>,
-    custom_event_lanes: Arc<CustomEventLanes>,
-    custom_event_quiescing: Arc<CustomEventQuiescing>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,9 +40,6 @@ impl ExtensionView {
             diagnostics: Arc::clone(&self.diagnostics),
             operation_timeout: self.operation_timeout,
             call_context_factory: self.call_context_factory.clone(),
-            custom_event_permits: Arc::clone(&self.custom_event_permits),
-            custom_event_lanes: Arc::clone(&self.custom_event_lanes),
-            custom_event_quiescing: Arc::clone(&self.custom_event_quiescing),
         });
         dispatcher.bind(index);
         dispatcher
@@ -189,9 +183,6 @@ impl GenerationPublicHttpDispatcher {
             diagnostics: Arc::clone(&runner.diagnostics),
             operation_timeout: runner.operation_timeout,
             call_context_factory: runner.extension_call_context_factory(),
-            custom_event_permits: Arc::clone(&runner.custom_event_permits),
-            custom_event_lanes: Arc::clone(&runner.custom_event_lanes),
-            custom_event_quiescing: Arc::clone(&runner.custom_event_quiescing),
         })
     }
 
@@ -209,9 +200,6 @@ impl GenerationPublicHttpDispatcher {
             diagnostics: Arc::clone(&self.diagnostics),
             operation_timeout: self.operation_timeout,
             call_context_factory: self.call_context_factory.clone(),
-            custom_event_permits: Arc::clone(&self.custom_event_permits),
-            custom_event_lanes: Arc::clone(&self.custom_event_lanes),
-            custom_event_quiescing: Arc::clone(&self.custom_event_quiescing),
         })
     }
 }

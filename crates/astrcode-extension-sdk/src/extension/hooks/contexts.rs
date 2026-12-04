@@ -1,6 +1,7 @@
 //! Host-constructed contexts for extension hook handlers.
 
 use std::{
+    marker::PhantomData,
     ops::Deref,
     path::{Path, PathBuf},
 };
@@ -125,58 +126,36 @@ pub type PostCompactContext = HookContext<PostCompactPayload>;
 /// Generic lifecycle hook context.
 pub type LifecycleContext = HookContext<LifecyclePayload>;
 
-/// Host-attributed context for one workspace-scoped tool discovery pass.
-#[derive(Clone)]
-pub struct ToolDiscoveryContext {
+#[doc(hidden)]
+pub enum ToolDiscoveryKind {}
+
+#[doc(hidden)]
+pub enum CommandDiscoveryKind {}
+
+/// Host-attributed context for one workspace-scoped discovery pass.
+pub struct DiscoveryContext<Kind> {
     call: WorkspaceCallContext,
     generation: u64,
+    _kind: PhantomData<fn() -> Kind>,
 }
 
-impl ToolDiscoveryContext {
-    pub(crate) fn from_runtime(
-        call: ExtensionCallContext,
-        working_dir: impl Into<PathBuf>,
-        generation: u64,
-    ) -> Self {
-        Self {
-            call: WorkspaceCallContext::from_runtime(call, working_dir),
-            generation,
-        }
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn working_dir(&self) -> &Path {
-        self.call.working_dir()
-    }
-}
-
-impl ExtensionCall for ToolDiscoveryContext {
-    fn call(&self) -> &ExtensionCallContext {
-        self.call.call()
-    }
-}
-
-impl std::fmt::Debug for ToolDiscoveryContext {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ToolDiscoveryContext")
-            .field("call", &self.call)
-            .field("generation", &self.generation)
-            .finish()
-    }
-}
+/// Host-attributed context for one workspace-scoped tool discovery pass.
+pub type ToolDiscoveryContext = DiscoveryContext<ToolDiscoveryKind>;
 
 /// Host-attributed context for one workspace-scoped command discovery pass.
-#[derive(Clone)]
-pub struct CommandDiscoveryContext {
-    call: WorkspaceCallContext,
-    generation: u64,
+pub type CommandDiscoveryContext = DiscoveryContext<CommandDiscoveryKind>;
+
+impl<Kind> Clone for DiscoveryContext<Kind> {
+    fn clone(&self) -> Self {
+        Self {
+            call: self.call.clone(),
+            generation: self.generation,
+            _kind: PhantomData,
+        }
+    }
 }
 
-impl CommandDiscoveryContext {
+impl<Kind> DiscoveryContext<Kind> {
     pub(crate) fn from_runtime(
         call: ExtensionCallContext,
         working_dir: impl Into<PathBuf>,
@@ -185,6 +164,7 @@ impl CommandDiscoveryContext {
         Self {
             call: WorkspaceCallContext::from_runtime(call, working_dir),
             generation,
+            _kind: PhantomData,
         }
     }
 
@@ -197,16 +177,16 @@ impl CommandDiscoveryContext {
     }
 }
 
-impl ExtensionCall for CommandDiscoveryContext {
+impl<Kind> ExtensionCall for DiscoveryContext<Kind> {
     fn call(&self) -> &ExtensionCallContext {
         self.call.call()
     }
 }
 
-impl std::fmt::Debug for CommandDiscoveryContext {
+impl<Kind> std::fmt::Debug for DiscoveryContext<Kind> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("CommandDiscoveryContext")
+            .debug_struct("DiscoveryContext")
             .field("call", &self.call)
             .field("generation", &self.generation)
             .finish()
@@ -277,58 +257,31 @@ impl ExtensionCall for CommandContext {
 /// Context for completing the argument of one extension slash command.
 #[derive(Clone)]
 pub struct CommandCompletionContext {
-    call: SessionCallContext,
-    working_dir: PathBuf,
-    model: ModelSelection,
-    command_name: String,
-    argument: String,
+    command: CommandContext,
     cursor: usize,
 }
 
 impl CommandCompletionContext {
     pub(crate) fn for_runtime(command: CommandContext, cursor: usize) -> Self {
-        Self {
-            call: command.call,
-            working_dir: command.working_dir,
-            model: command.model,
-            command_name: command.command_name,
-            argument: command.argument,
-            cursor,
-        }
-    }
-
-    pub fn model(&self) -> &ModelSelection {
-        &self.model
-    }
-
-    pub fn command_name(&self) -> &str {
-        &self.command_name
-    }
-
-    pub fn argument(&self) -> &str {
-        &self.argument
+        Self { command, cursor }
     }
 
     pub fn cursor(&self) -> usize {
         self.cursor
     }
+}
 
-    pub fn session_id(&self) -> &SessionId {
-        self.call.session_id()
-    }
+impl Deref for CommandCompletionContext {
+    type Target = CommandContext;
 
-    pub fn turn_id(&self) -> Option<&str> {
-        self.call.turn_id()
-    }
-
-    pub fn working_dir(&self) -> &Path {
-        &self.working_dir
+    fn deref(&self) -> &Self::Target {
+        &self.command
     }
 }
 
 impl ExtensionCall for CommandCompletionContext {
     fn call(&self) -> &ExtensionCallContext {
-        self.call.call()
+        self.command.call()
     }
 }
 
@@ -348,10 +301,7 @@ impl std::fmt::Debug for CommandCompletionContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CommandCompletionContext")
-            .field("call", &self.call)
-            .field("model", &self.model)
-            .field("command_name", &self.command_name)
-            .field("argument", &self.argument)
+            .field("command", &self.command)
             .field("cursor", &self.cursor)
             .finish()
     }

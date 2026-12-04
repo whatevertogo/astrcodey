@@ -22,15 +22,14 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 
 use super::{ExtensionRunner, ExtensionView, host_invoker::ExtensionCallContextInput};
 
-pub(super) const CUSTOM_EVENT_CONCURRENCY: usize = 64;
+const CUSTOM_EVENT_CONCURRENCY: usize = 64;
 pub(super) const MAX_CUSTOM_EVENT_CASCADE_DEPTH: u8 = 8;
 const CUSTOM_EVENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
 const CUSTOM_EVENT_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 const CUSTOM_EVENT_QUARANTINE_AFTER: u32 = 20;
 
-pub(super) type CustomEventLanes =
-    parking_lot::Mutex<HashMap<CustomEventLaneId, Weak<CustomEventLane>>>;
-pub(super) type CustomEventQuiescing = parking_lot::Mutex<HashSet<SessionId>>;
+type CustomEventLanes = parking_lot::Mutex<HashMap<CustomEventLaneId, Weak<CustomEventLane>>>;
+type CustomEventQuiescing = parking_lot::Mutex<HashSet<SessionId>>;
 
 type CustomEventSenderFactory =
     Arc<dyn Fn(Option<astrcode_core::types::TurnId>) -> EventSender + Send + Sync>;
@@ -118,6 +117,7 @@ enum CustomEventLaneCommand {
 
 struct CustomEventConsumer {
     view: Arc<ExtensionView>,
+    permits: Arc<tokio::sync::Semaphore>,
     extension_id: String,
     consumer_id: String,
     subscription: CustomEventSubscription,
@@ -130,15 +130,10 @@ struct CustomEventConsumer {
 #[derive(Clone)]
 struct CustomEventInvocation {
     _lane: Arc<CustomEventLane>,
-    view: Arc<ExtensionView>,
-    extension_id: String,
-    consumer_id: String,
+    consumer: Arc<CustomEventConsumer>,
     cancellation: tokio_util::sync::CancellationToken,
-    handler: Arc<dyn CustomEventHandler>,
-    metrics: Arc<CustomEventConsumerMetrics>,
     context: CustomEventContext,
     event_store: Arc<dyn SessionStore>,
-    session_id: astrcode_core::types::SessionId,
     seq: Option<u64>,
 }
 
@@ -150,13 +145,13 @@ enum CustomEventInvocationOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct CustomEventConsumerKey {
+struct CustomEventConsumerKey {
     session_id: SessionId,
     consumer_id: String,
 }
 
 impl CustomEventConsumerKey {
-    pub(super) fn new(session_id: &SessionId, consumer_id: &str) -> Self {
+    fn new(session_id: &SessionId, consumer_id: &str) -> Self {
         Self {
             session_id: session_id.clone(),
             consumer_id: consumer_id.to_owned(),
@@ -164,7 +159,7 @@ impl CustomEventConsumerKey {
     }
 }
 
-pub(super) type CustomEventConsumerMetricsMap =
+type CustomEventConsumerMetricsMap =
     parking_lot::Mutex<HashMap<CustomEventConsumerKey, Arc<CustomEventConsumerMetrics>>>;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -273,19 +268,21 @@ async fn run_custom_event_lane(
     }
 }
 
-async fn reconcile_durable_custom_events(
-    consumer: &CustomEventConsumer,
-    lane: &Arc<CustomEventLane>,
-    session: &CustomEventSession,
-    through_seq: Option<u64>,
-) {
+async fn retry_with_backoff<T, F, Fut>(
+    cancellation: &tokio_util::sync::CancellationToken,
+    mut attempt: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
     let mut retry_delay = CUSTOM_EVENT_RETRY_INITIAL_DELAY;
     loop {
-        if reconcile_durable_custom_events_once(consumer, lane, session, through_seq).await {
-            return;
+        if let Some(outcome) = attempt().await {
+            return Some(outcome);
         }
         tokio::select! {
-            () = consumer.cancellation.cancelled() => return,
+            () = cancellation.cancelled() => return None,
             () = tokio::time::sleep(retry_delay) => {},
         }
         retry_delay = retry_delay
@@ -294,8 +291,22 @@ async fn reconcile_durable_custom_events(
     }
 }
 
+async fn reconcile_durable_custom_events(
+    consumer: &Arc<CustomEventConsumer>,
+    lane: &Arc<CustomEventLane>,
+    session: &CustomEventSession,
+    through_seq: Option<u64>,
+) {
+    retry_with_backoff(&consumer.cancellation, || async {
+        reconcile_durable_custom_events_once(consumer, lane, session, through_seq)
+            .await
+            .then_some(())
+    })
+    .await;
+}
+
 async fn reconcile_durable_custom_events_once(
-    consumer: &CustomEventConsumer,
+    consumer: &Arc<CustomEventConsumer>,
     lane: &Arc<CustomEventLane>,
     session: &CustomEventSession,
     through_seq: Option<u64>,
@@ -379,31 +390,24 @@ async fn reconcile_durable_custom_events_once(
         let Some(invocation) = consumer.invocation(Arc::clone(lane), &event, session).await else {
             return false;
         };
-        let mut retry_delay = CUSTOM_EVENT_RETRY_INITIAL_DELAY;
-        loop {
+        let item_outcome = retry_with_backoff(&consumer.cancellation, || async {
             let permit = tokio::select! {
-                result = Arc::clone(&consumer.view.custom_event_permits).acquire_owned() => {
-                    match result {
-                        Ok(permit) => permit,
-                        Err(_) => return false,
-                    }
-                },
-                () = consumer.cancellation.cancelled() => return false,
+                result = Arc::clone(&consumer.permits).acquire_owned() => result.ok()?,
+                () = consumer.cancellation.cancelled() => return Some(None),
             };
             let outcome = run_custom_event_invocation(&invocation).await;
             drop(permit);
             match outcome {
-                CustomEventInvocationOutcome::Consumed => break,
-                CustomEventInvocationOutcome::Paused => return true,
-                CustomEventInvocationOutcome::Retry => {},
+                CustomEventInvocationOutcome::Consumed => Some(Some(true)),
+                CustomEventInvocationOutcome::Paused => Some(Some(false)),
+                CustomEventInvocationOutcome::Retry => None,
             }
-            tokio::select! {
-                () = consumer.cancellation.cancelled() => return false,
-                () = tokio::time::sleep(retry_delay) => {},
-            }
-            retry_delay = retry_delay
-                .saturating_mul(2)
-                .min(CUSTOM_EVENT_RETRY_MAX_DELAY);
+        })
+        .await;
+        match item_outcome {
+            Some(Some(true)) => {},
+            Some(Some(false)) => return true,
+            Some(None) | None => return false,
         }
     }
     if let Some(replay_head) = replay_head {
@@ -436,7 +440,7 @@ async fn reconcile_durable_custom_events_once(
 
 impl CustomEventConsumer {
     async fn invocation(
-        &self,
+        self: &Arc<Self>,
         lane: Arc<CustomEventLane>,
         event: &Arc<Event>,
         session: &CustomEventSession,
@@ -477,6 +481,7 @@ impl CustomEventConsumer {
                 service_dispatcher: None,
                 service_chain: Vec::new(),
                 cancellation: self.cancellation.clone(),
+                external_transport: false,
             },
         ) {
             Ok(call) => call,
@@ -506,15 +511,10 @@ impl CustomEventConsumer {
         );
         Some(CustomEventInvocation {
             _lane: lane,
-            view: Arc::clone(&self.view),
-            extension_id: self.extension_id.clone(),
-            consumer_id: self.consumer_id.clone(),
+            consumer: Arc::clone(self),
             cancellation,
-            handler: Arc::clone(&self.handler),
-            metrics: Arc::clone(&self.metrics),
             context,
             event_store: Arc::clone(&session.event_store),
-            session_id: event.session_id.clone(),
             seq: event.seq,
         })
     }
@@ -524,26 +524,27 @@ impl CustomEventConsumer {
     name = "custom_event.delivery",
     skip(invocation),
     fields(
-        extension_id = %invocation.extension_id,
-        consumer_id = %invocation.consumer_id,
-        session_id = %invocation.session_id,
+        extension_id = %invocation.consumer.extension_id,
+        consumer_id = %invocation.consumer.consumer_id,
+        session_id = %invocation.consumer.session_id,
         seq = ?invocation.seq,
     )
 )]
 async fn run_custom_event_invocation(
     invocation: &CustomEventInvocation,
 ) -> CustomEventInvocationOutcome {
-    let _active_delivery = invocation.metrics.track_delivery();
+    let consumer = &invocation.consumer;
+    let _active_delivery = consumer.metrics.track_delivery();
     let state = match invocation
         .event_store
-        .event_consumer_state(&invocation.session_id, &invocation.consumer_id)
+        .event_consumer_state(&consumer.session_id, &consumer.consumer_id)
         .await
     {
         Ok(state) => state,
         Err(error) => {
-            invocation.metrics.record_failure();
+            consumer.metrics.record_failure();
             tracing::warn!(
-                extension_id = invocation.extension_id,
+                extension_id = consumer.extension_id,
                 %error,
                 "failed to read custom event consumer state"
             );
@@ -558,20 +559,20 @@ async fn run_custom_event_invocation(
     {
         return CustomEventInvocationOutcome::Consumed;
     }
-    let result = invocation
+    let result = consumer
         .view
         .run_recorded_hook(
-            &invocation.extension_id,
+            &consumer.extension_id,
             "custom_event",
             invocation.cancellation.clone(),
-            invocation.handler.handle(invocation.context.clone()),
+            consumer.handler.handle(invocation.context.clone()),
         )
         .await;
     let disposition = match result {
         Ok(disposition) => disposition,
         Err(error) => {
             tracing::warn!(
-                extension_id = invocation.extension_id,
+                extension_id = consumer.extension_id,
                 %error,
                 "custom event handler failed"
             );
@@ -584,7 +585,7 @@ async fn run_custom_event_invocation(
         CustomEventDisposition::DeadLetter { reason } => Some((reason.as_str(), true)),
     };
     if let Some((reason, explicit_dead_letter)) = failure {
-        invocation.metrics.record_failure();
+        consumer.metrics.record_failure();
         let quarantine_after = if explicit_dead_letter {
             1
         } else {
@@ -594,8 +595,8 @@ async fn run_custom_event_invocation(
             match invocation
                 .event_store
                 .record_event_consumer_failure(
-                    &invocation.session_id,
-                    &invocation.consumer_id,
+                    &consumer.session_id,
+                    &consumer.consumer_id,
                     state.revision,
                     seq,
                     reason,
@@ -604,10 +605,10 @@ async fn run_custom_event_invocation(
                 .await
             {
                 Ok(EventConsumerFailureOutcome::Quarantined { attempts }) => {
-                    invocation.metrics.record_success();
+                    consumer.metrics.record_success();
                     tracing::error!(
-                        extension_id = invocation.extension_id,
-                        session_id = %invocation.session_id,
+                        extension_id = consumer.extension_id,
+                        session_id = %consumer.session_id,
                         seq,
                         attempts,
                         explicit_dead_letter,
@@ -616,7 +617,7 @@ async fn run_custom_event_invocation(
                     return CustomEventInvocationOutcome::Consumed;
                 },
                 Ok(EventConsumerFailureOutcome::AlreadyConsumed) => {
-                    invocation.metrics.record_success();
+                    consumer.metrics.record_success();
                     return CustomEventInvocationOutcome::Consumed;
                 },
                 Ok(EventConsumerFailureOutcome::Recorded { .. }) => {},
@@ -625,8 +626,8 @@ async fn run_custom_event_invocation(
                 },
                 Err(storage_error) => {
                     tracing::warn!(
-                        extension_id = invocation.extension_id,
-                        session_id = %invocation.session_id,
+                        extension_id = consumer.extension_id,
+                        session_id = %consumer.session_id,
                         seq,
                         %storage_error,
                         "failed to persist custom event delivery failure"
@@ -636,7 +637,7 @@ async fn run_custom_event_invocation(
             }
         }
         if explicit_dead_letter {
-            invocation.metrics.record_success();
+            consumer.metrics.record_success();
             return CustomEventInvocationOutcome::Consumed;
         }
         return CustomEventInvocationOutcome::Retry;
@@ -645,8 +646,8 @@ async fn run_custom_event_invocation(
         match invocation
             .event_store
             .checkpoint_event_consumer(
-                &invocation.session_id,
-                &invocation.consumer_id,
+                &consumer.session_id,
+                &consumer.consumer_id,
                 state.revision,
                 seq,
             )
@@ -657,9 +658,9 @@ async fn run_custom_event_invocation(
                 return CustomEventInvocationOutcome::Retry;
             },
             Err(error) => {
-                invocation.metrics.record_failure();
+                consumer.metrics.record_failure();
                 tracing::warn!(
-                    extension_id = invocation.extension_id,
+                    extension_id = consumer.extension_id,
                     %error,
                     "failed to checkpoint custom event consumer"
                 );
@@ -667,8 +668,198 @@ async fn run_custom_event_invocation(
             },
         }
     }
-    invocation.metrics.record_success();
+    consumer.metrics.record_success();
     CustomEventInvocationOutcome::Consumed
+}
+
+/// Owns session-scoped custom-event delivery permits, lanes, quiescence state, and consumer
+/// metrics outside the generation-scoped [`ExtensionView`].
+pub(super) struct CustomEventBroker {
+    permits: Arc<tokio::sync::Semaphore>,
+    lanes: CustomEventLanes,
+    quiescing: CustomEventQuiescing,
+    metrics: CustomEventConsumerMetricsMap,
+}
+
+impl Default for CustomEventBroker {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(CUSTOM_EVENT_CONCURRENCY)),
+            lanes: CustomEventLanes::default(),
+            quiescing: CustomEventQuiescing::default(),
+            metrics: CustomEventConsumerMetricsMap::default(),
+        }
+    }
+}
+
+impl CustomEventBroker {
+    pub(super) fn lane(
+        &self,
+        view: &Arc<ExtensionView>,
+        extension_id: &str,
+        subscription: &CustomEventSubscription,
+        handler: &Arc<dyn CustomEventHandler>,
+        session_id: &SessionId,
+    ) -> Option<Arc<CustomEventLane>> {
+        let consumer_id = custom_event_consumer_id(extension_id, subscription);
+        let lane_id = CustomEventLaneId {
+            generation: view.generation,
+            session_id: session_id.clone(),
+            consumer_id: consumer_id.clone(),
+        };
+        let mut lanes = self.lanes.lock();
+        if self.quiescing.lock().contains(session_id) {
+            return None;
+        }
+        lanes.retain(|_, lane| lane.strong_count() > 0);
+        if let Some(lane) = lanes
+            .get(&lane_id)
+            .and_then(Weak::upgrade)
+            .filter(|lane| !lane.sender.is_closed())
+        {
+            return Some(lane);
+        }
+
+        let consumer =
+            Arc::new(self.consumer(view, extension_id, subscription, handler, session_id)?);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let lane = Arc::new(CustomEventLane {
+            sender,
+            full_reconciliation_queued: AtomicBool::new(false),
+            consumer: Arc::clone(&consumer),
+            stopped: stopped.clone(),
+        });
+        lanes.insert(lane_id, Arc::downgrade(&lane));
+        view.spawn_extension_task(
+            extension_id,
+            "custom-event-lane",
+            run_custom_event_lane(consumer, receiver, CustomEventLaneStopGuard(stopped)),
+        );
+        Some(lane)
+    }
+
+    fn consumer(
+        &self,
+        view: &Arc<ExtensionView>,
+        extension_id: &str,
+        subscription: &CustomEventSubscription,
+        handler: &Arc<dyn CustomEventHandler>,
+        session_id: &SessionId,
+    ) -> Option<CustomEventConsumer> {
+        let Some(generation) = view.index.extensions.get(extension_id) else {
+            tracing::warn!(extension_id, "custom event consumer has no task owner");
+            return None;
+        };
+        let consumer_id = custom_event_consumer_id(extension_id, subscription);
+        Some(CustomEventConsumer {
+            view: Arc::clone(view),
+            permits: Arc::clone(&self.permits),
+            extension_id: extension_id.to_owned(),
+            consumer_id: consumer_id.clone(),
+            subscription: subscription.clone(),
+            cancellation: generation.tasks.cancellation().child_token(),
+            handler: Arc::clone(handler),
+            metrics: self.consumer_metrics(session_id, &consumer_id),
+            session_id: session_id.clone(),
+        })
+    }
+
+    pub(super) fn try_acquire_live_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    pub(super) fn signal_durable(
+        lane: &Arc<CustomEventLane>,
+        session: CustomEventSession,
+        through_seq: Option<u64>,
+    ) -> bool {
+        if through_seq.is_none() && lane.full_reconciliation_queued.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        if lane
+            .sender
+            .send(CustomEventLaneCommand::ReconcileDurable {
+                _lane: Arc::clone(lane),
+                session,
+                through_seq,
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        if through_seq.is_none() {
+            lane.full_reconciliation_queued
+                .store(false, Ordering::Release);
+        }
+        false
+    }
+
+    pub(super) async fn quiesce_session(&self, session_id: &SessionId) {
+        self.quiescing.lock().insert(session_id.clone());
+        let lanes = self.take_session_lanes(session_id);
+        for lane in &lanes {
+            lane.consumer.cancellation.cancel();
+        }
+        for lane in lanes {
+            lane.stopped.cancelled().await;
+        }
+    }
+
+    pub(super) fn resume_session(&self, session_id: &SessionId) {
+        self.quiescing.lock().remove(session_id);
+    }
+
+    pub(super) fn forget_session(&self, session_id: &SessionId) {
+        for lane in self.take_session_lanes(session_id) {
+            lane.consumer.cancellation.cancel();
+        }
+        self.quiescing.lock().remove(session_id);
+        self.metrics
+            .lock()
+            .retain(|key, _| key.session_id != *session_id);
+    }
+
+    fn take_session_lanes(&self, session_id: &SessionId) -> Vec<Arc<CustomEventLane>> {
+        let mut lanes = self.lanes.lock();
+        let mut removed = Vec::new();
+        lanes.retain(|lane_id, lane| {
+            if lane_id.session_id == *session_id {
+                if let Some(lane) = lane.upgrade() {
+                    removed.push(lane);
+                }
+                false
+            } else {
+                lane.strong_count() > 0
+            }
+        });
+        removed
+    }
+
+    pub(super) fn consumer_metrics(
+        &self,
+        session_id: &SessionId,
+        consumer_id: &str,
+    ) -> Arc<CustomEventConsumerMetrics> {
+        Arc::clone(
+            self.metrics
+                .lock()
+                .entry(CustomEventConsumerKey::new(session_id, consumer_id))
+                .or_default(),
+        )
+    }
+
+    pub(super) fn consumer_metrics_snapshot(
+        &self,
+        session_id: &SessionId,
+        consumer_id: &str,
+    ) -> CustomEventConsumerMetricsSnapshot {
+        self.metrics
+            .lock()
+            .get(&CustomEventConsumerKey::new(session_id, consumer_id))
+            .map(|metrics| metrics.snapshot())
+            .unwrap_or_default()
+    }
 }
 
 impl ExtensionRunner {
@@ -692,7 +883,7 @@ impl ExtensionRunner {
             if !custom_event_matches_subscription(subscription, custom_event) {
                 continue;
             }
-            let Some(lane) = self.custom_event_lane(
+            let Some(lane) = self.custom_events.lane(
                 &view,
                 extension_id,
                 subscription,
@@ -703,23 +894,20 @@ impl ExtensionRunner {
                 continue;
             };
             if durable {
-                if !Self::signal_durable_custom_events(&lane, session.clone(), event.seq) {
+                if !CustomEventBroker::signal_durable(&lane, session.clone(), event.seq) {
                     fully_admitted = false;
                 }
                 continue;
             }
 
-            let permit = match Arc::clone(&view.custom_event_permits).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(
-                        event_id = %event.id,
-                        extension_id,
-                        "live custom event dispatch capacity exhausted"
-                    );
-                    fully_admitted = false;
-                    continue;
-                },
+            let Some(permit) = self.custom_events.try_acquire_live_permit() else {
+                tracing::warn!(
+                    event_id = %event.id,
+                    extension_id,
+                    "live custom event dispatch capacity exhausted"
+                );
+                fully_admitted = false;
+                continue;
             };
             if lane
                 .sender
@@ -753,118 +941,17 @@ impl ExtensionRunner {
         let mut fully_admitted = true;
         for (extension_id, subscription, handler) in &view.index.custom_event {
             let Some(lane) =
-                self.custom_event_lane(&view, extension_id, subscription, handler, session_id)
+                self.custom_events
+                    .lane(&view, extension_id, subscription, handler, session_id)
             else {
                 fully_admitted = false;
                 continue;
             };
-            if !Self::signal_durable_custom_events(&lane, session.clone(), None) {
+            if !CustomEventBroker::signal_durable(&lane, session.clone(), None) {
                 fully_admitted = false;
             }
         }
         fully_admitted
-    }
-
-    pub(super) fn custom_event_lane(
-        &self,
-        view: &Arc<ExtensionView>,
-        extension_id: &str,
-        subscription: &CustomEventSubscription,
-        handler: &Arc<dyn CustomEventHandler>,
-        session_id: &astrcode_core::types::SessionId,
-    ) -> Option<Arc<CustomEventLane>> {
-        let consumer_id = custom_event_consumer_id(extension_id, subscription);
-        let lane_id = CustomEventLaneId {
-            generation: view.generation,
-            session_id: session_id.clone(),
-            consumer_id: consumer_id.clone(),
-        };
-        let mut lanes = view.custom_event_lanes.lock();
-        if view.custom_event_quiescing.lock().contains(session_id) {
-            return None;
-        }
-        lanes.retain(|_, lane| lane.strong_count() > 0);
-        if let Some(lane) = lanes
-            .get(&lane_id)
-            .and_then(Weak::upgrade)
-            .filter(|lane| !lane.sender.is_closed())
-        {
-            return Some(lane);
-        }
-
-        let consumer = Arc::new(self.custom_event_consumer(
-            view,
-            extension_id,
-            subscription,
-            handler,
-            session_id,
-        )?);
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let stopped = tokio_util::sync::CancellationToken::new();
-        let lane = Arc::new(CustomEventLane {
-            sender,
-            full_reconciliation_queued: AtomicBool::new(false),
-            consumer: Arc::clone(&consumer),
-            stopped: stopped.clone(),
-        });
-        lanes.insert(lane_id, Arc::downgrade(&lane));
-        view.spawn_extension_task(
-            extension_id,
-            "custom-event-lane",
-            run_custom_event_lane(consumer, receiver, CustomEventLaneStopGuard(stopped)),
-        );
-        Some(lane)
-    }
-
-    fn custom_event_consumer(
-        &self,
-        view: &Arc<ExtensionView>,
-        extension_id: &str,
-        subscription: &CustomEventSubscription,
-        handler: &Arc<dyn CustomEventHandler>,
-        session_id: &astrcode_core::types::SessionId,
-    ) -> Option<CustomEventConsumer> {
-        let Some(generation) = view.index.extensions.get(extension_id) else {
-            tracing::warn!(extension_id, "custom event consumer has no task owner");
-            return None;
-        };
-        let consumer_id = custom_event_consumer_id(extension_id, subscription);
-        Some(CustomEventConsumer {
-            view: Arc::clone(view),
-            extension_id: extension_id.to_owned(),
-            consumer_id: consumer_id.clone(),
-            subscription: subscription.clone(),
-            cancellation: generation.tasks.cancellation().child_token(),
-            handler: Arc::clone(handler),
-            metrics: self.custom_event_consumer_metrics(session_id, &consumer_id),
-            session_id: session_id.clone(),
-        })
-    }
-
-    pub(super) fn signal_durable_custom_events(
-        lane: &Arc<CustomEventLane>,
-        session: CustomEventSession,
-        through_seq: Option<u64>,
-    ) -> bool {
-        if through_seq.is_none() && lane.full_reconciliation_queued.swap(true, Ordering::AcqRel) {
-            return true;
-        }
-        if lane
-            .sender
-            .send(CustomEventLaneCommand::ReconcileDurable {
-                _lane: Arc::clone(lane),
-                session,
-                through_seq,
-            })
-            .is_ok()
-        {
-            return true;
-        }
-        if through_seq.is_none() {
-            lane.full_reconciliation_queued
-                .store(false, Ordering::Release);
-        }
-        false
     }
 
     /// Stops admission and waits until every delivery lane for one session has exited.
@@ -872,60 +959,16 @@ impl ExtensionRunner {
     /// The caller must either [`Self::forget_custom_event_session`] after removing the
     /// session, or [`Self::resume_custom_event_session`] if the storage operation fails.
     pub async fn quiesce_custom_event_session(&self, session_id: &SessionId) {
-        self.custom_event_quiescing
-            .lock()
-            .insert(session_id.clone());
-        let lanes = self.take_custom_event_session_lanes(session_id);
-        for lane in &lanes {
-            lane.consumer.cancellation.cancel();
-        }
-        for lane in lanes {
-            lane.stopped.cancelled().await;
-        }
+        self.custom_events.quiesce_session(session_id).await;
     }
 
     /// Re-opens custom-event admission after a failed session storage transition.
     pub fn resume_custom_event_session(&self, session_id: &SessionId, session: CustomEventSession) {
-        self.custom_event_quiescing.lock().remove(session_id);
+        self.custom_events.resume_session(session_id);
         self.reconcile_custom_events(session_id, session);
     }
 
     pub fn forget_custom_event_session(&self, session_id: &SessionId) {
-        for lane in self.take_custom_event_session_lanes(session_id) {
-            lane.consumer.cancellation.cancel();
-        }
-        self.custom_event_quiescing.lock().remove(session_id);
-        self.custom_event_metrics
-            .lock()
-            .retain(|key, _| key.session_id != *session_id);
-    }
-
-    fn take_custom_event_session_lanes(&self, session_id: &SessionId) -> Vec<Arc<CustomEventLane>> {
-        let mut lanes = self.custom_event_lanes.lock();
-        let mut removed = Vec::new();
-        lanes.retain(|lane_id, lane| {
-            if lane_id.session_id == *session_id {
-                if let Some(lane) = lane.upgrade() {
-                    removed.push(lane);
-                }
-                false
-            } else {
-                lane.strong_count() > 0
-            }
-        });
-        removed
-    }
-
-    pub(super) fn custom_event_consumer_metrics(
-        &self,
-        session_id: &SessionId,
-        consumer_id: &str,
-    ) -> Arc<CustomEventConsumerMetrics> {
-        Arc::clone(
-            self.custom_event_metrics
-                .lock()
-                .entry(CustomEventConsumerKey::new(session_id, consumer_id))
-                .or_default(),
-        )
+        self.custom_events.forget_session(session_id);
     }
 }

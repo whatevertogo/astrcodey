@@ -99,6 +99,44 @@ domain_client!(ProcessClient);
 domain_client!(NetworkClient);
 domain_client!(ExtensionHttpClient);
 domain_client!(ServiceClient);
+macro_rules! host_op_method {
+    ($(#[$meta:meta])* $fn_name:ident() -> $res:ty, $op:path) => {
+        $(#[$meta])*
+        pub async fn $fn_name(&self) -> Result<$res, T::Error> {
+            invoke::<$op, _>(&self.transport, &EmptyRequest::default()).await
+        }
+    };
+    ($(#[$meta:meta])* $fn_name:ident($req:ty) -> (), $op:path) => {
+        $(#[$meta])*
+        pub async fn $fn_name(&self, request: $req) -> Result<(), T::Error> {
+            invoke_ack::<$op, _>(&self.transport, &request).await
+        }
+    };
+    ($(#[$meta:meta])* $fn_name:ident($req:ty) -> $res:ty, $op:path) => {
+        $(#[$meta])*
+        pub async fn $fn_name(&self, request: $req) -> Result<$res, T::Error> {
+            invoke::<$op, _>(&self.transport, &request).await
+        }
+    };
+}
+
+macro_rules! host_op_methods {
+    (
+        $client:ident {
+            $(
+                $(#[$meta:meta])*
+                $fn_name:ident($($req:ty)?) -> $res:tt => $op:path
+            ),* $(,)?
+        }
+    ) => {
+        impl<T: HostClientTransport> $client<T> {
+            $(
+                host_op_method!($(#[$meta])* $fn_name($($req)?) -> $res, $op);
+            )*
+        }
+    };
+}
+
 impl<T: HostClientTransport> ServiceClient<T> {
     pub async fn invoke(
         &self,
@@ -122,29 +160,18 @@ impl<T> ModelClient<T> {
     }
 }
 
-impl<T: HostClientTransport> EventClient<T> {
-    pub async fn emit(
-        &self,
-        request: crate::host::HostEventEmitRequest,
-    ) -> Result<HostEventEmitOutput, T::Error> {
-        invoke::<operations::EventEmit, _>(&self.transport, &request).await
-    }
-}
+host_op_methods!(EventClient {
+    emit(crate::host::HostEventEmitRequest) -> HostEventEmitOutput => operations::EventEmit,
+});
+
+host_op_methods!(ModelClient {
+    list_models() -> HostListModelsOutput => operations::LlmListModels,
+    chat_request(HostLlmChatRequest) -> HostLlmChatOutput => operations::LlmChat,
+});
 
 impl<T: HostClientTransport> ModelClient<T> {
-    pub async fn list_models(&self) -> Result<HostListModelsOutput, T::Error> {
-        invoke::<operations::LlmListModels, _>(&self.transport, &EmptyRequest::default()).await
-    }
-
     pub async fn chat(&self, messages: Vec<LlmMessage>) -> Result<HostLlmChatOutput, T::Error> {
         self.chat_request(llm_chat_request(messages)).await
-    }
-
-    pub async fn chat_request(
-        &self,
-        request: HostLlmChatRequest,
-    ) -> Result<HostLlmChatOutput, T::Error> {
-        invoke::<operations::LlmChat, _>(&self.transport, &request).await
     }
 
     /// Starts a model stream and exposes each event as it arrives.
@@ -176,197 +203,48 @@ impl<T: HostClientTransport> ModelClient<T> {
     }
 }
 
-impl<T: HostClientTransport> SessionControlClient<T> {
-    pub async fn list_models(&self) -> Result<HostListModelsOutput, T::Error> {
-        invoke::<operations::LlmListModels, _>(&self.transport, &EmptyRequest::default()).await
-    }
-
-    pub async fn configure_root_model(
-        &self,
-        request: HostConfigureSessionModelRequest,
-    ) -> Result<HostConfigureSessionModelOutput, T::Error> {
-        invoke::<operations::SessionRootConfigureModel, _>(&self.transport, &request).await
-    }
-    pub async fn create_root(
-        &self,
-        request: HostCreateRootSessionRequest,
-    ) -> Result<HostCreateSessionOutput, T::Error> {
-        invoke::<operations::SessionRootCreate, _>(&self.transport, &request).await
-    }
-
-    pub async fn submit_root_turn(
-        &self,
-        request: HostRootSubmitTurnRequest,
-    ) -> Result<HostSubmitTurnOutput, T::Error> {
-        invoke::<operations::SessionRootSubmitTurn, _>(&self.transport, &request).await
-    }
-
-    pub async fn root_state(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionStateOutput, T::Error> {
-        invoke::<operations::SessionRootState, _>(&self.transport, &request).await
-    }
-
-    pub async fn dispose_root(&self, request: HostSessionTargetRequest) -> Result<(), T::Error> {
-        invoke_ack::<operations::SessionRootDispose, _>(&self.transport, &request).await
-    }
-
+host_op_methods!(SessionControlClient {
+    list_models() -> HostListModelsOutput => operations::LlmListModels,
+    configure_root_model(HostConfigureSessionModelRequest) -> HostConfigureSessionModelOutput => operations::SessionRootConfigureModel,
+    create_root(HostCreateRootSessionRequest) -> HostCreateSessionOutput => operations::SessionRootCreate,
+    submit_root_turn(HostRootSubmitTurnRequest) -> HostSubmitTurnOutput => operations::SessionRootSubmitTurn,
+    root_state(HostSessionTargetRequest) -> HostSessionStateOutput => operations::SessionRootState,
+    dispose_root(HostSessionTargetRequest) -> () => operations::SessionRootDispose,
     /// Forks a session into a new top-level session owned by the calling
     /// extension; see `astrcode.session.root.fork` for the authorization rule.
-    pub async fn fork_root(
-        &self,
-        request: HostForkRootSessionRequest,
-    ) -> Result<HostCreateSessionOutput, T::Error> {
-        invoke::<operations::SessionRootFork, _>(&self.transport, &request).await
-    }
-
-    pub async fn inject_or_start(
-        &self,
-        request: HostSessionInputRequest,
-    ) -> Result<HostSessionDeliveryOutput, T::Error> {
-        invoke::<operations::SessionControlInjectOrStart, _>(&self.transport, &request).await
-    }
-
+    fork_root(HostForkRootSessionRequest) -> HostCreateSessionOutput => operations::SessionRootFork,
+    inject_or_start(HostSessionInputRequest) -> HostSessionDeliveryOutput => operations::SessionControlInjectOrStart,
     /// Queues input behind the active turn (started automatically when it finishes),
     /// or starts a turn immediately when the session is idle.
-    pub async fn queue_or_start(
-        &self,
-        request: HostSessionInputRequest,
-    ) -> Result<HostSessionDeliveryOutput, T::Error> {
-        invoke::<operations::SessionControlQueueOrStart, _>(&self.transport, &request).await
-    }
-
+    queue_or_start(HostSessionInputRequest) -> HostSessionDeliveryOutput => operations::SessionControlQueueOrStart,
     /// Appends input to the active turn only; fails with `no_active_turn` when the
     /// session is idle instead of starting or queueing a new turn.
-    pub async fn defer_context(
-        &self,
-        request: HostSessionInputRequest,
-    ) -> Result<HostSessionDeliveryOutput, T::Error> {
-        invoke::<operations::SessionControlDeferContext, _>(&self.transport, &request).await
-    }
+    defer_context(HostSessionInputRequest) -> HostSessionDeliveryOutput => operations::SessionControlDeferContext,
+    interrupt_and_submit(HostSessionInputRequest) -> HostSessionDeliveryOutput => operations::SessionControlInterruptAndSubmit,
+    cancel_turn(HostSessionTargetRequest) -> HostSessionCancelOutput => operations::SessionControlCancelTurn,
+    execution_view(HostSessionTargetRequest) -> HostSessionExecutionView => operations::SessionControlExecutionView,
+    state(HostSessionTargetRequest) -> HostSessionStateOutput => operations::SessionControlState,
+    reactivate(HostSessionTargetRequest) -> HostSessionReactivateOutput => operations::SessionControlReactivate,
+    create_child(HostCreateSessionRequest) -> HostCreateSessionOutput => operations::SessionControlCreate,
+    submit_turn(HostSubmitTurnRequest) -> HostSubmitTurnOutput => operations::SessionControlSubmitTurn,
+    configure_tools(HostConfigureSessionToolsRequest) -> HostConfigureSessionToolsOutput => operations::SessionControlConfigureTools,
+    configure_model(HostConfigureSessionModelRequest) -> HostConfigureSessionModelOutput => operations::SessionControlConfigureModel,
+    recycle(HostRecycleSessionRequest) -> () => operations::SessionControlDispose,
+});
 
-    pub async fn interrupt_and_submit(
-        &self,
-        request: HostSessionInputRequest,
-    ) -> Result<HostSessionDeliveryOutput, T::Error> {
-        invoke::<operations::SessionControlInterruptAndSubmit, _>(&self.transport, &request).await
-    }
+host_op_methods!(SessionHistoryClient {
+    list_summaries() -> HostSessionSummariesOutput => operations::SessionHistoryList,
+    transcript(HostSessionTargetRequest) -> HostSessionTranscript => operations::SessionHistoryTranscript,
+    provider_messages(HostSessionTargetRequest) -> HostSessionProviderMessagesOutput => operations::SessionHistoryProviderMessages,
+    token_usage(HostSessionTargetRequest) -> HostSessionTokenUsageOutput => operations::SessionHistoryTokenUsage,
+    events_page(HostSessionEventsPageRequest) -> HostSessionEventsPageOutput => operations::SessionReadEvents,
+    snapshot(HostSessionTargetRequest) -> SessionHistorySnapshotOutput => operations::SessionHistorySnapshot,
+});
 
-    pub async fn cancel_turn(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionCancelOutput, T::Error> {
-        invoke::<operations::SessionControlCancelTurn, _>(&self.transport, &request).await
-    }
-
-    pub async fn execution_view(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionExecutionView, T::Error> {
-        invoke::<operations::SessionControlExecutionView, _>(&self.transport, &request).await
-    }
-
-    pub async fn state(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionStateOutput, T::Error> {
-        invoke::<operations::SessionControlState, _>(&self.transport, &request).await
-    }
-
-    pub async fn reactivate(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionReactivateOutput, T::Error> {
-        invoke::<operations::SessionControlReactivate, _>(&self.transport, &request).await
-    }
-
-    pub async fn create_child(
-        &self,
-        request: HostCreateSessionRequest,
-    ) -> Result<HostCreateSessionOutput, T::Error> {
-        invoke::<operations::SessionControlCreate, _>(&self.transport, &request).await
-    }
-
-    pub async fn submit_turn(
-        &self,
-        request: HostSubmitTurnRequest,
-    ) -> Result<HostSubmitTurnOutput, T::Error> {
-        invoke::<operations::SessionControlSubmitTurn, _>(&self.transport, &request).await
-    }
-
-    pub async fn configure_tools(
-        &self,
-        request: HostConfigureSessionToolsRequest,
-    ) -> Result<HostConfigureSessionToolsOutput, T::Error> {
-        invoke::<operations::SessionControlConfigureTools, _>(&self.transport, &request).await
-    }
-
-    pub async fn configure_model(
-        &self,
-        request: HostConfigureSessionModelRequest,
-    ) -> Result<HostConfigureSessionModelOutput, T::Error> {
-        invoke::<operations::SessionControlConfigureModel, _>(&self.transport, &request).await
-    }
-
-    pub async fn recycle(&self, request: HostRecycleSessionRequest) -> Result<(), T::Error> {
-        invoke_ack::<operations::SessionControlDispose, _>(&self.transport, &request).await
-    }
-}
-
-impl<T: HostClientTransport> SessionHistoryClient<T> {
-    pub async fn list_summaries(&self) -> Result<HostSessionSummariesOutput, T::Error> {
-        invoke::<operations::SessionHistoryList, _>(&self.transport, &EmptyRequest::default()).await
-    }
-
-    pub async fn transcript(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionTranscript, T::Error> {
-        invoke::<operations::SessionHistoryTranscript, _>(&self.transport, &request).await
-    }
-
-    pub async fn provider_messages(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionProviderMessagesOutput, T::Error> {
-        invoke::<operations::SessionHistoryProviderMessages, _>(&self.transport, &request).await
-    }
-
-    pub async fn token_usage(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<HostSessionTokenUsageOutput, T::Error> {
-        invoke::<operations::SessionHistoryTokenUsage, _>(&self.transport, &request).await
-    }
-
-    pub async fn events_page(
-        &self,
-        request: HostSessionEventsPageRequest,
-    ) -> Result<HostSessionEventsPageOutput, T::Error> {
-        invoke::<operations::SessionReadEvents, _>(&self.transport, &request).await
-    }
-
-    pub async fn snapshot(
-        &self,
-        request: HostSessionTargetRequest,
-    ) -> Result<SessionHistorySnapshotOutput, T::Error> {
-        invoke::<operations::SessionHistorySnapshot, _>(&self.transport, &request).await
-    }
-}
-
-impl<T: HostClientTransport> SessionStateClient<T> {
-    pub async fn read(
-        &self,
-        request: HostSessionStateReadRequest,
-    ) -> Result<HostSessionStateReadOutput, T::Error> {
-        invoke::<operations::SessionStateRead, _>(&self.transport, &request).await
-    }
-
-    pub async fn write(&self, request: HostSessionStateWriteRequest) -> Result<(), T::Error> {
-        invoke_ack::<operations::SessionStateWrite, _>(&self.transport, &request).await
-    }
-}
+host_op_methods!(SessionStateClient {
+    read(HostSessionStateReadRequest) -> HostSessionStateReadOutput => operations::SessionStateRead,
+    write(HostSessionStateWriteRequest) -> () => operations::SessionStateWrite,
+});
 
 impl<T: HostClientTransport> StorageClient<T> {
     pub async fn get(&self, key: impl Into<String>) -> Result<Option<Value>, T::Error> {
@@ -405,11 +283,11 @@ impl<T: HostClientTransport> StorageClient<T> {
     }
 }
 
-impl<T: HostClientTransport> SessionInspectClient<T> {
-    pub async fn list(&self) -> Result<SessionInspectListOutput, T::Error> {
-        invoke::<operations::SessionInspectList, _>(&self.transport, &EmptyRequest::default()).await
-    }
+host_op_methods!(SessionInspectClient {
+    list() -> SessionInspectListOutput => operations::SessionInspectList,
+});
 
+impl<T: HostClientTransport> SessionInspectClient<T> {
     pub async fn snapshot(
         &self,
         session_id: &str,
@@ -448,85 +326,31 @@ impl<T: HostClientTransport> SessionInspectClient<T> {
     }
 }
 
-impl<T: HostClientTransport> ToolResultClient<T> {
-    pub async fn read(
-        &self,
-        request: HostToolResultReadRequest,
-    ) -> Result<HostToolResultReadOutput, T::Error> {
-        invoke::<operations::ToolResultRead, _>(&self.transport, &request).await
-    }
-}
+host_op_methods!(ToolResultClient {
+    read(HostToolResultReadRequest) -> HostToolResultReadOutput => operations::ToolResultRead,
+});
 
-impl<T: HostClientTransport> WorkspaceClient<T> {
-    pub async fn apply_patch(
-        &self,
-        request: HostWorkspaceApplyPatchRequest,
-    ) -> Result<HostWorkspaceApplyPatchOutput, T::Error> {
-        invoke::<operations::WorkspaceApplyPatch, _>(&self.transport, &request).await
-    }
+host_op_methods!(WorkspaceClient {
+    apply_patch(HostWorkspaceApplyPatchRequest) -> HostWorkspaceApplyPatchOutput => operations::WorkspaceApplyPatch,
+    read(HostWorkspaceReadRequest) -> HostWorkspaceReadOutput => operations::WorkspaceRead,
+    write(HostWorkspaceWriteRequest) -> HostWorkspaceWriteOutput => operations::WorkspaceWrite,
+    edit(HostWorkspaceEditRequest) -> HostWorkspaceEditOutput => operations::WorkspaceEdit,
+    list(HostWorkspaceListRequest) -> HostWorkspaceListOutput => operations::WorkspaceList,
+    grep(HostWorkspaceGrepRequest) -> HostWorkspaceGrepOutput => operations::WorkspaceGrep,
+    glob(HostWorkspaceGlobRequest) -> HostWorkspaceGlobOutput => operations::WorkspaceGlob,
+});
 
-    pub async fn read(
-        &self,
-        request: HostWorkspaceReadRequest,
-    ) -> Result<HostWorkspaceReadOutput, T::Error> {
-        invoke::<operations::WorkspaceRead, _>(&self.transport, &request).await
-    }
-
-    pub async fn write(
-        &self,
-        request: HostWorkspaceWriteRequest,
-    ) -> Result<HostWorkspaceWriteOutput, T::Error> {
-        invoke::<operations::WorkspaceWrite, _>(&self.transport, &request).await
-    }
-
-    pub async fn edit(
-        &self,
-        request: HostWorkspaceEditRequest,
-    ) -> Result<HostWorkspaceEditOutput, T::Error> {
-        invoke::<operations::WorkspaceEdit, _>(&self.transport, &request).await
-    }
-
-    pub async fn list(
-        &self,
-        request: HostWorkspaceListRequest,
-    ) -> Result<HostWorkspaceListOutput, T::Error> {
-        invoke::<operations::WorkspaceList, _>(&self.transport, &request).await
-    }
-
-    pub async fn grep(
-        &self,
-        request: HostWorkspaceGrepRequest,
-    ) -> Result<HostWorkspaceGrepOutput, T::Error> {
-        invoke::<operations::WorkspaceGrep, _>(&self.transport, &request).await
-    }
-
-    pub async fn glob(
-        &self,
-        request: HostWorkspaceGlobRequest,
-    ) -> Result<HostWorkspaceGlobOutput, T::Error> {
-        invoke::<operations::WorkspaceGlob, _>(&self.transport, &request).await
-    }
-}
+host_op_methods!(ProcessClient {
+    spawn(HostProcessRequest) -> HostProcessOutput => operations::ProcessSpawn,
+    start(HostProcessStartRequest) -> HostProcessHandleOutput => operations::ProcessStart,
+    read(HostProcessReadRequest) -> HostProcessReadOutput => operations::ProcessRead,
+    status(HostProcessTargetRequest) -> HostProcessStatusOutput => operations::ProcessStatus,
+    promote(HostProcessTargetRequest) -> () => operations::ProcessPromote,
+    kill(HostProcessTargetRequest) -> () => operations::ProcessKill,
+    list() -> HostProcessListOutput => operations::ProcessList,
+});
 
 impl<T: HostClientTransport> ProcessClient<T> {
-    pub async fn spawn(&self, request: HostProcessRequest) -> Result<HostProcessOutput, T::Error> {
-        invoke::<operations::ProcessSpawn, _>(&self.transport, &request).await
-    }
-
-    pub async fn start(
-        &self,
-        request: HostProcessStartRequest,
-    ) -> Result<HostProcessHandleOutput, T::Error> {
-        invoke::<operations::ProcessStart, _>(&self.transport, &request).await
-    }
-
-    pub async fn read(
-        &self,
-        request: HostProcessReadRequest,
-    ) -> Result<HostProcessReadOutput, T::Error> {
-        invoke::<operations::ProcessRead, _>(&self.transport, &request).await
-    }
-
     pub async fn write(
         &self,
         id: impl Into<String>,
@@ -546,41 +370,15 @@ impl<T: HostClientTransport> ProcessClient<T> {
         )
         .await
     }
-
-    pub async fn status(
-        &self,
-        request: HostProcessTargetRequest,
-    ) -> Result<HostProcessStatusOutput, T::Error> {
-        invoke::<operations::ProcessStatus, _>(&self.transport, &request).await
-    }
-
-    pub async fn promote(&self, request: HostProcessTargetRequest) -> Result<(), T::Error> {
-        invoke_ack::<operations::ProcessPromote, _>(&self.transport, &request).await
-    }
-
-    pub async fn kill(&self, request: HostProcessTargetRequest) -> Result<(), T::Error> {
-        invoke_ack::<operations::ProcessKill, _>(&self.transport, &request).await
-    }
-
-    pub async fn list(&self) -> Result<HostProcessListOutput, T::Error> {
-        invoke::<operations::ProcessList, _>(&self.transport, &EmptyRequest::default()).await
-    }
 }
 
-impl<T: HostClientTransport> NetworkClient<T> {
-    pub async fn send(&self, request: HostNetworkRequest) -> Result<HostNetworkResponse, T::Error> {
-        invoke::<operations::NetworkClient, _>(&self.transport, &request).await
-    }
-}
+host_op_methods!(NetworkClient {
+    send(HostNetworkRequest) -> HostNetworkResponse => operations::NetworkClient,
+});
 
-impl<T: HostClientTransport> ExtensionHttpClient<T> {
-    pub async fn dispatch_public(
-        &self,
-        request: ExtensionHttpDispatchRequest,
-    ) -> Result<ExtensionHttpResponse, T::Error> {
-        invoke::<operations::ExtensionHttpPublic, _>(&self.transport, &request).await
-    }
-}
+host_op_methods!(ExtensionHttpClient {
+    dispatch_public(ExtensionHttpDispatchRequest) -> ExtensionHttpResponse => operations::ExtensionHttpPublic,
+});
 
 async fn invoke<Op, T>(transport: &T, input: &Op::Request) -> Result<Op::Response, T::Error>
 where

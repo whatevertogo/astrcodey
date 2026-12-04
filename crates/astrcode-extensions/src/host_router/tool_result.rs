@@ -1,6 +1,9 @@
 //! Session-scoped persisted tool-result reads.
 
-use astrcode_core::tool::ToolResultArtifactError;
+use astrcode_core::tool::{
+    ToolResultArtifactError,
+    access::{HostResource, ResourceAccess},
+};
 use astrcode_extension_sdk::{
     host::{
         HostOperation, HostToolResultReadOutput, HostToolResultReadRequest,
@@ -11,8 +14,8 @@ use astrcode_extension_sdk::{
 use serde_json::Value;
 
 use super::{
-    InvokeContext, backend_unavailable, invalid_group_operation, parse_wire_request,
-    serialize_wire_response,
+    InvokeContext, backend_unavailable, enforce_resource_lease, invalid_group_operation,
+    parse_wire_request, serialize_wire_response,
 };
 
 pub(super) async fn invoke(
@@ -27,12 +30,12 @@ pub(super) async fn invoke(
         ));
     }
     let request: HostToolResultReadRequest = parse_wire_request(&input, operation.wire_name())?;
-    let session_id = context.session_id.as_deref().ok_or_else(|| {
-        ErrorPayload::new(
-            WireErrorCode::ContextUnavailable,
-            "tool-result reads require a session",
-        )
-    })?;
+    enforce_resource_lease(
+        operation,
+        context,
+        &[ResourceAccess::host(HostResource::ToolResultArtifact)],
+    )?;
+    let session_id = context.require_session_id(operation)?;
     let reader = context
         .tool_result_reader
         .as_ref()

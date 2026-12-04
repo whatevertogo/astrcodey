@@ -14,13 +14,13 @@ use astrcode_core::{
 };
 use astrcode_extension_sdk::{
     builder::{
-        command, command_handler, http_handler, http_route, keybinding, manifest, status_item,
-        tool, tool_handler,
+        command, command_handler, http_handler, keybinding, manifest, status_item, tool,
+        tool_handler,
     },
     extension::{
         Extension, ExtensionCapability, ExtensionCommandResult, ExtensionError,
-        ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionManifest,
-        ExtensionStartContext, Registrar,
+        ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute,
+        ExtensionManifest, ExtensionStartContext, Registrar,
     },
     tool::{ToolPlan, ToolResult},
 };
@@ -195,9 +195,7 @@ impl Extension for CatalogExtension {
         reg.status_item(status_item(self.id, self.tool_name).build());
         let tool_name = self.tool_name;
         reg.http_route(
-            http_route(ExtensionHttpMethod::Get, format!("/catalog/{}", self.id))
-                .public()
-                .build(),
+            ExtensionHttpRoute::public(ExtensionHttpMethod::Get, format!("/catalog/{}", self.id)),
             http_handler(move |_| async move {
                 Ok(ExtensionHttpResponse::json(
                     200,

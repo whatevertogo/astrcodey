@@ -12,11 +12,12 @@ use astrcode_core::{
     event::{EventDeliveryReceipt, EventSendError},
 };
 use astrcode_extension_sdk::{
-    extension::ExtensionError,
+    extension::{ExtensionError, ExtensionTasks},
     host::{
         Acknowledgement, HOST_SESSION_STATE_VALUE_MAX_BYTES, HostEventEmitOutput,
         HostEventEmitRequest, HostOperation, HostSessionStateReadOutput,
-        HostSessionStateReadRequest, HostSessionStateWriteRequest, internal::HostOperationGroup,
+        HostSessionStateReadRequest, HostSessionStateWriteRequest,
+        internal::{HostOperationGroup, operations},
     },
     hostpaths::write_file_atomic,
     wire::{ErrorPayload, WireErrorCode},
@@ -25,8 +26,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::{
-    InvokeContext, acknowledgement, backend_unavailable, dispatch, emit_for_sink_confirmed,
-    invalid_group_operation, io_error, run_blocking_io, run_blocking_io_to_completion,
+    InvokeContext, acknowledgement, backend_unavailable, emit_for_sink_confirmed, io_error,
+    route_ops, run_blocking_io, run_blocking_io_to_completion,
 };
 
 #[derive(Default)]
@@ -52,33 +53,66 @@ impl SessionStateWriteGates {
     }
 }
 
+pub(super) async fn read_gated_bounded_bytes(
+    path: &Path,
+    max_bytes: usize,
+    label: &'static str,
+    write_gates: &SessionStateWriteGates,
+) -> Result<Option<Vec<u8>>, ErrorPayload> {
+    let guard = write_gates.lock(path).await;
+    let path = path.to_path_buf();
+    run_blocking_io(move || {
+        let _guard = guard;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        let mut bytes = Vec::new();
+        file.take((max_bytes + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() > max_bytes {
+            return Err(ErrorPayload::new(
+                WireErrorCode::StateTooLarge,
+                format!("{label} exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(bytes))
+    })
+    .await
+}
+
+pub(super) async fn write_gated_atomic(
+    path: &Path,
+    serialized: String,
+    task_name: &'static str,
+    tasks: Option<&ExtensionTasks>,
+    write_gates: &SessionStateWriteGates,
+) -> Result<(), ErrorPayload> {
+    let guard = write_gates.lock(path).await;
+    let path = path.to_path_buf();
+    run_blocking_io_to_completion(tasks, task_name, move || {
+        let _guard = guard;
+        write_file_atomic(&path, &serialized).map_err(io_error)
+    })
+    .await
+}
+
 pub(super) async fn invoke(
     operation: HostOperation,
     input: &Value,
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<Value, ErrorPayload> {
-    match operation {
-        HostOperation::SessionStateRead => {
-            dispatch(operation, input, |request| {
-                read_state(request, ctx, state_writes)
-            })
-            .await
-        },
-        HostOperation::SessionStateWrite => {
-            dispatch(operation, input, |request| {
-                write_state(request, ctx, state_writes)
-            })
-            .await
-        },
-        HostOperation::EventEmit => {
-            dispatch(operation, input, |request| emit_event(request, ctx)).await
-        },
-        _ => Err(invalid_group_operation(
-            operation,
-            HostOperationGroup::Context,
-        )),
-    }
+    route_ops!(
+        operation,
+        input,
+        HostOperationGroup::Context,
+        SessionStateRead => operations::SessionStateRead => |request| read_state(request, ctx, state_writes),
+        SessionStateWrite => operations::SessionStateWrite => |request| write_state(request, ctx, state_writes),
+        EventEmit => operations::EventEmit => |request| emit_event(request, ctx),
+    )
 }
 
 async fn read_state(
@@ -86,35 +120,20 @@ async fn read_state(
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<HostSessionStateReadOutput, ErrorPayload> {
-    let key = request.key;
     let base = ctx
         .session_store_dir
         .as_ref()
         .ok_or_else(|| backend_unavailable("session_store_dir missing"))?;
-    let path = extension_data_dir(base, &ctx.extension_id).join(key);
-    let state_guard = state_writes.lock(&path).await;
-    let content = run_blocking_io(move || {
-        let _state_guard = state_guard;
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(io_error(error));
-            },
-        };
-        let mut bytes = Vec::new();
-        file.take((HOST_SESSION_STATE_VALUE_MAX_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if bytes.len() > HOST_SESSION_STATE_VALUE_MAX_BYTES {
-            return Err(ErrorPayload::new(
-                WireErrorCode::StateTooLarge,
-                format!("stored session state exceeds {HOST_SESSION_STATE_VALUE_MAX_BYTES} bytes"),
-            ));
-        }
-        String::from_utf8(bytes).map(Some).map_err(io_error)
-    })
-    .await?;
+    let path = extension_data_dir(base, &ctx.extension_id).join(request.key);
+    let content = read_gated_bounded_bytes(
+        &path,
+        HOST_SESSION_STATE_VALUE_MAX_BYTES,
+        "stored session state",
+        state_writes,
+    )
+    .await?
+    .map(|bytes| String::from_utf8(bytes).map_err(io_error))
+    .transpose()?;
     Ok(HostSessionStateReadOutput { content })
 }
 
@@ -123,18 +142,18 @@ async fn write_state(
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<Acknowledgement, ErrorPayload> {
-    let key = request.key;
     let base = ctx
         .session_store_dir
         .as_ref()
         .ok_or_else(|| backend_unavailable("session_store_dir missing"))?;
-    let content = request.content;
-    let path = extension_data_dir(base, &ctx.extension_id).join(key);
-    let write_guard = state_writes.lock(&path).await;
-    run_blocking_io_to_completion(ctx.tasks.as_ref(), "session-state-write", move || {
-        let _write_guard = write_guard;
-        write_file_atomic(&path, &content).map_err(io_error)
-    })
+    let path = extension_data_dir(base, &ctx.extension_id).join(request.key);
+    write_gated_atomic(
+        &path,
+        request.content,
+        "session-state-write",
+        ctx.tasks.as_ref(),
+        state_writes,
+    )
     .await?;
     Ok(acknowledgement())
 }

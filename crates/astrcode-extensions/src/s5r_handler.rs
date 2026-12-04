@@ -2,17 +2,18 @@
 
 use astrcode_extension_sdk::{
     extension::{
-        CommandCompletions, CompactContributions, ContinueAfterStopResult, ExtensionCommandResult,
-        ExtensionError, ExtensionHttpResponse, HookResult, PostToolUseResult, PreCompactResult,
-        PreToolUseResult, PreparedProviderContribution, PreparedProviderEffect,
-        PromptContributions, ProviderContributionId, ProviderResult, ToolInputTransformResult,
+        CommandCompletions, ContinueAfterStopResult, ExtensionCommandResult, ExtensionError,
+        ExtensionHttpResponse, HookResult, PostToolUseResult, PreCompactResult, PreToolUseResult,
+        PreparedProviderContribution, PromptContributions, ProviderResult,
+        ToolInputTransformResult,
     },
     tool::ToolResult,
 };
-use astrcode_s5r_runtime::wire::{
-    HandlerEffect, HandlerId, HandlerKind, HandlerResult, ProviderContributionData,
-    ProviderContributionEffect, ToolOutcome,
+use astrcode_s5r_runtime::{
+    s5r::hooks::{decode_post_compact_result, provider_contribution_from_wire},
+    wire::{HandlerEffect, HandlerId, HandlerKind, HandlerResult, ToolOutcome},
 };
+
 pub(crate) fn parse_http_response(
     resp: &HandlerResult,
 ) -> Result<ExtensionHttpResponse, ExtensionError> {
@@ -22,39 +23,14 @@ pub(crate) fn parse_http_response(
             resp.effect
         )));
     }
-    serde_json::from_value(resp.data.clone())
+    resp.decode_data()
         .map_err(|error| ExtensionError::Internal(format!("parse HTTP response: {error}")))
 }
 
 pub(crate) fn parse_provider_contribution(
     resp: &HandlerResult,
 ) -> Result<Option<PreparedProviderContribution>, ExtensionError> {
-    if resp.effect == HandlerEffect::Ok {
-        return Ok(None);
-    }
-    if resp.effect != HandlerEffect::ProviderContribution {
-        return Err(unexpected_effect("provider_contribution", resp.effect));
-    }
-    let data: ProviderContributionData = serde_json::from_value(resp.data.clone())
-        .map_err(|e| ExtensionError::Internal(format!("parse provider contribution: {e}")))?;
-    if data.contribution_id.trim().is_empty() {
-        return Err(ExtensionError::Internal(
-            "provider contribution id cannot be empty".into(),
-        ));
-    }
-    let effect = match data.effect {
-        ProviderContributionEffect::Unchanged {} => PreparedProviderEffect::Unchanged,
-        ProviderContributionEffect::ReplaceMessages { messages } => {
-            PreparedProviderEffect::ReplaceMessages(messages)
-        },
-        ProviderContributionEffect::AppendMessages { messages } => {
-            PreparedProviderEffect::AppendMessages(messages)
-        },
-    };
-    Ok(Some(PreparedProviderContribution::new(
-        ProviderContributionId::new(data.contribution_id),
-        effect,
-    )))
+    provider_contribution_from_wire(resp)
 }
 
 pub(crate) fn handler_id(
@@ -68,7 +44,8 @@ pub(crate) fn handler_id(
 pub(crate) fn parse_tool_result(resp: &HandlerResult) -> Result<ToolResult, ExtensionError> {
     match resp.effect {
         HandlerEffect::ToolOutcome => {
-            let outcome: ToolOutcome = serde_json::from_value(resp.data.clone())
+            let outcome: ToolOutcome = resp
+                .decode_data()
                 .map_err(|e| ExtensionError::Internal(format!("parse tool_outcome: {e}")))?;
             Ok(ToolResult::text(
                 outcome.content,
@@ -86,7 +63,7 @@ pub(crate) fn parse_command_result(
     if resp.effect != HandlerEffect::Ok {
         return Err(unexpected_effect("command", resp.effect));
     }
-    serde_json::from_value(resp.data.clone())
+    resp.decode_data()
         .map_err(|e| ExtensionError::Internal(format!("parse command result: {e}")))
 }
 
@@ -96,139 +73,58 @@ pub(crate) fn parse_command_completions(
     if resp.effect != HandlerEffect::Ok {
         return Err(unexpected_effect("command_complete", resp.effect));
     }
-    serde_json::from_value(resp.data.clone())
+    resp.decode_data()
         .map_err(|error| ExtensionError::Internal(format!("parse command completions: {error}")))
 }
 
 pub(crate) fn parse_pre_tool_use_result(
     resp: &HandlerResult,
 ) -> Result<PreToolUseResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Ok => Ok(PreToolUseResult::Allow),
-        HandlerEffect::Block => Ok(PreToolUseResult::Block {
-            reason: required_data_string(resp, "reason")?,
-        }),
-        HandlerEffect::Ask => Ok(PreToolUseResult::Ask {
-            prompt: required_data_string(resp, "prompt")?,
-            rule_key: optional_data_string(resp, "rule_key")?,
-        }),
-        effect => Err(unexpected_effect("pre_tool_use", effect)),
-    }
+    PreToolUseResult::try_from(resp)
 }
 
 pub(crate) fn parse_tool_input_transform_result(
     resp: &HandlerResult,
 ) -> Result<ToolInputTransformResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Ok => Ok(ToolInputTransformResult::Unchanged),
-        HandlerEffect::ReplaceToolInput => Ok(ToolInputTransformResult::Replace {
-            tool_input: required_data_value(resp, "tool_input")?,
-        }),
-        effect => Err(unexpected_effect("tool_input_transform", effect)),
-    }
+    ToolInputTransformResult::try_from(resp)
 }
 
 pub(crate) fn parse_post_tool_use_result(
     resp: &HandlerResult,
 ) -> Result<PostToolUseResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Ok => Ok(PostToolUseResult::Allow),
-        HandlerEffect::Block => Ok(PostToolUseResult::Block {
-            reason: required_data_string(resp, "reason")?,
-        }),
-        HandlerEffect::ToolOutcome => Ok(PostToolUseResult::ModifyResult {
-            content: required_data_string(resp, "content")?,
-        }),
-        effect => Err(unexpected_effect("post_tool_use", effect)),
-    }
+    PostToolUseResult::try_from(resp)
 }
 
 pub(crate) fn parse_provider_result(
     resp: &HandlerResult,
 ) -> Result<ProviderResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Ok => Ok(ProviderResult::Allow),
-        HandlerEffect::Block => Ok(ProviderResult::Block {
-            reason: required_data_string(resp, "reason")?,
-        }),
-        HandlerEffect::ReplaceMessages => {
-            let messages_val = required_data_value(resp, "messages")?;
-            Ok(ProviderResult::ReplaceMessages {
-                messages: serde_json::from_value(messages_val)
-                    .map_err(|e| ExtensionError::Internal(format!("parse messages: {e}")))?,
-            })
-        },
-        HandlerEffect::AppendMessages => {
-            let messages_val = required_data_value(resp, "messages")?;
-            Ok(ProviderResult::AppendMessages {
-                messages: serde_json::from_value(messages_val)
-                    .map_err(|e| ExtensionError::Internal(format!("parse messages: {e}")))?,
-            })
-        },
-        effect => Err(unexpected_effect("provider", effect)),
-    }
+    ProviderResult::try_from(resp)
 }
 
 pub(crate) fn parse_continue_after_stop_result(
     resp: &HandlerResult,
 ) -> Result<ContinueAfterStopResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::ContinueOneStep => Ok(ContinueAfterStopResult::ContinueOneStep),
-        HandlerEffect::Ok => Ok(ContinueAfterStopResult::EndTurn),
-        effect => Err(unexpected_effect("continue_after_stop", effect)),
-    }
+    ContinueAfterStopResult::try_from(resp)
 }
 
 pub(crate) fn parse_prompt_build_result(
     resp: &HandlerResult,
 ) -> Result<PromptContributions, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Ok => return Ok(PromptContributions::default()),
-        HandlerEffect::PromptContributions => {},
-        effect => return Err(unexpected_effect("prompt_build", effect)),
-    }
-    serde_json::from_value(resp.data.clone())
-        .map_err(|e| ExtensionError::Internal(format!("parse PromptContributions: {e}")))
+    PromptContributions::try_from(resp)
 }
 
 pub(crate) fn parse_pre_compact_result(
     resp: &HandlerResult,
 ) -> Result<PreCompactResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Ok if resp.data.is_null() => return Ok(PreCompactResult::Allow),
-        HandlerEffect::Ok => {
-            return Err(ExtensionError::Internal(
-                "pre_compact allow result must return no data".into(),
-            ));
-        },
-        HandlerEffect::CompactContributions => {},
-        effect => return Err(unexpected_effect("pre_compact", effect)),
-    }
-    let contributions: CompactContributions = serde_json::from_value(resp.data.clone())
-        .map_err(|e| ExtensionError::Internal(format!("parse CompactContributions: {e}")))?;
-    Ok(PreCompactResult::Contributions(contributions))
+    PreCompactResult::try_from(resp)
 }
 
 pub(crate) fn parse_post_compact_result(resp: &HandlerResult) -> Result<(), ExtensionError> {
-    if resp.effect != HandlerEffect::Ok {
-        return Err(unexpected_effect("post_compact", resp.effect));
-    }
-    if !resp.data.is_null() {
-        return Err(ExtensionError::Internal(
-            "post_compact notification must return no data".into(),
-        ));
-    }
-    Ok(())
+    decode_post_compact_result(resp)
 }
 
 pub(crate) fn parse_lifecycle_result(resp: &HandlerResult) -> Result<HookResult, ExtensionError> {
-    match resp.effect {
-        HandlerEffect::Block => Ok(HookResult::Block {
-            reason: required_data_string(resp, "reason")?,
-        }),
-        HandlerEffect::Ok => Ok(HookResult::Allow),
-        effect => Err(unexpected_effect("lifecycle", effect)),
-    }
+    HookResult::try_from(resp)
 }
 
 fn unexpected_effect(handler: &str, effect: HandlerEffect) -> ExtensionError {
@@ -237,43 +133,10 @@ fn unexpected_effect(handler: &str, effect: HandlerEffect) -> ExtensionError {
     ))
 }
 
-fn required_data_value(
-    result: &HandlerResult,
-    field: &str,
-) -> Result<serde_json::Value, ExtensionError> {
-    result.data.get(field).cloned().ok_or_else(|| {
-        ExtensionError::Internal(format!("effect={:?} requires data.{field}", result.effect))
-    })
-}
-
-fn required_data_string(result: &HandlerResult, field: &str) -> Result<String, ExtensionError> {
-    required_data_value(result, field)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ExtensionError::Internal(format!(
-                "effect={:?} requires string data.{field}",
-                result.effect
-            ))
-        })
-}
-
-fn optional_data_string(
-    result: &HandlerResult,
-    field: &str,
-) -> Result<Option<String>, ExtensionError> {
-    match result.data.get(field) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(ExtensionError::Internal(format!(
-            "effect={:?} requires optional string data.{field}",
-            result.effect
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use astrcode_core::hooks::PreparedProviderEffect;
+
     use super::*;
 
     #[test]

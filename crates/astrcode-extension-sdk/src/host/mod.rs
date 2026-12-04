@@ -253,7 +253,7 @@ impl HostClientTransport for ExtensionHost {
 /// Runtime construction boundary. This module is intentionally absent from author preludes.
 #[doc(hidden)]
 pub mod internal {
-    use std::{any::Any, collections::BTreeMap, sync::Arc, time::Duration};
+    use std::{any::Any, sync::Arc};
 
     use async_trait::async_trait;
     use serde_json::Value;
@@ -279,35 +279,14 @@ pub mod internal {
     use crate::wire::WireErrorCode;
     pub use crate::wire::{
         HOST_OPERATION_SPECS, HostBackendRequirement, HostOp, HostOperationGroup,
-        HostOperationSpec, operations,
+        HostOperationSpec,
+        host::{
+            HostNetworkRedirectPolicy as NetworkRedirectPolicy,
+            HostNetworkRequest as OutboundNetworkRequest,
+            HostNetworkResponse as OutboundNetworkResponse,
+        },
+        operations,
     };
-
-    /// Host-only redirect policy used by the outbound-network backend port.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum NetworkRedirectPolicy {
-        Follow,
-        Manual,
-    }
-
-    /// Host-only request passed to the single restricted outbound-network backend.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct OutboundNetworkRequest {
-        pub url: String,
-        pub method: String,
-        pub headers: BTreeMap<String, String>,
-        pub body: Vec<u8>,
-        pub max_bytes: usize,
-        pub timeout: Duration,
-        pub redirect_policy: NetworkRedirectPolicy,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct OutboundNetworkResponse {
-        pub final_url: String,
-        pub status: u16,
-        pub headers: BTreeMap<String, String>,
-        pub body: Vec<u8>,
-    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("{message}")]
@@ -347,6 +326,15 @@ pub mod internal {
     }
 
     impl HostScope {
+        pub fn empty() -> Self {
+            Self {
+                granted: Box::default(),
+                available: [false; HostOperation::COUNT],
+                session_context_available: false,
+                workspace_context_available: false,
+            }
+        }
+
         pub fn new(
             granted: impl IntoIterator<Item = ExtensionCapability>,
             available: impl IntoIterator<Item = HostOperation>,

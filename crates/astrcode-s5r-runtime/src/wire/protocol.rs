@@ -20,7 +20,6 @@ use crate::wire::manifest::InitializeManifest;
 
 pub const S5R_VERSION: &str = "3.0";
 pub const S5R_STACK: &str = "astrcode";
-pub const WIRE_CODEC_JSON: &str = "json";
 
 pub const FEATURE_EXTENSION_SERVICES_V1: &str = "extension_services_v1";
 pub const FEATURE_NESTED_INVOKE_V1: &str = "nested_invoke_v1";
@@ -256,7 +255,7 @@ pub struct ConfigUpdateResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InitializeMsg {
+pub(crate) struct InitializeMsg {
     pub id: String,
     pub protocol_version: String,
     pub host: PeerInfo,
@@ -271,7 +270,7 @@ pub struct InitializeMsg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InitializeOutput {
+pub(crate) struct InitializeOutput {
     pub worker: PeerInfo,
     pub protocol_version: String,
     #[serde(default)]
@@ -284,18 +283,18 @@ pub struct InitializeOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ActivateMsg {
+pub(crate) struct ActivateMsg {
     pub id: String,
     pub config: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ActivateOutput {}
+pub(crate) struct ActivateOutput {}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ResultKind {
+pub(crate) enum ResultKind {
     Initialize,
     Activate,
     Invoke,
@@ -303,7 +302,7 @@ pub enum ResultKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ResultMsg {
+pub(crate) enum ResultMsg {
     Success {
         id: String,
         kind: ResultKind,
@@ -353,21 +352,21 @@ pub struct InvokeMsg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StreamMsg {
+pub(crate) struct StreamMsg {
     pub id: String,
     pub event: ModelStreamEvent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CancelMsg {
+pub(crate) struct CancelMsg {
     pub id: String,
     pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WireMessage {
+pub(crate) enum WireMessage {
     Initialize(InitializeMsg),
     Activate(ActivateMsg),
     Result(ResultMsg),
@@ -376,15 +375,15 @@ pub enum WireMessage {
     Cancel(CancelMsg),
 }
 
-pub fn encode_wire_message(message: &WireMessage) -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn encode_wire_message(message: &WireMessage) -> Result<Vec<u8>, ProtocolError> {
     serde_json::to_vec(message).map_err(ProtocolError::Encode)
 }
 
-pub fn parse_wire_message(payload: &[u8]) -> Result<WireMessage, ProtocolError> {
+pub(crate) fn parse_wire_message(payload: &[u8]) -> Result<WireMessage, ProtocolError> {
     serde_json::from_slice(payload).map_err(ProtocolError::Decode)
 }
 
-pub fn negotiate_features(
+pub(crate) fn negotiate_features(
     local_supported: &BTreeSet<FeatureName>,
     remote_supported: &[FeatureName],
     remote_required: &[FeatureName],

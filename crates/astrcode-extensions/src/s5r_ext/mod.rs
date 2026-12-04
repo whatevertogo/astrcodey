@@ -120,6 +120,10 @@ impl Extension for S5rExtension {
     fn runtime_failure(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
         Some(self.session.runtime_failure())
     }
+
+    fn uses_external_transport(&self) -> bool {
+        true
+    }
     fn manifest(&self) -> astrcode_extension_sdk::extension::ExtensionManifest {
         let registration = self.session.registration();
         let builder = registration.capabilities.iter().copied().fold(
@@ -422,7 +426,13 @@ impl ExtensionHttpHandler for S5rHttpHandler {
         })?;
         let response = self
             .session
-            .invoke_handler(&self.handler_id, event, &invoke_ctx)
+            .invoke_handler(
+                &self.handler_id,
+                event,
+                &invoke_ctx,
+                ExecutionMode::Sequential,
+                Some(DEFAULT_INVOKE_TIMEOUT),
+            )
             .await?;
         parse_http_response(&response)
     }
@@ -455,7 +465,7 @@ async fn invoke_hook(
 ) -> Result<HandlerResult, ExtensionError> {
     let handler = handler_id(extension_id, HandlerKind::Hook, hook_name)?;
     session
-        .invoke_handler_once(
+        .invoke_handler(
             &handler,
             json!({ "on": hook_name, "input": input }),
             invoke_context,
@@ -525,7 +535,7 @@ impl ToolHandler for S5rToolHandler {
         let handler = handler_id(&self.extension_id, HandlerKind::Tool, &tool_name)?;
         let response = self
             .session
-            .invoke_handler_once(
+            .invoke_handler(
                 &handler,
                 event,
                 &invoke_context,
@@ -568,7 +578,7 @@ impl ToolHandler for S5rToolHandler {
         let hid = handler_id(&self.extension_id, HandlerKind::Tool, &tool_name)?;
         let resp = self
             .session
-            .invoke_handler_once(&hid, event, &invoke_ctx, self.execution_mode, None)
+            .invoke_handler(&hid, event, &invoke_ctx, self.execution_mode, None)
             .await?;
         parse_tool_result(&resp).map(Into::into)
     }
@@ -598,7 +608,7 @@ impl CommandHandler for S5rCommandHandler {
         let hid = handler_id(&self.extension_id, HandlerKind::Command, ctx.command_name())?;
         let resp = self
             .session
-            .invoke_handler_once(
+            .invoke_handler(
                 &hid,
                 event,
                 &invoke_ctx,
@@ -629,7 +639,7 @@ impl CommandHandler for S5rCommandHandler {
         let handler_id = handler_id(&self.extension_id, HandlerKind::Command, ctx.command_name())?;
         let response = self
             .session
-            .invoke_handler_once(
+            .invoke_handler(
                 &handler_id,
                 event,
                 &invoke_ctx,
@@ -872,7 +882,7 @@ impl CustomEventHandler for S5rCustomEventHandler {
         let handler = handler_id(&self.ext_id, HandlerKind::Event, &self.subscription_id)?;
         let result = self
             .session
-            .invoke_handler_once(
+            .invoke_handler(
                 &handler,
                 json!({
                     "input": {
@@ -894,24 +904,7 @@ impl CustomEventHandler for S5rCustomEventHandler {
                 Some(DEFAULT_INVOKE_TIMEOUT),
             )
             .await?;
-        let reason = || {
-            result
-                .data
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("custom event handler requested redelivery")
-                .to_owned()
-        };
-        match result.effect {
-            HandlerEffect::CustomEventAck => Ok(CustomEventDisposition::Ack),
-            HandlerEffect::CustomEventRetry => Ok(CustomEventDisposition::retry(reason())),
-            HandlerEffect::CustomEventDeadLetter => {
-                Ok(CustomEventDisposition::dead_letter(reason()))
-            },
-            effect => Err(ExtensionError::Internal(format!(
-                "unexpected {effect:?} effect from custom event handler"
-            ))),
-        }
+        CustomEventDisposition::try_from(&result)
     }
 }
 
@@ -952,7 +945,13 @@ impl astrcode_extension_sdk::extension::ServiceHandler for S5rServiceHandler {
         .map_err(|e| HostError::new(WireErrorCode::SerializationFailed, e.to_string()))?;
         let result = self
             .session
-            .invoke_handler(&id, event, &invoke_context)
+            .invoke_handler(
+                &id,
+                event,
+                &invoke_context,
+                ExecutionMode::Sequential,
+                Some(DEFAULT_INVOKE_TIMEOUT),
+            )
             .await
             .map_err(|e| match e {
                 ExtensionError::Host(error) => error,

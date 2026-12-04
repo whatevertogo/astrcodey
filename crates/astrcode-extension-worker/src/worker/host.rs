@@ -9,7 +9,7 @@ use crate::{
     WireErrorCode,
     host::internal::{
         HostClientTransport, TypedEventClient, TypedExtensionHttpClient, TypedModelClient,
-        TypedNetworkClient, TypedProcessClient, TypedSessionControlClient,
+        TypedNetworkClient, TypedProcessClient, TypedServiceClient, TypedSessionControlClient,
         TypedSessionHistoryClient, TypedSessionInspectClient, TypedSessionStateClient,
         TypedStorageClient, TypedToolResultClient, TypedWorkspaceClient,
     },
@@ -19,37 +19,8 @@ use crate::{
 #[cfg(test)]
 use crate::{extension::ExtensionHttpDispatchRequest, llm::LlmMessage};
 pub use crate::{
-    host::{
-        HostAvailableModel, HostConfigureSessionModelOutput, HostConfigureSessionModelRequest,
-        HostConfigureSessionToolsOutput, HostConfigureSessionToolsRequest, HostEventEmitOutput,
-        HostEventEmitRequest, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
-        HostLlmContent, HostLlmMessage, HostLlmRole, HostNetworkRedirectPolicy, HostNetworkRequest,
-        HostNetworkResponse, HostOperation, HostProcessHandleOutput, HostProcessInputAction,
-        HostProcessInputRequest, HostProcessListOutput, HostProcessOutput, HostProcessReadOutput,
-        HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest, HostProcessState,
-        HostProcessStatusOutput, HostProcessTargetRequest, HostSessionCancelOutput,
-        HostSessionDeliveryOutput, HostSessionExecutionView, HostSessionInputRequest,
-        HostSessionProviderMessagesOutput, HostSessionStateReadOutput, HostSessionStateReadRequest,
-        HostSessionStateWriteRequest, HostSessionSummariesOutput, HostSessionSummary,
-        HostSessionTokenUsage, HostSessionTokenUsageOutput, HostSessionTranscript,
-        HostSessionTranscriptMessage, HostStorageDeleteOutput, HostStorageDeleteRequest,
-        HostStorageGetOutput, HostStorageGetRequest, HostStorageListOutput, HostStorageListRequest,
-        HostStorageSetRequest, HostToolResultReadOutput, HostToolResultReadRequest,
-        HostWorkspaceApplyPatchOutput, HostWorkspaceApplyPatchRequest, HostWorkspaceEditOutput,
-        HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
-        HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry, HostWorkspaceGrepMode,
-        HostWorkspaceGrepOutput, HostWorkspaceGrepRequest, HostWorkspaceListEntry,
-        HostWorkspaceListOutput, HostWorkspaceListRequest, HostWorkspaceReadOutput,
-        HostWorkspaceReadRequest, HostWorkspaceTextChange, HostWorkspaceWriteOutput,
-        HostWorkspaceWriteRequest, llm_chat_request,
-    },
-    wire::session::{
-        HostCreateRootSessionRequest, HostCreateSessionOutput, HostCreateSessionRequest,
-        HostForkRootSessionRequest, HostRecycleSessionRequest, HostRootSubmitTurnRequest,
-        HostSessionEvent, HostSessionEventsPageOutput, HostSessionEventsPageRequest,
-        HostSessionReactivateOutput, HostSessionStateOutput, HostSessionTargetRequest,
-        HostSubmitTurnOutput, HostSubmitTurnRequest,
-    },
+    host::llm_chat_request,
+    wire::{HostOperation, host::*, session::*},
 };
 
 /// 扩展子进程调用 `astrcode.*` 能力的接口。
@@ -155,12 +126,9 @@ impl HostClientTransport for WorkerHostTransport {
     }
 }
 
-/// 持有 `Arc<dyn HostApi>` 的传输实现,与 task-local 的 `WorkerHostTransport` 平行。
-///
-/// 直接调用注入的 API,不做 task-local 解析与 host_supports 预检;支持性查询走
-/// [`BackgroundHost::host_supports`],不支持的操作由宿主侧返回 `UnknownCapability`。
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct BoundHostTransport {
+pub struct BoundHostTransport {
     api: Arc<dyn HostApi>,
 }
 
@@ -200,53 +168,16 @@ pub struct BackgroundHost {
     transport: BoundHostTransport,
 }
 
-pub struct BackgroundServiceClient {
-    inner: crate::host::internal::TypedServiceClient<BoundHostTransport>,
-}
-impl BackgroundServiceClient {
-    pub async fn invoke(
-        &self,
-        service: &crate::extension::ServiceKey,
-        input: Value,
-    ) -> Result<Value, ErrorPayload> {
-        self.inner.invoke(service, input).await
-    }
-}
-
-#[derive(Clone)]
-pub struct BackgroundStorageClient {
-    inner: TypedStorageClient<BoundHostTransport>,
-}
-
-impl BackgroundStorageClient {
-    pub async fn get(&self, key: impl Into<String>) -> Result<Option<Value>, ErrorPayload> {
-        self.inner.get(key).await
-    }
-
-    pub async fn set(&self, key: impl Into<String>, value: Value) -> Result<(), ErrorPayload> {
-        self.inner.set(key, value).await
-    }
-
-    pub async fn delete(&self, key: impl Into<String>) -> Result<bool, ErrorPayload> {
-        self.inner.delete(key).await
-    }
-
-    pub async fn list(&self, prefix: Option<String>) -> Result<Vec<String>, ErrorPayload> {
-        self.inner.list(prefix).await
-    }
-}
+pub type BackgroundServiceClient = TypedServiceClient<BoundHostTransport>;
+pub type BackgroundStorageClient = TypedStorageClient<BoundHostTransport>;
 
 impl BackgroundHost {
     pub fn services(&self) -> BackgroundServiceClient {
-        BackgroundServiceClient {
-            inner: crate::host::internal::TypedServiceClient::new(self.transport.clone()),
-        }
+        BackgroundServiceClient::new(self.transport.clone())
     }
 
     pub fn storage(&self) -> BackgroundStorageClient {
-        BackgroundStorageClient {
-            inner: TypedStorageClient::new(self.transport.clone()),
-        }
+        BackgroundStorageClient::new(self.transport.clone())
     }
 
     pub(crate) fn new(api: Arc<dyn HostApi>) -> Self {
@@ -263,7 +194,6 @@ impl BackgroundHost {
     pub fn root_sessions(&self) -> BackgroundRootSessionClient {
         BackgroundRootSessionClient {
             inner: TypedSessionControlClient::new(self.transport.clone()),
-            models: TypedModelClient::new(self.transport.clone()),
         }
     }
 
@@ -278,7 +208,6 @@ impl BackgroundHost {
 #[derive(Clone)]
 pub struct BackgroundRootSessionClient {
     inner: TypedSessionControlClient<BoundHostTransport>,
-    models: TypedModelClient<BoundHostTransport>,
 }
 
 impl BackgroundRootSessionClient {
@@ -323,7 +252,7 @@ impl BackgroundRootSessionClient {
     }
 
     pub async fn list_models(&self) -> Result<HostListModelsOutput, ErrorPayload> {
-        self.models.list_models().await
+        self.inner.list_models().await
     }
 }
 
@@ -345,123 +274,52 @@ pub type ExtensionHttpClient = TypedExtensionHttpClient<WorkerHostTransport>;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkerHost;
 
-impl WorkerHost {
-    pub fn supports(&self, operation: HostOperation) -> Result<bool, ErrorPayload> {
-        HostClient::host_supports(operation)
-    }
-
-    pub const fn events(&self) -> EventClient {
-        HostClient::events()
-    }
-
-    pub const fn models(&self) -> ModelClient {
-        HostClient::models()
-    }
-
-    pub const fn session_control(&self) -> SessionControlClient {
-        HostClient::session_control()
-    }
-
-    pub const fn session_history(&self) -> SessionHistoryClient {
-        HostClient::session_history()
-    }
-
-    pub const fn session_state(&self) -> SessionStateClient {
-        HostClient::session_state()
-    }
-
-    pub const fn storage(&self) -> StorageClient {
-        HostClient::storage()
-    }
-
-    pub const fn session_inspect(&self) -> SessionInspectClient {
-        HostClient::session_inspect()
-    }
-
-    pub const fn workspace(&self) -> WorkspaceClient {
-        HostClient::workspace()
-    }
-
-    pub const fn tool_results(&self) -> ToolResultClient {
-        HostClient::tool_results()
-    }
-
-    pub const fn process(&self) -> ProcessClient {
-        HostClient::process()
-    }
-
-    pub const fn network(&self) -> NetworkClient {
-        HostClient::network()
-    }
-
-    pub const fn services(&self) -> crate::host::internal::TypedServiceClient<WorkerHostTransport> {
-        HostClient::services()
-    }
-
-    pub const fn extension_http(&self) -> ExtensionHttpClient {
-        HostClient::extension_http()
-    }
-}
-
 /// Worker-side entry point for typed host domains.
 pub struct HostClient;
 
-impl HostClient {
-    pub fn host_supports(operation: HostOperation) -> Result<bool, ErrorPayload> {
-        Ok(host_api()?.host_supports(operation))
-    }
+macro_rules! worker_host_domains {
+    ($($name:ident => $ret:ty : $ctor:expr),* $(,)?) => {
+        impl WorkerHost {
+            pub fn supports(&self, operation: HostOperation) -> Result<bool, ErrorPayload> {
+                HostClient::host_supports(operation)
+            }
 
-    pub const fn events() -> EventClient {
-        EventClient::new(WorkerHostTransport)
-    }
+            $(
+                pub const fn $name(&self) -> $ret {
+                    HostClient::$name()
+                }
+            )*
+        }
 
-    pub const fn models() -> ModelClient {
-        ModelClient::new(WorkerHostTransport)
-    }
+        impl HostClient {
+            pub fn host_supports(operation: HostOperation) -> Result<bool, ErrorPayload> {
+                Ok(host_api()?.host_supports(operation))
+            }
 
-    pub const fn session_control() -> SessionControlClient {
-        SessionControlClient::new(WorkerHostTransport)
-    }
-
-    pub const fn session_history() -> SessionHistoryClient {
-        SessionHistoryClient::new(WorkerHostTransport)
-    }
-
-    pub const fn session_state() -> SessionStateClient {
-        SessionStateClient::new(WorkerHostTransport)
-    }
-
-    pub const fn storage() -> StorageClient {
-        StorageClient::new(WorkerHostTransport)
-    }
-
-    pub const fn session_inspect() -> SessionInspectClient {
-        SessionInspectClient::new(WorkerHostTransport)
-    }
-
-    pub const fn workspace() -> WorkspaceClient {
-        WorkspaceClient::new(WorkerHostTransport)
-    }
-
-    pub const fn tool_results() -> ToolResultClient {
-        ToolResultClient::new(WorkerHostTransport)
-    }
-
-    pub const fn process() -> ProcessClient {
-        ProcessClient::new(WorkerHostTransport)
-    }
-
-    pub const fn network() -> NetworkClient {
-        NetworkClient::new(WorkerHostTransport)
-    }
-
-    pub const fn services() -> crate::host::internal::TypedServiceClient<WorkerHostTransport> {
-        crate::host::internal::TypedServiceClient::new(WorkerHostTransport)
-    }
-    pub const fn extension_http() -> ExtensionHttpClient {
-        ExtensionHttpClient::new(WorkerHostTransport)
-    }
+            $(
+                pub const fn $name() -> $ret {
+                    $ctor
+                }
+            )*
+        }
+    };
 }
+
+worker_host_domains!(
+    events => EventClient : EventClient::new(WorkerHostTransport),
+    models => ModelClient : ModelClient::new(WorkerHostTransport),
+    session_control => SessionControlClient : SessionControlClient::new(WorkerHostTransport),
+    session_history => SessionHistoryClient : SessionHistoryClient::new(WorkerHostTransport),
+    session_state => SessionStateClient : SessionStateClient::new(WorkerHostTransport),
+    storage => StorageClient : StorageClient::new(WorkerHostTransport),
+    session_inspect => SessionInspectClient : SessionInspectClient::new(WorkerHostTransport),
+    workspace => WorkspaceClient : WorkspaceClient::new(WorkerHostTransport),
+    tool_results => ToolResultClient : ToolResultClient::new(WorkerHostTransport),
+    process => ProcessClient : ProcessClient::new(WorkerHostTransport),
+    network => NetworkClient : NetworkClient::new(WorkerHostTransport),
+    services => TypedServiceClient<WorkerHostTransport> : TypedServiceClient::new(WorkerHostTransport),
+    extension_http => ExtensionHttpClient : ExtensionHttpClient::new(WorkerHostTransport),
+);
 
 fn host_api() -> Result<Arc<dyn HostApi>, ErrorPayload> {
     SCOPED_HOST_API.try_with(Arc::clone).map_err(|_| {

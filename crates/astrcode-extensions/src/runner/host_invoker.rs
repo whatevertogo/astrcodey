@@ -50,6 +50,7 @@ pub(super) struct ExtensionCallContextInput {
     pub(super) service_dispatcher: Option<Arc<super::service::ServiceDispatcher>>,
     pub(super) service_chain: Vec<ExtensionInstanceId>,
     pub(super) cancellation: CancellationToken,
+    pub(super) external_transport: bool,
 }
 
 /// Event emitter with the extension identity fixed by the runtime call-context factory.
@@ -171,6 +172,7 @@ impl ExtensionCallContextInput {
             service_dispatcher: None,
             service_chain: Vec::new(),
             cancellation,
+            external_transport: false,
         }
     }
 
@@ -197,6 +199,7 @@ impl ExtensionCallContextInput {
             service_dispatcher: None,
             service_chain: Vec::new(),
             cancellation,
+            external_transport: false,
         }
     }
 }
@@ -244,24 +247,33 @@ impl ExtensionCallContextFactory {
             service_dispatcher,
             service_chain,
             cancellation,
+            external_transport,
         } = input;
-        let cancellation = linked_call_cancellation(&tasks, cancellation);
+        let cancellation = if external_transport {
+            cancellation.child_token()
+        } else {
+            linked_call_cancellation(&tasks, cancellation)
+        };
         let event_tx = if capabilities.contains(&ExtensionCapability::EmitCustomEvents) {
             event_tx
         } else {
             None
         };
-        let event_sink = event_tx.as_ref().and_then(|event_tx| {
-            bind_custom_event_sink(
-                extension_id,
-                declarations,
-                event_tx.clone(),
-                event_causation.clone(),
-                resource_lease.clone(),
-                cancellation.clone(),
-                generation_gate.clone(),
-            )
-        });
+        let event_sink = if external_transport {
+            None
+        } else {
+            event_tx.as_ref().and_then(|event_tx| {
+                bind_custom_event_sink(
+                    extension_id,
+                    declarations,
+                    event_tx.clone(),
+                    event_causation.clone(),
+                    resource_lease.clone(),
+                    cancellation.clone(),
+                    generation_gate.clone(),
+                )
+            })
+        };
         let session_ops = if capabilities.iter().any(|capability| {
             matches!(
                 capability,
@@ -307,12 +319,16 @@ impl ExtensionCallContextFactory {
             service_chain,
             on_peer_io_thread: false,
         };
-        let scope = HostScope::new(
-            capabilities.iter().copied(),
-            self.router.available_operations(&invoke_context),
-            session_id.is_some(),
-            working_dir.is_some(),
-        );
+        let scope = if external_transport {
+            HostScope::empty()
+        } else {
+            HostScope::new(
+                capabilities.iter().copied(),
+                self.router.available_operations(&invoke_context),
+                session_id.is_some(),
+                working_dir.is_some(),
+            )
+        };
         let host = extension_host(
             Arc::new(RouterHostInvoker {
                 router: Arc::clone(&self.router),
@@ -407,6 +423,7 @@ impl ExtensionView {
             ))
         })?;
         input.generation_gate = generation.generation_gate.clone();
+        input.external_transport = generation.external_transport;
         input.public_http_dispatcher = Some(self.public_http_dispatcher_for_index(index));
         input.service_dispatcher = Some(super::service::ServiceDispatcher::for_index(
             index,
@@ -433,7 +450,7 @@ struct RouterHostInvoker {
 impl HostInvoker for RouterHostInvoker {
     async fn invoke(&self, operation: HostOperation, input: Value) -> Result<Value, HostError> {
         self.router
-            .invoke(operation.wire_name(), input, &self.invoke_context)
+            .invoke_operation(operation, input, &self.invoke_context)
             .await
             .map_err(HostError::from)
     }
@@ -445,7 +462,7 @@ impl HostInvoker for RouterHostInvoker {
     ) -> Result<ModelStream, HostError> {
         let stream = self
             .router
-            .invoke_event_stream(operation.wire_name(), input, &self.invoke_context)
+            .invoke_operation_stream(operation, input, &self.invoke_context)
             .await
             .map_err(HostError::from)?;
         Ok(ModelStream::from_stream(
@@ -507,6 +524,7 @@ mod tests {
                     service_dispatcher: None,
                     service_chain: Vec::new(),
                     cancellation: cancellation.clone(),
+                    external_transport: false,
                 },
             );
 

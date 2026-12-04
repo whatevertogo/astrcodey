@@ -25,6 +25,13 @@ pub trait Extension: Send + Sync {
         None
     }
 
+    /// True when calls are forwarded to an out-of-process transport adapter that builds its own
+    /// worker-side [`HostScope`](crate::host::internal::HostScope) and cancellation handling.
+    #[doc(hidden)]
+    fn uses_external_transport(&self) -> bool {
+        false
+    }
+
     fn register(&self, _registrar: &mut Registrar) {}
 
     /// Validate extension-owned configuration without changing runtime state.

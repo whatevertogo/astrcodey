@@ -111,8 +111,6 @@ struct StartupContextSnapshot {
 
 struct StartupEventExtension;
 
-struct UnhealthyExtension;
-
 struct StateProbeExtension;
 
 struct StateProbeTool;
@@ -1279,17 +1277,6 @@ impl Extension for StartupEventExtension {
 }
 
 #[async_trait::async_trait]
-impl Extension for UnhealthyExtension {
-    fn manifest(&self) -> ExtensionManifest {
-        extension_manifest("unhealthy", &[])
-    }
-
-    async fn health(&self) -> Result<(), ExtensionError> {
-        Err(ExtensionError::Internal("dependency unavailable".into()))
-    }
-}
-
-#[async_trait::async_trait]
 impl Extension for ManagedTaskExtension {
     fn manifest(&self) -> ExtensionManifest {
         extension_manifest("managed-task", &[])
@@ -2058,24 +2045,6 @@ async fn candidate_start_cannot_emit_host_events_before_publication() {
     assert!(event_rx.try_recv().is_err());
     assert!(runner.registered_extension_ids().await.is_empty());
     assert!(runner.shutdown().await.is_empty());
-}
-
-#[tokio::test]
-async fn check_health_reports_extension_failure() {
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    runner.register(Arc::new(UnhealthyExtension)).await.unwrap();
-
-    let reports = runner.check_health().await;
-
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].extension_id, "unhealthy");
-    assert!(!reports[0].is_healthy());
-    assert!(
-        reports[0]
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("dependency unavailable"))
-    );
 }
 
 #[tokio::test]
@@ -4088,12 +4057,12 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
 
     let runner = ExtensionRunner::builder(Duration::from_secs(1))
         .with_host_router(Arc::clone(&custom_router))
-        .with_runtime_change_publisher(move |_| {
-            let _keep = &publisher_captured;
-        })
-        .with_session_ops(Arc::clone(&session_ops))
-        .with_startup_event_channel(startup_tx)
         .build();
+    runner.bind_runtime_change_publisher(move |_| {
+        let _keep = &publisher_captured;
+    });
+    runner.bind_session_ops(Arc::clone(&session_ops));
+    runner.bind_startup_event_channel(startup_tx);
 
     assert!(Arc::ptr_eq(&runner.host_router(), &custom_router));
     assert!(runner.session_ops().is_some());

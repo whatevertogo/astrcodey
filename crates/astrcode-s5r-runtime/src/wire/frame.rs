@@ -7,9 +7,9 @@ use tokio::{
 };
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_FRAME_HEADER_BYTES: usize = 32;
+pub(crate) const MAX_FRAME_HEADER_BYTES: usize = 32;
 
-pub fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+pub(crate) fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge {
             size: payload.len(),
@@ -21,7 +21,7 @@ pub fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     Ok(frame)
 }
 
-pub fn parse_frame_header(header: &[u8]) -> Result<usize, FrameError> {
+pub(crate) fn parse_frame_header(header: &[u8]) -> Result<usize, FrameError> {
     let header = header.strip_suffix(b"\n").unwrap_or(header);
     if header.is_empty() {
         return Err(FrameError::InvalidHeader("empty frame header".into()));
@@ -96,22 +96,30 @@ pub trait FrameTransport: Send + Sync {
     async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError>;
 }
 
-pub struct StdioFrameTransport {
-    reader: Arc<Mutex<BufReader<ChildStdout>>>,
-    writer: Arc<Mutex<BufWriter<ChildStdin>>>,
+pub struct BufferedFrameTransport<R, W> {
+    reader: Arc<Mutex<BufReader<R>>>,
+    writer: Arc<Mutex<BufWriter<W>>>,
 }
 
-impl StdioFrameTransport {
-    pub fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
+impl<R, W> BufferedFrameTransport<R, W>
+where
+    R: AsyncRead,
+    W: AsyncWrite,
+{
+    pub fn from_io(reader: R, writer: W) -> Self {
         Self {
-            reader: Arc::new(Mutex::new(BufReader::new(stdout))),
-            writer: Arc::new(Mutex::new(BufWriter::new(stdin))),
+            reader: Arc::new(Mutex::new(BufReader::new(reader))),
+            writer: Arc::new(Mutex::new(BufWriter::new(writer))),
         }
     }
 }
 
 #[async_trait::async_trait]
-impl FrameTransport for StdioFrameTransport {
+impl<R, W> FrameTransport for BufferedFrameTransport<R, W>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
     async fn read_frame(&self) -> Result<Vec<u8>, FrameError> {
         read_frame_from(&mut *self.reader.lock().await).await
     }
@@ -121,34 +129,25 @@ impl FrameTransport for StdioFrameTransport {
     }
 }
 
-pub struct ProcessStdioTransport {
-    reader: Arc<Mutex<BufReader<Stdin>>>,
-    writer: Arc<Mutex<BufWriter<Stdout>>>,
+pub type StdioFrameTransport = BufferedFrameTransport<ChildStdout, ChildStdin>;
+
+impl StdioFrameTransport {
+    pub fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
+        Self::from_io(stdout, stdin)
+    }
 }
+
+pub type ProcessStdioTransport = BufferedFrameTransport<Stdin, Stdout>;
 
 impl ProcessStdioTransport {
     pub fn new() -> Self {
-        Self {
-            reader: Arc::new(Mutex::new(BufReader::new(tokio::io::stdin()))),
-            writer: Arc::new(Mutex::new(BufWriter::new(tokio::io::stdout()))),
-        }
+        Self::from_io(tokio::io::stdin(), tokio::io::stdout())
     }
 }
 
 impl Default for ProcessStdioTransport {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[async_trait::async_trait]
-impl FrameTransport for ProcessStdioTransport {
-    async fn read_frame(&self) -> Result<Vec<u8>, FrameError> {
-        read_frame_from(&mut *self.reader.lock().await).await
-    }
-
-    async fn write_frame(&self, payload: &[u8]) -> Result<(), FrameError> {
-        write_frame_to(&mut *self.writer.lock().await, payload).await
     }
 }
 

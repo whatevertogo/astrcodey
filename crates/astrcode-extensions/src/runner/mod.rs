@@ -36,7 +36,7 @@ use astrcode_extension_sdk::extension::{
     *,
 };
 use futures_util::FutureExt;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, mpsc};
 
 mod commands;
 mod custom_event_control;
@@ -62,16 +62,12 @@ pub use commands::{ResolvedCommandSurface, ResolvedSlashCommand, ShadowedSlashCo
 pub use custom_event_control::{
     CustomEventConsumerAction, CustomEventConsumerControlError, CustomEventConsumerStatus,
 };
+use custom_event_delivery::CustomEventBroker;
 pub use custom_event_delivery::CustomEventSession;
-use custom_event_delivery::{
-    CUSTOM_EVENT_CONCURRENCY, CustomEventConsumerMetricsMap, CustomEventLanes, CustomEventQuiescing,
-};
 use diagnostics::{
     ExtensionDiagnosticStage as DiagnosticStage, ExtensionStageOutcome as StageOutcome,
 };
-pub use diagnostics::{
-    ExtensionDiagnostics, ExtensionHealthReport, ExtensionStageDiagnostics, ExtensionStageStatus,
-};
+pub use diagnostics::{ExtensionDiagnostics, ExtensionStageDiagnostics, ExtensionStageStatus};
 pub(crate) use host_invoker::transport_invoke_context;
 use host_invoker::{ExtensionCallContextFactory, ExtensionCallContextInput};
 pub use http::ExtensionHttpDispatchResult;
@@ -110,10 +106,7 @@ pub struct ExtensionRunner {
     operation_timeout: Duration,
     retirements: RetirementSupervisor,
     failure_observers: parking_lot::Mutex<tokio::task::JoinSet<()>>,
-    custom_event_permits: Arc<Semaphore>,
-    custom_event_lanes: Arc<CustomEventLanes>,
-    custom_event_quiescing: Arc<CustomEventQuiescing>,
-    custom_event_metrics: CustomEventConsumerMetricsMap,
+    custom_events: CustomEventBroker,
     shutting_down: AtomicBool,
     command_surface_cache: CommandSurfaceCache,
 }
@@ -126,9 +119,6 @@ pub(crate) struct ExtensionView {
     diagnostics: Arc<parking_lot::RwLock<BTreeMap<String, ExtensionDiagnostics>>>,
     operation_timeout: Duration,
     call_context_factory: ExtensionCallContextFactory,
-    custom_event_permits: Arc<Semaphore>,
-    custom_event_lanes: Arc<CustomEventLanes>,
-    custom_event_quiescing: Arc<CustomEventQuiescing>,
 }
 
 /// Keybinding and status declarations captured from one stable runtime generation.
@@ -187,36 +177,12 @@ struct HostBindings {
 /// Builder for configuring host bindings before constructing an [`ExtensionRunner`].
 pub struct ExtensionRunnerBuilder {
     operation_timeout: Duration,
-    runtime_change_publisher: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    session_ops: Option<Arc<dyn SessionOperations>>,
-    startup_event_tx: Option<EventSender>,
     host_router: Option<Arc<crate::host_router::HostRouter>>,
 }
 
 impl ExtensionRunnerBuilder {
     pub fn with_host_router(mut self, router: Arc<crate::host_router::HostRouter>) -> Self {
         self.host_router = Some(router);
-        self
-    }
-
-    pub fn with_runtime_change_publisher(
-        mut self,
-        publish: impl Fn(u64) + Send + Sync + 'static,
-    ) -> Self {
-        self.runtime_change_publisher = Some(Arc::new(publish));
-        self
-    }
-
-    pub fn with_session_ops(mut self, ops: Arc<dyn SessionOperations>) -> Self {
-        self.session_ops = Some(ops);
-        self
-    }
-
-    pub fn with_startup_event_channel(
-        mut self,
-        event_tx: mpsc::UnboundedSender<EventPayload>,
-    ) -> Self {
-        self.startup_event_tx = Some(event_tx.into());
         self
     }
 
@@ -240,19 +206,16 @@ impl ExtensionRunnerBuilder {
                 publication_stable: Notify::new(),
             },
             bindings: parking_lot::RwLock::new(HostBindings {
-                runtime_change_publisher: self.runtime_change_publisher,
-                session_ops: Arc::new(StdRwLock::new(self.session_ops)),
-                startup_event_tx: self.startup_event_tx,
+                runtime_change_publisher: None,
+                session_ops: Arc::new(StdRwLock::new(None)),
+                startup_event_tx: None,
                 host_router,
             }),
             diagnostics: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
             operation_timeout: self.operation_timeout,
             retirements: RetirementSupervisor::new(),
             failure_observers: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
-            custom_event_permits: Arc::new(Semaphore::new(CUSTOM_EVENT_CONCURRENCY)),
-            custom_event_lanes: Arc::new(CustomEventLanes::default()),
-            custom_event_quiescing: Arc::new(CustomEventQuiescing::default()),
-            custom_event_metrics: CustomEventConsumerMetricsMap::default(),
+            custom_events: CustomEventBroker::default(),
             shutting_down: AtomicBool::new(false),
             command_surface_cache: CommandSurfaceCache::default(),
         }
@@ -486,12 +449,12 @@ impl PreparedExtensionGeneration {
             }
         }
 
-        log_handler_dispatch_order(&next);
         let publication = RuntimePublicationGuard::begin(
             &runner.registry.publication,
             &runner.registry.publication_stable,
         );
         let index = Arc::clone(&self.index);
+        log_handler_dispatch_order(&index);
         let generation = index.generation;
         runner.registry.publication.lock().pending_generation = Some(generation);
         for hosted in &next {
@@ -603,9 +566,6 @@ impl ExtensionRunner {
     pub fn builder(operation_timeout: Duration) -> ExtensionRunnerBuilder {
         ExtensionRunnerBuilder {
             operation_timeout,
-            runtime_change_publisher: None,
-            session_ops: None,
-            startup_event_tx: None,
             host_router: None,
         }
     }
@@ -759,6 +719,7 @@ impl ExtensionRunner {
                         generation_gate: generation_gate.clone(),
                         public_http_dispatcher: Some(public_http_dispatcher.clone()),
                         service_dispatcher: Some(service_dispatcher.clone()),
+                        external_transport: ext.uses_external_transport(),
                         ..ExtensionCallContextInput::unscoped(tasks.cancellation())
                     },
                 ),
@@ -1449,6 +1410,7 @@ impl ExtensionRunner {
                         generation_gate: generation_gate.clone(),
                         public_http_dispatcher: Some(public_http_dispatcher.clone()),
                         service_dispatcher: Some(service_dispatcher.clone()),
+                        external_transport: extension.uses_external_transport(),
                         ..ExtensionCallContextInput::unscoped(tasks.cancellation())
                     },
                 ),
@@ -1567,7 +1529,6 @@ impl ExtensionRunner {
         extensions: &[HostedExtension],
         before_stable: impl FnOnce(u64),
     ) {
-        log_handler_dispatch_order(extensions);
         let _publication = RuntimePublicationGuard::begin(
             &self.registry.publication,
             &self.registry.publication_stable,
@@ -1579,6 +1540,7 @@ impl ExtensionRunner {
             generation
         };
         let index = Arc::new(build_handler_index(extensions, generation));
+        log_handler_dispatch_order(&index);
         for hosted in extensions {
             hosted.public_http_dispatcher.bind(&index);
             hosted.supervisor.mark_ready(generation);
@@ -1934,12 +1896,6 @@ impl ExtensionView {
             return Ok(ProviderResult::Allow);
         };
 
-        enum ProviderDelta {
-            Unchanged,
-            Appended(Vec<astrcode_core::llm::LlmMessage>),
-            Replaced,
-        }
-
         let mut ctx = ctx;
         let mut delta = ProviderDelta::Unchanged;
         for (extension_id, mode, handler) in handlers {
@@ -1965,33 +1921,15 @@ impl ExtensionView {
                     return Ok(ProviderResult::Block { reason });
                 },
                 ProviderResult::ReplaceMessages { messages } => {
-                    replace_provider_messages(&mut ctx, messages);
-                    delta = ProviderDelta::Replaced;
+                    delta.apply_replace(&mut ctx, messages);
                 },
                 ProviderResult::AppendMessages { messages } => {
-                    match &mut delta {
-                        ProviderDelta::Unchanged => {
-                            delta = ProviderDelta::Appended(messages.clone())
-                        },
-                        ProviderDelta::Appended(acc) => acc.extend(messages.iter().cloned()),
-                        ProviderDelta::Replaced => {},
-                    }
-                    append_provider_messages(&mut ctx, messages);
+                    delta.apply_append(&mut ctx, messages);
                 },
                 ProviderResult::Allow => {},
             }
         }
-        match delta {
-            ProviderDelta::Unchanged => Ok(ProviderResult::Allow),
-            ProviderDelta::Appended(messages) => Ok(ProviderResult::AppendMessages { messages }),
-            ProviderDelta::Replaced => Ok(ProviderResult::ReplaceMessages {
-                messages: ctx
-                    .shared_messages()
-                    .iter()
-                    .map(|message| (**message).clone())
-                    .collect(),
-            }),
-        }
+        Ok(delta.into_result(&ctx))
     }
 
     /// Prepare request-local provider contributions without consuming their backing state.
@@ -1999,12 +1937,6 @@ impl ExtensionView {
         &self,
         ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, ExtensionError> {
-        enum ProviderDelta {
-            Unchanged,
-            Appended(Vec<astrcode_core::llm::LlmMessage>),
-            Replaced,
-        }
-
         let mut ctx = ctx;
         let mut delta = ProviderDelta::Unchanged;
         match self
@@ -2017,12 +1949,10 @@ impl ExtensionView {
                 ));
             },
             ProviderResult::ReplaceMessages { messages } => {
-                replace_provider_messages(&mut ctx, messages);
-                delta = ProviderDelta::Replaced;
+                delta.apply_replace(&mut ctx, messages);
             },
             ProviderResult::AppendMessages { messages } => {
-                delta = ProviderDelta::Appended(messages.clone());
-                append_provider_messages(&mut ctx, messages);
+                delta.apply_append(&mut ctx, messages);
             },
             ProviderResult::Allow => {},
         }
@@ -2052,38 +1982,66 @@ impl ExtensionView {
             match effect {
                 PreparedProviderEffect::Unchanged => {},
                 PreparedProviderEffect::ReplaceMessages(messages) => {
-                    replace_provider_messages(&mut ctx, messages);
-                    delta = ProviderDelta::Replaced;
+                    delta.apply_replace(&mut ctx, messages);
                 },
                 PreparedProviderEffect::AppendMessages(messages) => {
-                    match &mut delta {
-                        ProviderDelta::Unchanged => {
-                            delta = ProviderDelta::Appended(messages.clone())
-                        },
-                        ProviderDelta::Appended(acc) => acc.extend(messages.iter().cloned()),
-                        ProviderDelta::Replaced => {},
-                    }
-                    append_provider_messages(&mut ctx, messages);
+                    delta.apply_append(&mut ctx, messages);
                 },
             }
         }
-        let result = match delta {
-            ProviderDelta::Unchanged => ProviderResult::Allow,
-            ProviderDelta::Appended(messages) => ProviderResult::AppendMessages { messages },
-            ProviderDelta::Replaced => ProviderResult::ReplaceMessages {
+        let result = delta.into_result(&ctx);
+        Ok(ProviderRequestPreparation::from_runtime(
+            result,
+            acknowledgements,
+        ))
+    }
+}
+
+enum ProviderDelta {
+    Unchanged,
+    Appended(Vec<astrcode_core::llm::LlmMessage>),
+    Replaced,
+}
+
+impl ProviderDelta {
+    fn apply_replace(
+        &mut self,
+        ctx: &mut RuntimeProviderContext,
+        messages: Vec<astrcode_core::llm::LlmMessage>,
+    ) {
+        replace_provider_messages(ctx, messages);
+        *self = Self::Replaced;
+    }
+
+    fn apply_append(
+        &mut self,
+        ctx: &mut RuntimeProviderContext,
+        messages: Vec<astrcode_core::llm::LlmMessage>,
+    ) {
+        match self {
+            Self::Unchanged => *self = Self::Appended(messages.clone()),
+            Self::Appended(acc) => acc.extend(messages.iter().cloned()),
+            Self::Replaced => {},
+        }
+        append_provider_messages(ctx, messages);
+    }
+
+    fn into_result(self, ctx: &RuntimeProviderContext) -> ProviderResult {
+        match self {
+            Self::Unchanged => ProviderResult::Allow,
+            Self::Appended(messages) => ProviderResult::AppendMessages { messages },
+            Self::Replaced => ProviderResult::ReplaceMessages {
                 messages: ctx
                     .shared_messages()
                     .iter()
                     .map(|message| (**message).clone())
                     .collect(),
             },
-        };
-        Ok(ProviderRequestPreparation::from_runtime(
-            result,
-            acknowledgements,
-        ))
+        }
     }
+}
 
+impl ExtensionView {
     /// Acknowledge every contribution prepared by this exact extension view.
     pub(crate) async fn acknowledge_provider_request(
         &self,
@@ -2385,9 +2343,6 @@ impl ExtensionRunner {
             diagnostics: Arc::clone(&self.diagnostics),
             operation_timeout: self.operation_timeout,
             call_context_factory: self.extension_call_context_factory(),
-            custom_event_permits: Arc::clone(&self.custom_event_permits),
-            custom_event_lanes: Arc::clone(&self.custom_event_lanes),
-            custom_event_quiescing: Arc::clone(&self.custom_event_quiescing),
         })
     }
 

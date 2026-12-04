@@ -23,6 +23,7 @@ type PrioritizedEvent<K, T> = (K, i32, T);
 pub(super) struct ExtensionGenerationEntry {
     pub(super) extension_id: Arc<str>,
     pub(super) instance_id: crate::host_router::ExtensionInstanceId,
+    pub(super) external_transport: bool,
     pub(super) generation_gate: crate::host_router::ExtensionGenerationGate,
     pub(super) capabilities: Arc<[ExtensionCapability]>,
     pub(super) service_permissions: std::collections::BTreeSet<ServiceKey>,
@@ -122,6 +123,7 @@ pub(super) fn build_handler_index<'a>(
         let generation_entry = Arc::new(ExtensionGenerationEntry {
             extension_id: Arc::from(extension_id.as_str()),
             instance_id: hosted.instance_id,
+            external_transport: hosted.extension.uses_external_transport(),
             generation_gate: hosted.generation_gate.clone(),
             capabilities: Arc::from(manifest.capabilities()),
             service_permissions: manifest.author.effective_service_permissions(),
@@ -315,90 +317,82 @@ where
 /// 排查「我的 hook 没生效 / 顺序不对」时打开 `RUST_LOG=astrcode_extensions=debug`
 /// 即可看到每次 register 后的最终调度表。同优先级的 hook 按 extension id
 /// 升序、再按该 extension 内的注册顺序调度。
-pub(super) fn log_handler_dispatch_order(extensions: &[HostedExtension]) {
+pub(super) fn log_handler_dispatch_order(index: &HandlerIndex) {
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
 
-    let mut transform: Vec<(&str, i32, ToolHookTarget)> = Vec::new();
-    let mut pre: Vec<(&str, i32, ToolHookTarget)> = Vec::new();
-    let mut post: Vec<(&str, i32, HookMode, ToolHookTarget)> = Vec::new();
-    let mut provider: Vec<(&str, ProviderEvent, i32, HookMode)> = Vec::new();
-    let mut prompt: Vec<(&str, i32)> = Vec::new();
-    let mut pre_compact: Vec<(&str, i32)> = Vec::new();
-    let mut post_compact: Vec<(&str, i32)> = Vec::new();
-    let mut lifecycle: Vec<(&str, LifecycleEvent, i32, HookMode)> = Vec::new();
-
-    let mut ordered_extensions = extensions.iter().collect::<Vec<_>>();
-    ordered_extensions.sort_by(|left, right| left.manifest.id().cmp(right.manifest.id()));
-
-    for hosted in ordered_extensions {
-        let manifest = &hosted.manifest;
-        let registrations = &manifest.registrations;
-        let id = manifest.id();
-        for registration in registrations.tool_input_transforms() {
-            transform.push((id, registration.priority, registration.target.clone()));
-        }
-        for registration in registrations.pre_tool_use() {
-            pre.push((id, registration.priority, registration.target.clone()));
-        }
-        for registration in registrations.post_tool_use() {
-            post.push((
-                id,
-                registration.priority,
-                registration.mode,
-                registration.target.clone(),
-            ));
-        }
-        for (event, mode, priority, _) in registrations.provider() {
-            provider.push((id, *event, *priority, *mode));
-        }
-        for (priority, _) in registrations.prompt_build() {
-            prompt.push((id, *priority));
-        }
-        for (priority, _) in registrations.pre_compact() {
-            pre_compact.push((id, *priority));
-        }
-        for (priority, _) in registrations.post_compact() {
-            post_compact.push((id, *priority));
-        }
-        for (event, mode, priority, _) in registrations.lifecycle() {
-            lifecycle.push((id, event.clone(), *priority, *mode));
-        }
+    if !index.tool_input_transform.is_empty() {
+        let order = index
+            .tool_input_transform
+            .iter()
+            .map(|(id, target, _)| (id.as_str(), target))
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "tool_input_transform dispatch order");
     }
-
-    transform.sort_by_key(|x| std::cmp::Reverse(x.1));
-    pre.sort_by_key(|x| std::cmp::Reverse(x.1));
-    post.sort_by_key(|x| std::cmp::Reverse(x.1));
-    provider.sort_by_key(|x| std::cmp::Reverse(x.2));
-    prompt.sort_by_key(|x| std::cmp::Reverse(x.1));
-    pre_compact.sort_by_key(|x| std::cmp::Reverse(x.1));
-    post_compact.sort_by_key(|x| std::cmp::Reverse(x.1));
-    lifecycle.sort_by_key(|x| std::cmp::Reverse(x.2));
-
-    if !transform.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?transform, "tool_input_transform dispatch order");
+    if !index.pre_tool_use.is_empty() {
+        let order = index
+            .pre_tool_use
+            .iter()
+            .map(|(id, target, _)| (id.as_str(), target))
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "pre_tool_use dispatch order");
     }
-    if !pre.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?pre, "pre_tool_use dispatch order");
+    if !index.post_tool_use.is_empty() {
+        let order = index
+            .post_tool_use
+            .iter()
+            .map(|(id, mode, target, _)| (id.as_str(), *mode, target))
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "post_tool_use dispatch order");
     }
-    if !post.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?post, "post_tool_use dispatch order");
+    if !index.provider.is_empty() {
+        let order = index
+            .provider
+            .iter()
+            .flat_map(|(event, handlers)| {
+                handlers
+                    .iter()
+                    .map(move |(id, mode, _)| (*event, id.as_str(), *mode))
+            })
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "provider dispatch order");
     }
-    if !provider.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?provider, "provider dispatch order");
+    if !index.prompt_build.is_empty() {
+        let order = index
+            .prompt_build
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "prompt_build dispatch order");
     }
-    if !prompt.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?prompt, "prompt_build dispatch order");
+    if !index.pre_compact.is_empty() {
+        let order = index
+            .pre_compact
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "pre_compact dispatch order");
     }
-    if !pre_compact.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?pre_compact, "pre_compact dispatch order");
+    if !index.post_compact.is_empty() {
+        let order = index
+            .post_compact
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "post_compact dispatch order");
     }
-    if !post_compact.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?post_compact, "post_compact dispatch order");
-    }
-    if !lifecycle.is_empty() {
-        tracing::debug!(target: "astrcode_extensions", order = ?lifecycle, "lifecycle dispatch order");
+    if !index.lifecycle.is_empty() {
+        let order = index
+            .lifecycle
+            .iter()
+            .flat_map(|(event, handlers)| {
+                handlers
+                    .iter()
+                    .map(move |(id, mode, _)| (event, id.as_str(), *mode))
+            })
+            .collect::<Vec<_>>();
+        tracing::debug!(target: "astrcode_extensions", ?order, "lifecycle dispatch order");
     }
 }
 

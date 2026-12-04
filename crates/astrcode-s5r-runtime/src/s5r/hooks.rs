@@ -9,17 +9,20 @@
 use astrcode_extension_sdk::{
     config::ModelSelection,
     extension::{
-        CompactTrigger, ContinueAfterStopResult, HookResult, PostToolUseResult, PreCompactResult,
-        PreToolUseResult, PromptContributions, ProviderResult, ToolInputTransformResult,
+        CompactContributions, CompactTrigger, ContinueAfterStopResult, ExtensionError, HookResult,
+        PostToolUseResult, PreCompactResult, PreToolUseResult, PreparedProviderContribution,
+        PreparedProviderEffect, PromptContributions, ProviderContributionId, ProviderResult,
+        ToolInputTransformResult,
     },
     llm::LlmMessage,
     tool::{ToolDefinition, ToolResult},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::wire::{
-    ErrorPayload, HandlerEffect, HandlerResult, ProviderContributionData, WireErrorCode,
+    ErrorPayload, HandlerEffect, HandlerResult, ProviderContributionData,
+    ProviderContributionEffect, WireErrorCode,
 };
 
 /// Wire input for the `pre_tool_use` and `tool_input_transform` hooks.
@@ -143,13 +146,69 @@ pub struct LifecycleHookInput {
     pub mid_turn_user_messages_synced: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlockEffectData {
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AskEffectData {
+    prompt: String,
+    #[serde(default)]
+    rule_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplaceToolInputData {
+    tool_input: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModifyToolOutcomeData {
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProviderMessagesData {
+    messages: Vec<LlmMessage>,
+}
+
+fn unexpected_effect(handler: &str, effect: HandlerEffect) -> ExtensionError {
+    ExtensionError::Internal(format!(
+        "unexpected {effect:?} effect from {handler} handler"
+    ))
+}
+
+fn decode_effect_data<T: DeserializeOwned>(
+    result: &HandlerResult,
+    label: &str,
+) -> Result<T, ExtensionError> {
+    result
+        .decode_data()
+        .map_err(|error| ExtensionError::Internal(format!("parse {label}: {error}")))
+}
+
 impl From<HookResult> for HandlerResult {
     fn from(result: HookResult) -> Self {
         match result {
             HookResult::Allow => Self::ok(),
             HookResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!({ "reason": reason }))
+                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
             },
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for HookResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Allow),
+            HandlerEffect::Block => Ok(Self::Block {
+                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+            }),
+            effect => Err(unexpected_effect("lifecycle", effect)),
         }
     }
 }
@@ -159,12 +218,33 @@ impl From<PreToolUseResult> for HandlerResult {
         match result {
             PreToolUseResult::Allow => Self::ok(),
             PreToolUseResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!({ "reason": reason }))
+                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
             },
             PreToolUseResult::Ask { prompt, rule_key } => Self::effect(
                 HandlerEffect::Ask,
-                json!({ "prompt": prompt, "rule_key": rule_key }),
+                json!(AskEffectData { prompt, rule_key }),
             ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for PreToolUseResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Allow),
+            HandlerEffect::Block => Ok(Self::Block {
+                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+            }),
+            HandlerEffect::Ask => {
+                let ask = decode_effect_data::<AskEffectData>(result, "ask payload")?;
+                Ok(Self::Ask {
+                    prompt: ask.prompt,
+                    rule_key: ask.rule_key,
+                })
+            },
+            effect => Err(unexpected_effect("pre_tool_use", effect)),
         }
     }
 }
@@ -175,8 +255,26 @@ impl From<ToolInputTransformResult> for HandlerResult {
             ToolInputTransformResult::Unchanged => Self::ok(),
             ToolInputTransformResult::Replace { tool_input } => Self::effect(
                 HandlerEffect::ReplaceToolInput,
-                json!({ "tool_input": tool_input }),
+                json!(ReplaceToolInputData { tool_input }),
             ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for ToolInputTransformResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Unchanged),
+            HandlerEffect::ReplaceToolInput => Ok(Self::Replace {
+                tool_input: decode_effect_data::<ReplaceToolInputData>(
+                    result,
+                    "replace_tool_input payload",
+                )?
+                .tool_input,
+            }),
+            effect => Err(unexpected_effect("tool_input_transform", effect)),
         }
     }
 }
@@ -186,13 +284,35 @@ impl From<PostToolUseResult> for HandlerResult {
         match result {
             PostToolUseResult::Allow => Self::ok(),
             PostToolUseResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!({ "reason": reason }))
+                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
             },
             // The host only reads `data.content`; structured fields such as `is_error` are
             // preserved by the host and cannot be overridden by the hook.
-            PostToolUseResult::ModifyResult { content } => {
-                Self::effect(HandlerEffect::ToolOutcome, json!({ "content": content }))
-            },
+            PostToolUseResult::ModifyResult { content } => Self::effect(
+                HandlerEffect::ToolOutcome,
+                json!(ModifyToolOutcomeData { content }),
+            ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for PostToolUseResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Allow),
+            HandlerEffect::Block => Ok(Self::Block {
+                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+            }),
+            HandlerEffect::ToolOutcome => Ok(Self::ModifyResult {
+                content: decode_effect_data::<ModifyToolOutcomeData>(
+                    result,
+                    "tool_outcome payload",
+                )?
+                .content,
+            }),
+            effect => Err(unexpected_effect("post_tool_use", effect)),
         }
     }
 }
@@ -202,16 +322,36 @@ impl From<ProviderResult> for HandlerResult {
         match result {
             ProviderResult::Allow => Self::ok(),
             ProviderResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!({ "reason": reason }))
+                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
             },
             ProviderResult::ReplaceMessages { messages } => Self::effect(
                 HandlerEffect::ReplaceMessages,
-                json!({ "messages": messages }),
+                json!(ProviderMessagesData { messages }),
             ),
             ProviderResult::AppendMessages { messages } => Self::effect(
                 HandlerEffect::AppendMessages,
-                json!({ "messages": messages }),
+                json!(ProviderMessagesData { messages }),
             ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for ProviderResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Allow),
+            HandlerEffect::Block => Ok(Self::Block {
+                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+            }),
+            HandlerEffect::ReplaceMessages => Ok(Self::ReplaceMessages {
+                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
+            }),
+            HandlerEffect::AppendMessages => Ok(Self::AppendMessages {
+                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
+            }),
+            effect => Err(unexpected_effect("provider", effect)),
         }
     }
 }
@@ -223,6 +363,30 @@ impl From<ContinueAfterStopResult> for HandlerResult {
             ContinueAfterStopResult::ContinueOneStep => {
                 Self::effect(HandlerEffect::ContinueOneStep, Value::Null)
             },
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for ContinueAfterStopResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::ContinueOneStep => Ok(Self::ContinueOneStep),
+            HandlerEffect::Ok => Ok(Self::EndTurn),
+            effect => Err(unexpected_effect("continue_after_stop", effect)),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for PromptContributions {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::default()),
+            HandlerEffect::PromptContributions => decode_effect_data(result, "PromptContributions"),
+            effect => Err(unexpected_effect("prompt_build", effect)),
         }
     }
 }
@@ -251,6 +415,67 @@ impl TryFrom<PreCompactResult> for HandlerResult {
             )),
         }
     }
+}
+
+impl TryFrom<&HandlerResult> for PreCompactResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok if result.data.is_null() => Ok(Self::Allow),
+            HandlerEffect::Ok => Err(ExtensionError::Internal(
+                "pre_compact allow result must return no data".into(),
+            )),
+            HandlerEffect::CompactContributions => {
+                let contributions: CompactContributions =
+                    decode_effect_data(result, "CompactContributions")?;
+                Ok(Self::Contributions(contributions))
+            },
+            effect => Err(unexpected_effect("pre_compact", effect)),
+        }
+    }
+}
+
+pub fn decode_post_compact_result(result: &HandlerResult) -> Result<(), ExtensionError> {
+    if result.effect != HandlerEffect::Ok {
+        return Err(unexpected_effect("post_compact", result.effect));
+    }
+    if !result.data.is_null() {
+        return Err(ExtensionError::Internal(
+            "post_compact notification must return no data".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn provider_contribution_from_wire(
+    result: &HandlerResult,
+) -> Result<Option<PreparedProviderContribution>, ExtensionError> {
+    if result.effect == HandlerEffect::Ok {
+        return Ok(None);
+    }
+    if result.effect != HandlerEffect::ProviderContribution {
+        return Err(unexpected_effect("provider_contribution", result.effect));
+    }
+    let data: ProviderContributionData = decode_effect_data(result, "provider contribution")?;
+    if data.contribution_id.trim().is_empty() {
+        return Err(ExtensionError::Internal(
+            "provider contribution id cannot be empty".into(),
+        ));
+    }
+    let effect = match data.effect {
+        ProviderContributionEffect::Unchanged {} => PreparedProviderEffect::Unchanged,
+        ProviderContributionEffect::ReplaceMessages { messages } => {
+            PreparedProviderEffect::ReplaceMessages(messages)
+        },
+        ProviderContributionEffect::AppendMessages { messages } => {
+            PreparedProviderEffect::AppendMessages(messages)
+        },
+    };
+    Ok(Some(PreparedProviderContribution::new(
+        ProviderContributionId::new(data.contribution_id),
+        effect,
+    )))
 }
 
 /// Wire mapping for `prompt_build` results: empty contributions collapse to `ok`, avoiding a

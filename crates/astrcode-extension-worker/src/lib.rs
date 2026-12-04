@@ -67,10 +67,7 @@ pub mod worker_prelude {
         model_stream::{ModelStream, ModelStreamEvent},
         session::tool_selection_to_dto,
         tool::{HostResource, ResourceAccess, ToolPlan, ToolPresentation, ToolResult},
-        wire::{
-            ErrorPayload,
-            session::{SessionMessageOriginDto, SessionPhaseDto, SessionToolSelectionDto},
-        },
+        wire::ErrorPayload,
         // worker 模块的 pub 面(HostClient、Host* DTO、context、handler 构造器)即
         // worker 作者面,在此整体导出,避免两处手工清单漂移。
         worker::*,

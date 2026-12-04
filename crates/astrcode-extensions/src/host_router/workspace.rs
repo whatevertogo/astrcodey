@@ -11,7 +11,7 @@ use astrcode_core::{
         has_sensitive_path_component, is_sensitive_path_component,
         pattern_explicitly_targets_sensitive_path,
     },
-    tool::{FileObservation, FileObservationStore},
+    tool::{FileObservation, FileObservationStore, access::ResourceAccess},
 };
 use astrcode_extension_sdk::{
     extension::{ExtensionCapability, ExtensionTasks},
@@ -20,13 +20,14 @@ use astrcode_extension_sdk::{
         HOST_WORKSPACE_GREP_DEFAULT_MAX_LINE_CHARS, HOST_WORKSPACE_GREP_DEFAULT_MAX_MATCHES,
         HOST_WORKSPACE_LIST_DEFAULT_LIMIT, HOST_WORKSPACE_MAX_DIFF_BYTES,
         HOST_WORKSPACE_MAX_FILE_BYTES, HOST_WORKSPACE_MAX_IMAGE_BYTES,
-        HOST_WORKSPACE_MAX_TEXT_OUTPUT_BYTES, HostOperation, HostWorkspaceEditOutput,
-        HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
-        HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry, HostWorkspaceGrepMode,
-        HostWorkspaceGrepOutput, HostWorkspaceGrepRequest, HostWorkspaceListEntry,
-        HostWorkspaceListOutput, HostWorkspaceListRequest, HostWorkspaceReadOutput,
-        HostWorkspaceReadRequest, HostWorkspaceTextChange, HostWorkspaceTextEdit,
-        HostWorkspaceWriteOutput, HostWorkspaceWriteRequest, internal::HostOperationGroup,
+        HOST_WORKSPACE_MAX_TEXT_OUTPUT_BYTES, HostOperation, HostWorkspaceApplyPatchRequest,
+        HostWorkspaceEditOutput, HostWorkspaceEditRequest, HostWorkspaceGlobOutput,
+        HostWorkspaceGlobRequest, HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry,
+        HostWorkspaceGrepMode, HostWorkspaceGrepOutput, HostWorkspaceGrepRequest,
+        HostWorkspaceListEntry, HostWorkspaceListOutput, HostWorkspaceListRequest,
+        HostWorkspaceReadOutput, HostWorkspaceReadRequest, HostWorkspaceTextChange,
+        HostWorkspaceTextEdit, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
+        analyze_unified_diff_paths, internal::HostOperationGroup,
     },
     hostpaths::write_file_atomic_bytes,
     wire::{ErrorPayload, WireErrorCode},
@@ -35,13 +36,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use globset::{Glob, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder};
 use regex::{Regex, RegexBuilder};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
 use super::{
-    InvokeContext, ParsedInvokeInput, backend_unavailable, invalid_group_operation, io_error,
+    InvokeContext, backend_unavailable, enforce_resource_lease, invalid_group_operation, io_error,
     parse_owned_wire_request,
     path::{
         canonicalize_host_path, canonicalize_workspace_path, validate_absolute_path_components,
@@ -78,7 +79,7 @@ impl WorkspaceGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: ParsedInvokeInput,
+        input: Value,
         context: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
         let root = self.root(context.working_dir.as_deref())?.to_owned();
@@ -88,20 +89,27 @@ impl WorkspaceGroup {
             && context
                 .declared_capabilities
                 .contains(&ExtensionCapability::WorkspaceSensitivePaths);
+        let check_lease = |accesses: &[ResourceAccess]| -> Result<(), ErrorPayload> {
+            enforce_resource_lease(operation, context, accesses)
+        };
+        let workspace_path = |path: &str| PathBuf::from(&root).join(path);
+
         match operation {
             HostOperation::WorkspaceApplyPatch => {
-                let request = match input {
-                    ParsedInvokeInput::WorkspaceApplyPatch(request) => request,
-                    ParsedInvokeInput::Raw(raw) => {
-                        parse_owned_wire_request(raw, operation.wire_name())?
-                    },
-                    _ => {
-                        return Err(invalid_group_operation(
-                            operation,
-                            HostOperationGroup::Workspace,
-                        ));
-                    },
-                };
+                let request: HostWorkspaceApplyPatchRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                if context.resource_lease.is_some() {
+                    let paths = analyze_unified_diff_paths(&request.patch).map_err(|error| {
+                        ErrorPayload::new(WireErrorCode::InvalidInput, error.to_string())
+                    })?;
+                    let accesses = paths
+                        .into_iter()
+                        .flat_map(|paths| [paths.old_path, paths.new_path])
+                        .flatten()
+                        .map(|path| ResourceAccess::read_write_file(workspace_path(&path)))
+                        .collect::<Vec<_>>();
+                    check_lease(&accesses)?;
+                }
                 let observations = context.file_observation_store.clone();
                 run_persistent_workspace_request(
                     context.tasks.as_ref(),
@@ -122,9 +130,11 @@ impl WorkspaceGroup {
                 .await
             },
             HostOperation::WorkspaceRead => {
-                let raw = input.into_raw()?;
+                let request: HostWorkspaceReadRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                check_lease(&[ResourceAccess::read_file(workspace_path(&request.path))])?;
                 let observations = context.file_observation_store.clone();
-                run_workspace_io(operation, raw, root, move |root, request, name| {
+                run_workspace_request(operation, request, root, move |root, request, name| {
                     read_with_access(
                         root,
                         request,
@@ -136,39 +146,45 @@ impl WorkspaceGroup {
                 .await
             },
             HostOperation::WorkspaceList => {
-                let raw = input.into_raw()?;
-                run_workspace_io(operation, raw, root, move |root, request, name| {
+                let request: HostWorkspaceListRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                check_lease(&[ResourceAccess::search_file(
+                    workspace_path(&request.path),
+                    true,
+                )])?;
+                run_workspace_request(operation, request, root, move |root, request, name| {
                     list_with_access(root, request, name, allow_sensitive_paths)
                 })
                 .await
             },
             HostOperation::WorkspaceGrep => {
-                let raw = input.into_raw()?;
-                run_workspace_io(operation, raw, root, move |root, request, name| {
+                let request: HostWorkspaceGrepRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                check_lease(&[ResourceAccess::search_file(
+                    workspace_path(request.path.as_deref().unwrap_or(".")),
+                    true,
+                )])?;
+                run_workspace_request(operation, request, root, move |root, request, name| {
                     grep_with_access(root, request, name, allow_sensitive_paths)
                 })
                 .await
             },
             HostOperation::WorkspaceGlob => {
-                let raw = input.into_raw()?;
-                run_workspace_io(operation, raw, root, move |root, request, name| {
+                let request: HostWorkspaceGlobRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                check_lease(&[ResourceAccess::search_file(
+                    workspace_path(request.root.as_deref().unwrap_or(".")),
+                    true,
+                )])?;
+                run_workspace_request(operation, request, root, move |root, request, name| {
                     glob_with_access(root, request, name, allow_sensitive_paths)
                 })
                 .await
             },
             HostOperation::WorkspaceWrite => {
-                let request = match input {
-                    ParsedInvokeInput::WorkspaceWrite(request) => request,
-                    ParsedInvokeInput::Raw(raw) => {
-                        parse_owned_wire_request(raw, operation.wire_name())?
-                    },
-                    _ => {
-                        return Err(invalid_group_operation(
-                            operation,
-                            HostOperationGroup::Workspace,
-                        ));
-                    },
-                };
+                let request: HostWorkspaceWriteRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                check_lease(&[ResourceAccess::write_file(workspace_path(&request.path))])?;
                 let observations = context.file_observation_store.clone();
                 run_persistent_workspace_request(
                     context.tasks.as_ref(),
@@ -189,18 +205,11 @@ impl WorkspaceGroup {
                 .await
             },
             HostOperation::WorkspaceEdit => {
-                let request = match input {
-                    ParsedInvokeInput::WorkspaceEdit(request) => request,
-                    ParsedInvokeInput::Raw(raw) => {
-                        parse_owned_wire_request(raw, operation.wire_name())?
-                    },
-                    _ => {
-                        return Err(invalid_group_operation(
-                            operation,
-                            HostOperationGroup::Workspace,
-                        ));
-                    },
-                };
+                let request: HostWorkspaceEditRequest =
+                    parse_owned_wire_request(input, operation.wire_name())?;
+                check_lease(&[ResourceAccess::read_write_file(workspace_path(
+                    &request.path,
+                ))])?;
                 let observations = context.file_observation_store.clone();
                 run_persistent_workspace_request(
                     context.tasks.as_ref(),
@@ -238,18 +247,17 @@ impl WorkspaceGroup {
     }
 }
 
-async fn run_workspace_io<Request, Output>(
+async fn run_workspace_request<Request, Output>(
     operation: HostOperation,
-    input: Value,
+    request: Request,
     root: String,
     handler: impl FnOnce(&str, Request, &'static str) -> Result<Output, ErrorPayload> + Send + 'static,
 ) -> Result<Value, ErrorPayload>
 where
-    Request: DeserializeOwned + Send + 'static,
+    Request: Send + 'static,
     Output: Serialize + Send + 'static,
 {
     let name = operation.wire_name();
-    let request = parse_owned_wire_request(input, name)?;
     let output = run_blocking_io(move || handler(&root, request, name)).await?;
     serialize_wire_response(output, name)
 }
@@ -1762,7 +1770,7 @@ fn capture_observation(path: &Path) -> Result<FileObservation, ErrorPayload> {
         path: path.to_string_lossy().into_owned(),
         bytes: metadata.len(),
         modified_unix_nanos,
-        content_fingerprint: crate::encode_lower_hex(&hasher.finalize()),
+        content_fingerprint: astrcode_core::types::encode_lower_hex(&hasher.finalize()),
     })
 }
 

@@ -136,6 +136,7 @@ impl ServiceDispatcher {
             service_dispatcher: Some(Self::for_index(&index, self.factory.clone(), self.timeout)),
             service_chain: chain,
             cancellation,
+            external_transport: provider.external_transport,
         };
         let call = self.factory.make_extension_call_context(
             &provider.extension_id,

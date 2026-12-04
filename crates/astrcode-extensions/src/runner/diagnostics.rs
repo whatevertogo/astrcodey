@@ -46,54 +46,7 @@ pub(super) enum ExtensionStageOutcome {
     Skipped,
 }
 
-/// 一次主动健康检查的扩展级结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtensionHealthReport {
-    pub extension_id: String,
-    pub error: Option<String>,
-}
-
-impl ExtensionHealthReport {
-    pub fn is_healthy(&self) -> bool {
-        self.error.is_none()
-    }
-}
-
 impl ExtensionRunner {
-    /// 主动采样已运行扩展的健康状态，不创建后台轮询任务。
-    pub async fn check_health(&self) -> Vec<ExtensionHealthReport> {
-        let (_generation_pin, extensions) = loop {
-            let generation_pin = self.extension_view().await;
-            let registered = self.registry.extensions.read().await;
-            let publication = self.registry.publication.lock();
-            if publication.is_stable_generation(generation_pin.generation()) {
-                let extensions = registered
-                    .iter()
-                    .map(|hosted| {
-                        (
-                            hosted.manifest.id().to_owned(),
-                            std::sync::Arc::clone(&hosted.extension),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                break (generation_pin, extensions);
-            }
-        };
-        let mut reports = Vec::with_capacity(extensions.len());
-        for (extension_id, extension) in extensions {
-            let error = self
-                .run_with_timeout(extension.health())
-                .await
-                .err()
-                .map(|error| error.to_string());
-            reports.push(ExtensionHealthReport {
-                extension_id,
-                error,
-            });
-        }
-        reports
-    }
-
     pub(crate) fn record_extension_load_success(
         &self,
         extension_id: &str,

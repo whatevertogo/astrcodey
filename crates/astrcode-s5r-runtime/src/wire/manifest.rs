@@ -79,44 +79,155 @@ pub enum ManifestToolMode {
     Sequential,
 }
 
-/// Hook subscription declaration in an S5R manifest.
-///
-/// The event name is carried by the variant tag (the `on` field); payloads differ per family:
-/// only tool hooks carry `tools`, and only continue_after_stop carries `options`. Invalid field
-/// combinations are rejected at deserialization time and are unrepresentable in the type; legal
-/// payloads have the same JSON shape as the old flat format, so old and new host/worker builds
-/// can be deployed interchangeably.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "on", rename_all = "snake_case")]
-pub enum ManifestHook {
-    ToolInputTransform(ToolHookManifest),
-    PreToolUse(ToolHookManifest),
-    PostToolUse(ToolHookManifest),
-    PostToolUseFailure(CommonHookManifest),
-    ToolApprovalRequested(CommonHookManifest),
-    ToolApprovalResolved(CommonHookManifest),
-    ContinueAfterStop(ContinueAfterStopHookManifest),
-    PreCompact(CommonHookManifest),
-    PostCompact(CommonHookManifest),
-    SessionStart(CommonHookManifest),
-    SessionResume(CommonHookManifest),
-    SessionShutdown(CommonHookManifest),
-    TurnStart(CommonHookManifest),
-    TurnEnd(CommonHookManifest),
-    TurnAborted(CommonHookManifest),
-    StepStart(CommonHookManifest),
-    StepEnd(CommonHookManifest),
-    BeforeProviderRequest(CommonHookManifest),
-    ProviderContribution(CommonHookManifest),
-    AfterProviderResponse(CommonHookManifest),
-    ProviderRetry(CommonHookManifest),
-    UserPromptSubmit(CommonHookManifest),
-    UserMessageEnvelope(CommonHookManifest),
-    PromptBuild(CommonHookManifest),
-    PostRecap(CommonHookManifest),
-    SubagentSpawned(CommonHookManifest),
-    SubagentCompleted(CommonHookManifest),
+macro_rules! manifest_hooks {
+    (
+        common_lifecycle: [ $($common_lc:ident),* $(,)? ],
+        tool_lifecycle: [ $($tool_lc:ident),* $(,)? ],
+        compact: [ $($compact:ident),* $(,)? ],
+        continue_after_stop: $cas:ident $(,)?
+    ) => {
+        /// Hook subscription declaration in an S5R manifest.
+        ///
+        /// The event name is carried by the variant tag (the `on` field); payloads differ per family:
+        /// only tool hooks carry `tools`, and only continue_after_stop carries `options`. Invalid field
+        /// combinations are rejected at deserialization time and are unrepresentable in the type; legal
+        /// payloads have the same JSON shape as the old flat format, so old and new host/worker builds
+        /// can be deployed interchangeably.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(tag = "on", rename_all = "snake_case")]
+        pub enum ManifestHook {
+            $($tool_lc(ToolHookManifest),)*
+            $($common_lc(CommonHookManifest),)*
+            $cas(ContinueAfterStopHookManifest),
+            $($compact(CommonHookManifest),)*
+        }
+
+        impl ManifestHook {
+            /// Construct a declaration for a semantic event. `options` is only retained for
+            /// ContinueAfterStop; the registry passes a non-default value only for that event and
+            /// ignores it for all others.
+            pub fn new(on: ManifestHookEvent, mode: HookMode, options: ManifestHookOptions) -> Self {
+                fn common(mode: HookMode) -> CommonHookManifest {
+                    CommonHookManifest {
+                        mode,
+                        priority: None,
+                    }
+                }
+                fn tool(mode: HookMode) -> ToolHookManifest {
+                    ToolHookManifest {
+                        mode,
+                        priority: None,
+                        tools: None,
+                    }
+                }
+                match on {
+                    $(
+                        ManifestHookEvent::Compact(CompactEvent::$compact) => {
+                            Self::$compact(common(mode))
+                        },
+                    )*
+                    ManifestHookEvent::Lifecycle(event) => match event {
+                        $(
+                            LifecycleEvent::$tool_lc => Self::$tool_lc(tool(mode)),
+                        )*
+                        LifecycleEvent::$cas => Self::$cas(ContinueAfterStopHookManifest {
+                            mode,
+                            priority: None,
+                            options,
+                        }),
+                        $(
+                            LifecycleEvent::$common_lc => Self::$common_lc(common(mode)),
+                        )*
+                    },
+                }
+            }
+
+            /// The semantic event corresponding to this variant tag.
+            pub fn event(&self) -> ManifestHookEvent {
+                match self {
+                    $(Self::$compact(_) => CompactEvent::$compact.into(),)*
+                    $(Self::$tool_lc(_) => LifecycleEvent::$tool_lc.into(),)*
+                    Self::$cas(_) => LifecycleEvent::$cas.into(),
+                    $(Self::$common_lc(_) => LifecycleEvent::$common_lc.into(),)*
+                }
+            }
+
+            pub fn event_name(&self) -> &'static str {
+                self.event().as_str()
+            }
+
+            pub fn mode(&self) -> HookMode {
+                match self {
+                    $(Self::$tool_lc(p) => p.mode,)*
+                    Self::$cas(p) => p.mode,
+                    $(Self::$common_lc(p) => p.mode,)*
+                    $(Self::$compact(p) => p.mode,)*
+                }
+            }
+
+            pub fn priority(&self) -> Option<i32> {
+                match self {
+                    $(Self::$tool_lc(p) => p.priority,)*
+                    Self::$cas(p) => p.priority,
+                    $(Self::$common_lc(p) => p.priority,)*
+                    $(Self::$compact(p) => p.priority,)*
+                }
+            }
+
+            pub fn set_priority(&mut self, priority: Option<i32>) {
+                let slot = match self {
+                    $(Self::$tool_lc(p) => &mut p.priority,)*
+                    Self::$cas(p) => &mut p.priority,
+                    $(Self::$common_lc(p) => &mut p.priority,)*
+                    $(Self::$compact(p) => &mut p.priority,)*
+                };
+                *slot = priority;
+            }
+
+            /// Set the tool filter; non-tool hooks have no such field in the type and return `false`.
+            pub fn set_tool_target(&mut self, tools: Vec<String>) -> bool {
+                match self {
+                    $(
+                        Self::$tool_lc(p) => {
+                            p.tools = Some(tools);
+                            true
+                        },
+                    )*
+                    _ => false,
+                }
+            }
+        }
+    };
 }
+
+manifest_hooks!(
+    common_lifecycle: [
+        PostToolUseFailure,
+        ToolApprovalRequested,
+        ToolApprovalResolved,
+        SessionStart,
+        SessionResume,
+        SessionShutdown,
+        TurnStart,
+        TurnEnd,
+        TurnAborted,
+        StepStart,
+        StepEnd,
+        BeforeProviderRequest,
+        ProviderContribution,
+        AfterProviderResponse,
+        ProviderRetry,
+        UserPromptSubmit,
+        UserMessageEnvelope,
+        PromptBuild,
+        PostRecap,
+        SubagentSpawned,
+        SubagentCompleted,
+    ],
+    tool_lifecycle: [ToolInputTransform, PreToolUse, PostToolUse],
+    compact: [PreCompact, PostCompact],
+    continue_after_stop: ContinueAfterStop,
+);
 
 /// Declaration payload for most hooks: mode and an optional priority only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,208 +267,6 @@ pub struct ContinueAfterStopHookManifest {
     pub priority: Option<i32>,
     #[serde(default, skip_serializing_if = "ManifestHookOptions::is_empty")]
     pub options: ManifestHookOptions,
-}
-
-impl ManifestHook {
-    /// Construct a declaration for a semantic event. `options` is only retained for
-    /// ContinueAfterStop; the registry passes a non-default value only for that event and
-    /// ignores it for all others.
-    pub fn new(on: ManifestHookEvent, mode: HookMode, options: ManifestHookOptions) -> Self {
-        fn common(mode: HookMode) -> CommonHookManifest {
-            CommonHookManifest {
-                mode,
-                priority: None,
-            }
-        }
-        fn tool(mode: HookMode) -> ToolHookManifest {
-            ToolHookManifest {
-                mode,
-                priority: None,
-                tools: None,
-            }
-        }
-        match on {
-            ManifestHookEvent::Compact(CompactEvent::PreCompact) => Self::PreCompact(common(mode)),
-            ManifestHookEvent::Compact(CompactEvent::PostCompact) => {
-                Self::PostCompact(common(mode))
-            },
-            ManifestHookEvent::Lifecycle(event) => match event {
-                LifecycleEvent::ToolInputTransform => Self::ToolInputTransform(tool(mode)),
-                LifecycleEvent::PreToolUse => Self::PreToolUse(tool(mode)),
-                LifecycleEvent::PostToolUse => Self::PostToolUse(tool(mode)),
-                LifecycleEvent::ContinueAfterStop => {
-                    Self::ContinueAfterStop(ContinueAfterStopHookManifest {
-                        mode,
-                        priority: None,
-                        options,
-                    })
-                },
-                LifecycleEvent::SessionStart => Self::SessionStart(common(mode)),
-                LifecycleEvent::SessionResume => Self::SessionResume(common(mode)),
-                LifecycleEvent::SessionShutdown => Self::SessionShutdown(common(mode)),
-                LifecycleEvent::TurnStart => Self::TurnStart(common(mode)),
-                LifecycleEvent::TurnEnd => Self::TurnEnd(common(mode)),
-                LifecycleEvent::TurnAborted => Self::TurnAborted(common(mode)),
-                LifecycleEvent::StepStart => Self::StepStart(common(mode)),
-                LifecycleEvent::StepEnd => Self::StepEnd(common(mode)),
-                LifecycleEvent::PostToolUseFailure => Self::PostToolUseFailure(common(mode)),
-                LifecycleEvent::ToolApprovalRequested => Self::ToolApprovalRequested(common(mode)),
-                LifecycleEvent::ToolApprovalResolved => Self::ToolApprovalResolved(common(mode)),
-                LifecycleEvent::BeforeProviderRequest => Self::BeforeProviderRequest(common(mode)),
-                LifecycleEvent::ProviderContribution => Self::ProviderContribution(common(mode)),
-                LifecycleEvent::AfterProviderResponse => Self::AfterProviderResponse(common(mode)),
-                LifecycleEvent::ProviderRetry => Self::ProviderRetry(common(mode)),
-                LifecycleEvent::UserPromptSubmit => Self::UserPromptSubmit(common(mode)),
-                LifecycleEvent::UserMessageEnvelope => Self::UserMessageEnvelope(common(mode)),
-                LifecycleEvent::PromptBuild => Self::PromptBuild(common(mode)),
-                LifecycleEvent::PostRecap => Self::PostRecap(common(mode)),
-                LifecycleEvent::SubagentSpawned => Self::SubagentSpawned(common(mode)),
-                LifecycleEvent::SubagentCompleted => Self::SubagentCompleted(common(mode)),
-            },
-        }
-    }
-
-    /// The semantic event corresponding to this variant tag.
-    pub fn event(&self) -> ManifestHookEvent {
-        let event = match self {
-            Self::ToolInputTransform(_) => LifecycleEvent::ToolInputTransform,
-            Self::PreToolUse(_) => LifecycleEvent::PreToolUse,
-            Self::PostToolUse(_) => LifecycleEvent::PostToolUse,
-            Self::PostToolUseFailure(_) => LifecycleEvent::PostToolUseFailure,
-            Self::ToolApprovalRequested(_) => LifecycleEvent::ToolApprovalRequested,
-            Self::ToolApprovalResolved(_) => LifecycleEvent::ToolApprovalResolved,
-            Self::ContinueAfterStop(_) => LifecycleEvent::ContinueAfterStop,
-            Self::PreCompact(_) => return CompactEvent::PreCompact.into(),
-            Self::PostCompact(_) => return CompactEvent::PostCompact.into(),
-            Self::SessionStart(_) => LifecycleEvent::SessionStart,
-            Self::SessionResume(_) => LifecycleEvent::SessionResume,
-            Self::SessionShutdown(_) => LifecycleEvent::SessionShutdown,
-            Self::TurnStart(_) => LifecycleEvent::TurnStart,
-            Self::TurnEnd(_) => LifecycleEvent::TurnEnd,
-            Self::TurnAborted(_) => LifecycleEvent::TurnAborted,
-            Self::StepStart(_) => LifecycleEvent::StepStart,
-            Self::StepEnd(_) => LifecycleEvent::StepEnd,
-            Self::BeforeProviderRequest(_) => LifecycleEvent::BeforeProviderRequest,
-            Self::ProviderContribution(_) => LifecycleEvent::ProviderContribution,
-            Self::AfterProviderResponse(_) => LifecycleEvent::AfterProviderResponse,
-            Self::ProviderRetry(_) => LifecycleEvent::ProviderRetry,
-            Self::UserPromptSubmit(_) => LifecycleEvent::UserPromptSubmit,
-            Self::UserMessageEnvelope(_) => LifecycleEvent::UserMessageEnvelope,
-            Self::PromptBuild(_) => LifecycleEvent::PromptBuild,
-            Self::PostRecap(_) => LifecycleEvent::PostRecap,
-            Self::SubagentSpawned(_) => LifecycleEvent::SubagentSpawned,
-            Self::SubagentCompleted(_) => LifecycleEvent::SubagentCompleted,
-        };
-        event.into()
-    }
-
-    pub fn event_name(&self) -> &'static str {
-        self.event().as_str()
-    }
-
-    pub fn mode(&self) -> HookMode {
-        match self {
-            Self::ToolInputTransform(p) | Self::PreToolUse(p) | Self::PostToolUse(p) => p.mode,
-            Self::ContinueAfterStop(p) => p.mode,
-            Self::PreCompact(p)
-            | Self::PostCompact(p)
-            | Self::SessionStart(p)
-            | Self::SessionResume(p)
-            | Self::SessionShutdown(p)
-            | Self::TurnStart(p)
-            | Self::TurnEnd(p)
-            | Self::TurnAborted(p)
-            | Self::StepStart(p)
-            | Self::StepEnd(p)
-            | Self::PostToolUseFailure(p)
-            | Self::ToolApprovalRequested(p)
-            | Self::ToolApprovalResolved(p)
-            | Self::BeforeProviderRequest(p)
-            | Self::ProviderContribution(p)
-            | Self::AfterProviderResponse(p)
-            | Self::ProviderRetry(p)
-            | Self::UserPromptSubmit(p)
-            | Self::UserMessageEnvelope(p)
-            | Self::PromptBuild(p)
-            | Self::PostRecap(p)
-            | Self::SubagentSpawned(p)
-            | Self::SubagentCompleted(p) => p.mode,
-        }
-    }
-
-    pub fn priority(&self) -> Option<i32> {
-        match self {
-            Self::ToolInputTransform(p) | Self::PreToolUse(p) | Self::PostToolUse(p) => p.priority,
-            Self::ContinueAfterStop(p) => p.priority,
-            Self::PreCompact(p)
-            | Self::PostCompact(p)
-            | Self::SessionStart(p)
-            | Self::SessionResume(p)
-            | Self::SessionShutdown(p)
-            | Self::TurnStart(p)
-            | Self::TurnEnd(p)
-            | Self::TurnAborted(p)
-            | Self::StepStart(p)
-            | Self::StepEnd(p)
-            | Self::PostToolUseFailure(p)
-            | Self::ToolApprovalRequested(p)
-            | Self::ToolApprovalResolved(p)
-            | Self::BeforeProviderRequest(p)
-            | Self::ProviderContribution(p)
-            | Self::AfterProviderResponse(p)
-            | Self::ProviderRetry(p)
-            | Self::UserPromptSubmit(p)
-            | Self::UserMessageEnvelope(p)
-            | Self::PromptBuild(p)
-            | Self::PostRecap(p)
-            | Self::SubagentSpawned(p)
-            | Self::SubagentCompleted(p) => p.priority,
-        }
-    }
-
-    pub fn set_priority(&mut self, priority: Option<i32>) {
-        let slot = match self {
-            Self::ToolInputTransform(p) | Self::PreToolUse(p) | Self::PostToolUse(p) => {
-                &mut p.priority
-            },
-            Self::ContinueAfterStop(p) => &mut p.priority,
-            Self::PreCompact(p)
-            | Self::PostCompact(p)
-            | Self::SessionStart(p)
-            | Self::SessionResume(p)
-            | Self::SessionShutdown(p)
-            | Self::TurnStart(p)
-            | Self::TurnEnd(p)
-            | Self::TurnAborted(p)
-            | Self::StepStart(p)
-            | Self::StepEnd(p)
-            | Self::PostToolUseFailure(p)
-            | Self::ToolApprovalRequested(p)
-            | Self::ToolApprovalResolved(p)
-            | Self::BeforeProviderRequest(p)
-            | Self::ProviderContribution(p)
-            | Self::AfterProviderResponse(p)
-            | Self::ProviderRetry(p)
-            | Self::UserPromptSubmit(p)
-            | Self::UserMessageEnvelope(p)
-            | Self::PromptBuild(p)
-            | Self::PostRecap(p)
-            | Self::SubagentSpawned(p)
-            | Self::SubagentCompleted(p) => &mut p.priority,
-        };
-        *slot = priority;
-    }
-
-    /// Set the tool filter; non-tool hooks have no such field in the type and return `false`.
-    pub fn set_tool_target(&mut self, tools: Vec<String>) -> bool {
-        match self {
-            Self::ToolInputTransform(p) | Self::PreToolUse(p) | Self::PostToolUse(p) => {
-                p.tools = Some(tools);
-                true
-            },
-            _ => false,
-        }
-    }
 }
 
 /// Hook event encoded by an S5R manifest.

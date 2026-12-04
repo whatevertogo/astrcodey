@@ -2,18 +2,14 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
-use serde::de::DeserializeOwned;
-
 use crate::{
     extension::{
         CommandAvailability, CommandContext, CommandExecution, CommandHandler,
-        ContinueAfterStopContext, ContinueAfterStopResult, CustomEventDeclaration,
-        CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
+        CustomEventDeclaration, CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
         DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, ExtensionCapability, ExtensionCommandResult,
-        ExtensionError, ExtensionHttpAccess, ExtensionHttpHandler, ExtensionHttpMethod,
-        ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest, ExtensionManifestError,
-        HttpContext, Keybinding, SessionCommandKind, SlashCommand, StatusItem, ToolContext,
-        ToolHandler, ToolPlanContext,
+        ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse, ExtensionManifest,
+        ExtensionManifestError, HttpContext, Keybinding, SessionCommandKind, SlashCommand,
+        StatusItem, ToolContext, ToolHandler, ToolPlanContext,
     },
     tool::{
         ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin,
@@ -172,45 +168,6 @@ impl SlashCommandBuilder {
 
     pub fn build(self) -> SlashCommand {
         self.command
-    }
-}
-
-pub fn http_route(
-    method: ExtensionHttpMethod,
-    path: impl Into<String>,
-) -> ExtensionHttpRouteBuilder {
-    ExtensionHttpRouteBuilder {
-        route: ExtensionHttpRoute::authenticated(method, path),
-    }
-}
-
-pub struct ExtensionHttpRouteBuilder {
-    route: ExtensionHttpRoute,
-}
-
-impl ExtensionHttpRouteBuilder {
-    pub fn public(mut self) -> Self {
-        self.route.access = ExtensionHttpAccess::Public;
-        self
-    }
-
-    pub fn authenticated(mut self) -> Self {
-        self.route.access = ExtensionHttpAccess::Authenticated;
-        self
-    }
-
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.route.description = description.into();
-        self
-    }
-
-    pub fn max_body_bytes(mut self, max_body_bytes: usize) -> Self {
-        self.route.max_body_bytes = max_body_bytes;
-        self
-    }
-
-    pub fn build(self) -> ExtensionHttpRoute {
-        self.route
     }
 }
 
@@ -400,81 +357,6 @@ where
     }
 }
 
-/// Wraps an async closure that receives typed tool arguments and the complete call context.
-pub fn tool_handler_args<A, P, PlanFut, F, Fut, R>(planner: P, f: F) -> Arc<dyn ToolHandler>
-where
-    A: DeserializeOwned + Send + 'static,
-    P: Fn(A, ToolPlanContext) -> PlanFut + Send + Sync + 'static,
-    PlanFut: Future<Output = Result<ToolPlan, ExtensionError>> + Send + 'static,
-    F: Fn(A, ToolContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<R, ExtensionError>> + Send + 'static,
-    R: Into<ToolExecutionResult> + Send + 'static,
-{
-    Arc::new(FnToolArgsHandler {
-        planner,
-        f,
-        _arguments: std::marker::PhantomData,
-    })
-}
-
-struct FnToolArgsHandler<A, P, F> {
-    planner: P,
-    f: F,
-    _arguments: std::marker::PhantomData<fn() -> A>,
-}
-
-#[async_trait::async_trait]
-impl<A, P, PlanFut, F, Fut, R> ToolHandler for FnToolArgsHandler<A, P, F>
-where
-    A: DeserializeOwned + Send + 'static,
-    P: Fn(A, ToolPlanContext) -> PlanFut + Send + Sync + 'static,
-    PlanFut: Future<Output = Result<ToolPlan, ExtensionError>> + Send + 'static,
-    F: Fn(A, ToolContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<R, ExtensionError>> + Send + 'static,
-    R: Into<ToolExecutionResult> + Send + 'static,
-{
-    async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        let arguments = ctx.arguments::<A>()?;
-        (self.planner)(arguments, ctx).await
-    }
-
-    async fn execute(&self, ctx: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
-        let arguments = ctx.arguments::<A>()?;
-        (self.f)(arguments, ctx).await.map(Into::into)
-    }
-}
-
-// ─── continue_after_stop_handler_fn ──────────────────────────────────────
-
-/// Wraps an async closure into `Arc<dyn ContinueAfterStopHandler>`.
-pub fn continue_after_stop_handler_fn<F, Fut>(
-    f: F,
-) -> Arc<dyn crate::extension::ContinueAfterStopHandler>
-where
-    F: Fn(ContinueAfterStopContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<ContinueAfterStopResult, ExtensionError>> + Send + 'static,
-{
-    Arc::new(FnContinueAfterStopHandler { f })
-}
-
-struct FnContinueAfterStopHandler<F> {
-    f: F,
-}
-
-#[async_trait::async_trait]
-impl<F, Fut> crate::extension::ContinueAfterStopHandler for FnContinueAfterStopHandler<F>
-where
-    F: Fn(ContinueAfterStopContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<ContinueAfterStopResult, ExtensionError>> + Send + 'static,
-{
-    async fn handle(
-        &self,
-        ctx: ContinueAfterStopContext,
-    ) -> Result<ContinueAfterStopResult, ExtensionError> {
-        (self.f)(ctx).await
-    }
-}
-
 // ─── ToolDefinition builder ──────────────────────────────────────────────
 
 /// Builder for [`ToolDefinition`] with sensible defaults.
@@ -653,12 +535,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        WireErrorCode,
-        extension::{
-            ContinueAfterStopContext, ContinueAfterStopPayload, ContinueAfterStopResult,
-            ExtensionCall, ExtensionHttpRequest,
-            internal::{RuntimeContinueAfterStopContext, RuntimeHookCallContext},
-        },
+        extension::{ExtensionCall, ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpRoute},
         testing::{CommandContextBuilder, HttpContextBuilder, ToolContextBuilder},
         tool::ToolResult,
     };
@@ -741,13 +618,6 @@ mod tests {
         assert!(command.requires_idle);
         assert!(command.argument_completions);
         assert_eq!(command.priority, 7);
-
-        let route = http_route(ExtensionHttpMethod::Post, "/review")
-            .description("Start review")
-            .max_body_bytes(1024)
-            .build();
-        assert_eq!(route.access, ExtensionHttpAccess::Authenticated);
-        assert_eq!(route.max_body_bytes, 1024);
 
         let event = custom_event("review.completed")
             .schema_version(2)
@@ -836,48 +706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_handler_adapters_receive_owned_context_and_decode_arguments() {
-        #[derive(Deserialize)]
-        struct Args {
-            count: usize,
-        }
-
-        let handler = tool_handler_args(
-            |_args: Args, _ctx| async move { Ok(ToolPlan::default()) },
-            |args: Args, ctx| async move {
-                Ok(ToolResult::success(format!(
-                    "{}:{}:{}",
-                    ctx.extension_id(),
-                    ctx.tool_name(),
-                    args.count
-                )))
-            },
-        );
-        let ctx = ToolContextBuilder::new("test-extension", "count")
-            .session("session-1", "/workspace", None)
-            .arguments(serde_json::json!({ "count": 3 }))
-            .build();
-        let result = handler.execute(ctx).await.unwrap();
-        let (result, discovered) = result.into_parts();
-        assert_eq!(result.content, "test-extension:count:3");
-        assert!(!result.is_error);
-        assert!(discovered.is_empty());
-
-        let error = handler
-            .execute(
-                ToolContextBuilder::new("test-extension", "count")
-                    .arguments(serde_json::json!({ "count": "three" }))
-                    .build(),
-            )
-            .await
-            .unwrap_err();
-        let ExtensionError::InvalidInput { code, message, .. } = error else {
-            panic!("typed arguments should preserve the invalid-input error class");
-        };
-        assert_eq!(code, WireErrorCode::InvalidInput.as_str());
-        assert!(message.contains("tool `count`"));
-        assert!(message.contains("count"));
-
+    async fn tool_handler_receives_owned_context() {
         let plain = tool_handler(
             |_ctx| async move { Ok(ToolPlan::default()) },
             |ctx| async move { Ok(ToolResult::success(ctx.working_dir().display().to_string())) },
@@ -891,28 +720,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.into_parts().0.content, "/workspace");
-    }
-
-    #[tokio::test]
-    async fn continue_after_stop_handler_fn_dispatches_to_closure() {
-        let handler = continue_after_stop_handler_fn(|ctx| async move {
-            if ctx.finish_reason() == "stop" {
-                Ok(ContinueAfterStopResult::ContinueOneStep)
-            } else {
-                Ok(ContinueAfterStopResult::EndTurn)
-            }
-        });
-        let call = ToolContextBuilder::new("test-extension", "fixture")
-            .session("s1", "/tmp", None)
-            .build()
-            .call()
-            .clone();
-        let input = RuntimeContinueAfterStopContext::new(
-            RuntimeHookCallContext::new("s1", "/tmp", ModelSelection::simple("test"), None),
-            ContinueAfterStopPayload::new("done", "stop", 0),
-        );
-        let ctx = ContinueAfterStopContext::from_runtime(call, &input);
-        let result = handler.handle(ctx).await.unwrap();
-        assert_eq!(result, ContinueAfterStopResult::ContinueOneStep);
     }
 }

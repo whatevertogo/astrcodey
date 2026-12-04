@@ -1,7 +1,10 @@
 //! Successful `handler.invoke` output and continuation wire contracts.
 
-use astrcode_extension_sdk::{extension::CustomEventDisposition, llm::LlmMessage};
-use serde::{Deserialize, Serialize};
+use astrcode_extension_sdk::{
+    extension::{CustomEventDisposition, ExtensionError},
+    llm::LlmMessage,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +62,12 @@ pub struct HandlerResult {
     pub data: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomEventReasonData {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 impl HandlerResult {
     pub fn ok() -> Self {
         Self {
@@ -69,6 +78,10 @@ impl HandlerResult {
 
     pub fn effect(effect: HandlerEffect, data: Value) -> Self {
         Self { effect, data }
+    }
+
+    pub fn decode_data<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_value(self.data.clone())
     }
 }
 
@@ -84,6 +97,37 @@ impl From<CustomEventDisposition> for HandlerResult {
                 HandlerEffect::CustomEventDeadLetter,
                 serde_json::json!({ "reason": reason }),
             ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for CustomEventDisposition {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        let decode_reason = || -> Result<String, ExtensionError> {
+            let reason = if result.data.is_null() {
+                None
+            } else {
+                result
+                    .decode_data::<CustomEventReasonData>()
+                    .map_err(|error| {
+                        ExtensionError::Internal(format!(
+                            "parse {:?} custom event payload: {error}",
+                            result.effect
+                        ))
+                    })?
+                    .reason
+            };
+            Ok(reason.unwrap_or_else(|| "custom event handler requested redelivery".to_owned()))
+        };
+        match result.effect {
+            HandlerEffect::CustomEventAck => Ok(Self::Ack),
+            HandlerEffect::CustomEventRetry => Ok(Self::retry(decode_reason()?)),
+            HandlerEffect::CustomEventDeadLetter => Ok(Self::dead_letter(decode_reason()?)),
+            effect => Err(ExtensionError::Internal(format!(
+                "unexpected {effect:?} effect from custom event handler"
+            ))),
         }
     }
 }

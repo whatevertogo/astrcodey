@@ -12,8 +12,7 @@ use std::{
 use astrcode_extension_sdk::host::HOST_NETWORK_DEFAULT_TIMEOUT_MS;
 use astrcode_extension_sdk::{
     host::{
-        HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRedirectPolicy,
-        HostNetworkRequest, HostNetworkResponse, HostOperation,
+        HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRequest, HostOperation,
         internal::{
             HostOperationGroup, NetworkRedirectPolicy, OutboundNetworkError,
             OutboundNetworkRequest, OutboundNetworkResponse, OutboundNetworkService,
@@ -97,30 +96,12 @@ impl NetworkGroup {
             .as_ref()
             .ok_or_else(|| backend_unavailable("outbound network is not configured"))?;
         let response = service
-            .request(
-                OutboundNetworkRequest {
-                    url: request.url,
-                    method: request.method,
-                    headers: request.headers,
-                    body: request.body,
-                    max_bytes: request.max_bytes,
-                    timeout: Duration::from_millis(request.timeout_ms),
-                    redirect_policy: match request.redirect_policy {
-                        HostNetworkRedirectPolicy::Follow => NetworkRedirectPolicy::Follow,
-                        HostNetworkRedirectPolicy::Manual => NetworkRedirectPolicy::Manual,
-                    },
-                },
-                cancel_token.cloned(),
-            )
+            .request(request, cancel_token.cloned())
             .await
             .map_err(wire_payload)?;
-        serde_json::to_value(HostNetworkResponse {
-            final_url: response.final_url,
-            status: response.status,
-            headers: response.headers,
-            body: response.body,
+        serde_json::to_value(response).map_err(|error| {
+            ErrorPayload::new(WireErrorCode::SerializationFailed, error.to_string())
         })
-        .map_err(|error| ErrorPayload::new(WireErrorCode::SerializationFailed, error.to_string()))
     }
 }
 
@@ -178,9 +159,7 @@ impl OutboundNetworkService for RestrictedNetworkService {
         input: OutboundNetworkRequest,
         cancel_token: Option<CancellationToken>,
     ) -> Result<OutboundNetworkResponse, OutboundNetworkError> {
-        let timeout = input
-            .timeout
-            .min(Duration::from_millis(HOST_NETWORK_MAX_TIMEOUT_MS));
+        let timeout = Duration::from_millis(input.timeout_ms.min(HOST_NETWORK_MAX_TIMEOUT_MS));
         let deadline = Instant::now() + timeout;
         let client = match input.redirect_policy {
             NetworkRedirectPolicy::Follow => &self.follow_redirects_client,
@@ -496,7 +475,7 @@ mod tests {
             headers: BTreeMap::new(),
             body: Vec::new(),
             max_bytes: HOST_NETWORK_MAX_BYTES,
-            timeout: Duration::from_millis(HOST_NETWORK_DEFAULT_TIMEOUT_MS),
+            timeout_ms: HOST_NETWORK_DEFAULT_TIMEOUT_MS,
             redirect_policy: NetworkRedirectPolicy::Follow,
         }
     }

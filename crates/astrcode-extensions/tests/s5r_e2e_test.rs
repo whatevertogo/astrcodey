@@ -37,8 +37,7 @@ use astrcode_extensions::{
         DiskExtensionSource, ExtensionLoadContext, ExtensionSource, prepare_extension_generation,
     },
     runner::ExtensionRunner,
-    s5r_ext::S5rExtension,
-    testing::extension_runner_with_extensions,
+    testing::{S5rExtension, extension_runner_with_extensions},
 };
 use astrcode_storage::{EventReader, SessionReader, in_memory::InMemoryEventStore};
 use async_trait::async_trait;
