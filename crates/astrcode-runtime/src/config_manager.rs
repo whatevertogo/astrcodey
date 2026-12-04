@@ -563,14 +563,11 @@ impl ConfigManager {
         &self,
         update: impl FnOnce(&mut Config) -> Result<T, E>,
     ) -> Result<T, ConfigUpdateError<E>> {
-        let update_guard = Arc::clone(&self.update_lock).lock_owned().await;
-        let mut candidate = self.raw_config_snapshot();
-        let result = update(&mut candidate).map_err(ConfigUpdateError::Mutation)?;
-        let prepared = Self::prepare(candidate)?;
-        let publication =
-            self.start_publication_transaction(update_guard, prepared, ConfigPersistence::Save);
-        Self::await_publication(publication).await?;
-        Ok(result)
+        self.update_and_save_async(|mut candidate| async move {
+            let result = update(&mut candidate)?;
+            Ok((candidate, result))
+        })
+        .await
     }
 
     /// 异步配置更新入口：在持有一致性更新锁的情况下允许异步插件（如 S5R 外部扩展）参与
@@ -699,43 +696,41 @@ impl ConfigManager {
         }
     }
 
-    pub async fn apply_loaded_config(&self, config: Config) -> Result<(), PreparedConfigError> {
+    async fn publish_already_persisted(
+        &self,
+        prepare: impl FnOnce(&Self) -> Result<PreparedConfig, PreparedConfigError>,
+    ) -> Result<(), PreparedConfigError> {
         let update = Arc::clone(&self.update_lock).lock_owned().await;
-        let prepared = Self::prepare(config)?;
+        let prepared = prepare(self)?;
         let publication = self.start_publication_transaction(
             update,
             prepared,
             ConfigPersistence::AlreadyPersisted,
         );
         Self::await_publication(publication).await
+    }
+
+    pub async fn apply_loaded_config(&self, config: Config) -> Result<(), PreparedConfigError> {
+        self.publish_already_persisted(|_| Self::prepare(config))
+            .await
     }
 
     pub(crate) async fn initialize_extensions_from_effective(
         &self,
     ) -> Result<(), PreparedConfigError> {
-        let update = Arc::clone(&self.update_lock).lock_owned().await;
-        let prepared = PreparedConfig {
-            raw: self.raw_config_snapshot(),
-            effective: (*self.read_effective()).clone(),
-            llm: self.read_llm_provider(),
-        };
-        let publication = self.start_publication_transaction(
-            update,
-            prepared,
-            ConfigPersistence::AlreadyPersisted,
-        );
-        Self::await_publication(publication).await
+        self.publish_already_persisted(|this| {
+            Ok(PreparedConfig {
+                raw: this.raw_config_snapshot(),
+                effective: (*this.read_effective()).clone(),
+                llm: this.read_llm_provider(),
+            })
+        })
+        .await
     }
 
     pub(crate) async fn reload_extensions(&self) -> Result<(), PreparedConfigError> {
-        let update = Arc::clone(&self.update_lock).lock_owned().await;
-        let prepared = Self::prepare(self.raw_config_snapshot())?;
-        let publication = self.start_publication_transaction(
-            update,
-            prepared,
-            ConfigPersistence::AlreadyPersisted,
-        );
-        Self::await_publication(publication).await
+        self.publish_already_persisted(|this| Self::prepare(this.raw_config_snapshot()))
+            .await
     }
 
     async fn prepare_extension_candidate(
@@ -769,8 +764,7 @@ impl ConfigManager {
 
     fn prepare<E>(config: Config) -> Result<PreparedConfig, ConfigUpdateError<E>> {
         let effective = config
-            .clone()
-            .into_effective()
+            .effective_from()
             .map_err(ConfigUpdateError::Resolve)?;
         let llm =
             build_provider_from_settings(&effective.llm).map_err(ConfigUpdateError::Provider)?;

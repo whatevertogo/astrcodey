@@ -17,7 +17,6 @@ use crate::{
 /// lifecycle without spawning transport-specific actors.
 pub struct RuntimeApp {
     runtime: Arc<ServerRuntime>,
-    event_bus: Arc<RuntimeEventBus>,
     session_commands: SessionCommandService,
     initialized: OnceCell<()>,
     shutdown: OnceCell<()>,
@@ -25,11 +24,9 @@ pub struct RuntimeApp {
 
 impl RuntimeApp {
     pub fn new(runtime: Arc<ServerRuntime>) -> Arc<Self> {
-        let event_bus = Arc::clone(runtime.session_manager().event_bus());
         let session_commands = SessionCommandService::new(Arc::clone(&runtime));
         Arc::new(Self {
             runtime,
-            event_bus,
             session_commands,
             initialized: OnceCell::new(),
             shutdown: OnceCell::new(),
@@ -41,7 +38,7 @@ impl RuntimeApp {
     }
 
     pub fn event_bus(&self) -> &Arc<RuntimeEventBus> {
-        &self.event_bus
+        self.runtime.session_manager().event_bus()
     }
 
     pub fn session_commands(&self) -> &SessionCommandService {

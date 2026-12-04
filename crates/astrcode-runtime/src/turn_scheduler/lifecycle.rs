@@ -159,7 +159,7 @@ impl TurnScheduler {
             .session_manager
             .open(session_id.clone())
             .await
-            .map_err(|_| TurnScheduleError::SessionNotFound(session_id.to_string()))?;
+            .map_err(|error| super::map_session_lookup_error(session_id, error))?;
         let state = session
             .read_model()
             .await
@@ -763,9 +763,7 @@ impl TurnScheduler {
             .session_manager
             .open(session_id.clone())
             .await
-            .map_err(|error| {
-                TurnScheduleError::SessionNotFound(format!("{session_id}: {error}"))
-            })?;
+            .map_err(|error| super::map_session_lookup_error(session_id, error))?;
         let state = session
             .read_model()
             .await

@@ -643,14 +643,6 @@ pub trait SessionOperations: Send + Sync {
             "session reactivation is not supported by this host".into(),
         ))
     }
-
-    /// 解析目标 session 上挂起的工具审批。
-    async fn resolve_tool_approval(
-        &self,
-        target_session_id: &str,
-        call_id: &str,
-        decision: crate::permission::ApprovalDecision,
-    ) -> Result<(), SessionApiError>;
 }
 
 /// 创建顶层会话请求。

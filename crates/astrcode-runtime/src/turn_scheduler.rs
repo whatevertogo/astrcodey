@@ -44,7 +44,7 @@ use crate::{
     child_session::ChildSessionCoordinator,
     delivery_gates::{SessionDeliveryGates, SessionOperationGuard, SessionStartLease},
     queue_drains::QueueDrainTracker,
-    session_manager::SessionManager,
+    session_manager::{SessionManager, SessionManagerError},
     task_utils::{OwnedTaskAdmission, OwnedTaskSet},
     turn_registry::{TurnRegistry, TurnReservation},
 };
@@ -372,7 +372,7 @@ impl TurnScheduler {
             .session_manager
             .read_model(session_id)
             .await
-            .map_err(|e| TurnScheduleError::SessionNotFound(format!("{session_id}: {e}")))?;
+            .map_err(|error| map_session_lookup_error(session_id, error))?;
         let queued_inputs = state.execution.pending_inputs.len();
         Ok(SessionExecutionView {
             phase: state.execution.phase,
@@ -546,7 +546,7 @@ impl TurnScheduler {
             Ok(session) => session,
             Err(error) => {
                 return Err(Box::new(StartExecutionFailure {
-                    error: TurnScheduleError::SessionNotFound(format!("{session_id}: {error}")),
+                    error: map_session_lookup_error(&session_id, error),
                     _reservation: Some(reservation),
                     _start_lease,
                 }));
@@ -788,6 +788,17 @@ impl TurnScheduler {
     }
 }
 
+fn map_session_lookup_error(
+    session_id: &SessionId,
+    error: SessionManagerError,
+) -> TurnScheduleError {
+    if error.is_not_found() {
+        TurnScheduleError::SessionNotFound(format!("{session_id}: {error}"))
+    } else {
+        TurnScheduleError::SessionManager(error)
+    }
+}
+
 fn validate_user_input(input: &UserInput) -> Result<(), TurnScheduleError> {
     if !input.can_submit() {
         return Err(TurnScheduleError::EmptyInput);
@@ -800,4 +811,31 @@ fn validate_user_input(input: &UserInput) -> Result<(), TurnScheduleError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_session_lookup_error_preserves_non_not_found_storage_errors() {
+        let session_id = SessionId::from("s1");
+        let not_found = SessionManagerError::Storage(astrcode_storage::StorageError::NotFound(
+            session_id.clone(),
+        ));
+        assert!(matches!(
+            map_session_lookup_error(&session_id, not_found),
+            TurnScheduleError::SessionNotFound(_)
+        ));
+
+        let io_error = SessionManagerError::Storage(astrcode_storage::StorageError::Io(
+            std::io::Error::other("disk error"),
+        ));
+        assert!(matches!(
+            map_session_lookup_error(&session_id, io_error),
+            TurnScheduleError::SessionManager(SessionManagerError::Storage(
+                astrcode_storage::StorageError::Io(_)
+            ))
+        ));
+    }
 }

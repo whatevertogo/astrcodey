@@ -68,6 +68,16 @@ impl OwnedTaskSet {
         Ok(self.admit()?.spawn_named(name, task))
     }
 
+    /// Invariant: only for cleanup/teardown tasks spawned during shutdown drain
+    /// after `stop_accepting()` and before `close_and_wait()` closes `tracker`.
+    pub(crate) fn spawn_tracked<F>(&self, task: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tracker.spawn(task)
+    }
+
     pub(crate) fn stop_accepting(&self) {
         let _active = self.active_admissions.lock();
         self.accepting.store(false, Ordering::Release);

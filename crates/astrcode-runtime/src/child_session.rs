@@ -480,15 +480,15 @@ impl ChildSessionCoordinator {
     ) -> Result<Arc<SessionReadModel>, SessionApiError> {
         match self.session_manager.read_model(session_id).await {
             Ok(model) => Ok(model),
-            Err(error) if matches!(scope, SessionAccessScope::Active) => {
-                Err(SessionApiError::NotFound(error.to_string()))
+            Err(error) if error.is_not_found() => match scope {
+                SessionAccessScope::Active => Err(SessionApiError::NotFound(error.to_string())),
+                SessionAccessScope::ActiveOrRecycled => self
+                    .session_manager
+                    .read_recycled_model(session_id)
+                    .await
+                    .map_err(map_session_storage_error),
             },
-            Err(error) if error.is_not_found() => self
-                .session_manager
-                .read_recycled_model(session_id)
-                .await
-                .map_err(map_session_storage_error),
-            Err(error) => Err(SessionApiError::internal(error)),
+            Err(error) => Err(map_session_storage_error(error)),
         }
     }
 
@@ -520,7 +520,13 @@ impl ChildSessionCoordinator {
             .session_manager
             .open(parent_session_id.clone())
             .await
-            .map_err(|e| SessionApiError::NotFound(format!("parent: {e}")))?;
+            .map_err(|error| {
+                if error.is_not_found() {
+                    SessionApiError::NotFound(format!("parent: {error}"))
+                } else {
+                    map_session_storage_error(error)
+                }
+            })?;
 
         let depth = self.session_depth(&parent_session_id).await?;
         let max_depth = self.session_manager.max_agent_depth();
@@ -682,7 +688,7 @@ impl ChildSessionCoordinator {
                 astrcode_core::user_input::UserInput::text_only(user_prompt),
             )
             .await
-            .map_err(map_start_turn_error)?;
+            .map_err(map_turn_schedule_error)?;
         let turn_id = started.turn_id.clone();
         let config = ChildSessionCompletionConfig {
             child_session_id: target_sid.clone(),
@@ -1497,7 +1503,7 @@ impl ChildSessionCoordinator {
                 link.child_session_id == *guard.child_session_id()
                     && link.status == AgentSessionStatus::Running
             }),
-            Err(SessionManagerError::Storage(astrcode_storage::StorageError::NotFound(_))) => true,
+            Err(error) if error.is_not_found() => true,
             Err(_) => false,
         }
     }
@@ -1735,7 +1741,7 @@ fn parent_chain_walk_api_error(error: ParentChainWalkError<SessionApiError>) -> 
     }
 }
 
-fn map_start_turn_error(error: TurnScheduleError) -> SessionApiError {
+pub(crate) fn map_turn_schedule_error(error: TurnScheduleError) -> SessionApiError {
     match error {
         TurnScheduleError::SessionNotFound(message) => SessionApiError::NotFound(message),
         TurnScheduleError::SessionManager(error) if error.is_not_found() => {

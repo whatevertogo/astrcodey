@@ -893,7 +893,6 @@ mod tests {
         llm::{
             LlmContent, LlmEvent, LlmMessage, LlmProvider, LlmRequest, LlmTokenUsage, ModelLimits,
         },
-        permission::ApprovalDecision,
         tool::{
             CreateRootSessionRequest, CreateSessionRequest, ForkSessionRequest, SessionAccess,
             SessionApiError, SessionDeliveryOutcome, SessionHandle, SessionLifecycleState,
@@ -3546,15 +3545,6 @@ mod tests {
                 access.target_session_id.into(),
             ));
             Ok(SessionReactivation { reactivated: true })
-        }
-
-        async fn resolve_tool_approval(
-            &self,
-            _target_session_id: &str,
-            _call_id: &str,
-            _decision: ApprovalDecision,
-        ) -> Result<(), SessionApiError> {
-            Ok(())
         }
     }
 }

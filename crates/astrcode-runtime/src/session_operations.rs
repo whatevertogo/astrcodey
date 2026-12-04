@@ -371,7 +371,7 @@ impl SessionOperations for ServerSessionOperations {
             .scheduler
             .execution_view(&target_sid)
             .await
-            .map_err(|e| SessionApiError::NotFound(e.to_string()))?;
+            .map_err(crate::child_session::map_turn_schedule_error)?;
 
         Ok(SessionStatus {
             alive: true,
@@ -396,7 +396,7 @@ impl SessionOperations for ServerSessionOperations {
                     .scheduler
                     .execution_view(&target_sid)
                     .await
-                    .map_err(SessionApiError::internal)?;
+                    .map_err(crate::child_session::map_turn_schedule_error)?;
                 Ok(SessionState {
                     lifecycle: SessionLifecycleState::Active,
                     phase: view.phase,
@@ -604,31 +604,6 @@ impl SessionOperations for ServerSessionOperations {
         });
 
         result_rx.await.map_err(SessionApiError::internal)?
-    }
-
-    async fn resolve_tool_approval(
-        &self,
-        target_session_id: &str,
-        call_id: &str,
-        decision: astrcode_core::permission::ApprovalDecision,
-    ) -> Result<(), SessionApiError> {
-        let target_sid = SessionId::from(target_session_id);
-        let session = self
-            .session_manager
-            .open(target_sid.clone())
-            .await
-            .map_err(|_| SessionApiError::NotFound("session not found".into()))?;
-        session
-            .runtime()
-            .resolve_tool_approval(&astrcode_core::types::ToolCallId::from(call_id), decision)
-            .map_err(|error| match error {
-                astrcode_session::ToolApprovalResolveError::NotPending { .. } => {
-                    SessionApiError::NotFound(error.to_string())
-                },
-                astrcode_session::ToolApprovalResolveError::ReceiverDropped { .. } => {
-                    SessionApiError::SessionBusy(error.to_string())
-                },
-            })
     }
 }
 

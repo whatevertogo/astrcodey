@@ -36,8 +36,6 @@ use crate::{
 #[derive(Clone)]
 pub struct SessionCommandService {
     runtime: Arc<ServerRuntime>,
-    scheduler: Arc<TurnScheduler>,
-    event_bus: Arc<RuntimeEventBus>,
 }
 
 enum CommandDispatch {
@@ -53,13 +51,15 @@ enum CommandTransport {
 
 impl SessionCommandService {
     pub fn new(runtime: Arc<ServerRuntime>) -> Self {
-        let scheduler = Arc::clone(runtime.scheduler());
-        let event_bus = Arc::clone(runtime.session_manager().event_bus());
-        Self {
-            runtime,
-            scheduler,
-            event_bus,
-        }
+        Self { runtime }
+    }
+
+    fn scheduler(&self) -> &Arc<TurnScheduler> {
+        self.runtime.scheduler()
+    }
+
+    fn event_bus(&self) -> &Arc<RuntimeEventBus> {
+        self.runtime.session_manager().event_bus()
     }
 
     pub async fn create_session(
@@ -85,7 +85,10 @@ impl SessionCommandService {
     ) -> Result<PromptSubmission, HandlerError> {
         let input = prepare_input(input).await?;
 
-        let operation = self.scheduler.begin_session_operation(&session_id).await?;
+        let operation = self
+            .scheduler()
+            .begin_session_operation(&session_id)
+            .await?;
         if let Some(command) = parse_slash_command(&input.text).filter(ParsedSlashCommand::has_name)
         {
             match self
@@ -108,7 +111,7 @@ impl SessionCommandService {
             }
         }
 
-        self.scheduler
+        self.scheduler()
             .deliver_input_in_operation(operation, input, InputDelivery::QueueIfRunningElseStart)
             .await
             .map(delivery_to_submission)
@@ -122,7 +125,7 @@ impl SessionCommandService {
         delivery: InputDelivery,
     ) -> Result<PromptSubmission, HandlerError> {
         let input = prepare_input(input).await?;
-        self.scheduler
+        self.scheduler()
             .deliver_input(session_id, input, delivery)
             .await
             .map(delivery_to_submission)
@@ -189,7 +192,7 @@ impl SessionCommandService {
         session_id: SessionId,
         input: UserInput,
     ) -> Result<(TurnId, tokio::sync::oneshot::Receiver<TurnCompletion>), HandlerError> {
-        self.scheduler
+        self.scheduler()
             .start_tracked_with_completion(session_id, input)
             .await
             .map_err(HandlerError::from)
@@ -201,9 +204,12 @@ impl SessionCommandService {
         input: UserInput,
     ) -> Result<PromptSubmission, HandlerError> {
         let input = prepare_input(input).await?;
-        let operation = self.scheduler.begin_session_operation(&session_id).await?;
+        let operation = self
+            .scheduler()
+            .begin_session_operation(&session_id)
+            .await?;
         match self
-            .scheduler
+            .scheduler()
             .deliver_input_in_operation(operation, input, InputDelivery::InjectOnly)
             .await?
         {
@@ -221,7 +227,7 @@ impl SessionCommandService {
         session_id: &SessionId,
         keep_recent_turns: Option<usize>,
     ) -> Result<ManualCompactionOutcome, HandlerError> {
-        let operation = self.scheduler.begin_session_operation(session_id).await?;
+        let operation = self.scheduler().begin_session_operation(session_id).await?;
         self.compact_session_in_operation(&operation, keep_recent_turns)
             .await
     }
@@ -232,7 +238,7 @@ impl SessionCommandService {
         keep_recent_turns: Option<usize>,
     ) -> Result<ManualCompactionOutcome, HandlerError> {
         let session_id = operation.session_id();
-        if self.scheduler.has_active_turn(session_id) {
+        if self.scheduler().has_active_turn(session_id) {
             return Err(HandlerError::CompactBlocked);
         }
 
@@ -246,13 +252,13 @@ impl SessionCommandService {
             .map_err(HandlerError::Session)?;
         if matches!(outcome, ManualCompactionOutcome::Compacted { .. }) {
             let state = session.read_model().await.map_err(HandlerError::Session)?;
-            self.event_bus.send_session_resumed(&state);
+            self.event_bus().send_session_resumed(&state);
         }
         Ok(outcome)
     }
 
     pub async fn abort_session(&self, session_id: &SessionId) -> Result<(), HandlerError> {
-        self.scheduler
+        self.scheduler()
             .abort(session_id)
             .await
             .map(|_| ())
@@ -260,7 +266,7 @@ impl SessionCommandService {
     }
 
     pub async fn delete_session(&self, session_id: &SessionId) -> Result<(), HandlerError> {
-        self.scheduler
+        self.scheduler()
             .delete_session(session_id)
             .await
             .map_err(HandlerError::from)
@@ -305,7 +311,7 @@ impl SessionCommandService {
             .session_manager()
             .read_model(&new_session_id)
             .await?;
-        self.event_bus.send_session_resumed(&state);
+        self.event_bus().send_session_resumed(&state);
         tracing::info!(
             source_session_id = %source_id,
             %new_session_id,
@@ -329,7 +335,10 @@ impl SessionCommandService {
         command: ParsedSlashCommand,
         transport: CommandTransport,
     ) -> Result<CommandOutcome, HandlerError> {
-        let operation = self.scheduler.begin_session_operation(&session_id).await?;
+        let operation = self
+            .scheduler()
+            .begin_session_operation(&session_id)
+            .await?;
         let dispatch = self
             .dispatch_command_in_operation(&operation, command, transport)
             .await?;
@@ -393,10 +402,10 @@ impl SessionCommandService {
                         status_update,
                     }) => {
                         if let Some(update) = status_update {
-                            self.event_bus
+                            self.event_bus()
                                 .send_status_item_update(update.id, update.text);
                         }
-                        self.event_bus.send_extension_command_result(
+                        self.event_bus().send_extension_command_result(
                             command.name,
                             content.clone(),
                             is_error,
@@ -488,7 +497,7 @@ impl SessionCommandService {
             CommandDispatch::StartTurn(input) => input,
         };
         match self
-            .scheduler
+            .scheduler()
             .deliver_input_in_operation(operation, input, InputDelivery::StartNew)
             .await?
         {
@@ -622,7 +631,7 @@ impl SessionCommandService {
     }
 
     async fn session_is_busy(&self, session_id: &SessionId) -> bool {
-        self.scheduler
+        self.scheduler()
             .execution_view(session_id)
             .await
             .map(|view| view.active_turn_id.is_some() || view.queued_inputs > 0)

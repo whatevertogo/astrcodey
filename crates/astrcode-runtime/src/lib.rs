@@ -8,7 +8,6 @@ pub mod session_command_contract;
 pub mod session_command_service;
 pub mod session_manager;
 mod session_operations;
-mod session_resource_cleanup;
 mod turn_registry;
 pub mod turn_scheduler;
 

@@ -4038,15 +4038,6 @@ async fn builder_bindings_are_released_on_shutdown_and_provider_ack_validates_ha
         async fn restore_session(&self, _access: SessionAccess<'_>) -> Result<(), SessionApiError> {
             Err(SessionApiError::Unsupported("noop".into()))
         }
-
-        async fn resolve_tool_approval(
-            &self,
-            _target_session_id: &str,
-            _call_id: &str,
-            _decision: astrcode_core::permission::ApprovalDecision,
-        ) -> Result<(), SessionApiError> {
-            Err(SessionApiError::Unsupported("noop".into()))
-        }
     }
 
     let publisher_token = Arc::new(());

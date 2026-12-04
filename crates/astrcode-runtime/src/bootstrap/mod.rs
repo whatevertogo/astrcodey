@@ -17,7 +17,7 @@ use astrcode_extensions::{
 use astrcode_session::SessionRuntimeServices;
 use astrcode_storage::{EventReader, SessionReader, SessionStore, config_store::FileConfigStore};
 
-use crate::session_resource_cleanup::SessionResourceCleanup;
+use crate::session_manager::SessionResourceCleanup;
 
 mod config_resolve;
 mod runtime_app;

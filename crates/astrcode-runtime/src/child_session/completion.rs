@@ -296,15 +296,14 @@ fn format_background_agent_notification(
 }
 
 fn truncate_notification_output(text: &str) -> (String, bool) {
-    let bytes = text.as_bytes();
-    let truncated = bytes.len() > AGENT_NOTIFICATION_OUTPUT_MAX_BYTES;
-    let start = bytes
-        .len()
-        .saturating_sub(AGENT_NOTIFICATION_OUTPUT_MAX_BYTES);
-    (
-        String::from_utf8_lossy(&bytes[start..]).into_owned(),
-        truncated,
-    )
+    if text.len() <= AGENT_NOTIFICATION_OUTPUT_MAX_BYTES {
+        return (text.to_owned(), false);
+    }
+    let mut start = text.len() - AGENT_NOTIFICATION_OUTPUT_MAX_BYTES;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (text[start..].to_owned(), true)
 }
 
 fn wrap_agent_output_cdata(text: &str) -> String {
@@ -372,5 +371,17 @@ mod tests {
         assert!(message.contains("<status>completed</status>"));
         assert!(message.contains("findings here"));
         assert!(message.contains("\n<summary>explore &lt;task&gt; &amp; report</summary>"));
+    }
+
+    #[test]
+    fn truncate_notification_output_respects_utf8_char_boundary() {
+        // AGENT_NOTIFICATION_OUTPUT_MAX_BYTES = 16384 (16384 % 3 == 1); prefixing "a" makes
+        // (text.len() - MAX) land on a continuation byte of a 3-byte Chinese character.
+        let text = format!("a{}", "中".repeat(AGENT_NOTIFICATION_OUTPUT_MAX_BYTES));
+        let (output, truncated) = truncate_notification_output(&text);
+        assert!(truncated);
+        assert!(output.len() <= AGENT_NOTIFICATION_OUTPUT_MAX_BYTES);
+        assert!(!output.contains('\u{FFFD}'));
+        assert!(text.ends_with(&output));
     }
 }

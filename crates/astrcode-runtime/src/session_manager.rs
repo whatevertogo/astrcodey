@@ -25,10 +25,12 @@ use futures_util::FutureExt;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    runtime_event_bus::RuntimeEventBus, session_resource_cleanup::SessionResourceCleanup,
-    task_utils::OwnedTaskSet,
-};
+use crate::{runtime_event_bus::RuntimeEventBus, task_utils::OwnedTaskSet};
+
+/// 回收 session 时清理关联外部资源的幂等接口。
+pub trait SessionResourceCleanup: Send + Sync {
+    fn cleanup(&self, session_id: &SessionId);
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionManagerError {
@@ -267,7 +269,7 @@ impl SessionManager {
         runtime.wait_for_creation().await?;
         let result = async {
             loop {
-                match self.transitions.begin_open(&session_id) {
+                match self.transitions.begin(&session_id) {
                     TransitionStart::Waiting(pending) => {
                         pending.wait().await;
                     },
@@ -487,16 +489,17 @@ impl SessionManager {
         let manager = self.clone();
         let session_id = session_id.clone();
 
-        tokio::spawn(async move {
-            let _closing = closing;
-            let result = manager.teardown_session(&session_id, action).await;
-            if let Err(error) = &result {
-                tracing::error!(%session_id, %error, "session close task failed");
-            }
-            result
-        })
-        .await
-        .map_err(|error| SessionManagerError::CloseTask(error.to_string()))?
+        self.owned_tasks
+            .spawn_tracked(async move {
+                let _closing = closing;
+                let result = manager.teardown_session(&session_id, action).await;
+                if let Err(error) = &result {
+                    tracing::error!(%session_id, %error, "session close task failed");
+                }
+                result
+            })
+            .await
+            .map_err(|error| SessionManagerError::CloseTask(error.to_string()))?
     }
 
     pub(crate) async fn begin_session_transition(
@@ -504,7 +507,7 @@ impl SessionManager {
         session_id: &SessionId,
     ) -> SessionTransitionGuard {
         loop {
-            match self.transitions.begin_close(session_id) {
+            match self.transitions.begin(session_id) {
                 TransitionStart::Waiting(pending) => pending.wait().await,
                 TransitionStart::Started(pending) => {
                     return SessionTransitionGuard::new(
@@ -686,14 +689,6 @@ struct SessionTransitions {
 }
 
 impl SessionTransitions {
-    fn begin_open(&self, session_id: &SessionId) -> TransitionStart {
-        self.begin(session_id)
-    }
-
-    fn begin_close(&self, session_id: &SessionId) -> TransitionStart {
-        self.begin(session_id)
-    }
-
     fn begin(&self, session_id: &SessionId) -> TransitionStart {
         let mut pending = self.pending.lock();
         match pending.get(session_id) {
@@ -1444,11 +1439,11 @@ mod tests {
         let transitions = Arc::new(SessionTransitions::default());
         let session_id = SessionId::new("session-closing");
 
-        let TransitionStart::Started(pending) = transitions.begin_close(&session_id) else {
+        let TransitionStart::Started(pending) = transitions.begin(&session_id) else {
             panic!("close should acquire the transition");
         };
 
-        let TransitionStart::Waiting(waiting) = transitions.begin_open(&session_id) else {
+        let TransitionStart::Waiting(waiting) = transitions.begin(&session_id) else {
             panic!("open should wait while the session is closing");
         };
         assert!(Arc::ptr_eq(&pending, &waiting));
@@ -1466,14 +1461,14 @@ mod tests {
         });
         drop(detached);
         assert!(matches!(
-            transitions.begin_open(&session_id),
+            transitions.begin(&session_id),
             TransitionStart::Waiting(_)
         ));
 
         release.add_permits(1);
         waiting.wait().await;
 
-        let TransitionStart::Started(pending) = transitions.begin_close(&session_id) else {
+        let TransitionStart::Started(pending) = transitions.begin(&session_id) else {
             panic!("completed close should release the transition");
         };
         transitions.complete(&session_id, &pending);
