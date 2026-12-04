@@ -106,6 +106,8 @@ impl StreamOutcome {
 pub(crate) struct StreamFailure {
     pub(crate) response: StreamResponse,
     pub(crate) error: TurnError,
+    /// 本次尝试是否已发出任何正文/思维链/工具预览；为真时禁止通过 `provider_request_error` 重试。
+    pub(crate) emitted_output: bool,
 }
 
 /// 消费 LLM 事件流直到完成或积累工具调用。
@@ -120,6 +122,7 @@ pub(crate) async fn consume_llm_stream(
     retry_hook: Option<(
         &dyn astrcode_core::runtime_ports::TurnHooks,
         &crate::turn_context::SharedTurnContext,
+        &astrcode_core::config::ModelSelection,
     )>,
 ) -> Result<StreamOutcome, Box<StreamFailure>> {
     let mut consumer = StreamConsumer {
@@ -164,16 +167,18 @@ pub(crate) async fn consume_llm_stream(
                         max_retries,
                         delay_ms,
                     });
-                    if let Some((hooks, shared)) = retry_hook {
+                    if let Some((hooks, shared, effective_model)) = retry_hook {
+                        let mut retry_ctx = shared.lifecycle_ctx_with_metadata(serde_json::json!({
+                            "status": status,
+                            "attempt": attempt,
+                            "maxRetries": max_retries,
+                            "delayMs": delay_ms,
+                        }));
+                        retry_ctx.replace_model(effective_model.clone());
                         crate::turn_context::emit_lifecycle_best_effort(
                             hooks,
                             astrcode_core::hooks::LifecycleEvent::ProviderRetry,
-                            shared.lifecycle_ctx_with_metadata(serde_json::json!({
-                                "status": status,
-                                "attempt": attempt,
-                                "maxRetries": max_retries,
-                                "delayMs": delay_ms,
-                            })),
+                            retry_ctx,
                         )
                         .await;
                     }
@@ -206,6 +211,7 @@ pub(crate) async fn consume_llm_stream(
                     };
                 },
                 LlmEvent::Error { message } => return Err(consumer.handle_error(message)),
+                LlmEvent::Failed { error } => return Err(consumer.handle_failed(*error)),
                 LlmEvent::ToolCallArgumentsCompleted { .. } => {},
             }
         }
@@ -217,10 +223,13 @@ pub(crate) async fn consume_llm_stream(
             finish_reason,
         }),
         Err(error) => {
+            let emitted_output =
+                consumer.message_started || !consumer.response.tool_calls.is_empty();
             consumer.discard_tool_previews();
             Err(Box::new(StreamFailure {
                 response: consumer.response,
                 error,
+                emitted_output,
             }))
         },
     }
@@ -371,6 +380,17 @@ impl StreamConsumer<'_> {
         } else {
             TurnError::Llm(LlmError::stream_parse(message))
         }
+    }
+
+    fn handle_failed(&self, error: LlmError) -> TurnError {
+        if matches!(error, LlmError::ContextWindowExceeded { .. }) {
+            self.publisher.live_error(
+                crate::payload::JSON_RPC_INTERNAL_ERROR,
+                error.to_string(),
+                true,
+            );
+        }
+        TurnError::Llm(error)
     }
 }
 

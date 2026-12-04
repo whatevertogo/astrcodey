@@ -6,8 +6,8 @@ use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest as extension_manifest},
     extension::{
         CompactEvent, ContinueAfterStopOptions, CustomEventDeclaration, CustomEventSubscription,
-        ExtensionCapability, ExtensionHttpRoute, HookMode, LifecycleEvent, SlashCommand,
-        ToolHookTarget, WorkbenchView,
+        ExtensionCapability, ExtensionHttpRoute, HookMode, LifecycleEvent,
+        ProviderRequestErrorOptions, SlashCommand, ToolHookTarget, WorkbenchView,
         internal::{fixed_hook_mode, hook_mode_is_supported},
     },
     tool::{ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolOrigin},
@@ -58,6 +58,9 @@ pub(crate) enum HookSubscriptionKind {
     ContinueAfterStop {
         options: ContinueAfterStopOptions,
     },
+    ProviderRequestError {
+        options: ProviderRequestErrorOptions,
+    },
     Lifecycle {
         event: LifecycleEvent,
         mode: HookMode,
@@ -92,6 +95,9 @@ impl HookSubscription {
             HookSubscriptionKind::ToolUse { event, .. } => event.lifecycle_event().as_str(),
             HookSubscriptionKind::ContinueAfterStop { .. } => {
                 LifecycleEvent::ContinueAfterStop.as_str()
+            },
+            HookSubscriptionKind::ProviderRequestError { .. } => {
+                LifecycleEvent::ProviderRequestError.as_str()
             },
             HookSubscriptionKind::Lifecycle { event, .. } => event.as_str(),
             HookSubscriptionKind::Compact { event, .. } => event.as_str(),
@@ -141,6 +147,19 @@ pub(crate) fn validate_registration_features(
     {
         return Err(
             "initialize manifest declares config hooks but config_api_v1 was not negotiated".into(),
+        );
+    }
+    let uses_provider_request_error = registration
+        .subscriptions
+        .iter()
+        .any(|hook| matches!(hook.kind, HookSubscriptionKind::ProviderRequestError { .. }));
+    if uses_provider_request_error
+        && !negotiated_features.contains(&FeatureName::provider_rewrite_v1())
+    {
+        return Err(
+            "initialize manifest declares provider_request_error but provider_rewrite_v1 was not \
+             negotiated"
+                .into(),
         );
     }
     Ok(())
@@ -352,6 +371,17 @@ fn normalize_hook(hook: ManifestHook) -> Result<HookSubscription, String> {
                 },
             }
         },
+        ManifestHook::ProviderRequestError(payload) => {
+            require_blocking(event_name, mode)?;
+            HookSubscriptionKind::ProviderRequestError {
+                options: ProviderRequestErrorOptions {
+                    max_retries: payload
+                        .options
+                        .max_retries
+                        .unwrap_or(ProviderRequestErrorOptions::default().max_retries),
+                },
+            }
+        },
         ManifestHook::ToolInputTransform(payload) => {
             normalize_tool_hook(ToolHookEvent::ToolInputTransform, event_name, mode, payload)?
         },
@@ -365,9 +395,6 @@ fn normalize_hook(hook: ManifestHook) -> Result<HookSubscription, String> {
             let ManifestHookEvent::Lifecycle(event) = other.event() else {
                 unreachable!("compact/continue_after_stop variants are matched above")
             };
-            if s5r_unsupported_typed_hook(&event) {
-                return Err(format!("{event_name} is not supported by s5r manifest"));
-            }
             require_supported_mode(event_name, &event, mode)?;
             HookSubscriptionKind::Lifecycle { event, mode }
         },
@@ -440,10 +467,6 @@ fn normalize_http_route(
         route: route.route,
         handler_id: route.handler_id,
     })
-}
-
-fn s5r_unsupported_typed_hook(event: &LifecycleEvent) -> bool {
-    matches!(event, LifecycleEvent::UserMessageEnvelope)
 }
 
 #[cfg(test)]
@@ -790,10 +813,11 @@ mod tests {
                 "advisory",
                 Some("continue_after_stop requires blocking mode"),
             ),
+            ("user_message_envelope", "blocking", None),
             (
                 "user_message_envelope",
-                "blocking",
-                Some("user_message_envelope is not supported by s5r manifest"),
+                "advisory",
+                Some("user_message_envelope requires blocking mode"),
             ),
         ];
 

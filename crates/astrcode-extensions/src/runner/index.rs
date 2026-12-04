@@ -14,6 +14,7 @@ pub(super) type ExtensionHandler<H> = (String, HookMode, Arc<H>);
 pub(super) type ToolExtensionHandler<H> = (String, HookMode, ToolHookTarget, Arc<H>);
 pub(super) type ToolUseExtensionHandler<H> = (String, ToolHookTarget, Arc<H>);
 type ContinueAfterStopExtensionHandler<H> = (String, ContinueAfterStopOptions, Arc<H>);
+type ProviderRequestErrorExtensionHandler<H> = (String, ProviderRequestErrorOptions, Arc<H>);
 pub(super) type SimpleExtensionHandler<H> = (String, Arc<H>);
 type CustomEventExtensionHandler = (String, CustomEventSubscription, Arc<dyn CustomEventHandler>);
 type StaticCommandEntry = (String, SlashCommand, Option<Arc<dyn CommandHandler>>);
@@ -63,8 +64,11 @@ pub(super) struct HandlerIndex {
     pub(super) tool_input_transform: Vec<ToolUseExtensionHandler<dyn ToolInputTransformHandler>>,
     pub(super) pre_tool_use: Vec<ToolUseExtensionHandler<dyn PreToolUseHandler>>,
     pub(super) post_tool_use: Vec<ToolExtensionHandler<dyn PostToolUseHandler>>,
-    pub(super) provider: HashMap<ProviderEvent, Vec<ExtensionHandler<dyn ProviderHandler>>>,
+    pub(super) before_provider_request: Vec<ExtensionHandler<dyn BeforeProviderRequestHandler>>,
+    pub(super) after_provider_response: Vec<SimpleExtensionHandler<dyn ProviderHandler>>,
     pub(super) provider_contributions: Vec<SimpleExtensionHandler<dyn ProviderContributionHandler>>,
+    pub(super) provider_request_error:
+        Vec<ProviderRequestErrorExtensionHandler<dyn ProviderRequestErrorHandler>>,
     pub(super) prompt_build: Vec<SimpleExtensionHandler<dyn PromptBuildHandler>>,
     pub(super) pre_compact: Vec<SimpleExtensionHandler<dyn PreCompactHandler>>,
     pub(super) post_compact: Vec<SimpleExtensionHandler<dyn PostCompactHandler>>,
@@ -94,8 +98,10 @@ pub(super) fn build_handler_index<'a>(
     let mut tool_input_transform = Vec::new();
     let mut pre_tool_use = Vec::new();
     let mut post_tool_use = Vec::new();
-    let mut provider = Vec::new();
+    let mut before_provider_request = Vec::new();
+    let mut after_provider_response = Vec::new();
     let mut provider_contributions = Vec::new();
+    let mut provider_request_error = Vec::new();
     let mut prompt_build = Vec::new();
     let mut pre_compact = Vec::new();
     let mut post_compact = Vec::new();
@@ -172,15 +178,27 @@ pub(super) fn build_handler_index<'a>(
                 ),
             ));
         }
-        for (event, mode, priority, handler) in registrations.provider() {
-            provider.push((
-                *event,
+        for (mode, priority, handler) in registrations.before_provider_request() {
+            before_provider_request.push((
                 *priority,
                 (extension_id.clone(), *mode, Arc::clone(handler)),
             ));
         }
+        for (priority, handler) in registrations.after_provider_response() {
+            after_provider_response.push((*priority, (extension_id.clone(), Arc::clone(handler))));
+        }
         for (priority, handler) in registrations.provider_contributions() {
             provider_contributions.push((*priority, (extension_id.clone(), Arc::clone(handler))));
+        }
+        for registration in registrations.provider_request_error() {
+            provider_request_error.push((
+                registration.priority,
+                (
+                    extension_id.clone(),
+                    registration.options,
+                    Arc::clone(&registration.handler),
+                ),
+            ));
         }
         for (priority, handler) in registrations.prompt_build() {
             prompt_build.push((*priority, (extension_id.clone(), Arc::clone(handler))));
@@ -272,8 +290,10 @@ pub(super) fn build_handler_index<'a>(
         tool_input_transform: handlers_by_priority(tool_input_transform),
         pre_tool_use: handlers_by_priority(pre_tool_use),
         post_tool_use: handlers_by_priority(post_tool_use),
-        provider: handlers_by_event(provider),
+        before_provider_request: handlers_by_priority(before_provider_request),
+        after_provider_response: handlers_by_priority(after_provider_response),
         provider_contributions: handlers_by_priority(provider_contributions),
+        provider_request_error: handlers_by_priority(provider_request_error),
         prompt_build: handlers_by_priority(prompt_build),
         pre_compact: handlers_by_priority(pre_compact),
         post_compact: handlers_by_priority(post_compact),
@@ -346,17 +366,41 @@ pub(super) fn log_handler_dispatch_order(index: &HandlerIndex) {
             .collect::<Vec<_>>();
         tracing::debug!(target: "astrcode_extensions", ?order, "post_tool_use dispatch order");
     }
-    if !index.provider.is_empty() {
+    if !index.before_provider_request.is_empty() {
         let order = index
-            .provider
+            .before_provider_request
             .iter()
-            .flat_map(|(event, handlers)| {
-                handlers
-                    .iter()
-                    .map(move |(id, mode, _)| (*event, id.as_str(), *mode))
-            })
+            .map(|(id, mode, _)| (id.as_str(), *mode))
             .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "provider dispatch order");
+        tracing::debug!(
+            target: "astrcode_extensions",
+            ?order,
+            "before_provider_request dispatch order"
+        );
+    }
+    if !index.after_provider_response.is_empty() {
+        let order = index
+            .after_provider_response
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        tracing::debug!(
+            target: "astrcode_extensions",
+            ?order,
+            "after_provider_response dispatch order"
+        );
+    }
+    if !index.provider_request_error.is_empty() {
+        let order = index
+            .provider_request_error
+            .iter()
+            .map(|(id, options, _)| (id.as_str(), options.max_retries))
+            .collect::<Vec<_>>();
+        tracing::debug!(
+            target: "astrcode_extensions",
+            ?order,
+            "provider_request_error dispatch order"
+        );
     }
     if !index.prompt_build.is_empty() {
         let order = index

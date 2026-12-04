@@ -4,12 +4,13 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::{
     extension::{
-        CommandExecution, CommandHandler, ContinueAfterStopHandler, CustomEventDeclaration,
-        CustomEventHandler, Extension, ExtensionCapability, ExtensionHttpHandler,
-        ExtensionHttpRoute, ExtensionRegistrations, HookMode, LifecycleEvent, LifecycleHandler,
-        PostCompactHandler, PostToolUseHandler, PreCompactHandler, PreToolUseHandler,
-        PromptBuildHandler, ProviderContributionHandler, ProviderEvent, ProviderHandler, Registrar,
-        ServiceHandler, ToolHandler, ToolHookTarget, ToolInputTransformHandler,
+        BeforeProviderRequestHandler, CommandExecution, CommandHandler, ContinueAfterStopHandler,
+        CustomEventDeclaration, CustomEventHandler, Extension, ExtensionCapability,
+        ExtensionHttpHandler, ExtensionHttpRoute, ExtensionRegistrations, HookMode, LifecycleEvent,
+        LifecycleHandler, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
+        PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler, ProviderHandler,
+        ProviderRequestErrorHandler, Registrar, ServiceHandler, ToolHandler, ToolHookTarget,
+        ToolInputTransformHandler, UserMessageEnvelopeHandler,
     },
     tool::ExecutionMode,
     wire::WireErrorCode,
@@ -29,13 +30,15 @@ pub(crate) enum CompiledHook {
     ToolInputTransform(Arc<dyn ToolInputTransformHandler>),
     PreToolUse(Arc<dyn PreToolUseHandler>),
     PostToolUse(Arc<dyn PostToolUseHandler>),
-    BeforeProviderRequest(Arc<dyn ProviderHandler>),
+    BeforeProviderRequest(Arc<dyn BeforeProviderRequestHandler>),
     AfterProviderResponse(Arc<dyn ProviderHandler>),
     ProviderContribution(Arc<dyn ProviderContributionHandler>),
+    ProviderRequestError(Arc<dyn ProviderRequestErrorHandler>),
     PromptBuild(Arc<dyn PromptBuildHandler>),
     PreCompact(Arc<dyn PreCompactHandler>),
     PostCompact(Arc<dyn PostCompactHandler>),
     ContinueAfterStop(Arc<dyn ContinueAfterStopHandler>),
+    UserMessageEnvelope(Arc<dyn UserMessageEnvelopeHandler>),
     Lifecycle(Arc<dyn LifecycleHandler>),
 }
 
@@ -177,12 +180,6 @@ fn reject_unsupported_registrations(
         if present {
             return Err(ErrorPayload::new(WireErrorCode::Unsupported, message));
         }
-    }
-    if !registrations.user_message_envelope().is_empty() {
-        return Err(ErrorPayload::new(
-            WireErrorCode::UnsupportedHook,
-            "user_message_envelope is not supported by S5R workers",
-        ));
     }
     Ok(())
 }
@@ -343,17 +340,8 @@ fn compile_hooks(
         )?;
     }
 
-    for (event, mode, priority, handler) in registrations.provider() {
-        let (lifecycle, compiled) = match event {
-            ProviderEvent::BeforeRequest => (
-                LifecycleEvent::BeforeProviderRequest,
-                CompiledHook::BeforeProviderRequest(Arc::clone(handler)),
-            ),
-            ProviderEvent::AfterResponse => (
-                LifecycleEvent::AfterProviderResponse,
-                CompiledHook::AfterProviderResponse(Arc::clone(handler)),
-            ),
-        };
+    for (mode, priority, handler) in registrations.before_provider_request() {
+        let lifecycle = LifecycleEvent::BeforeProviderRequest;
         let manifest_hook = build_manifest_hook(
             lifecycle.clone().into(),
             *mode,
@@ -361,7 +349,52 @@ fn compile_hooks(
             *priority,
             None,
         )?;
-        insert_compiled_hook(&mut hooks, out, lifecycle.as_str(), manifest_hook, compiled)?;
+        insert_compiled_hook(
+            &mut hooks,
+            out,
+            lifecycle.as_str(),
+            manifest_hook,
+            CompiledHook::BeforeProviderRequest(Arc::clone(handler)),
+        )?;
+    }
+
+    for (priority, handler) in registrations.after_provider_response() {
+        let lifecycle = LifecycleEvent::AfterProviderResponse;
+        let manifest_hook = build_manifest_hook(
+            lifecycle.clone().into(),
+            HookMode::Advisory,
+            ManifestHookOptions::default(),
+            *priority,
+            None,
+        )?;
+        insert_compiled_hook(
+            &mut hooks,
+            out,
+            lifecycle.as_str(),
+            manifest_hook,
+            CompiledHook::AfterProviderResponse(Arc::clone(handler)),
+        )?;
+    }
+
+    for reg in registrations.provider_request_error() {
+        let event = LifecycleEvent::ProviderRequestError;
+        let manifest_hook = build_manifest_hook(
+            event.clone().into(),
+            HookMode::Blocking,
+            ManifestHookOptions {
+                max_per_turn: None,
+                max_retries: Some(reg.options.max_retries),
+            },
+            reg.priority,
+            None,
+        )?;
+        insert_compiled_hook(
+            &mut hooks,
+            out,
+            event.as_str(),
+            manifest_hook,
+            CompiledHook::ProviderRequestError(Arc::clone(&reg.handler)),
+        )?;
     }
 
     for (priority, handler) in registrations.provider_contributions() {
@@ -443,6 +476,7 @@ fn compile_hooks(
             HookMode::Blocking,
             ManifestHookOptions {
                 max_per_turn: Some(reg.options.max_per_turn),
+                ..ManifestHookOptions::default()
             },
             reg.priority,
             None,
@@ -453,6 +487,24 @@ fn compile_hooks(
             event.as_str(),
             manifest_hook,
             CompiledHook::ContinueAfterStop(Arc::clone(&reg.handler)),
+        )?;
+    }
+
+    for reg in registrations.user_message_envelope() {
+        let event = LifecycleEvent::UserMessageEnvelope;
+        let manifest_hook = build_manifest_hook(
+            event.clone().into(),
+            HookMode::Blocking,
+            ManifestHookOptions::default(),
+            reg.priority,
+            None,
+        )?;
+        insert_compiled_hook(
+            &mut hooks,
+            out,
+            event.as_str(),
+            manifest_hook,
+            CompiledHook::UserMessageEnvelope(Arc::clone(&reg.handler)),
         )?;
     }
 

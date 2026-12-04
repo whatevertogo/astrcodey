@@ -6,7 +6,7 @@
 //! `astrcode-extension-sdk`.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     compaction::CompactTrigger,
     config::ModelSelection,
-    event::EventSender,
-    llm::{LlmMessage, LlmProvider},
+    event::{EventSender, StepEndReason, TurnCompletionReason, TurnEndReason},
+    llm::{ConfiguredModelInfo, LlmError, LlmMessage, LlmProvider, LlmTokenUsage},
     message_attachment::MessageAttachment,
     permission::ApprovalMode,
     tool::{ToolDefinition, ToolResult, access::ResourceAccess},
@@ -67,6 +67,7 @@ pub enum LifecycleEvent {
     ProviderContribution,
     AfterProviderResponse,
     ProviderRetry,
+    ProviderRequestError,
     ContinueAfterStop,
     UserPromptSubmit,
     UserMessageEnvelope,
@@ -97,6 +98,7 @@ impl LifecycleEvent {
             Self::ProviderContribution => "provider_contribution",
             Self::AfterProviderResponse => "after_provider_response",
             Self::ProviderRetry => "provider_retry",
+            Self::ProviderRequestError => "provider_request_error",
             Self::ContinueAfterStop => "continue_after_stop",
             Self::UserPromptSubmit => "user_prompt_submit",
             Self::UserMessageEnvelope => "user_message_envelope",
@@ -434,6 +436,171 @@ pub enum ProviderResult {
     AppendMessages { messages: Vec<LlmMessage> },
 }
 
+/// Folded message mutation produced by the `BeforeProviderRequest` / `ProviderContribution` chain.
+#[derive(Debug, Clone)]
+pub enum MessagesRewrite {
+    Replace(Vec<LlmMessage>),
+    Append(Vec<LlmMessage>),
+}
+
+/// Request-local rewrite effect returned by `BeforeProviderRequest` or `ProviderRequestError`.
+#[derive(Debug, Clone)]
+pub enum ProviderRequestEffect {
+    Allow,
+    Block {
+        reason: String,
+    },
+    ReplaceMessages {
+        messages: Vec<LlmMessage>,
+    },
+    AppendMessages {
+        messages: Vec<LlmMessage>,
+    },
+    OverrideModel {
+        profile_name: String,
+        model_id: String,
+    },
+    ReplaceTools {
+        tools: Vec<ToolDefinition>,
+    },
+    OverrideMaxOutputTokens {
+        max_output_tokens: usize,
+    },
+    Composite(Vec<ProviderRequestEffect>),
+}
+
+impl From<ProviderResult> for ProviderRequestEffect {
+    fn from(result: ProviderResult) -> Self {
+        match result {
+            ProviderResult::Allow => Self::Allow,
+            ProviderResult::Block { reason } => Self::Block { reason },
+            ProviderResult::ReplaceMessages { messages } => Self::ReplaceMessages { messages },
+            ProviderResult::AppendMessages { messages } => Self::AppendMessages { messages },
+        }
+    }
+}
+
+/// Accumulated request-local overrides produced by `BeforeProviderRequest` +
+/// `ProviderContribution`.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderRequestChain {
+    pub block_reason: Option<String>,
+    pub messages_rewrite: Option<MessagesRewrite>,
+    pub model_override: Option<(String, String)>,
+    pub tools_override: Option<Vec<ToolDefinition>>,
+    pub max_output_tokens_override: Option<usize>,
+}
+
+impl ProviderRequestChain {
+    pub fn fold_effect(&mut self, effect: ProviderRequestEffect) {
+        if self.block_reason.is_some() {
+            return;
+        }
+        match effect {
+            ProviderRequestEffect::Allow => {},
+            ProviderRequestEffect::Block { reason } => {
+                self.block_reason = Some(reason);
+            },
+            ProviderRequestEffect::ReplaceMessages { messages } => {
+                self.messages_rewrite = Some(MessagesRewrite::Replace(messages));
+            },
+            ProviderRequestEffect::AppendMessages { messages } => {
+                match &mut self.messages_rewrite {
+                    Some(
+                        MessagesRewrite::Replace(existing) | MessagesRewrite::Append(existing),
+                    ) => {
+                        existing.extend(messages);
+                    },
+                    None => {
+                        self.messages_rewrite = Some(MessagesRewrite::Append(messages));
+                    },
+                }
+            },
+            ProviderRequestEffect::OverrideModel {
+                profile_name,
+                model_id,
+            } => {
+                self.model_override = Some((profile_name, model_id));
+            },
+            ProviderRequestEffect::ReplaceTools { tools } => {
+                self.tools_override = Some(tools);
+            },
+            ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens } => {
+                self.max_output_tokens_override = Some(max_output_tokens);
+            },
+            ProviderRequestEffect::Composite(effects) => {
+                for child in effects {
+                    if self.block_reason.is_some() {
+                        break;
+                    }
+                    self.fold_effect(child);
+                }
+            },
+        }
+    }
+}
+
+/// Sanitized provider failure summary exposed to `ProviderRequestError` hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmErrorSummary {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub retryable: bool,
+}
+
+impl LlmErrorSummary {
+    pub fn from_llm_error(error: &LlmError) -> Self {
+        let (code, status) = match error {
+            LlmError::InvalidApiKey { status, .. } => ("invalid_api_key", Some(*status)),
+            LlmError::ModelNotFound { status, .. } => ("model_not_found", Some(*status)),
+            LlmError::InvalidParameter { status, .. } => ("invalid_parameter", Some(*status)),
+            LlmError::QuotaExceeded { status, .. } => ("quota_exceeded", Some(*status)),
+            LlmError::ContextWindowExceeded { .. } => ("context_window_exceeded", None),
+            LlmError::RateLimited { status, .. } => ("rate_limited", Some(*status)),
+            LlmError::ClientError { status, .. } => ("client_error", Some(*status)),
+            LlmError::ServerError { status, .. } => ("server_error", Some(*status)),
+            LlmError::Transport { .. } => ("transport", None),
+            LlmError::StreamDisconnected { .. } => ("stream_disconnected", None),
+            LlmError::StreamParse { .. } => ("stream_parse", None),
+            LlmError::ContentFilter { .. } => ("content_filter", None),
+            LlmError::TokenLimit { .. } => ("token_limit", None),
+            LlmError::EmptyResponse => ("empty_response", None),
+            LlmError::Interrupted => ("interrupted", None),
+            LlmError::Unsupported { .. } => ("unsupported", None),
+        };
+        Self {
+            code: code.to_owned(),
+            message: error.to_string(),
+            status,
+            retryable: error.is_retryable(),
+        }
+    }
+}
+
+/// Recovery decision returned by `ProviderRequestError` handlers on `start_provider_stream`
+/// failures.
+#[derive(Debug, Clone)]
+pub enum ProviderRequestErrorEffect {
+    Fail,
+    Retry,
+    RetryWithEffect(ProviderRequestEffect),
+}
+
+/// Registration options for `ProviderRequestError`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderRequestErrorOptions {
+    pub max_retries: u32,
+}
+
+impl Default for ProviderRequestErrorOptions {
+    fn default() -> Self {
+        Self { max_retries: 1 }
+    }
+}
+
 /// PreCompact hook result.
 #[derive(Debug, Clone)]
 pub enum PreCompactResult {
@@ -535,6 +702,15 @@ impl RuntimeHookCallContext {
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
+
+    pub fn with_model(mut self, model: ModelSelection) -> Self {
+        self.model = model;
+        self
+    }
+
+    pub(crate) fn replace_model(&mut self, model: ModelSelection) {
+        self.model = model;
+    }
 }
 
 /// Dispatcher input for one hook pass: host facts plus mutable payload aggregation.
@@ -548,6 +724,10 @@ pub struct HookInput<P> {
 impl<P> HookInput<P> {
     pub fn new(call: RuntimeHookCallContext, payload: P) -> Self {
         Self { call, payload }
+    }
+
+    pub fn replace_model(&mut self, model: ModelSelection) {
+        self.call.replace_model(model);
     }
 
     pub fn call(&self) -> &RuntimeHookCallContext {
@@ -809,6 +989,11 @@ pub type RuntimePostToolUseContext = HookInput<PostToolUsePayload>;
 pub struct ProviderPayload {
     request_id: ProviderRequestId,
     messages: Arc<[Arc<LlmMessage>]>,
+    tools: Arc<[ToolDefinition]>,
+    candidate_models: Arc<[ConfiguredModelInfo]>,
+    max_output_tokens: Option<usize>,
+    response_usage: Option<LlmTokenUsage>,
+    response_finish_reason: Option<TurnCompletionReason>,
 }
 
 impl ProviderPayload {
@@ -816,7 +1001,37 @@ impl ProviderPayload {
         Self {
             request_id,
             messages: messages.into(),
+            tools: Arc::from([]),
+            candidate_models: Arc::from([]),
+            max_output_tokens: None,
+            response_usage: None,
+            response_finish_reason: None,
         }
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = tools.into();
+        self
+    }
+
+    pub fn with_candidate_models(mut self, models: Vec<ConfiguredModelInfo>) -> Self {
+        self.candidate_models = models.into();
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<usize>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    pub fn with_response_meta(
+        mut self,
+        usage: Option<LlmTokenUsage>,
+        finish_reason: Option<TurnCompletionReason>,
+    ) -> Self {
+        self.response_usage = usage;
+        self.response_finish_reason = finish_reason;
+        self
     }
 
     pub fn request_id(&self) -> &ProviderRequestId {
@@ -825,6 +1040,34 @@ impl ProviderPayload {
 
     pub fn shared_messages(&self) -> &[Arc<LlmMessage>] {
         &self.messages
+    }
+
+    pub fn tools(&self) -> &[ToolDefinition] {
+        &self.tools
+    }
+
+    pub fn candidate_models(&self) -> &[ConfiguredModelInfo] {
+        &self.candidate_models
+    }
+
+    pub fn max_output_tokens(&self) -> Option<usize> {
+        self.max_output_tokens
+    }
+
+    pub fn response_usage(&self) -> Option<&LlmTokenUsage> {
+        self.response_usage.as_ref()
+    }
+
+    pub fn response_finish_reason(&self) -> Option<TurnCompletionReason> {
+        self.response_finish_reason
+    }
+
+    fn replace_tools(&mut self, tools: Vec<ToolDefinition>) {
+        self.tools = tools.into();
+    }
+
+    fn set_max_output_tokens(&mut self, max_output_tokens: usize) {
+        self.max_output_tokens = Some(max_output_tokens);
     }
 
     fn replace_messages(&mut self, messages: Vec<LlmMessage>) {
@@ -1006,6 +1249,11 @@ pub struct LifecyclePayload {
     last_exchange: Option<ExchangeSummary>,
     mid_turn_user_messages_synced: u32,
     metadata: Option<serde_json::Value>,
+    step_index: Option<u32>,
+    attempt: Option<u32>,
+    step_end_reason: Option<StepEndReason>,
+    turn_end_reason: Option<TurnEndReason>,
+    turn_step_count: Option<u32>,
 }
 
 impl LifecyclePayload {
@@ -1014,6 +1262,11 @@ impl LifecyclePayload {
             last_exchange,
             mid_turn_user_messages_synced: 0,
             metadata: None,
+            step_index: None,
+            attempt: None,
+            step_end_reason: None,
+            turn_end_reason: None,
+            turn_step_count: None,
         }
     }
 
@@ -1027,6 +1280,43 @@ impl LifecyclePayload {
         self
     }
 
+    pub fn with_step(mut self, step_index: u32, attempt: u32) -> Self {
+        self.step_index = Some(step_index);
+        self.attempt = Some(attempt);
+        self
+    }
+
+    pub fn with_step_index(mut self, step_index: u32) -> Self {
+        self.step_index = Some(step_index);
+        self
+    }
+
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
+        self
+    }
+
+    pub fn with_step_end_reason(mut self, reason: StepEndReason) -> Self {
+        self.step_end_reason = Some(reason);
+        self
+    }
+
+    pub fn with_turn_end(mut self, reason: TurnEndReason, step_count: u32) -> Self {
+        self.turn_end_reason = Some(reason);
+        self.turn_step_count = Some(step_count);
+        self
+    }
+
+    pub fn with_turn_end_reason(mut self, reason: TurnEndReason) -> Self {
+        self.turn_end_reason = Some(reason);
+        self
+    }
+
+    pub fn with_turn_step_count(mut self, step_count: u32) -> Self {
+        self.turn_step_count = Some(step_count);
+        self
+    }
+
     pub fn last_exchange(&self) -> Option<&ExchangeSummary> {
         self.last_exchange.as_ref()
     }
@@ -1037,6 +1327,26 @@ impl LifecyclePayload {
 
     pub fn metadata(&self) -> Option<&serde_json::Value> {
         self.metadata.as_ref()
+    }
+
+    pub fn step_index(&self) -> Option<u32> {
+        self.step_index
+    }
+
+    pub fn attempt(&self) -> Option<u32> {
+        self.attempt
+    }
+
+    pub fn step_end_reason(&self) -> Option<&StepEndReason> {
+        self.step_end_reason.as_ref()
+    }
+
+    pub fn turn_end_reason(&self) -> Option<&TurnEndReason> {
+        self.turn_end_reason.as_ref()
+    }
+
+    pub fn turn_step_count(&self) -> Option<u32> {
+        self.turn_step_count
     }
 }
 
@@ -1132,6 +1442,117 @@ pub fn runtime_provider_context(
     HookInput::new(call, ProviderPayload::new(request_id, messages))
 }
 
+/// Payload for `ProviderRequestError` hooks triggered on pre-stream `start_provider_stream` errors.
+#[derive(Clone, Debug)]
+pub struct ProviderRequestErrorPayload {
+    request_id: ProviderRequestId,
+    attempt: u32,
+    error: LlmErrorSummary,
+    messages: Arc<[Arc<LlmMessage>]>,
+    tools: Arc<[ToolDefinition]>,
+    candidate_models: Arc<[ConfiguredModelInfo]>,
+    hook_retries: Option<Arc<Mutex<HashMap<String, u32>>>>,
+}
+
+impl ProviderRequestErrorPayload {
+    pub fn new(
+        request_id: ProviderRequestId,
+        attempt: u32,
+        error: LlmErrorSummary,
+        messages: Vec<Arc<LlmMessage>>,
+        tools: Vec<ToolDefinition>,
+        candidate_models: Vec<ConfiguredModelInfo>,
+    ) -> Self {
+        Self {
+            request_id,
+            attempt,
+            error,
+            messages: messages.into(),
+            tools: tools.into(),
+            candidate_models: candidate_models.into(),
+            hook_retries: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_per_hook_retries(mut self, counts: Arc<Mutex<HashMap<String, u32>>>) -> Self {
+        self.hook_retries = Some(counts);
+        self
+    }
+
+    pub fn request_id(&self) -> &ProviderRequestId {
+        &self.request_id
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn error(&self) -> &LlmErrorSummary {
+        &self.error
+    }
+
+    pub fn shared_messages(&self) -> &[Arc<LlmMessage>] {
+        &self.messages
+    }
+
+    pub fn tools(&self) -> &[ToolDefinition] {
+        &self.tools
+    }
+
+    pub fn candidate_models(&self) -> &[ConfiguredModelInfo] {
+        &self.candidate_models
+    }
+
+    #[doc(hidden)]
+    pub fn retries_for_hook(&self, extension_id: &str) -> u32 {
+        self.hook_retries
+            .as_ref()
+            .and_then(|counts| {
+                counts
+                    .lock()
+                    .ok()
+                    .map(|map| map.get(extension_id).copied().unwrap_or(0))
+            })
+            .unwrap_or_else(|| self.attempt.saturating_sub(1))
+    }
+
+    #[doc(hidden)]
+    pub fn record_hook_retry(&self, extension_id: &str) {
+        if let Some(counts) = &self.hook_retries
+            && let Ok(mut map) = counts.lock()
+        {
+            *map.entry(extension_id.to_owned()).or_insert(0) += 1;
+        }
+    }
+}
+
+#[doc(hidden)]
+pub type RuntimeProviderRequestErrorContext = HookInput<ProviderRequestErrorPayload>;
+
+#[doc(hidden)]
+pub fn runtime_provider_request_error_context(
+    call: RuntimeHookCallContext,
+    request_id: ProviderRequestId,
+    attempt: u32,
+    error: LlmErrorSummary,
+    messages: Vec<Arc<LlmMessage>>,
+    tools: Vec<ToolDefinition>,
+    candidate_models: Vec<ConfiguredModelInfo>,
+) -> RuntimeProviderRequestErrorContext {
+    HookInput::new(
+        call,
+        ProviderRequestErrorPayload::new(
+            request_id,
+            attempt,
+            error,
+            messages,
+            tools,
+            candidate_models,
+        ),
+    )
+}
+
 #[doc(hidden)]
 pub fn runtime_provider_settlement_context(
     call: RuntimeHookCallContext,
@@ -1148,6 +1569,45 @@ pub fn replace_provider_messages(context: &mut RuntimeProviderContext, messages:
 #[doc(hidden)]
 pub fn append_provider_messages(context: &mut RuntimeProviderContext, messages: Vec<LlmMessage>) {
     context.append_messages(messages);
+}
+
+#[doc(hidden)]
+pub fn replace_provider_tools(context: &mut RuntimeProviderContext, tools: Vec<ToolDefinition>) {
+    context.replace_tools(tools);
+}
+
+#[doc(hidden)]
+pub fn set_provider_max_output_tokens(
+    context: &mut RuntimeProviderContext,
+    max_output_tokens: usize,
+) {
+    context.set_max_output_tokens(max_output_tokens);
+}
+
+/// Monotonically narrow `allowed` to the tools named in `requested`, preserving the host's
+/// authoritative [`ToolDefinition`] (description, schema, strictness, and origin) and
+/// deduplicating by tool name in requested order. Returns `(narrowed, rejected_names)`.
+pub fn narrow_provider_tools(
+    allowed: &[ToolDefinition],
+    requested: &[ToolDefinition],
+) -> (Vec<ToolDefinition>, Vec<String>) {
+    let allowed_by_name: HashMap<&str, &ToolDefinition> = allowed
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut narrowed = Vec::with_capacity(requested.len().min(allowed.len()));
+    let mut rejected = Vec::new();
+    for tool in requested {
+        let Some(authoritative) = allowed_by_name.get(tool.name.as_str()) else {
+            rejected.push(tool.name.clone());
+            continue;
+        };
+        if seen.insert(authoritative.name.as_str()) {
+            narrowed.push((*authoritative).clone());
+        }
+    }
+    (narrowed, rejected)
 }
 
 #[doc(hidden)]

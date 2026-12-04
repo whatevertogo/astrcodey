@@ -9,9 +9,10 @@ use crate::{
     hooks::{
         ContinueAfterStopResult, LifecycleEvent, PostToolUseResult, PreCompactResult,
         PreToolUseAdmission, PromptContributions, ProviderContributionId, ProviderEvent,
-        ProviderResult, RuntimeContinueAfterStopContext, RuntimeLifecycleContext,
-        RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
-        RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
+        ProviderRequestChain, ProviderRequestEffect, ProviderRequestErrorEffect, ProviderResult,
+        RuntimeContinueAfterStopContext, RuntimeLifecycleContext, RuntimePostCompactContext,
+        RuntimePostToolUseContext, RuntimePreCompactContext, RuntimePreToolUseContext,
+        RuntimePromptBuildContext, RuntimeProviderContext, RuntimeProviderRequestErrorContext,
         RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
         UserMessageEnvelopeResult,
     },
@@ -87,7 +88,7 @@ impl ProviderRequestAcknowledgements {
 /// Aggregated request-local message effect and its opaque success acknowledgements.
 #[doc(hidden)]
 pub struct ProviderRequestPreparation {
-    result: ProviderResult,
+    chain: ProviderRequestChain,
     acknowledgements: ProviderRequestAcknowledgements,
 }
 
@@ -97,8 +98,21 @@ impl ProviderRequestPreparation {
         result: ProviderResult,
         acknowledgements: ProviderRequestAcknowledgements,
     ) -> Self {
+        let mut chain = ProviderRequestChain::default();
+        chain.fold_effect(ProviderRequestEffect::from(result));
         Self {
-            result,
+            chain,
+            acknowledgements,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn from_chain(
+        chain: ProviderRequestChain,
+        acknowledgements: ProviderRequestAcknowledgements,
+    ) -> Self {
+        Self {
+            chain,
             acknowledgements,
         }
     }
@@ -107,8 +121,8 @@ impl ProviderRequestPreparation {
         Self::from_runtime(result, ProviderRequestAcknowledgements::default())
     }
 
-    pub fn into_parts(self) -> (ProviderResult, ProviderRequestAcknowledgements) {
-        (self.result, self.acknowledgements)
+    pub fn into_chain_parts(self) -> (ProviderRequestChain, ProviderRequestAcknowledgements) {
+        (self.chain, self.acknowledgements)
     }
 }
 
@@ -235,6 +249,13 @@ pub trait TurnHooks: Send + Sync {
         self.emit_provider(ProviderEvent::BeforeRequest, ctx)
             .await
             .map(ProviderRequestPreparation::without_acknowledgements)
+    }
+
+    async fn emit_provider_request_error(
+        &self,
+        _ctx: RuntimeProviderRequestErrorContext,
+    ) -> Result<ProviderRequestErrorEffect, RuntimePortError> {
+        Ok(ProviderRequestErrorEffect::Fail)
     }
 
     async fn acknowledge_provider_request(

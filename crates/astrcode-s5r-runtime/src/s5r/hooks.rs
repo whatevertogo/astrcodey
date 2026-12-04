@@ -8,21 +8,29 @@
 
 use astrcode_extension_sdk::{
     config::ModelSelection,
+    event::{StepEndReason, TurnCompletionReason, TurnEndReason},
     extension::{
-        CompactContributions, CompactTrigger, ContinueAfterStopResult, ExtensionError, HookResult,
-        PostToolUseResult, PreCompactResult, PreToolUseResult, PreparedProviderContribution,
-        PreparedProviderEffect, PromptContributions, ProviderContributionId, ProviderResult,
-        ToolInputTransformResult,
+        CompactContributions, CompactTrigger, ContinueAfterStopResult, ExchangeSummary,
+        ExtensionError, HookResult, LlmErrorSummary, PostToolUseResult, PreCompactResult,
+        PreToolUseResult, PreparedProviderContribution, PreparedProviderEffect,
+        PromptContributions, ProviderContributionId, ProviderRequestEffect,
+        ProviderRequestErrorEffect, ProviderResult, ToolInputTransformResult,
+        UserMessageEnvelopeResult,
     },
-    llm::LlmMessage,
+    llm::{ConfiguredModelInfo, LlmMessage, LlmTokenUsage},
+    message_attachment::MessageAttachment,
+    permission::ApprovalMode,
     tool::{ToolDefinition, ToolResult},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::wire::{
-    ErrorPayload, HandlerEffect, HandlerResult, ProviderContributionData,
-    ProviderContributionEffect, WireErrorCode,
+use crate::{
+    s5r::ResourceAccessDto,
+    wire::{
+        ErrorPayload, HandlerEffect, HandlerResult, ProviderContributionData,
+        ProviderContributionEffect, WireErrorCode,
+    },
 };
 
 /// Wire input for the `pre_tool_use` and `tool_input_transform` hooks.
@@ -40,6 +48,10 @@ pub struct ToolUseHookInput {
     pub tool_name: String,
     pub tool_input: Value,
     pub available_tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_resources: Vec<ResourceAccessDto>,
 }
 
 /// Wire input for the `post_tool_use` hook.
@@ -56,6 +68,35 @@ pub struct PostToolUseHookInput {
     pub is_error: bool,
 }
 
+/// Strict S5R representation of a configured candidate model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateModelDto {
+    pub profile_name: String,
+    pub model_id: String,
+    pub provider_kind: String,
+}
+
+impl From<&ConfiguredModelInfo> for CandidateModelDto {
+    fn from(model: &ConfiguredModelInfo) -> Self {
+        Self {
+            profile_name: model.profile_name.clone(),
+            model_id: model.model_id.clone(),
+            provider_kind: model.provider_kind.clone(),
+        }
+    }
+}
+
+impl From<CandidateModelDto> for ConfiguredModelInfo {
+    fn from(dto: CandidateModelDto) -> Self {
+        Self {
+            profile_name: dto.profile_name,
+            model_id: dto.model_id,
+            provider_kind: dto.provider_kind,
+        }
+    }
+}
+
 /// Wire input for the `before_provider_request` and `after_provider_response` hooks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +106,34 @@ pub struct ProviderHookInput {
     pub working_dir: String,
     pub model: ModelSelection,
     pub messages: Vec<LlmMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_models: Vec<CandidateModelDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_usage: Option<LlmTokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_finish_reason: Option<TurnCompletionReason>,
+}
+
+/// Wire input for the `provider_request_error` hook.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRequestErrorHookInput {
+    pub request_id: String,
+    pub session_id: String,
+    pub working_dir: String,
+    pub model: ModelSelection,
+    pub attempt: u32,
+    pub error: LlmErrorSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<LlmMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_models: Vec<CandidateModelDto>,
 }
 
 /// Wire input for the `provider_contribution` hook; `acknowledge` is only delivered after
@@ -136,6 +205,73 @@ pub struct PostCompactHookInput {
     pub summary: String,
 }
 
+/// Wire counterpart of [`ExchangeSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeSummaryDto {
+    pub user_message: String,
+    pub assistant_message: String,
+}
+
+impl From<&ExchangeSummary> for ExchangeSummaryDto {
+    fn from(summary: &ExchangeSummary) -> Self {
+        Self {
+            user_message: summary.user_message.clone(),
+            assistant_message: summary.assistant_message.clone(),
+        }
+    }
+}
+
+impl From<ExchangeSummaryDto> for ExchangeSummary {
+    fn from(dto: ExchangeSummaryDto) -> Self {
+        Self {
+            user_message: dto.user_message,
+            assistant_message: dto.assistant_message,
+        }
+    }
+}
+
+/// Wire attachment DTO (`snake_case`, strict) for `user_message_envelope`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageAttachmentDto {
+    pub filename: String,
+    pub content: String,
+    pub media_type: String,
+}
+
+impl From<&MessageAttachment> for MessageAttachmentDto {
+    fn from(attachment: &MessageAttachment) -> Self {
+        Self {
+            filename: attachment.filename.clone(),
+            content: attachment.content.clone(),
+            media_type: attachment.media_type.clone(),
+        }
+    }
+}
+
+impl From<MessageAttachmentDto> for MessageAttachment {
+    fn from(dto: MessageAttachmentDto) -> Self {
+        Self {
+            filename: dto.filename,
+            content: dto.content,
+            media_type: dto.media_type,
+        }
+    }
+}
+
+/// Wire input for the `user_message_envelope` hook.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserMessageEnvelopeHookInput {
+    pub session_id: String,
+    pub working_dir: String,
+    pub model: ModelSelection,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachmentDto>,
+}
+
 /// Wire input for generic lifecycle hooks (`session_start`, `turn_end`, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +280,20 @@ pub struct LifecycleHookInput {
     pub working_dir: String,
     pub model: ModelSelection,
     pub mid_turn_user_messages_synced: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exchange: Option<ExchangeSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_end_reason: Option<StepEndReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end_reason: Option<TurnEndReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_step_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,8 +319,46 @@ struct ModifyToolOutcomeData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextEffectData {
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProviderMessagesData {
     messages: Vec<LlmMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverrideModelData {
+    #[serde(default)]
+    profile_name: String,
+    model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceToolsData {
+    tools: Vec<ToolDefinition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverrideMaxOutputTokensData {
+    max_output_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompositeEffectsData {
+    effects: Vec<HandlerResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryWithEffectData {
+    effect: HandlerResult,
 }
 
 fn unexpected_effect(handler: &str, effect: HandlerEffect) -> ExtensionError {
@@ -352,6 +540,188 @@ impl TryFrom<&HandlerResult> for ProviderResult {
                 messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
             }),
             effect => Err(unexpected_effect("provider", effect)),
+        }
+    }
+}
+
+impl From<UserMessageEnvelopeResult> for HandlerResult {
+    fn from(result: UserMessageEnvelopeResult) -> Self {
+        match result {
+            UserMessageEnvelopeResult::Allow => Self::ok(),
+            UserMessageEnvelopeResult::ReplaceText { text } => {
+                Self::effect(HandlerEffect::ReplaceText, json!(TextEffectData { text }))
+            },
+            UserMessageEnvelopeResult::AppendText { text } => {
+                Self::effect(HandlerEffect::AppendText, json!(TextEffectData { text }))
+            },
+            UserMessageEnvelopeResult::Block { reason } => {
+                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
+            },
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for UserMessageEnvelopeResult {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Allow),
+            HandlerEffect::ReplaceText => Ok(Self::ReplaceText {
+                text: decode_effect_data::<TextEffectData>(result, "replace_text payload")?.text,
+            }),
+            HandlerEffect::AppendText => Ok(Self::AppendText {
+                text: decode_effect_data::<TextEffectData>(result, "append_text payload")?.text,
+            }),
+            HandlerEffect::Block => Ok(Self::Block {
+                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+            }),
+            effect => Err(unexpected_effect("user_message_envelope", effect)),
+        }
+    }
+}
+
+pub fn provider_request_effect_requires_rewrite_feature(effect: &ProviderRequestEffect) -> bool {
+    match effect {
+        ProviderRequestEffect::Allow
+        | ProviderRequestEffect::Block { .. }
+        | ProviderRequestEffect::ReplaceMessages { .. }
+        | ProviderRequestEffect::AppendMessages { .. } => false,
+        ProviderRequestEffect::OverrideModel { .. }
+        | ProviderRequestEffect::ReplaceTools { .. }
+        | ProviderRequestEffect::OverrideMaxOutputTokens { .. }
+        | ProviderRequestEffect::Composite(_) => true,
+    }
+}
+
+impl From<ProviderRequestEffect> for HandlerResult {
+    fn from(effect: ProviderRequestEffect) -> Self {
+        match effect {
+            ProviderRequestEffect::Allow => Self::ok(),
+            ProviderRequestEffect::Block { reason } => {
+                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
+            },
+            ProviderRequestEffect::ReplaceMessages { messages } => Self::effect(
+                HandlerEffect::ReplaceMessages,
+                json!(ProviderMessagesData { messages }),
+            ),
+            ProviderRequestEffect::AppendMessages { messages } => Self::effect(
+                HandlerEffect::AppendMessages,
+                json!(ProviderMessagesData { messages }),
+            ),
+            ProviderRequestEffect::OverrideModel {
+                profile_name,
+                model_id,
+            } => Self::effect(
+                HandlerEffect::OverrideModel,
+                json!(OverrideModelData {
+                    profile_name,
+                    model_id,
+                }),
+            ),
+            ProviderRequestEffect::ReplaceTools { tools } => Self::effect(
+                HandlerEffect::ReplaceTools,
+                json!(ReplaceToolsData { tools }),
+            ),
+            ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens } => Self::effect(
+                HandlerEffect::OverrideMaxOutputTokens,
+                json!(OverrideMaxOutputTokensData { max_output_tokens }),
+            ),
+            ProviderRequestEffect::Composite(effects) => Self::effect(
+                HandlerEffect::Composite,
+                json!(CompositeEffectsData {
+                    effects: effects.into_iter().map(HandlerResult::from).collect(),
+                }),
+            ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for ProviderRequestEffect {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Allow),
+            HandlerEffect::Block => Ok(Self::Block {
+                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+            }),
+            HandlerEffect::ReplaceMessages => Ok(Self::ReplaceMessages {
+                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
+            }),
+            HandlerEffect::AppendMessages => Ok(Self::AppendMessages {
+                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
+            }),
+            HandlerEffect::OverrideModel => {
+                let data =
+                    decode_effect_data::<OverrideModelData>(result, "override_model payload")?;
+                Ok(Self::OverrideModel {
+                    profile_name: data.profile_name,
+                    model_id: data.model_id,
+                })
+            },
+            HandlerEffect::ReplaceTools => Ok(Self::ReplaceTools {
+                tools: decode_effect_data::<ReplaceToolsData>(result, "replace_tools payload")?
+                    .tools,
+            }),
+            HandlerEffect::OverrideMaxOutputTokens => Ok(Self::OverrideMaxOutputTokens {
+                max_output_tokens: decode_effect_data::<OverrideMaxOutputTokensData>(
+                    result,
+                    "override_max_output_tokens payload",
+                )?
+                .max_output_tokens,
+            }),
+            HandlerEffect::Composite => {
+                let data = decode_effect_data::<CompositeEffectsData>(result, "composite payload")?;
+                let effects = data
+                    .effects
+                    .iter()
+                    .map(ProviderRequestEffect::try_from)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::Composite(effects))
+            },
+            effect => Err(unexpected_effect("before_provider_request", effect)),
+        }
+    }
+}
+
+impl From<ProviderRequestErrorEffect> for HandlerResult {
+    fn from(effect: ProviderRequestErrorEffect) -> Self {
+        match effect {
+            ProviderRequestErrorEffect::Fail => Self::ok(),
+            ProviderRequestErrorEffect::Retry => Self::effect(HandlerEffect::Retry, Value::Null),
+            ProviderRequestErrorEffect::RetryWithEffect(effect) => Self::effect(
+                HandlerEffect::RetryWithEffect,
+                json!(RetryWithEffectData {
+                    effect: HandlerResult::from(effect),
+                }),
+            ),
+        }
+    }
+}
+
+impl TryFrom<&HandlerResult> for ProviderRequestErrorEffect {
+    type Error = ExtensionError;
+
+    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
+        match result.effect {
+            HandlerEffect::Ok => Ok(Self::Fail),
+            HandlerEffect::Retry => {
+                if !result.data.is_null() {
+                    return Err(ExtensionError::Internal(
+                        "retry effect must not carry payload data".to_owned(),
+                    ));
+                }
+                Ok(Self::Retry)
+            },
+            HandlerEffect::RetryWithEffect => {
+                let data =
+                    decode_effect_data::<RetryWithEffectData>(result, "retry_with_effect payload")?;
+                Ok(Self::RetryWithEffect(ProviderRequestEffect::try_from(
+                    &data.effect,
+                )?))
+            },
+            effect => Err(unexpected_effect("provider_request_error", effect)),
         }
     }
 }
@@ -779,5 +1149,59 @@ mod tests {
             contribution.data["effect"],
             json!({ "message_effect": "unchanged" })
         );
+
+        let envelope_input: UserMessageEnvelopeHookInput = serde_json::from_value(json!({
+            "session_id": "s-1",
+            "working_dir": "/workspace",
+            "model": model(),
+            "text": "hello",
+            "attachments": [{ "filename": "a.txt", "content": "abc", "media_type": "text/plain" }]
+        }))
+        .unwrap();
+        assert_eq!(envelope_input.attachments.len(), 1);
+        let replace_text = HandlerResult::from(UserMessageEnvelopeResult::ReplaceText {
+            text: "wrapped".into(),
+        });
+        assert!(matches!(
+            UserMessageEnvelopeResult::try_from(&replace_text).unwrap(),
+            UserMessageEnvelopeResult::ReplaceText { ref text } if text == "wrapped"
+        ));
+
+        let rewrite_wire = HandlerResult::from(ProviderRequestEffect::Composite(vec![
+            ProviderRequestEffect::OverrideModel {
+                profile_name: "fast".into(),
+                model_id: "mini".into(),
+            },
+            ProviderRequestEffect::OverrideMaxOutputTokens {
+                max_output_tokens: 256,
+            },
+            ProviderRequestEffect::ReplaceTools {
+                tools: vec![ToolDefinition {
+                    name: "read".into(),
+                    description: "read file".into(),
+                    parameters: json!({ "type": "object" }),
+                    strict: false,
+                    origin: astrcode_extension_sdk::tool::ToolOrigin::Bundled,
+                }],
+            },
+        ]));
+        let parsed_rewrite = ProviderRequestEffect::try_from(&rewrite_wire).unwrap();
+        assert!(provider_request_effect_requires_rewrite_feature(
+            &parsed_rewrite
+        ));
+
+        let retry_wire = HandlerResult::from(ProviderRequestErrorEffect::RetryWithEffect(
+            ProviderRequestEffect::OverrideModel {
+                profile_name: "backup".into(),
+                model_id: "fallback".into(),
+            },
+        ));
+        assert!(matches!(
+            ProviderRequestErrorEffect::try_from(&retry_wire).unwrap(),
+            ProviderRequestErrorEffect::RetryWithEffect(ProviderRequestEffect::OverrideModel {
+                ref model_id,
+                ..
+            }) if model_id == "fallback"
+        ));
     }
 }

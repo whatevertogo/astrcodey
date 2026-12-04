@@ -799,8 +799,10 @@ pub enum LlmEvent {
     Usage { usage: LlmTokenUsage },
     /// 流式输出已完成。
     Done { finish_reason: String },
-    /// 流式输出过程中发生错误。
+    /// 流式输出过程中发生错误（协议解析层文本错误）。
     Error { message: String },
+    /// 后台请求任务返回的结构化提供者错误（保留 HTTP 状态码与可重试分类）。
+    Failed { error: Box<LlmError> },
 }
 
 /// LLM 提供者操作产生的错误。
@@ -808,7 +810,7 @@ pub enum LlmEvent {
 /// 跨 provider 的统一错误分类。HTTP 状态码与响应体在边界(`astrcode-ai` 的
 /// `classify_error`)归一化为这些变体;[`LlmError::is_retryable`] 是连接期
 /// 是否重试的唯一事实来源。同时实现 serde,以便将来作为结构化错误跨边界传输。
-#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LlmError {
     /// API key 无效或缺失(401/403)。
@@ -1138,6 +1140,7 @@ pub async fn collect_stream_text(
             LlmEvent::ContentDelta { delta } => text.push_str(&delta),
             LlmEvent::Done { .. } => break,
             LlmEvent::Error { message } => return Err(LlmError::stream_parse(message)),
+            LlmEvent::Failed { error } => return Err(*error),
             _ => {},
         }
     }

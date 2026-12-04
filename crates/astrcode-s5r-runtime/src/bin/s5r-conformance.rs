@@ -124,6 +124,7 @@ async fn run_behavior_suite_with_child(
     let mut supported = required.clone();
     supported.insert(FeatureName::extension_services_v1());
     supported.insert(FeatureName::config_api_v1());
+    supported.insert(FeatureName::provider_rewrite_v1());
     let mut initialization = HostInitialization::new("conformance-initialize", extension_id);
     initialization.supported_features = supported;
     initialization.required_features = required;

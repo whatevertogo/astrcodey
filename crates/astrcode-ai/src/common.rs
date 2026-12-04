@@ -202,13 +202,13 @@ pub(crate) fn send_event(tx: &mpsc::UnboundedSender<LlmEvent>, event: LlmEvent) 
     }
 }
 
-/// 流式请求失败时向通道发送 `Error` 事件。
+/// 流式请求失败时向通道发送结构化 `Failed` 事件，保留错误分类与 HTTP 状态码。
 fn report_stream_error(result: Result<(), LlmError>, tx: &mpsc::UnboundedSender<LlmEvent>) {
     if let Err(error) = result {
         send_event(
             tx,
-            LlmEvent::Error {
-                message: error.to_string(),
+            LlmEvent::Failed {
+                error: Box::new(error),
             },
         );
     }

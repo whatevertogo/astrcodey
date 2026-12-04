@@ -84,28 +84,29 @@ macro_rules! manifest_hooks {
         common_lifecycle: [ $($common_lc:ident),* $(,)? ],
         tool_lifecycle: [ $($tool_lc:ident),* $(,)? ],
         compact: [ $($compact:ident),* $(,)? ],
-        continue_after_stop: $cas:ident $(,)?
+        continue_after_stop: $cas:ident,
+        provider_request_error: $pre:ident $(,)?
     ) => {
         /// Hook subscription declaration in an S5R manifest.
         ///
         /// The event name is carried by the variant tag (the `on` field); payloads differ per family:
-        /// only tool hooks carry `tools`, and only continue_after_stop carries `options`. Invalid field
-        /// combinations are rejected at deserialization time and are unrepresentable in the type; legal
-        /// payloads have the same JSON shape as the old flat format, so old and new host/worker builds
-        /// can be deployed interchangeably.
+        /// only tool hooks carry `tools`, `continue_after_stop` carries `max_per_turn`, and
+        /// `provider_request_error` carries `max_retries`. Invalid field combinations are rejected
+        /// at deserialization time and are unrepresentable in the type.
         #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(tag = "on", rename_all = "snake_case")]
         pub enum ManifestHook {
             $($tool_lc(ToolHookManifest),)*
             $($common_lc(CommonHookManifest),)*
             $cas(ContinueAfterStopHookManifest),
+            $pre(ProviderRequestErrorHookManifest),
             $($compact(CommonHookManifest),)*
         }
 
         impl ManifestHook {
-            /// Construct a declaration for a semantic event. `options` is only retained for
-            /// ContinueAfterStop; the registry passes a non-default value only for that event and
-            /// ignores it for all others.
+            /// Construct a declaration for a semantic event. `options` projects `max_per_turn`
+            /// onto `ContinueAfterStop`, `max_retries` onto `ProviderRequestError`, and ignores
+            /// options for all other events.
             pub fn new(on: ManifestHookEvent, mode: HookMode, options: ManifestHookOptions) -> Self {
                 fn common(mode: HookMode) -> CommonHookManifest {
                     CommonHookManifest {
@@ -133,7 +134,16 @@ macro_rules! manifest_hooks {
                         LifecycleEvent::$cas => Self::$cas(ContinueAfterStopHookManifest {
                             mode,
                             priority: None,
-                            options,
+                            options: ContinueAfterStopHookOptions {
+                                max_per_turn: options.max_per_turn,
+                            },
+                        }),
+                        LifecycleEvent::$pre => Self::$pre(ProviderRequestErrorHookManifest {
+                            mode,
+                            priority: None,
+                            options: ProviderRequestErrorHookOptions {
+                                max_retries: options.max_retries,
+                            },
                         }),
                         $(
                             LifecycleEvent::$common_lc => Self::$common_lc(common(mode)),
@@ -148,6 +158,7 @@ macro_rules! manifest_hooks {
                     $(Self::$compact(_) => CompactEvent::$compact.into(),)*
                     $(Self::$tool_lc(_) => LifecycleEvent::$tool_lc.into(),)*
                     Self::$cas(_) => LifecycleEvent::$cas.into(),
+                    Self::$pre(_) => LifecycleEvent::$pre.into(),
                     $(Self::$common_lc(_) => LifecycleEvent::$common_lc.into(),)*
                 }
             }
@@ -160,6 +171,7 @@ macro_rules! manifest_hooks {
                 match self {
                     $(Self::$tool_lc(p) => p.mode,)*
                     Self::$cas(p) => p.mode,
+                    Self::$pre(p) => p.mode,
                     $(Self::$common_lc(p) => p.mode,)*
                     $(Self::$compact(p) => p.mode,)*
                 }
@@ -169,6 +181,7 @@ macro_rules! manifest_hooks {
                 match self {
                     $(Self::$tool_lc(p) => p.priority,)*
                     Self::$cas(p) => p.priority,
+                    Self::$pre(p) => p.priority,
                     $(Self::$common_lc(p) => p.priority,)*
                     $(Self::$compact(p) => p.priority,)*
                 }
@@ -178,6 +191,7 @@ macro_rules! manifest_hooks {
                 let slot = match self {
                     $(Self::$tool_lc(p) => &mut p.priority,)*
                     Self::$cas(p) => &mut p.priority,
+                    Self::$pre(p) => &mut p.priority,
                     $(Self::$common_lc(p) => &mut p.priority,)*
                     $(Self::$compact(p) => &mut p.priority,)*
                 };
@@ -227,6 +241,7 @@ manifest_hooks!(
     tool_lifecycle: [ToolInputTransform, PreToolUse, PostToolUse],
     compact: [PreCompact, PostCompact],
     continue_after_stop: ContinueAfterStop,
+    provider_request_error: ProviderRequestError,
 );
 
 /// Declaration payload for most hooks: mode and an optional priority only.
@@ -256,7 +271,7 @@ pub struct ToolHookManifest {
     pub tools: Option<Vec<String>>,
 }
 
-/// Declaration payload for continue_after_stop: additionally carries the per-turn continuation
+/// Declaration payload for `continue_after_stop`: additionally carries the per-turn continuation
 /// limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -265,8 +280,55 @@ pub struct ContinueAfterStopHookManifest {
     /// Same semantics as [`CommonHookManifest::priority`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
-    #[serde(default, skip_serializing_if = "ManifestHookOptions::is_empty")]
-    pub options: ManifestHookOptions,
+    #[serde(
+        default,
+        skip_serializing_if = "ContinueAfterStopHookOptions::is_empty"
+    )]
+    pub options: ContinueAfterStopHookOptions,
+}
+
+/// Wire options accepted exclusively by `continue_after_stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueAfterStopHookOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_turn: Option<ContinueAfterStopLimit>,
+}
+
+impl ContinueAfterStopHookOptions {
+    pub fn is_empty(&self) -> bool {
+        self.max_per_turn.is_none()
+    }
+}
+
+/// Declaration payload for `provider_request_error`: additionally carries the per-extension retry
+/// cap.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRequestErrorHookManifest {
+    pub mode: HookMode,
+    /// Same semantics as [`CommonHookManifest::priority`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "ProviderRequestErrorHookOptions::is_empty"
+    )]
+    pub options: ProviderRequestErrorHookOptions,
+}
+
+/// Wire options accepted exclusively by `provider_request_error`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRequestErrorHookOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+}
+
+impl ProviderRequestErrorHookOptions {
+    pub fn is_empty(&self) -> bool {
+        self.max_retries.is_none()
+    }
 }
 
 /// Hook event encoded by an S5R manifest.
@@ -298,17 +360,12 @@ impl From<CompactEvent> for ManifestHookEvent {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Builder options passed to [`ManifestHook::new`]; each event projects only its own field onto
+/// its typed wire options struct.
+#[derive(Debug, Clone, Default)]
 pub struct ManifestHookOptions {
-    #[serde(default)]
     pub max_per_turn: Option<ContinueAfterStopLimit>,
-}
-
-impl ManifestHookOptions {
-    pub fn is_empty(&self) -> bool {
-        self.max_per_turn.is_none()
-    }
+    pub max_retries: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +429,8 @@ mod tests {
             serde_json::json!({"on": "pre_compact", "mode": "blocking", "tools": ["shell"]}),
             serde_json::json!({"on": "turn_end", "mode": "non_blocking", "options": {"max_per_turn": 2}}),
             serde_json::json!({"on": "pre_tool_use", "mode": "blocking", "options": {"max_per_turn": 2}}),
+            serde_json::json!({"on": "continue_after_stop", "mode": "blocking", "options": {"max_retries": 2}}),
+            serde_json::json!({"on": "provider_request_error", "mode": "blocking", "options": {"max_per_turn": 2}}),
         ] {
             assert!(
                 serde_json::from_value::<ManifestHook>(invalid.clone()).is_err(),
@@ -394,6 +453,7 @@ mod tests {
                 HookMode::Blocking,
                 ManifestHookOptions {
                     max_per_turn: Some(ContinueAfterStopLimit::unlimited()),
+                    ..ManifestHookOptions::default()
                 },
             )],
             commands: vec![SlashCommand {

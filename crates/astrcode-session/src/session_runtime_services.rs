@@ -54,6 +54,28 @@ impl RuntimeGenerationView {
         Arc::clone(&self.generation.llm)
     }
 
+    pub(crate) fn candidate_models(&self) -> Vec<ConfiguredModelInfo> {
+        candidate_models_from_generation(&self.generation)
+    }
+
+    pub(crate) fn resolve_model_or_preference(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        let first_err = match self.resolve_model(profile_name, model_id) {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => err,
+        };
+        if profile_name.is_empty()
+            && let Ok(override_ref) =
+                resolve_model_preference_from_generation(&self.generation, model_id)
+        {
+            return self.resolve_model(&override_ref.profile_name, &override_ref.model_id);
+        }
+        Err(first_err)
+    }
+
     pub(crate) fn resolve_model(
         &self,
         profile_name: &str,
@@ -405,19 +427,23 @@ impl ModelProviderResolver for LiveModelProviderResolver {
 
     fn list_models(&self) -> Vec<ConfiguredModelInfo> {
         let generation = self.source.load();
-        if let Some(resolver) = &generation.provider_resolver {
-            return resolver.list_models();
-        }
-        let llm = &generation.effective_config.llm;
-        if llm.model_id.is_empty() {
-            Vec::new()
-        } else {
-            vec![ConfiguredModelInfo {
-                profile_name: String::new(),
-                model_id: llm.model_id.clone(),
-                provider_kind: llm.provider_kind.clone(),
-            }]
-        }
+        candidate_models_from_generation(&generation)
+    }
+}
+
+fn candidate_models_from_generation(generation: &RuntimeGeneration) -> Vec<ConfiguredModelInfo> {
+    if let Some(resolver) = &generation.provider_resolver {
+        return resolver.list_models();
+    }
+    let llm = &generation.effective_config.llm;
+    if llm.model_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![ConfiguredModelInfo {
+            profile_name: String::new(),
+            model_id: llm.model_id.clone(),
+            provider_kind: llm.provider_kind.clone(),
+        }]
     }
 }
 

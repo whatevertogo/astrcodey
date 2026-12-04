@@ -26,11 +26,12 @@ use astrcode_extension_sdk::extension::{
         RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimeLifecycleContext,
         RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
         RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
-        RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
-        activate_extension_tasks, append_provider_messages, append_user_message_text,
-        author_hook_context, author_provider_settlement_context, extension_config,
-        extension_start_context, replace_post_tool_result, replace_pre_tool_input,
-        replace_provider_messages, replace_user_message_text, retain_call_cancellation,
+        RuntimeProviderRequestErrorContext, RuntimeProviderSettlementContext,
+        RuntimeUserMessageEnvelopeContext, activate_extension_tasks, append_provider_messages,
+        append_user_message_text, author_hook_context, author_provider_settlement_context,
+        extension_config, extension_start_context, narrow_provider_tools, replace_post_tool_result,
+        replace_pre_tool_input, replace_provider_messages, replace_provider_tools,
+        replace_user_message_text, retain_call_cancellation, set_provider_max_output_tokens,
         suspended_extension_tasks,
     },
     *,
@@ -1883,31 +1884,21 @@ impl ExtensionView {
         }
     }
 
-    /// Provider 钩子分发。
-    pub(crate) async fn emit_provider(
+    async fn run_before_provider_request_chain(
         &self,
-        event: ProviderEvent,
-        ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, ExtensionError> {
-        let index = &self.index;
-        let handlers = index.provider.get(&event);
-
-        let Some(handlers) = handlers else {
-            return Ok(ProviderResult::Allow);
-        };
-
-        let mut ctx = ctx;
-        let mut delta = ProviderDelta::Unchanged;
-        for (extension_id, mode, handler) in handlers {
+        ctx: &mut RuntimeProviderContext,
+        chain: &mut ProviderRequestChain,
+    ) -> Result<(), ExtensionError> {
+        for (extension_id, mode, handler) in &self.index.before_provider_request {
             let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let Some(result) = self
+            let handler_ctx = author_hook_context(call, ctx);
+            let Some(effect) = self
                 .dispatch_hook_by_mode(
                     extension_id,
-                    (provider_hook_name(event), "provider"),
+                    ("before_provider_request", "provider"),
                     *mode,
                     handler,
-                    move |handler: Arc<dyn ProviderHandler>| async move {
+                    move |handler: Arc<dyn BeforeProviderRequestHandler>| async move {
                         handler.handle(handler_ctx).await
                     },
                     cancellation,
@@ -1916,45 +1907,66 @@ impl ExtensionView {
             else {
                 continue;
             };
-            match result {
-                ProviderResult::Block { reason } => {
-                    return Ok(ProviderResult::Block { reason });
-                },
-                ProviderResult::ReplaceMessages { messages } => {
-                    delta.apply_replace(&mut ctx, messages);
-                },
-                ProviderResult::AppendMessages { messages } => {
-                    delta.apply_append(&mut ctx, messages);
-                },
-                ProviderResult::Allow => {},
+            apply_provider_effect_to_ctx_and_chain(chain, ctx, effect);
+            if chain.block_reason.is_some() {
+                break;
             }
         }
-        Ok(delta.into_result(&ctx))
+        Ok(())
     }
 
-    /// Prepare request-local provider contributions without consuming their backing state.
+    /// Provider 钩子分发。
+    pub(crate) async fn emit_provider(
+        &self,
+        event: ProviderEvent,
+        ctx: RuntimeProviderContext,
+    ) -> Result<ProviderResult, ExtensionError> {
+        match event {
+            ProviderEvent::BeforeRequest => {
+                let mut ctx = ctx;
+                let mut chain = ProviderRequestChain::default();
+                self.run_before_provider_request_chain(&mut ctx, &mut chain)
+                    .await?;
+                Ok(chain_into_provider_result(chain))
+            },
+            ProviderEvent::AfterResponse => {
+                // AfterResponse 固定为 HookMode::Advisory，仅观测并丢弃返回值。
+                for (extension_id, handler) in &self.index.after_provider_response {
+                    let (call, cancellation) =
+                        self.make_hook_call_context(extension_id, ctx.call())?;
+                    let handler_ctx = author_hook_context(call, &ctx);
+                    let _ = self
+                        .dispatch_hook_by_mode(
+                            extension_id,
+                            ("after_provider_response", "provider"),
+                            HookMode::Advisory,
+                            handler,
+                            move |handler: Arc<dyn ProviderHandler>| async move {
+                                handler.handle(handler_ctx).await
+                            },
+                            cancellation,
+                        )
+                        .await?;
+                }
+                Ok(ProviderResult::Allow)
+            },
+        }
+    }
+
+    /// Prepare request-local provider rewrites and contributions without consuming backing state.
     pub(crate) async fn prepare_provider_request(
         &self,
         ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, ExtensionError> {
         let mut ctx = ctx;
-        let mut delta = ProviderDelta::Unchanged;
-        match self
-            .emit_provider(ProviderEvent::BeforeRequest, ctx.clone())
-            .await?
-        {
-            ProviderResult::Block { reason } => {
-                return Ok(ProviderRequestPreparation::without_acknowledgements(
-                    ProviderResult::Block { reason },
-                ));
-            },
-            ProviderResult::ReplaceMessages { messages } => {
-                delta.apply_replace(&mut ctx, messages);
-            },
-            ProviderResult::AppendMessages { messages } => {
-                delta.apply_append(&mut ctx, messages);
-            },
-            ProviderResult::Allow => {},
+        let mut chain = ProviderRequestChain::default();
+        self.run_before_provider_request_chain(&mut ctx, &mut chain)
+            .await?;
+        if chain.block_reason.is_some() {
+            return Ok(ProviderRequestPreparation::from_chain(
+                chain,
+                ProviderRequestAcknowledgements::default(),
+            ));
         }
 
         let mut acknowledgements = ProviderRequestAcknowledgements::default();
@@ -1979,65 +1991,139 @@ impl ExtensionView {
                 Arc::new(handler) as Arc<dyn std::any::Any + Send + Sync>,
                 contribution_id,
             );
-            match effect {
-                PreparedProviderEffect::Unchanged => {},
+            let effect = match effect {
+                PreparedProviderEffect::Unchanged => continue,
                 PreparedProviderEffect::ReplaceMessages(messages) => {
-                    delta.apply_replace(&mut ctx, messages);
+                    ProviderRequestEffect::ReplaceMessages { messages }
                 },
                 PreparedProviderEffect::AppendMessages(messages) => {
-                    delta.apply_append(&mut ctx, messages);
+                    ProviderRequestEffect::AppendMessages { messages }
                 },
-            }
+            };
+            apply_provider_effect_to_ctx_and_chain(&mut chain, &mut ctx, effect);
         }
-        let result = delta.into_result(&ctx);
-        Ok(ProviderRequestPreparation::from_runtime(
-            result,
+        Ok(ProviderRequestPreparation::from_chain(
+            chain,
             acknowledgements,
         ))
     }
+
+    pub(crate) async fn emit_provider_request_error(
+        &self,
+        ctx: RuntimeProviderRequestErrorContext,
+    ) -> Result<ProviderRequestErrorEffect, ExtensionError> {
+        for (extension_id, options, handler) in &self.index.provider_request_error {
+            let used = ctx.retries_for_hook(extension_id);
+            if used >= options.max_retries {
+                tracing::debug!(
+                    extension_id = %extension_id,
+                    attempt = ctx.attempt(),
+                    retries_for_hook = used,
+                    max_retries = options.max_retries,
+                    "ProviderRequestError: extension retry budget exhausted"
+                );
+                continue;
+            }
+            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
+            let handler_ctx = author_hook_context(call, &ctx);
+            let effect = self
+                .run_recorded_hook(
+                    extension_id,
+                    "provider_request_error",
+                    cancellation,
+                    handler.handle(handler_ctx),
+                )
+                .await?;
+            if !matches!(effect, ProviderRequestErrorEffect::Fail) {
+                ctx.record_hook_retry(extension_id);
+                return Ok(effect);
+            }
+        }
+        Ok(ProviderRequestErrorEffect::Fail)
+    }
 }
 
-enum ProviderDelta {
-    Unchanged,
-    Appended(Vec<astrcode_core::llm::LlmMessage>),
-    Replaced,
+fn apply_provider_effect_to_ctx_and_chain(
+    chain: &mut ProviderRequestChain,
+    ctx: &mut RuntimeProviderContext,
+    effect: ProviderRequestEffect,
+) {
+    if chain.block_reason.is_some() {
+        return;
+    }
+    match effect {
+        ProviderRequestEffect::Allow => {},
+        ProviderRequestEffect::Block { reason } => {
+            chain.fold_effect(ProviderRequestEffect::Block { reason });
+        },
+        ProviderRequestEffect::ReplaceMessages { messages } => {
+            replace_provider_messages(ctx, messages.clone());
+            chain.fold_effect(ProviderRequestEffect::ReplaceMessages { messages });
+        },
+        ProviderRequestEffect::AppendMessages { messages } => {
+            append_provider_messages(ctx, messages.clone());
+            chain.fold_effect(ProviderRequestEffect::AppendMessages { messages });
+        },
+        ProviderRequestEffect::OverrideModel {
+            profile_name,
+            model_id,
+        } => {
+            if let Some(candidate) = ctx.candidate_models().iter().find(|candidate| {
+                candidate.model_id == model_id
+                    && (profile_name.is_empty() || candidate.profile_name == profile_name)
+            }) {
+                ctx.replace_model(astrcode_extension_sdk::config::ModelSelection {
+                    profile_name: candidate.profile_name.clone(),
+                    model: candidate.model_id.clone(),
+                    provider_kind: candidate.provider_kind.clone(),
+                });
+            } else if ctx.candidate_models().is_empty() {
+                ctx.replace_model(astrcode_extension_sdk::config::ModelSelection {
+                    profile_name: profile_name.clone(),
+                    model: model_id.clone(),
+                    provider_kind: ctx.call().model().provider_kind.clone(),
+                });
+            }
+            chain.fold_effect(ProviderRequestEffect::OverrideModel {
+                profile_name,
+                model_id,
+            });
+        },
+        ProviderRequestEffect::ReplaceTools { tools } => {
+            let (narrowed, rejected) = narrow_provider_tools(ctx.tools(), &tools);
+            for tool_name in rejected {
+                tracing::warn!(
+                    tool_name = %tool_name,
+                    "BeforeProviderRequest ReplaceTools attempted to include a tool outside \
+                     current visible_tools; ignoring"
+                );
+            }
+            replace_provider_tools(ctx, narrowed.clone());
+            chain.fold_effect(ProviderRequestEffect::ReplaceTools { tools: narrowed });
+        },
+        ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens } => {
+            set_provider_max_output_tokens(ctx, max_output_tokens);
+            chain.fold_effect(ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens });
+        },
+        ProviderRequestEffect::Composite(effects) => {
+            for child in effects {
+                if chain.block_reason.is_some() {
+                    break;
+                }
+                apply_provider_effect_to_ctx_and_chain(chain, ctx, child);
+            }
+        },
+    }
 }
 
-impl ProviderDelta {
-    fn apply_replace(
-        &mut self,
-        ctx: &mut RuntimeProviderContext,
-        messages: Vec<astrcode_core::llm::LlmMessage>,
-    ) {
-        replace_provider_messages(ctx, messages);
-        *self = Self::Replaced;
+fn chain_into_provider_result(chain: ProviderRequestChain) -> ProviderResult {
+    if let Some(reason) = chain.block_reason {
+        return ProviderResult::Block { reason };
     }
-
-    fn apply_append(
-        &mut self,
-        ctx: &mut RuntimeProviderContext,
-        messages: Vec<astrcode_core::llm::LlmMessage>,
-    ) {
-        match self {
-            Self::Unchanged => *self = Self::Appended(messages.clone()),
-            Self::Appended(acc) => acc.extend(messages.iter().cloned()),
-            Self::Replaced => {},
-        }
-        append_provider_messages(ctx, messages);
-    }
-
-    fn into_result(self, ctx: &RuntimeProviderContext) -> ProviderResult {
-        match self {
-            Self::Unchanged => ProviderResult::Allow,
-            Self::Appended(messages) => ProviderResult::AppendMessages { messages },
-            Self::Replaced => ProviderResult::ReplaceMessages {
-                messages: ctx
-                    .shared_messages()
-                    .iter()
-                    .map(|message| (**message).clone())
-                    .collect(),
-            },
-        }
+    match chain.messages_rewrite {
+        Some(MessagesRewrite::Replace(messages)) => ProviderResult::ReplaceMessages { messages },
+        Some(MessagesRewrite::Append(messages)) => ProviderResult::AppendMessages { messages },
+        None => ProviderResult::Allow,
     }
 }
 
@@ -2402,6 +2488,17 @@ impl ExtensionRunner {
             .await
     }
 
+    #[cfg(test)]
+    async fn emit_provider_request_error(
+        &self,
+        ctx: RuntimeProviderRequestErrorContext,
+    ) -> Result<ProviderRequestErrorEffect, ExtensionError> {
+        self.extension_view()
+            .await
+            .emit_provider_request_error(ctx)
+            .await
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub async fn emit_lifecycle(
         &self,
@@ -2471,6 +2568,15 @@ impl TurnHooks for ExtensionView {
         ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, RuntimePortError> {
         ExtensionView::prepare_provider_request(self, ctx)
+            .await
+            .map_err(RuntimePortError::from)
+    }
+
+    async fn emit_provider_request_error(
+        &self,
+        ctx: RuntimeProviderRequestErrorContext,
+    ) -> Result<ProviderRequestErrorEffect, RuntimePortError> {
+        ExtensionView::emit_provider_request_error(self, ctx)
             .await
             .map_err(RuntimePortError::from)
     }
@@ -2560,14 +2666,6 @@ impl SessionOperationsProvider for ExtensionRunner {
         guard.clone()
     }
 }
-
-fn provider_hook_name(event: ProviderEvent) -> &'static str {
-    match event {
-        ProviderEvent::BeforeRequest => "before_provider_request",
-        ProviderEvent::AfterResponse => "after_provider_response",
-    }
-}
-
 
 #[cfg(test)]
 mod tests;

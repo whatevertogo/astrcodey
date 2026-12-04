@@ -96,14 +96,6 @@ impl TurnTranscript {
         self.latest_provider_response = None;
     }
 
-    pub(crate) fn append_final_text(&mut self, text: &str) {
-        self.output_text.push_str(text);
-    }
-
-    pub(crate) fn set_final_text(&mut self, text: String) {
-        self.output_text = text;
-    }
-
     pub(crate) fn take_output_text(&mut self) -> String {
         std::mem::take(&mut self.output_text)
     }
@@ -263,7 +255,12 @@ fn build_visible_tool_defs(
 pub(crate) struct PreparedProviderRequest {
     pub(crate) request_id: ProviderRequestId,
     pub(crate) messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
+    pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) tools_token_estimate: usize,
+    pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
+    pub(crate) model: astrcode_core::config::ModelSelection,
     pub(crate) max_output_tokens: usize,
+    pub(crate) max_output_tokens_override: Option<usize>,
     pub(crate) acknowledgements: ProviderRequestAcknowledgements,
 }
 

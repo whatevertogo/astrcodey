@@ -21,7 +21,8 @@ use astrcode_extension_sdk::{
             runtime_lifecycle_context, runtime_post_compact_context, runtime_post_tool_use_context,
             runtime_pre_compact_context, runtime_pre_tool_use_context,
             runtime_prompt_build_context, runtime_provider_context,
-            runtime_provider_settlement_context, service_context, suspended_extension_tasks,
+            runtime_provider_request_error_context, runtime_provider_settlement_context,
+            runtime_user_message_envelope_context, service_context, suspended_extension_tasks,
             tool_context, tool_plan_context, wait_extension_tasks,
         },
     },
@@ -36,9 +37,10 @@ use astrcode_s5r_runtime::{
     s5r::{
         ToolInvocationPhase, ToolInvocationRequest, ToolPlanDto,
         hooks::{
-            ContinueAfterStopHookInput, PostCompactHookInput, PostToolUseHookInput,
-            PreCompactHookInput, PromptBuildHookInput, ProviderContributionHookInput,
-            ProviderHookInput, ToolUseHookInput, prompt_contributions_to_wire,
+            ContinueAfterStopHookInput, LifecycleHookInput, PostCompactHookInput,
+            PostToolUseHookInput, PreCompactHookInput, PromptBuildHookInput,
+            ProviderContributionHookInput, ProviderHookInput, ProviderRequestErrorHookInput,
+            ToolUseHookInput, UserMessageEnvelopeHookInput, prompt_contributions_to_wire,
             provider_contribution_to_wire,
         },
     },
@@ -48,6 +50,7 @@ use astrcode_s5r_runtime::{
         HandlerResult, PeerInfo as V3PeerInfo, ProviderContributionData,
         ProviderContributionEffect, ToolOutcome,
         frame::FrameError,
+        manifest::ManifestHook,
         protocol::{
             CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, ErrorPayload,
         },
@@ -78,6 +81,7 @@ where
         FeatureName::model_stream_v1(),
         FeatureName::custom_event_v1(),
         FeatureName::config_api_v1(),
+        FeatureName::provider_rewrite_v1(),
     ]);
     let mut initialization = WorkerInitialization::new(compiled.manifest.clone());
     initialization.supported_features = supported_features;
@@ -98,6 +102,16 @@ where
         initialization
             .required_features
             .insert(FeatureName::custom_event_v1());
+    }
+    if initialization
+        .manifest
+        .hooks
+        .iter()
+        .any(|hook| matches!(hook, ManifestHook::ProviderRequestError(_)))
+    {
+        initialization
+            .required_features
+            .insert(FeatureName::provider_rewrite_v1());
     }
 
     let extension = Arc::new(extension);
@@ -526,8 +540,7 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
                     .map_err(extension_error_to_payload)?;
                 Ok(HandlerResult::from(out))
             },
-            CompiledHook::BeforeProviderRequest(handler)
-            | CompiledHook::AfterProviderResponse(handler) => {
+            CompiledHook::BeforeProviderRequest(handler) => {
                 let input: ProviderHookInput = parse_json("hook input", raw_input)?;
                 let rt_call =
                     hook_call_ctx(&input.session_id, &input.working_dir, input.model, "hook")?;
@@ -535,6 +548,51 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
                     rt_call,
                     ProviderRequestId::new(input.request_id),
                     input.messages.into_iter().map(Arc::new).collect(),
+                )
+                .map_payload(|payload| {
+                    payload
+                        .with_tools(input.tools)
+                        .with_candidate_models(
+                            input.candidate_models.into_iter().map(Into::into).collect(),
+                        )
+                        .with_max_output_tokens(input.max_output_tokens)
+                });
+                let out = handler
+                    .handle(author_hook_context(call, &rt))
+                    .await
+                    .map_err(extension_error_to_payload)?;
+                Ok(HandlerResult::from(out))
+            },
+            CompiledHook::AfterProviderResponse(handler) => {
+                let input: ProviderHookInput = parse_json("hook input", raw_input)?;
+                let rt_call =
+                    hook_call_ctx(&input.session_id, &input.working_dir, input.model, "hook")?;
+                let rt = runtime_provider_context(
+                    rt_call,
+                    ProviderRequestId::new(input.request_id),
+                    input.messages.into_iter().map(Arc::new).collect(),
+                )
+                .map_payload(|payload| {
+                    payload.with_response_meta(input.response_usage, input.response_finish_reason)
+                });
+                let out = handler
+                    .handle(author_hook_context(call, &rt))
+                    .await
+                    .map_err(extension_error_to_payload)?;
+                Ok(HandlerResult::from(out))
+            },
+            CompiledHook::ProviderRequestError(handler) => {
+                let input: ProviderRequestErrorHookInput = parse_json("hook input", raw_input)?;
+                let rt_call =
+                    hook_call_ctx(&input.session_id, &input.working_dir, input.model, "hook")?;
+                let rt = runtime_provider_request_error_context(
+                    rt_call,
+                    ProviderRequestId::new(input.request_id),
+                    input.attempt,
+                    input.error,
+                    input.messages.into_iter().map(Arc::new).collect(),
+                    input.tools,
+                    input.candidate_models.into_iter().map(Into::into).collect(),
                 );
                 let out = handler
                     .handle(author_hook_context(call, &rt))
@@ -666,12 +724,51 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
                     .map_err(extension_error_to_payload)?;
                 Ok(HandlerResult::from(out))
             },
-            CompiledHook::Lifecycle(handler) => {
-                let input: LifecycleWireInput = parse_json("hook input", raw_input)?;
+            CompiledHook::UserMessageEnvelope(handler) => {
+                let input: UserMessageEnvelopeHookInput = parse_json("hook input", raw_input)?;
                 let rt_call =
                     hook_call_ctx(&input.session_id, &input.working_dir, input.model, "hook")?;
-                let rt =
-                    runtime_lifecycle_context(rt_call, None, input.mid_turn_user_messages_synced);
+                let rt = runtime_user_message_envelope_context(
+                    rt_call,
+                    input.text,
+                    input.attachments.into_iter().map(Into::into).collect(),
+                );
+                let out = handler
+                    .handle(author_hook_context(call, &rt))
+                    .await
+                    .map_err(extension_error_to_payload)?;
+                Ok(HandlerResult::from(out))
+            },
+            CompiledHook::Lifecycle(handler) => {
+                let input: LifecycleHookInput = parse_json("hook input", raw_input)?;
+                let rt_call =
+                    hook_call_ctx(&input.session_id, &input.working_dir, input.model, "hook")?;
+                let rt = runtime_lifecycle_context(
+                    rt_call,
+                    input.last_exchange.map(Into::into),
+                    input.mid_turn_user_messages_synced,
+                )
+                .map_payload(|mut payload| {
+                    if let Some(metadata) = input.metadata {
+                        payload = payload.with_metadata(metadata);
+                    }
+                    if let Some(step_index) = input.step_index {
+                        payload = payload.with_step_index(step_index);
+                    }
+                    if let Some(attempt) = input.attempt {
+                        payload = payload.with_attempt(attempt);
+                    }
+                    if let Some(reason) = input.step_end_reason {
+                        payload = payload.with_step_end_reason(reason);
+                    }
+                    if let Some(reason) = input.turn_end_reason {
+                        payload = payload.with_turn_end_reason(reason);
+                    }
+                    if let Some(step_count) = input.turn_step_count {
+                        payload = payload.with_turn_step_count(step_count);
+                    }
+                    payload
+                });
                 let out = handler
                     .handle(author_hook_context(call, &rt))
                     .await
@@ -840,15 +937,6 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
 }
 
 #[derive(Deserialize)]
-struct LifecycleWireInput {
-    session_id: String,
-    working_dir: String,
-    model: ModelSelection,
-    #[serde(default)]
-    mid_turn_user_messages_synced: u32,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "on", rename_all = "snake_case")]
 enum CommandWireEvent {
     Command { input: CommandWireInput },
@@ -963,14 +1051,20 @@ fn pre_tool_use_runtime_ctx(
     input: ToolUseHookInput,
 ) -> Result<astrcode_extension_sdk::extension::internal::RuntimePreToolUseContext, ErrorPayload> {
     let call = hook_call_ctx(&input.session_id, &input.working_dir, input.model, "hook")?;
+    let planned_resources = input
+        .planned_resources
+        .into_iter()
+        .map(Into::into)
+        .collect();
     Ok(runtime_pre_tool_use_context(
         call,
         ToolCallId::new(input.tool_call_id),
         input.tool_name,
         input.tool_input,
-        ApprovalMode::Manual,
+        input.approval_mode.unwrap_or(ApprovalMode::Manual),
         input.available_tools,
-    ))
+    )
+    .map_payload(|payload| payload.with_planned_resources(planned_resources)))
 }
 
 #[cfg(test)]

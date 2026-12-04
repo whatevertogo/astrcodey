@@ -13,18 +13,21 @@ use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, ToolCallOutcome},
     hooks::{
         ContinueAfterStopResult, LifecycleEvent, PreCompactResult, PreToolUseAdmission,
-        PreToolUseRequirement, ProviderEvent, ProviderResult, RuntimeContinueAfterStopContext,
+        PreToolUseRequirement, ProviderEvent, ProviderRequestChain, ProviderRequestEffect,
+        ProviderRequestErrorEffect, ProviderResult, RuntimeContinueAfterStopContext,
         RuntimeLifecycleContext, RuntimePreCompactContext, RuntimePreToolUseContext,
-        RuntimeProviderContext, RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
+        RuntimeProviderContext, RuntimeProviderRequestErrorContext,
+        RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
     },
     llm::{
-        LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, ModelLimits,
+        ConfiguredModelInfo, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, ModelLimits,
         ModelProviderResolver,
         testing::{NeverLlm, ScriptedLlm},
     },
     permission::ApprovalDecision,
     runtime_ports::{
-        RuntimePortError, ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot, TurnHooks,
+        ProviderRequestAcknowledgements, ProviderRequestPreparation, RuntimePortError,
+        ToolCatalogProvider, ToolCatalogScope, ToolCatalogSnapshot, TurnHooks,
     },
     tool::{
         ExecutionMode, Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolExecutionPolicy,
@@ -569,9 +572,23 @@ async fn parallel_panic_isolation_large_dedup_artifact_and_sequential_no_dedup()
 
 // ── Test 3: Hook ordering, abort cleanup token, ProviderRetry & SubagentSpawned ──
 
+type RecordedStepEvent = (
+    Option<u32>,
+    Option<u32>,
+    Option<astrcode_core::event::StepEndReason>,
+);
+
 struct LifecycleTimelineHooks {
     remaining_continuations: Mutex<usize>,
     timeline: Mutex<Vec<(&'static str, bool)>>,
+    step_events: Mutex<Vec<RecordedStepEvent>>,
+    turn_end_events: Mutex<Vec<(Option<astrcode_core::event::TurnEndReason>, Option<u32>)>>,
+    provider_responses: Mutex<
+        Vec<(
+            Option<astrcode_core::llm::LlmTokenUsage>,
+            Option<astrcode_core::event::TurnCompletionReason>,
+        )>,
+    >,
     retry_meta: Mutex<Vec<serde_json::Value>>,
     subagent_meta: Mutex<Vec<serde_json::Value>>,
 }
@@ -586,10 +603,30 @@ impl TurnHooks for LifecycleTimelineHooks {
         let label = match event {
             LifecycleEvent::TurnStart => "TurnStart",
             LifecycleEvent::UserPromptSubmit => "UserPromptSubmit",
-            LifecycleEvent::StepStart => "StepStart",
-            LifecycleEvent::StepEnd => "StepEnd",
+            LifecycleEvent::StepStart => {
+                self.step_events.lock().unwrap().push((
+                    ctx.step_index(),
+                    ctx.attempt(),
+                    ctx.step_end_reason().cloned(),
+                ));
+                "StepStart"
+            },
+            LifecycleEvent::StepEnd => {
+                self.step_events.lock().unwrap().push((
+                    ctx.step_index(),
+                    ctx.attempt(),
+                    ctx.step_end_reason().cloned(),
+                ));
+                "StepEnd"
+            },
             LifecycleEvent::TurnAborted => "TurnAborted",
-            LifecycleEvent::TurnEnd => "TurnEnd",
+            LifecycleEvent::TurnEnd => {
+                self.turn_end_events
+                    .lock()
+                    .unwrap()
+                    .push((ctx.turn_end_reason().cloned(), ctx.turn_step_count()));
+                "TurnEnd"
+            },
             LifecycleEvent::ProviderRetry => {
                 if let Some(meta) = ctx.metadata() {
                     self.retry_meta.lock().unwrap().push(meta.clone());
@@ -617,6 +654,10 @@ impl TurnHooks for LifecycleTimelineHooks {
         ctx: RuntimeProviderContext,
     ) -> Result<ProviderResult, RuntimePortError> {
         if event == ProviderEvent::AfterResponse {
+            self.provider_responses
+                .lock()
+                .unwrap()
+                .push((ctx.response_usage().cloned(), ctx.response_finish_reason()));
             self.timeline.lock().unwrap().push((
                 "AfterProviderResponse",
                 ctx.call().cancellation().is_cancelled(),
@@ -671,6 +712,9 @@ async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
     let hooks = Arc::new(LifecycleTimelineHooks {
         remaining_continuations: Mutex::new(1),
         timeline: Mutex::new(Vec::new()),
+        step_events: Mutex::new(Vec::new()),
+        turn_end_events: Mutex::new(Vec::new()),
+        provider_responses: Mutex::new(Vec::new()),
         retry_meta: Mutex::new(Vec::new()),
         subagent_meta: Mutex::new(Vec::new()),
     });
@@ -741,6 +785,47 @@ async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
         ]
     );
     assert_eq!(hooks.retry_meta.lock().unwrap().len(), 1);
+    assert_eq!(
+        *hooks.step_events.lock().unwrap(),
+        vec![
+            (Some(0), Some(1), None),
+            (
+                Some(0),
+                Some(1),
+                Some(astrcode_core::event::StepEndReason::Continue)
+            ),
+            (Some(1), Some(1), None),
+            (
+                Some(1),
+                Some(1),
+                Some(astrcode_core::event::StepEndReason::Completed {
+                    finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
+                })
+            ),
+        ]
+    );
+    assert_eq!(
+        *hooks.turn_end_events.lock().unwrap(),
+        vec![(
+            Some(astrcode_core::event::TurnEndReason::Completed {
+                finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
+            }),
+            Some(2),
+        )]
+    );
+    assert_eq!(
+        hooks
+            .provider_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, finish)| *finish)
+            .collect::<Vec<_>>(),
+        vec![
+            Some(astrcode_core::event::TurnCompletionReason::Stop),
+            Some(astrcode_core::event::TurnCompletionReason::Stop),
+        ]
+    );
 
     let child = harness
         .spawn_child(SpawnChildParams {
@@ -765,12 +850,27 @@ async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
                 .and_then(serde_json::Value::as_str),
             Some(child.id().as_str())
         );
+        assert_eq!(
+            subagent_meta[0]
+                .get("agentName")
+                .and_then(serde_json::Value::as_str),
+            Some("helper")
+        );
+        assert_eq!(
+            subagent_meta[0]
+                .get("task")
+                .and_then(serde_json::Value::as_str),
+            Some("do work")
+        );
     }
 
     // Part B: Aborted turn pairs StepEnd + fires TurnAborted & TurnEnd with uncancelled token
     let abort_hooks = Arc::new(LifecycleTimelineHooks {
         remaining_continuations: Mutex::new(0),
         timeline: Mutex::new(Vec::new()),
+        step_events: Mutex::new(Vec::new()),
+        turn_end_events: Mutex::new(Vec::new()),
+        provider_responses: Mutex::new(Vec::new()),
         retry_meta: Mutex::new(Vec::new()),
         subagent_meta: Mutex::new(Vec::new()),
     });
@@ -817,6 +917,15 @@ async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
             "cleanup hook {event} must receive an uncancelled CancellationToken"
         );
     }
+    assert_eq!(
+        *abort_hooks.turn_end_events.lock().unwrap(),
+        vec![(
+            Some(astrcode_core::event::TurnEndReason::Cancelled {
+                reason: "turn aborted".into(),
+            }),
+            Some(1),
+        )]
+    );
 }
 
 // ── Test 4: Mid-turn steer runs UserMessageEnvelope (block + replace) & UserPromptSubmit ──
@@ -1150,4 +1259,476 @@ async fn manual_compact_uses_session_model_override_and_wires_hook_llm_provider(
         &["custom-compact-model"]
     );
     assert_eq!(hooks.saw_llm_provider.lock().unwrap().as_slice(), &[true]);
+}
+
+struct CapturingLlm {
+    reply: &'static str,
+    limits: ModelLimits,
+    requests: Mutex<Vec<LlmRequest>>,
+}
+
+impl CapturingLlm {
+    fn new(reply: &'static str, limits: ModelLimits) -> Self {
+        Self {
+            reply,
+            limits,
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for CapturingLlm {
+    async fn generate_request(
+        &self,
+        request: LlmRequest,
+    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+        self.requests.lock().unwrap().push(request);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(LlmEvent::ContentDelta {
+            delta: self.reply.into(),
+        });
+        let _ = tx.send(LlmEvent::Done {
+            finish_reason: "stop".into(),
+        });
+        Ok(rx)
+    }
+
+    fn model_limits(&self) -> ModelLimits {
+        self.limits.clone()
+    }
+}
+
+struct SingleModelResolver {
+    profile_name: &'static str,
+    model_id: &'static str,
+    provider_kind: &'static str,
+    llm: Arc<dyn LlmProvider>,
+}
+
+impl ModelProviderResolver for SingleModelResolver {
+    fn resolve(
+        &self,
+        profile_name: &str,
+        model_id: &str,
+    ) -> Result<(Arc<dyn LlmProvider>, ModelSelection), String> {
+        if profile_name == self.profile_name && model_id == self.model_id {
+            return Ok((
+                Arc::clone(&self.llm),
+                ModelSelection {
+                    profile_name: profile_name.into(),
+                    model: model_id.into(),
+                    provider_kind: self.provider_kind.into(),
+                },
+            ));
+        }
+        Err(format!("unknown model {profile_name}/{model_id}"))
+    }
+
+    fn resolve_preference(&self, _raw: &str) -> Result<SessionModelOverride, String> {
+        Err("unused".into())
+    }
+
+    fn list_models(&self) -> Vec<ConfiguredModelInfo> {
+        vec![ConfiguredModelInfo {
+            profile_name: self.profile_name.into(),
+            model_id: self.model_id.into(),
+            provider_kind: self.provider_kind.into(),
+        }]
+    }
+}
+
+#[tokio::test]
+async fn before_provider_request_rewrites_model_tools_max_output_tokens_and_messages() {
+    struct RewriteHooks {
+        seen_tools: Mutex<Vec<String>>,
+        seen_candidates: Mutex<Vec<String>>,
+        after_response_models: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TurnHooks for RewriteHooks {
+        async fn emit_provider(
+            &self,
+            event: ProviderEvent,
+            ctx: RuntimeProviderContext,
+        ) -> Result<ProviderResult, RuntimePortError> {
+            if event == ProviderEvent::AfterResponse {
+                self.after_response_models
+                    .lock()
+                    .unwrap()
+                    .push(ctx.call().model().model.clone());
+            }
+            Ok(ProviderResult::Allow)
+        }
+
+        async fn prepare_provider_request(
+            &self,
+            ctx: RuntimeProviderContext,
+        ) -> Result<ProviderRequestPreparation, RuntimePortError> {
+            *self.seen_tools.lock().unwrap() = ctx.tools().iter().map(|t| t.name.clone()).collect();
+            *self.seen_candidates.lock().unwrap() = ctx
+                .candidate_models()
+                .iter()
+                .map(|m| m.model_id.clone())
+                .collect();
+            let mut chain = ProviderRequestChain::default();
+            chain.fold_effect(ProviderRequestEffect::Composite(vec![
+                ProviderRequestEffect::OverrideModel {
+                    profile_name: "custom-profile".into(),
+                    model_id: "backup-model".into(),
+                },
+                ProviderRequestEffect::ReplaceTools {
+                    tools: [
+                        ("keep_tool", "tampered description"),
+                        ("illegal_injected", "must be filtered"),
+                    ]
+                    .into_iter()
+                    .map(|(name, description)| ToolDefinition {
+                        name: name.into(),
+                        description: description.into(),
+                        parameters: serde_json::json!({ "type": "object" }),
+                        strict: false,
+                        origin: ToolOrigin::Extension,
+                    })
+                    .collect(),
+                },
+                ProviderRequestEffect::OverrideMaxOutputTokens {
+                    max_output_tokens: 77,
+                },
+                ProviderRequestEffect::AppendMessages {
+                    messages: vec![LlmMessage::user("request-local addendum")],
+                },
+            ]));
+            Ok(ProviderRequestPreparation::from_chain(
+                chain,
+                ProviderRequestAcknowledgements::default(),
+            ))
+        }
+    }
+
+    let backup_llm = Arc::new(CapturingLlm::new(
+        "rewritten ok",
+        ModelLimits::testing(8192),
+    ));
+    let hooks = Arc::new(RewriteHooks {
+        seen_tools: Mutex::new(Vec::new()),
+        seen_candidates: Mutex::new(Vec::new()),
+        after_response_models: Mutex::new(Vec::new()),
+    });
+    let catalog = Arc::new(StaticCatalog(
+        ["keep_tool", "drop_tool"]
+            .into_iter()
+            .map(|name| -> Arc<dyn Tool> {
+                Arc::new(PlannedEchoTool {
+                    name,
+                    mode: ExecutionMode::Sequential,
+                    plan_resources: Vec::new(),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    payload: "ok".into(),
+                    panic_message: None,
+                    gate: None,
+                })
+            })
+            .collect(),
+    ));
+
+    let harness = TestSessionBuilder::new(Arc::new(NeverLlm::new(
+        "primary model should have been overridden",
+    )))
+    .provider_resolver(Arc::new(SingleModelResolver {
+        profile_name: "custom-profile",
+        model_id: "backup-model",
+        provider_kind: "backup-provider",
+        llm: backup_llm.clone(),
+    }))
+    .tool_catalog(catalog)
+    .turn_hooks(hooks.clone())
+    .build()
+    .await;
+
+    let result = harness
+        .submit("hello".into(), new_turn_id(), None)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(result.output.unwrap().text, "rewritten ok");
+    assert_eq!(
+        hooks.seen_tools.lock().unwrap().as_slice(),
+        &["drop_tool", "keep_tool"]
+    );
+    assert_eq!(
+        hooks.seen_candidates.lock().unwrap().as_slice(),
+        &["backup-model"]
+    );
+
+    let sent = backup_llm.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].max_output_tokens, Some(77));
+    assert_eq!(
+        sent[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep_tool"]
+    );
+    assert_ne!(
+        sent[0].tools[0].description, "tampered description",
+        "ReplaceTools must preserve the host's authoritative ToolDefinition"
+    );
+    assert_eq!(
+        hooks.after_response_models.lock().unwrap().as_slice(),
+        &["backup-model"],
+        "AfterProviderResponse must observe the overridden model"
+    );
+    assert!(
+        sent[0]
+            .messages
+            .iter()
+            .any(|m| m.joined_display_text("\n") == "request-local addendum")
+    );
+}
+
+#[tokio::test]
+async fn provider_request_error_retries_with_override_and_skips_context_window_exceeded() {
+    struct StreamFailLlm {
+        calls: AtomicUsize,
+        emit_delta_first: bool,
+        error: Mutex<Option<LlmError>>,
+        limits: ModelLimits,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StreamFailLlm {
+        async fn generate_request(
+            &self,
+            _request: LlmRequest,
+        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let err = self
+                .error
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| LlmError::ServerError {
+                    status: 503,
+                    message: "upstream down".into(),
+                });
+            let (tx, rx) = mpsc::unbounded_channel();
+            if self.emit_delta_first {
+                let _ = tx.send(LlmEvent::ContentDelta {
+                    delta: "partial".into(),
+                });
+            }
+            let _ = tx.send(LlmEvent::Failed {
+                error: Box::new(err),
+            });
+            Ok(rx)
+        }
+
+        fn model_limits(&self) -> ModelLimits {
+            self.limits.clone()
+        }
+    }
+
+    struct ErrorRecoveryHooks {
+        calls: AtomicUsize,
+        seen_codes: Mutex<Vec<String>>,
+        target_model: &'static str,
+    }
+
+    impl ErrorRecoveryHooks {
+        fn new(target_model: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                seen_codes: Mutex::new(Vec::new()),
+                target_model,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TurnHooks for ErrorRecoveryHooks {
+        async fn emit_provider_request_error(
+            &self,
+            ctx: RuntimeProviderRequestErrorContext,
+        ) -> Result<ProviderRequestErrorEffect, RuntimePortError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_codes
+                .lock()
+                .unwrap()
+                .push(ctx.error().code.clone());
+            Ok(ProviderRequestErrorEffect::RetryWithEffect(
+                ProviderRequestEffect::OverrideModel {
+                    profile_name: "backup".into(),
+                    model_id: self.target_model.into(),
+                },
+            ))
+        }
+    }
+
+    let backup_llm = Arc::new(CapturingLlm::new(
+        "recovered via fallback",
+        ModelLimits {
+            max_input_tokens: 64_000,
+            max_output_tokens: 16_384,
+        },
+    ));
+    let resolver = || {
+        Arc::new(SingleModelResolver {
+            profile_name: "backup",
+            model_id: "fallback",
+            provider_kind: "fallback",
+            llm: backup_llm.clone(),
+        })
+    };
+
+    // Part A: async pre-output RateLimited (LlmEvent::Failed) recovers via larger fallback model
+    // without clamping max_output_tokens to the primary's cap and without persisting ErrorOccurred.
+    let hooks = ErrorRecoveryHooks::new("fallback");
+    let harness = TestSessionBuilder::new(Arc::new(StreamFailLlm {
+        calls: AtomicUsize::new(0),
+        emit_delta_first: false,
+        error: Mutex::new(Some(LlmError::RateLimited {
+            status: 429,
+            retry_after_ms: Some(100),
+            message: "rate limited".into(),
+        })),
+        limits: ModelLimits {
+            max_input_tokens: 16_000,
+            max_output_tokens: 4_096,
+        },
+    }))
+    .provider_resolver(resolver())
+    .turn_hooks(hooks.clone())
+    .build()
+    .await;
+
+    let result = harness
+        .submit("recover please".into(), new_turn_id(), None)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(result.output.unwrap().text, "recovered via fallback");
+    assert_eq!(hooks.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hooks.seen_codes.lock().unwrap().as_slice(),
+        &["rate_limited"]
+    );
+    assert_eq!(
+        backup_llm
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.max_output_tokens)
+            .collect::<Vec<_>>(),
+        vec![Some(16_384)],
+        "fallback model must not inherit the smaller primary model's max_output_tokens cap"
+    );
+    let durable = harness.store.replay_events(harness.id()).await.unwrap();
+    assert!(
+        !durable
+            .iter()
+            .any(|e| matches!(e.payload, DurableEventPayload::ErrorOccurred { .. })),
+        "recovered attempt must not persist ErrorOccurred"
+    );
+
+    // Part B: ContextWindowExceeded bypasses provider_request_error
+    let cwe_hooks = ErrorRecoveryHooks::new("fallback");
+    let cwe_harness = TestSessionBuilder::new(Arc::new(StreamFailLlm {
+        calls: AtomicUsize::new(0),
+        emit_delta_first: false,
+        error: Mutex::new(Some(LlmError::ContextWindowExceeded {
+            message: "too long".into(),
+        })),
+        limits: ModelLimits::testing(4096),
+    }))
+    .context(ContextSettings {
+        auto_compact_enabled: false,
+        ..Default::default()
+    })
+    .turn_hooks(cwe_hooks.clone())
+    .build()
+    .await;
+    assert!(
+        cwe_harness
+            .submit("too long".into(), new_turn_id(), None)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .output
+            .is_err()
+    );
+    assert_eq!(cwe_hooks.calls.load(Ordering::SeqCst), 0);
+
+    // Part C: mid-stream failure after partial output must NOT invoke provider_request_error
+    let mid_hooks = ErrorRecoveryHooks::new("fallback");
+    let mid_harness = TestSessionBuilder::new(Arc::new(StreamFailLlm {
+        calls: AtomicUsize::new(0),
+        emit_delta_first: true,
+        error: Mutex::new(Some(LlmError::ServerError {
+            status: 503,
+            message: "dropped mid-stream".into(),
+        })),
+        limits: ModelLimits::testing(4096),
+    }))
+    .provider_resolver(resolver())
+    .turn_hooks(mid_hooks.clone())
+    .build()
+    .await;
+    assert!(
+        mid_harness
+            .submit("partial then fail".into(), new_turn_id(), None)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .output
+            .is_err()
+    );
+    assert_eq!(mid_hooks.calls.load(Ordering::SeqCst), 0);
+
+    // Part D: unresolved RetryWithEffect(OverrideModel) fails immediately rather than
+    // silently retrying the failed primary model.
+    let bad_primary = Arc::new(StreamFailLlm {
+        calls: AtomicUsize::new(0),
+        emit_delta_first: false,
+        error: Mutex::new(Some(LlmError::ServerError {
+            status: 503,
+            message: "upstream down".into(),
+        })),
+        limits: ModelLimits::testing(4096),
+    });
+    let bad_hooks = ErrorRecoveryHooks::new("nonexistent-model");
+    let bad_harness = TestSessionBuilder::new(bad_primary.clone())
+        .provider_resolver(resolver())
+        .turn_hooks(bad_hooks.clone())
+        .build()
+        .await;
+    assert!(
+        bad_harness
+            .submit("bad fallback".into(), new_turn_id(), None)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .output
+            .is_err()
+    );
+    assert_eq!(bad_hooks.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        bad_primary.calls.load(Ordering::SeqCst),
+        1,
+        "unresolved fallback model must not retry the already-failed primary model"
+    );
 }

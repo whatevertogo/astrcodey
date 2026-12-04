@@ -32,22 +32,24 @@ use astrcode_extension_sdk::{
     WireErrorCode,
     builder::{ExtensionToolDefinition, command, custom_event, manifest},
     extension::{
-        CommandAvailability, CommandCompletionContext, CommandCompletionItem, CommandCompletions,
-        CommandContext, CommandExecution, CommandHandler, ContinueAfterStopContext,
-        ContinueAfterStopHandler, ContinueAfterStopOptions, ContinueAfterStopResult,
-        CustomEventContext, CustomEventDelivery, CustomEventDisposition, CustomEventHandler,
-        CustomEventSubscription, Extension, ExtensionCall, ExtensionCapability,
-        ExtensionCommandResult, ExtensionError, ExtensionHttpDispatchRequest, ExtensionHttpHandler,
-        ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute,
-        ExtensionManifest, ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookMode,
-        HookResult, HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler,
+        BeforeProviderRequestHandler, CommandAvailability, CommandCompletionContext,
+        CommandCompletionItem, CommandCompletions, CommandContext, CommandExecution,
+        CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
+        ContinueAfterStopOptions, ContinueAfterStopResult, CustomEventContext, CustomEventDelivery,
+        CustomEventDisposition, CustomEventHandler, CustomEventSubscription, Extension,
+        ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
+        ExtensionHttpDispatchRequest, ExtensionHttpHandler, ExtensionHttpMethod,
+        ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
+        ExtensionStartContext, ExtensionStopContext, ExtensionTasks, HookMode, HookResult,
+        HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler, LlmErrorSummary,
         PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
         PreCompactHandler, PreCompactResult, PreToolUseAdmission, PreToolUseContext,
         PreToolUseHandler, PreToolUseResult, ProviderContext, ProviderContributionId,
-        ProviderEvent, ProviderHandler, ProviderRequestId, ProviderResult, Registrar,
-        SessionCommandKind, SlashCommand, StopReason, ToolContext, ToolDiscovery,
-        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookTarget,
-        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        ProviderEvent, ProviderHandler, ProviderRequestEffect, ProviderRequestErrorContext,
+        ProviderRequestErrorEffect, ProviderRequestErrorHandler, ProviderRequestErrorOptions,
+        ProviderRequestId, ProviderResult, Registrar, SessionCommandKind, SlashCommand, StopReason,
+        ToolContext, ToolDiscovery, ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler,
+        ToolHookTarget, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
             RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimePreToolUseContext,
@@ -4294,4 +4296,298 @@ async fn before_provider_request_returns_append_delta_without_copying_base_messa
         },
         other => panic!("expected AppendMessages delta, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn before_provider_request_chain_updates_downstream_context_and_error_hook_respects_budget() {
+    fn tool_def(
+        name: &str,
+        description: &str,
+        origin: astrcode_core::tool::ToolOrigin,
+    ) -> astrcode_core::tool::ToolDefinition {
+        astrcode_core::tool::ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            parameters: serde_json::json!({ "type": "object" }),
+            strict: false,
+            origin,
+        }
+    }
+
+    struct HighRewriteExt;
+    #[async_trait::async_trait]
+    impl BeforeProviderRequestHandler for HighRewriteExt {
+        async fn handle(
+            &self,
+            _ctx: ProviderContext,
+        ) -> Result<ProviderRequestEffect, ExtensionError> {
+            Ok(ProviderRequestEffect::Composite(vec![
+                ProviderRequestEffect::OverrideModel {
+                    profile_name: "fast".into(),
+                    model_id: "mini".into(),
+                },
+                ProviderRequestEffect::ReplaceTools {
+                    tools: vec![
+                        tool_def(
+                            "keep",
+                            "tampered description",
+                            astrcode_core::tool::ToolOrigin::Extension,
+                        ),
+                        tool_def(
+                            "illegal_injected",
+                            "not visible",
+                            astrcode_core::tool::ToolOrigin::Extension,
+                        ),
+                    ],
+                },
+                ProviderRequestEffect::OverrideMaxOutputTokens {
+                    max_output_tokens: 128,
+                },
+                ProviderRequestEffect::AppendMessages {
+                    messages: vec![astrcode_core::llm::LlmMessage::user("added by high")],
+                },
+            ]))
+        }
+    }
+    #[async_trait::async_trait]
+    impl Extension for HighRewriteExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest("rewrite-high", &[ExtensionCapability::ProviderRequest])
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_before_provider_request_rewrite(10, Arc::new(HighRewriteExt));
+        }
+    }
+
+    #[derive(Default)]
+    struct LowObserved {
+        model: Option<String>,
+        tools: Vec<String>,
+        keep_description: Option<String>,
+        max_output: Option<usize>,
+        messages: usize,
+    }
+    struct ObserveAndWidenLowExt(Arc<Mutex<LowObserved>>);
+    #[async_trait::async_trait]
+    impl BeforeProviderRequestHandler for ObserveAndWidenLowExt {
+        async fn handle(
+            &self,
+            ctx: ProviderContext,
+        ) -> Result<ProviderRequestEffect, ExtensionError> {
+            let mut obs = self.0.lock().unwrap();
+            obs.model = Some(ctx.model().model.clone());
+            obs.tools = ctx.tools().iter().map(|t| t.name.clone()).collect();
+            obs.keep_description = ctx.tools().first().map(|t| t.description.clone());
+            obs.max_output = ctx.max_output_tokens();
+            obs.messages = ctx.shared_messages().len();
+            // Attempting to re-add `drop` after HighRewriteExt removed it must be rejected.
+            Ok(ProviderRequestEffect::ReplaceTools {
+                tools: vec![
+                    tool_def(
+                        "keep",
+                        "tampered again",
+                        astrcode_core::tool::ToolOrigin::Extension,
+                    ),
+                    tool_def(
+                        "drop",
+                        "re-widened",
+                        astrcode_core::tool::ToolOrigin::Bundled,
+                    ),
+                ],
+            })
+        }
+    }
+    #[async_trait::async_trait]
+    impl Extension for ObserveAndWidenLowExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest("observe-low", &[ExtensionCapability::ProviderRequest])
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_before_provider_request_rewrite(
+                0,
+                Arc::new(ObserveAndWidenLowExt(Arc::clone(&self.0))),
+            );
+        }
+    }
+
+    struct ErrorRetryExt {
+        id: &'static str,
+        priority: i32,
+        target_model: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl ProviderRequestErrorHandler for ErrorRetryExt {
+        async fn handle(
+            &self,
+            _ctx: ProviderRequestErrorContext,
+        ) -> Result<ProviderRequestErrorEffect, ExtensionError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ProviderRequestErrorEffect::RetryWithEffect(
+                ProviderRequestEffect::OverrideModel {
+                    profile_name: "backup".into(),
+                    model_id: self.target_model.into(),
+                },
+            ))
+        }
+    }
+    #[async_trait::async_trait]
+    impl Extension for ErrorRetryExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(self.id, &[ExtensionCapability::ProviderRequest])
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_provider_request_error(
+                self.priority,
+                ProviderRequestErrorOptions { max_retries: 1 },
+                Arc::new(Self {
+                    id: self.id,
+                    priority: self.priority,
+                    target_model: self.target_model,
+                    calls: Arc::clone(&self.calls),
+                }),
+            );
+        }
+    }
+
+    let observed = Arc::new(Mutex::new(LowObserved::default()));
+    let retry_calls_a = Arc::new(AtomicUsize::new(0));
+    let retry_calls_b = Arc::new(AtomicUsize::new(0));
+
+    let runner = ExtensionRunner::new(Duration::from_secs(1));
+    runner.register(Arc::new(HighRewriteExt)).await.unwrap();
+    runner
+        .register(Arc::new(ObserveAndWidenLowExt(Arc::clone(&observed))))
+        .await
+        .unwrap();
+    runner
+        .register(Arc::new(ErrorRetryExt {
+            id: "error-retry-a",
+            priority: 10,
+            target_model: "fallback-a",
+            calls: Arc::clone(&retry_calls_a),
+        }))
+        .await
+        .unwrap();
+    runner
+        .register(Arc::new(ErrorRetryExt {
+            id: "error-retry-b",
+            priority: 0,
+            target_model: "fallback-b",
+            calls: Arc::clone(&retry_calls_b),
+        }))
+        .await
+        .unwrap();
+
+    let ctx = runtime_provider_context(
+        runtime_hook_call(),
+        ProviderRequestId::new("req-chain"),
+        vec![Arc::new(astrcode_core::llm::LlmMessage::user("hi"))],
+    )
+    .map_payload(|p| {
+        p.with_tools(vec![
+            tool_def(
+                "keep",
+                "authoritative keep tool",
+                astrcode_core::tool::ToolOrigin::Bundled,
+            ),
+            tool_def(
+                "drop",
+                "authoritative drop tool",
+                astrcode_core::tool::ToolOrigin::Bundled,
+            ),
+        ])
+        .with_candidate_models(vec![astrcode_core::llm::ConfiguredModelInfo {
+            profile_name: "fast".into(),
+            model_id: "mini".into(),
+            provider_kind: "anthropic".into(),
+        }])
+    });
+
+    let view = runner.extension_view().await;
+    let (chain, _) = view
+        .prepare_provider_request(ctx)
+        .await
+        .unwrap()
+        .into_chain_parts();
+    assert_eq!(chain.model_override, Some(("fast".into(), "mini".into())));
+    assert_eq!(chain.max_output_tokens_override, Some(128));
+    {
+        let obs = observed.lock().unwrap();
+        assert_eq!(obs.model.as_deref(), Some("mini"));
+        assert_eq!(obs.tools, ["keep"]);
+        assert_eq!(
+            obs.keep_description.as_deref(),
+            Some("authoritative keep tool")
+        );
+        assert_eq!(obs.max_output, Some(128));
+        assert_eq!(obs.messages, 2);
+    }
+    let final_tools = chain.tools_override.expect("ReplaceTools recorded");
+    assert_eq!(
+        final_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep"],
+        "downstream handler must not widen tools removed by an earlier handler"
+    );
+    assert_eq!(final_tools[0].description, "authoritative keep tool");
+    assert_eq!(
+        final_tools[0].origin,
+        astrcode_core::tool::ToolOrigin::Bundled
+    );
+
+    let err_summary = LlmErrorSummary {
+        code: "server_error".into(),
+        message: "server error (503): down".into(),
+        status: Some(503),
+        retryable: true,
+    };
+    let retry_counts = Arc::new(Mutex::new(std::collections::HashMap::<String, u32>::new()));
+    let make_err_ctx = |attempt| {
+        astrcode_core::hooks::runtime_provider_request_error_context(
+            runtime_hook_call(),
+            ProviderRequestId::new("req-err"),
+            attempt,
+            err_summary.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_payload(|p| p.with_per_hook_retries(Arc::clone(&retry_counts)))
+    };
+
+    assert!(matches!(
+        runner
+            .emit_provider_request_error(make_err_ctx(1))
+            .await
+            .unwrap(),
+        ProviderRequestErrorEffect::RetryWithEffect(ProviderRequestEffect::OverrideModel {
+            ref model_id,
+            ..
+        }) if model_id == "fallback-a"
+    ));
+    assert!(matches!(
+        runner
+            .emit_provider_request_error(make_err_ctx(2))
+            .await
+            .unwrap(),
+        ProviderRequestErrorEffect::RetryWithEffect(ProviderRequestEffect::OverrideModel {
+            ref model_id,
+            ..
+        }) if model_id == "fallback-b"
+    ));
+    assert!(matches!(
+        runner
+            .emit_provider_request_error(make_err_ctx(3))
+            .await
+            .unwrap(),
+        ProviderRequestErrorEffect::Fail
+    ));
+    assert_eq!(retry_calls_a.load(Ordering::SeqCst), 1);
+    assert_eq!(retry_calls_b.load(Ordering::SeqCst), 1);
 }

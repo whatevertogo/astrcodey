@@ -4,25 +4,31 @@
 //! 分发扩展钩子事件，并将事件流式传输给客户端。
 //! Agent 是无状态的短暂对象，处理完一个回合后即被丢弃。
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use astrcode_context::{
     token_budget::{PromptTokenSnapshot, compact_threshold_tokens, request_max_output_tokens},
     token_estimate,
 };
 use astrcode_core::{
+    config::ModelSelection,
     event::{
         AssistantAttemptOutcome, DurableEventPayload, StepEndReason, TurnCompletionReason,
         TurnEndReason,
     },
     hooks::{
-        ContinueAfterStopResult, LifecycleEvent, ProviderEvent, ProviderRequestId, ProviderResult,
-        RuntimeLifecycleContext, runtime_continue_after_stop_context,
+        ContinueAfterStopResult, LifecycleEvent, LlmErrorSummary, MessagesRewrite, ProviderEvent,
+        ProviderRequestChain, ProviderRequestErrorEffect, ProviderRequestId,
+        RuntimeLifecycleContext, narrow_provider_tools, runtime_continue_after_stop_context,
         runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
     },
     llm::{
-        LlmContent, LlmError, LlmEvent, LlmMessage, LlmRequest, LlmRole, LlmTokenUsage,
-        LlmTokenUsageSource, provider_visible_messages, provider_visible_shared_messages,
+        ConfiguredModelInfo, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest,
+        LlmTokenUsage, LlmTokenUsageSource, provider_visible_messages,
+        provider_visible_shared_messages,
     },
     runtime_ports::{ProviderRequestAcknowledgements, TurnHooks},
     tool::ToolDefinition,
@@ -77,6 +83,8 @@ pub(crate) struct TurnLoop {
 
 /// 连续相同 `input_tokens` 达到该步数时告警(frozen provider 视图检测)。
 const FROZEN_INPUT_TOKENS_STREAK_WARN: u32 = 3;
+/// `provider_request_error` 钩子重试次数硬上限，防止异常扩展无限重试。
+const MAX_PROVIDER_ERROR_HOOK_ATTEMPTS: u32 = 8;
 
 impl TurnLoop {
     pub(crate) fn session(&self) -> &Session {
@@ -155,43 +163,30 @@ impl TurnLoop {
         publisher: &Arc<TurnEvents>,
     ) -> Result<TurnOutput, TurnError> {
         let event_ingress = TurnEventIngress::start(Arc::clone(publisher), self.tools.shared_mut());
-        let result = self.process_prompt_inner(publisher).await;
-        match &result {
-            Ok(output) => {
-                let end_ctx = self.shared().cleanup_lifecycle_ctx_with_exchange(
-                    user_text.to_string(),
-                    output.text.clone(),
-                );
-                emit_lifecycle_best_effort(
-                    self.extension_hooks.as_ref(),
-                    LifecycleEvent::TurnEnd,
-                    end_ctx,
-                )
-                .await;
-            },
-            Err(TurnError::Aborted) => {
-                emit_lifecycle_best_effort(
-                    self.extension_hooks.as_ref(),
-                    LifecycleEvent::TurnAborted,
-                    self.shared().cleanup_lifecycle_ctx(),
-                )
-                .await;
-                emit_lifecycle_best_effort(
-                    self.extension_hooks.as_ref(),
-                    LifecycleEvent::TurnEnd,
-                    self.shared().cleanup_lifecycle_ctx(),
-                )
-                .await;
-            },
-            Err(_) => {
-                emit_lifecycle_best_effort(
-                    self.extension_hooks.as_ref(),
-                    LifecycleEvent::TurnEnd,
-                    self.shared().cleanup_lifecycle_ctx(),
-                )
-                .await;
-            },
+        let mut step_count = 0u32;
+        let result = self.process_prompt_inner(publisher, &mut step_count).await;
+        let end_reason = turn_end_reason(&result);
+        if matches!(result, Err(TurnError::Aborted)) {
+            emit_lifecycle_best_effort(
+                self.extension_hooks.as_ref(),
+                LifecycleEvent::TurnAborted,
+                self.shared().cleanup_lifecycle_ctx(),
+            )
+            .await;
         }
+        let end_ctx = match &result {
+            Ok(output) => self
+                .shared()
+                .cleanup_lifecycle_ctx_with_exchange(user_text.to_string(), output.text.clone()),
+            Err(_) => self.shared().cleanup_lifecycle_ctx(),
+        }
+        .map_payload(|payload| payload.with_turn_end(end_reason, step_count));
+        emit_lifecycle_best_effort(
+            self.extension_hooks.as_ref(),
+            LifecycleEvent::TurnEnd,
+            end_ctx,
+        )
+        .await;
         let ingress_result = event_ingress.shutdown(self.tools.shared_mut()).await;
         match (result, ingress_result) {
             (Ok(output), Ok(())) => Ok(output),
@@ -210,6 +205,7 @@ impl TurnLoop {
     async fn process_prompt_inner(
         &mut self,
         publisher: &Arc<TurnEvents>,
+        step_count: &mut u32,
     ) -> Result<TurnOutput, TurnError> {
         let all_tools = self.tools.list_tool_snapshots();
         let lifecycle_ctx = self.shared().lifecycle_ctx();
@@ -241,6 +237,7 @@ impl TurnLoop {
         // Step
         loop {
             self.check_aborted()?;
+            *step_count = step_count.saturating_add(1);
             match self
                 .run_one_step(&mut state, &lifecycle_ctx, publisher)
                 .await?
@@ -269,20 +266,13 @@ impl TurnLoop {
         let result = self
             .step_body(
                 state,
+                step_index,
+                attempt,
                 lifecycle_ctx,
                 publisher,
                 &mut step_started_hook_emitted,
             )
             .await;
-        if step_started_hook_emitted {
-            emit_lifecycle_best_effort(
-                self.extension_hooks.as_ref(),
-                LifecycleEvent::StepEnd,
-                self.shared().cleanup_lifecycle_ctx(),
-            )
-            .await;
-        }
-        state.tool_deduplicator.end_step();
         let reason = match &result {
             Ok(StepOutcome::Continue) => StepEndReason::Continue,
             Ok(StepOutcome::Finished(output)) => StepEndReason::Completed {
@@ -293,6 +283,23 @@ impl TurnLoop {
                 error: error.to_string(),
             },
         };
+        if step_started_hook_emitted {
+            let step_end_ctx = self
+                .shared()
+                .cleanup_lifecycle_ctx()
+                .map_payload(|payload| {
+                    payload
+                        .with_step(step_index, attempt)
+                        .with_step_end_reason(reason.clone())
+                });
+            emit_lifecycle_best_effort(
+                self.extension_hooks.as_ref(),
+                LifecycleEvent::StepEnd,
+                step_end_ctx,
+            )
+            .await;
+        }
+        state.tool_deduplicator.end_step();
         let settled = publisher
             .durable(DurableEventPayload::StepEnded {
                 step_index,
@@ -312,12 +319,15 @@ impl TurnLoop {
     async fn step_body(
         &mut self,
         state: &mut TurnState,
+        step_index: u32,
+        attempt: u32,
         lifecycle_ctx: &RuntimeLifecycleContext,
         publisher: &Arc<TurnEvents>,
         step_started_hook_emitted: &mut bool,
     ) -> Result<StepOutcome, TurnError> {
         let mid_turn_synced = self.sync_mid_turn_user_messages(publisher).await?;
-        let step_ctx = runtime_lifecycle_for_step_start(lifecycle_ctx.clone(), mid_turn_synced);
+        let step_ctx = runtime_lifecycle_for_step_start(lifecycle_ctx.clone(), mid_turn_synced)
+            .map_payload(|payload| payload.with_step(step_index, attempt));
 
         self.extension_hooks
             .emit_lifecycle(LifecycleEvent::StepStart, step_ctx)
@@ -325,7 +335,7 @@ impl TurnLoop {
         *step_started_hook_emitted = true;
 
         let visible_tools = state.visible_tools_shared();
-        let prepared = match timed_stage(
+        let mut prepared = match timed_stage(
             "prepare",
             self.prepare_stage(state, &visible_tools, publisher),
         )
@@ -340,18 +350,14 @@ impl TurnLoop {
 
         // Provider 流只产生临时预览。工具在完整 assistant 消息和 durable intent
         // 提交后执行，避免进程退出后无法判断副作用是否发生。
-        let outcome = match timed_stage(
-            "llm",
-            self.llm_stage(&prepared, &visible_tools, publisher, state),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(TurnError::Llm(LlmError::ContextWindowExceeded { .. })) => {
-                return self.recover_or_fail(state).await;
-            },
-            Err(error) => return Err(error),
-        };
+        let outcome =
+            match timed_stage("llm", self.llm_stage(&mut prepared, publisher, state)).await {
+                Ok(outcome) => outcome,
+                Err(TurnError::Llm(LlmError::ContextWindowExceeded { .. })) => {
+                    return self.recover_or_fail(state).await;
+                },
+                Err(error) => return Err(error),
+            };
 
         if outcome.needs_context_recovery() {
             return self.recover_or_fail(state).await;
@@ -383,6 +389,7 @@ impl TurnLoop {
             response,
             finish_reason,
         } = outcome;
+        let response_usage = response.usage.clone();
         let StreamResponse {
             text,
             reasoning_content,
@@ -396,6 +403,7 @@ impl TurnLoop {
         self.acknowledge_provider_request(
             publisher,
             &prepared.request_id,
+            &prepared.model,
             &prepared.acknowledgements,
         )
         .await?;
@@ -405,8 +413,14 @@ impl TurnLoop {
         let hook_messages = state
             .transcript
             .provider_response_messages(prepared.messages);
-        self.dispatch_after_provider_response(prepared.request_id, hook_messages, state)
-            .await?;
+        self.dispatch_after_provider_response(
+            prepared.request_id,
+            hook_messages,
+            prepared.model,
+            response_usage,
+            Some(finish_reason),
+        )
+        .await?;
 
         if self
             .should_continue_after_stop(&assistant_text_for_continue, finish_reason.as_str(), state)
@@ -434,6 +448,8 @@ impl TurnLoop {
         outcome: StreamOutcome,
         prepared: PreparedProviderRequest,
     ) -> Result<StepOutcome, TurnError> {
+        let finish_reason = outcome.finish_reason;
+        let response_usage = outcome.response.usage.clone();
         let StreamResponse {
             text,
             reasoning_content,
@@ -445,8 +461,15 @@ impl TurnLoop {
             non_empty_reasoning_content(reasoning_content),
             &tool_calls,
         );
-        self.tools_stage(publisher, prepared, state, &tool_calls)
-            .await?;
+        self.tools_stage(
+            publisher,
+            prepared,
+            state,
+            &tool_calls,
+            response_usage,
+            Some(finish_reason),
+        )
+        .await?;
         Ok(StepOutcome::Continue)
     }
 
@@ -482,68 +505,129 @@ impl TurnLoop {
             messages.push(Arc::new(LlmMessage::user(reminder)));
         }
         let request_id = ProviderRequestId::new(uuid::Uuid::new_v4().to_string());
-        let (messages, acknowledgements) = self
-            .apply_before_provider_request_hook(request_id.clone(), messages)
+        let candidate_models = self.runtime_generation.candidate_models();
+        let baseline_limits = self.llm.model_limits();
+        let baseline_max_output_tokens = self.compute_max_output_tokens(
+            self.llm.as_ref(),
+            &messages,
+            tools_tokens,
+            Some(&snapshot),
+        );
+        let preparation = self
+            .extension_hooks
+            .prepare_provider_request(self.shared().provider_request_ctx(
+                request_id.clone(),
+                messages.clone(),
+                visible_tools.to_vec(),
+                candidate_models,
+                baseline_max_output_tokens,
+            ))
             .await?;
-        let model_limits = self.llm.model_limits();
-        let model_context_window = model_limits.max_input_tokens;
-        let token_snapshot = PromptTokenSnapshot {
-            context_tokens: snapshot.estimate_input_tokens(
-                &messages,
-                tools_tokens,
-                model_context_window,
-            ),
-            threshold_tokens: compact_threshold_tokens(
-                model_context_window,
-                self.runtime_generation
-                    .effective()
-                    .context
-                    .compact_threshold_percent,
-            ),
-            max_input_tokens: model_context_window,
-            max_output_tokens: model_limits.max_output_tokens,
-        };
-        let max_output_tokens =
-            request_max_output_tokens(token_snapshot, self.llm.minimum_output_tokens())
-                .ok_or_else(|| {
-                    TurnError::Llm(LlmError::ContextWindowExceeded {
-                        message: "local context budget leaves no output capacity".into(),
-                    })
-                })?;
-        Ok(PreparedProviderRequest {
+        let (chain, acknowledgements) = preparation.into_chain_parts();
+        let mut prepared = PreparedProviderRequest {
             request_id,
             messages,
-            max_output_tokens,
+            tools: visible_tools.to_vec(),
+            tools_token_estimate: tools_tokens,
+            llm: Arc::clone(&self.llm),
+            model: self.shared().model_selection.clone(),
+            max_output_tokens: baseline_max_output_tokens
+                .unwrap_or(baseline_limits.max_output_tokens),
+            max_output_tokens_override: None,
             acknowledgements,
-        })
+        };
+        let _ = self.apply_chain_to_prepared(
+            &mut prepared,
+            chain,
+            Some(&snapshot),
+            ModelOverridePolicy::KeepCurrentOnUnresolved,
+        )?;
+        Ok(prepared)
     }
 
     async fn llm_stage(
         &self,
-        prepared: &PreparedProviderRequest,
-        tools: &[ToolDefinition],
+        prepared: &mut PreparedProviderRequest,
         publisher: &TurnEvents,
         state: &mut TurnState,
     ) -> Result<StreamOutcome, TurnError> {
-        let response = StreamResponse::empty(new_message_id());
-        let model_context_window = self.llm.model_limits().max_input_tokens;
-        let result = match self
-            .start_provider_stream(prepared.messages.clone(), tools, prepared.max_output_tokens)
-            .await
-        {
-            Ok(rx) => {
-                consume_llm_stream(
-                    rx,
-                    publisher,
-                    response,
-                    &self.cancellation_token,
-                    model_context_window,
-                    Some((self.extension_hooks.as_ref(), self.shared())),
+        let mut response = StreamResponse::empty(new_message_id());
+        let candidate_models = self.runtime_generation.candidate_models();
+        let retry_counts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let mut attempt = 1u32;
+        let result = loop {
+            let model_context_window = prepared.llm.model_limits().max_input_tokens;
+            let attempt_result = match self
+                .start_provider_stream(
+                    &prepared.llm,
+                    prepared.messages.clone(),
+                    &prepared.tools,
+                    prepared.max_output_tokens,
                 )
                 .await
-            },
-            Err(error) => Err(Box::new(StreamFailure { response, error })),
+            {
+                Ok(rx) => {
+                    consume_llm_stream(
+                        rx,
+                        publisher,
+                        response,
+                        &self.cancellation_token,
+                        model_context_window,
+                        Some((
+                            self.extension_hooks.as_ref(),
+                            self.shared(),
+                            &prepared.model,
+                        )),
+                    )
+                    .await
+                },
+                Err(error) => Err(Box::new(StreamFailure {
+                    response,
+                    error,
+                    emitted_output: false,
+                })),
+            };
+            let Err(mut failure) = attempt_result else {
+                break attempt_result;
+            };
+            let retryable_pre_output = !failure.emitted_output
+                && attempt <= MAX_PROVIDER_ERROR_HOOK_ATTEMPTS
+                && matches!(
+                    &failure.error,
+                    TurnError::Llm(err)
+                        if !matches!(
+                            err,
+                            LlmError::ContextWindowExceeded { .. } | LlmError::Interrupted
+                        )
+                );
+            if !retryable_pre_output {
+                break Err(failure);
+            }
+            let TurnError::Llm(ref llm_err) = failure.error else {
+                unreachable!("guarded by retryable_pre_output above");
+            };
+            match self
+                .try_recover_provider_error(
+                    prepared,
+                    attempt,
+                    llm_err,
+                    &candidate_models,
+                    &retry_counts,
+                )
+                .await
+            {
+                Ok(true) => {
+                    attempt = attempt.saturating_add(1);
+                    response = StreamResponse::empty(new_message_id());
+                },
+                Ok(false) => break Err(failure),
+                Err(error) => {
+                    failure.error = error;
+                    break Err(failure);
+                },
+            }
         };
+        let model_context_window = prepared.llm.model_limits().max_input_tokens;
         match result {
             Ok(outcome) => {
                 let (outcome, attempt) = if outcome.needs_context_recovery() {
@@ -557,9 +641,11 @@ impl TurnLoop {
                     (
                         self.with_usage_fallback(
                             outcome,
+                            prepared.llm.as_ref(),
+                            &prepared.model,
                             &prepared.messages,
-                            tools,
-                            state.tools_token_estimate(),
+                            &prepared.tools,
+                            prepared.tools_token_estimate,
                         )
                         .await,
                         AssistantAttemptOutcome::Completed,
@@ -605,6 +691,51 @@ impl TurnLoop {
         }
     }
 
+    /// 对零输出前的 provider 失败触发 `provider_request_error` 决策。
+    ///
+    /// 返回 `Ok(true)` 表示已就地更新 `prepared`（或直接重试）并应继续下一轮尝试；
+    /// 返回 `Ok(false)` 表示维持原错误退出；返回 `Err(error)` 表示钩子自身失败或阻断。
+    async fn try_recover_provider_error(
+        &self,
+        prepared: &mut PreparedProviderRequest,
+        attempt: u32,
+        llm_err: &LlmError,
+        candidate_models: &[ConfiguredModelInfo],
+        retry_counts: &Arc<Mutex<HashMap<String, u32>>>,
+    ) -> Result<bool, TurnError> {
+        let summary = LlmErrorSummary::from_llm_error(llm_err);
+        let err_ctx = self
+            .shared()
+            .provider_request_error_ctx(
+                prepared.request_id.clone(),
+                attempt,
+                summary,
+                prepared.messages.clone(),
+                prepared.tools.clone(),
+                candidate_models.to_vec(),
+                prepared.model.clone(),
+            )
+            .map_payload(|payload| payload.with_per_hook_retries(Arc::clone(retry_counts)));
+        match self
+            .extension_hooks
+            .emit_provider_request_error(err_ctx)
+            .await?
+        {
+            ProviderRequestErrorEffect::Fail => Ok(false),
+            ProviderRequestErrorEffect::Retry => Ok(true),
+            ProviderRequestErrorEffect::RetryWithEffect(effect) => {
+                let mut retry_chain = ProviderRequestChain::default();
+                retry_chain.fold_effect(effect);
+                Ok(self.apply_chain_to_prepared(
+                    prepared,
+                    retry_chain,
+                    None,
+                    ModelOverridePolicy::RejectUnresolved,
+                )? == ApplyChainOutcome::Applied)
+            },
+        }
+    }
+
     /// 连续步骤的输入 token 数恒定时，提示检查 provider 视图是否被冻结。
     fn record_input_tokens(&self, usage: Option<&LlmTokenUsage>, state: &mut TurnState) {
         if let Some(input_tokens) = usage.and_then(|usage| usage.input_tokens) {
@@ -624,6 +755,7 @@ impl TurnLoop {
         &self,
         publisher: &TurnEvents,
         request_id: &ProviderRequestId,
+        effective_model: &ModelSelection,
         acknowledgements: &ProviderRequestAcknowledgements,
     ) -> Result<(), TurnError> {
         if acknowledgements.is_empty() {
@@ -631,7 +763,9 @@ impl TurnLoop {
         }
         publisher.sync_durable_events().await?;
         let context = runtime_provider_settlement_context(
-            self.shared().hook_call_context(),
+            self.shared()
+                .hook_call_context()
+                .with_model(effective_model.clone()),
             request_id.clone(),
         );
         if let Err(error) = self
@@ -651,13 +785,15 @@ impl TurnLoop {
     async fn with_usage_fallback(
         &self,
         mut outcome: StreamOutcome,
+        llm: &dyn LlmProvider,
+        model: &ModelSelection,
         request_messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
         tools_token_estimate: usize,
     ) -> StreamOutcome {
         if outcome.response.usage.is_none() {
             outcome.response.usage = self
-                .fallback_token_usage(request_messages, tools, tools_token_estimate)
+                .fallback_token_usage(llm, model, request_messages, tools, tools_token_estimate)
                 .await;
         }
         outcome
@@ -665,13 +801,13 @@ impl TurnLoop {
 
     async fn fallback_token_usage(
         &self,
+        llm: &dyn LlmProvider,
+        model: &ModelSelection,
         request_messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
         tools_token_estimate: usize,
     ) -> Option<LlmTokenUsage> {
-        let model = &self.shared().model_selection;
-        let (input_tokens, source) = match self
-            .llm
+        let (input_tokens, source) = match llm
             .count_input_tokens(request_messages.to_vec(), tools.to_vec())
             .await
         {
@@ -722,16 +858,25 @@ impl TurnLoop {
         prepared: PreparedProviderRequest,
         state: &mut TurnState,
         tool_calls: &[crate::tool_types::StreamedToolCall],
+        response_usage: Option<LlmTokenUsage>,
+        response_finish_reason: Option<TurnCompletionReason>,
     ) -> Result<(), TurnError> {
         let PreparedProviderRequest {
             request_id,
             messages,
+            model,
             acknowledgements,
             ..
         } = prepared;
         let hook_messages = state.transcript.provider_response_messages(messages);
-        self.dispatch_after_provider_response(request_id.clone(), hook_messages, state)
-            .await?;
+        self.dispatch_after_provider_response(
+            request_id.clone(),
+            hook_messages,
+            model.clone(),
+            response_usage,
+            response_finish_reason,
+        )
+        .await?;
 
         let visible_tools = state.visible_tools_shared();
 
@@ -740,7 +885,7 @@ impl TurnLoop {
             .prepare_tool_batch(tool_calls, &visible_tools, state)
             .await?;
         self.tools.declare_tool_batch(&plan, publisher).await?;
-        self.acknowledge_provider_request(publisher, &request_id, &acknowledgements)
+        self.acknowledge_provider_request(publisher, &request_id, &model, &acknowledgements)
             .await?;
 
         let discovered_tools = self
@@ -751,53 +896,139 @@ impl TurnLoop {
         Ok(())
     }
 
-    /// 运行 `BeforeRequest` 扩展钩子。返回值覆盖 LLM 请求的 messages。
-    ///
-    /// `ProviderContext` 共享持有 `Vec<Arc<LlmMessage>>`，传入只需 `Arc` 指针拷贝；
-    /// 扩展的 Replace/Append 输出保持 owned 契约，在边界处包 `Arc`。
-    async fn apply_before_provider_request_hook(
+    fn compute_max_output_tokens(
         &self,
-        request_id: ProviderRequestId,
-        send_messages: Vec<Arc<LlmMessage>>,
-    ) -> Result<(Vec<Arc<LlmMessage>>, ProviderRequestAcknowledgements), TurnError> {
-        let preparation = self
-            .extension_hooks
-            .prepare_provider_request(
-                self.shared()
-                    .provider_ctx(request_id, send_messages.clone()),
+        llm: &dyn LlmProvider,
+        messages: &[Arc<LlmMessage>],
+        tools_token_estimate: usize,
+        snapshot: Option<&astrcode_context::ContextSnapshot>,
+    ) -> Option<usize> {
+        let model_limits = llm.model_limits();
+        let model_context_window = model_limits.max_input_tokens;
+        let context_tokens = match snapshot {
+            Some(snapshot) => {
+                snapshot.estimate_input_tokens(messages, tools_token_estimate, model_context_window)
+            },
+            None => token_estimate::estimate_request_tokens(messages)
+                .saturating_add(tools_token_estimate),
+        };
+        let token_snapshot = PromptTokenSnapshot {
+            context_tokens,
+            threshold_tokens: compact_threshold_tokens(
+                model_context_window,
+                self.runtime_generation
+                    .effective()
+                    .context
+                    .compact_threshold_percent,
+            ),
+            max_input_tokens: model_context_window,
+            max_output_tokens: model_limits.max_output_tokens,
+        };
+        request_max_output_tokens(token_snapshot, llm.minimum_output_tokens())
+    }
+
+    /// 将折叠后的 [`ProviderRequestChain`] 物化到请求级 [`PreparedProviderRequest`]
+    /// （消息改写、模型切换、工具单调收窄、输出预算钳制），不改写 durable 历史。
+    fn apply_chain_to_prepared(
+        &self,
+        prepared: &mut PreparedProviderRequest,
+        chain: ProviderRequestChain,
+        snapshot: Option<&astrcode_context::ContextSnapshot>,
+        model_policy: ModelOverridePolicy,
+    ) -> Result<ApplyChainOutcome, TurnError> {
+        if let Some(reason) = chain.block_reason {
+            return Err(TurnError::ProviderBlocked { reason });
+        }
+
+        if let Some(rewrite) = chain.messages_rewrite {
+            prepared.messages = match rewrite {
+                MessagesRewrite::Replace(messages) => {
+                    tracing::debug!(
+                        message_count = messages.len(),
+                        "BeforeProviderRequest ReplaceMessages applies only to this LLM request \
+                         (not durable)"
+                    );
+                    provider_visible_messages(messages)
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect()
+                },
+                MessagesRewrite::Append(messages) => {
+                    tracing::debug!(
+                        message_count = messages.len(),
+                        "BeforeProviderRequest AppendMessages applies only to this LLM request \
+                         (not durable)"
+                    );
+                    let mut combined = std::mem::take(&mut prepared.messages);
+                    combined.extend(messages.into_iter().map(Arc::new));
+                    provider_visible_shared_messages(combined)
+                },
+            };
+        }
+
+        if let Some((profile_name, model_id)) = chain.model_override {
+            match self
+                .runtime_generation
+                .resolve_model_or_preference(&profile_name, &model_id)
+            {
+                Ok((llm, selection)) => {
+                    prepared.llm = llm;
+                    prepared.model = selection;
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        profile_name = %profile_name,
+                        model_id = %model_id,
+                        %error,
+                        "Provider request OverrideModel target not resolved"
+                    );
+                    if model_policy == ModelOverridePolicy::RejectUnresolved {
+                        return Ok(ApplyChainOutcome::UnresolvedModelOverride);
+                    }
+                },
+            }
+        }
+
+        if let Some(requested_tools) = chain.tools_override {
+            let (narrowed, rejected) = narrow_provider_tools(&prepared.tools, &requested_tools);
+            for tool_name in rejected {
+                tracing::warn!(
+                    tool_name = %tool_name,
+                    "ReplaceTools attempted to include a tool outside current allowed tools; \
+                     ignoring"
+                );
+            }
+            prepared.tools = narrowed;
+            prepared.tools_token_estimate =
+                token_estimate::estimate_tool_definition_tokens(&prepared.tools);
+        }
+
+        if let Some(override_max) = chain.max_output_tokens_override {
+            prepared.max_output_tokens_override = Some(override_max);
+        }
+
+        let computed_max = self
+            .compute_max_output_tokens(
+                prepared.llm.as_ref(),
+                &prepared.messages,
+                prepared.tools_token_estimate,
+                snapshot,
             )
-            .await?;
-        let (result, acknowledgements) = preparation.into_parts();
-        let messages = match result {
-            ProviderResult::Block { reason } => Err(TurnError::ProviderBlocked { reason }),
-            ProviderResult::ReplaceMessages { messages } => {
-                tracing::debug!(
-                    message_count = messages.len(),
-                    "BeforeProviderRequest ReplaceMessages applies only to this LLM request (not \
-                     durable)"
-                );
-                Ok(provider_visible_messages(messages)
-                    .into_iter()
-                    .map(Arc::new)
-                    .collect())
-            },
-            ProviderResult::AppendMessages { messages } => {
-                tracing::debug!(
-                    message_count = messages.len(),
-                    "BeforeProviderRequest AppendMessages applies only to this LLM request (not \
-                     durable)"
-                );
-                let mut combined = send_messages;
-                combined.extend(messages.into_iter().map(Arc::new));
-                Ok(provider_visible_shared_messages(combined))
-            },
-            ProviderResult::Allow => Ok(send_messages),
-        }?;
-        Ok((messages, acknowledgements))
+            .ok_or_else(|| {
+                TurnError::Llm(LlmError::ContextWindowExceeded {
+                    message: "local context budget leaves no output capacity".into(),
+                })
+            })?;
+        prepared.max_output_tokens = match prepared.max_output_tokens_override {
+            Some(override_max) => override_max.clamp(1, computed_max),
+            None => computed_max,
+        };
+        Ok(ApplyChainOutcome::Applied)
     }
 
     async fn start_provider_stream(
         &self,
+        llm: &Arc<dyn LlmProvider>,
         send_messages: Vec<Arc<LlmMessage>>,
         tools: &[ToolDefinition],
         max_output_tokens: usize,
@@ -805,7 +1036,7 @@ impl TurnLoop {
         let result = tokio::select! {
             biased;
             _ = self.cancellation_token.cancelled() => return Err(TurnError::Aborted),
-            result = self.llm.generate_request(
+            result = llm.generate_request(
                 LlmRequest::new(send_messages, tools.to_vec())
                     .with_max_output_tokens(max_output_tokens)
             ) => result,
@@ -817,35 +1048,20 @@ impl TurnLoop {
         &self,
         request_id: ProviderRequestId,
         messages: Vec<Arc<LlmMessage>>,
-        state: &mut TurnState,
+        effective_model: ModelSelection,
+        response_usage: Option<LlmTokenUsage>,
+        response_finish_reason: Option<TurnCompletionReason>,
     ) -> Result<(), TurnError> {
-        let ctx = self.shared().provider_ctx(request_id, messages);
-        match self
+        let ctx = self
+            .shared()
+            .provider_ctx_for_model(request_id, messages, effective_model)
+            .map_payload(|payload| {
+                payload.with_response_meta(response_usage, response_finish_reason)
+            });
+        // AfterProviderResponse 固定为 HookMode::Advisory，返回值不参与响应改写。
+        let _ = self
             .extension_hooks
             .emit_provider(ProviderEvent::AfterResponse, ctx)
-            .await?
-        {
-            ProviderResult::Block { reason } => {
-                return Err(TurnError::ProviderBlocked { reason });
-            },
-            ProviderResult::ReplaceMessages { messages } => {
-                if let Some(text) = extract_last_assistant_text(&messages) {
-                    state.transcript.set_final_text(text);
-                }
-            },
-            ProviderResult::AppendMessages { messages } => {
-                let extra = extract_text_from_messages(&messages);
-                if !extra.is_empty() {
-                    state.transcript.append_final_text(&extra);
-                }
-            },
-            ProviderResult::Allow => {},
-        }
-        self.extension_hooks
-            .emit_lifecycle(
-                LifecycleEvent::AfterProviderResponse,
-                self.shared().lifecycle_ctx(),
-            )
             .await?;
         Ok(())
     }
@@ -953,12 +1169,16 @@ impl TurnLoop {
     }
 }
 
-fn extract_last_assistant_text(messages: &[LlmMessage]) -> Option<String> {
-    messages
-        .iter()
-        .rev()
-        .find(|m| m.role == LlmRole::Assistant)
-        .map(|message| message.joined_text(""))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelOverridePolicy {
+    KeepCurrentOnUnresolved,
+    RejectUnresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyChainOutcome {
+    Applied,
+    UnresolvedModelOverride,
 }
 
 /// turn 各阶段耗时采样,供性能回归排查;`astrcode::perf` target,默认 debug 级不开启。
@@ -972,10 +1192,6 @@ async fn timed_stage<T>(stage: &'static str, future: impl std::future::Future<Ou
         "turn stage timing"
     );
     output
-}
-
-fn extract_text_from_messages(messages: &[LlmMessage]) -> String {
-    LlmContent::join_text(messages.iter().flat_map(|message| &message.content), "")
 }
 
 #[derive(Debug)]
@@ -1010,13 +1226,8 @@ pub struct RunTurnResult {
     pub finalization: TurnFinalization,
 }
 
-pub(crate) async fn run_turn(
-    agent: &mut TurnLoop,
-    user_text: &str,
-    turn_id: &TurnId,
-) -> RunTurnResult {
-    let (output, emitted_error) = drive_agent(agent, user_text, turn_id).await;
-    let reason = match &output {
+pub(crate) fn turn_end_reason(result: &Result<TurnOutput, TurnError>) -> TurnEndReason {
+    match result {
         Ok(output) => TurnEndReason::Completed {
             finish_reason: output.finish_reason,
         },
@@ -1026,7 +1237,16 @@ pub(crate) async fn run_turn(
         Err(error) => TurnEndReason::Failed {
             error: error.to_string(),
         },
-    };
+    }
+}
+
+pub(crate) async fn run_turn(
+    agent: &mut TurnLoop,
+    user_text: &str,
+    turn_id: &TurnId,
+) -> RunTurnResult {
+    let (output, emitted_error) = drive_agent(agent, user_text, turn_id).await;
+    let reason = turn_end_reason(&output);
     // 三种组合都不需要 finalizer 补发 durable ErrorOccurred：
     // - 用户中止：finalize_aborted_turn 自行处理；
     // - emitted_error=true：durable error 已由 TurnEvents 发出，补发会重复；

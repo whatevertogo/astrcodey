@@ -26,6 +26,7 @@ const FEATURE_NESTED_INVOKE_V1: &str = "nested_invoke_v1";
 const FEATURE_MODEL_STREAM_V1: &str = "model_stream_v1";
 const FEATURE_CUSTOM_EVENT_V1: &str = "custom_event_v1";
 const FEATURE_CONFIG_API_V1: &str = "config_api_v1";
+const FEATURE_PROVIDER_REWRITE_V1: &str = "provider_rewrite_v1";
 pub const CAP_HANDLER_INVOKE: &str = "handler.invoke";
 pub const CAP_RUNTIME_PING: &str = "s5r.runtime.ping";
 pub const CAP_CONFIG_VIEW: &str = "s5r.config.view";
@@ -160,6 +161,10 @@ impl FeatureName {
 
     pub fn config_api_v1() -> Self {
         Self(FEATURE_CONFIG_API_V1.into())
+    }
+
+    pub fn provider_rewrite_v1() -> Self {
+        Self(FEATURE_PROVIDER_REWRITE_V1.into())
     }
 
     pub fn as_str(&self) -> &str {

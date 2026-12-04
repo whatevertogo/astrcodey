@@ -173,6 +173,7 @@ impl S5rV3Session {
             FeatureName::model_stream_v1(),
             FeatureName::custom_event_v1(),
             FeatureName::config_api_v1(),
+            FeatureName::provider_rewrite_v1(),
         ]);
         let mut initialization = HostInitialization::new("initialize-1", extension_id);
         initialization.supported_features = features;
@@ -236,6 +237,11 @@ impl S5rV3Session {
     pub(crate) fn supports_config_api(&self) -> bool {
         self.negotiated_features
             .contains(&FeatureName::config_api_v1())
+    }
+
+    pub(crate) fn supports_provider_rewrite(&self) -> bool {
+        self.negotiated_features
+            .contains(&FeatureName::provider_rewrite_v1())
     }
 
     pub(crate) fn registration(&self) -> &crate::extension_manifest::ExtensionRegistration {

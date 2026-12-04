@@ -15,26 +15,30 @@ pub use contexts::{
     ContinueAfterStopPayload, HookContext, LifecycleContext, LifecyclePayload, PostCompactContext,
     PostCompactPayload, PostToolUseContext, PostToolUsePayload, PreCompactContext,
     PreCompactPayload, PreToolUseContext, PreToolUsePayload, PromptBuildContext,
-    PromptBuildPayload, ProviderContext, ProviderPayload, ProviderSettlementContext,
-    ProviderSettlementPayload, ToolDiscoveryContext, UserMessageEnvelopeContext,
-    UserMessageEnvelopePayload,
+    PromptBuildPayload, ProviderContext, ProviderPayload, ProviderRequestErrorContext,
+    ProviderRequestErrorPayload, ProviderSettlementContext, ProviderSettlementPayload,
+    ToolDiscoveryContext, UserMessageEnvelopeContext, UserMessageEnvelopePayload,
 };
 pub use handlers::{
-    CommandDiscovery, CommandDiscoveryHandler, CommandHandler, ContinueAfterStopHandler,
-    DiscoveredCommand, DiscoveredTool, LifecycleHandler, PostCompactHandler, PostToolUseHandler,
-    PreCompactHandler, PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
-    ProviderHandler, ToolDiscovery, ToolDiscoveryHandler, ToolHandler, ToolInputTransformHandler,
+    BeforeProviderRequestHandler, CommandDiscovery, CommandDiscoveryHandler, CommandHandler,
+    ContinueAfterStopHandler, DiscoveredCommand, DiscoveredTool, LifecycleHandler,
+    PostCompactHandler, PostToolUseHandler, PreCompactHandler, PreToolUseHandler,
+    PromptBuildHandler, ProviderContributionHandler, ProviderHandler, ProviderRequestErrorHandler,
+    ToolDiscovery, ToolDiscoveryHandler, ToolHandler, ToolInputTransformHandler,
     UserMessageEnvelopeHandler,
 };
 pub use results::{
-    ContinueAfterStopResult, HookResult, PostToolUseResult, PreCompactResult, PreToolUseAdmission,
-    PreToolUseRequirement, PreToolUseResult, PreparedProviderContribution, PreparedProviderEffect,
-    ProviderResult, ToolInputTransformResult, UserMessageEnvelopeResult,
+    ContinueAfterStopResult, HookResult, MessagesRewrite, PostToolUseResult, PreCompactResult,
+    PreToolUseAdmission, PreToolUseRequirement, PreToolUseResult, PreparedProviderContribution,
+    PreparedProviderEffect, ProviderRequestChain, ProviderRequestEffect,
+    ProviderRequestErrorEffect, ProviderResult, ToolInputTransformResult,
+    UserMessageEnvelopeResult,
 };
 pub use types::{
     CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
     ContinueAfterStopOptions, ContinueAfterStopRegistration, ExchangeSummary, ExtensionError,
-    HookMode, PromptContributions, ProviderContributionId, ProviderEvent, ProviderRequestId,
+    HookMode, LlmErrorSummary, PromptContributions, ProviderContributionId, ProviderEvent,
+    ProviderRequestErrorOptions, ProviderRequestErrorRegistration, ProviderRequestId,
     StatusItemUpdatePayload, ToolHookRegistration, ToolHookTarget, ToolUseRegistration,
     UserMessageEnvelopeRegistration,
 };

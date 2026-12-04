@@ -17,30 +17,35 @@ use std::{path::Path, sync::Arc, time::Duration};
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
-        CommandCompletionContext, CommandCompletions, CommandContext, CommandHandler,
-        ContinueAfterStopContext, ContinueAfterStopHandler, ContinueAfterStopResult,
-        CustomEventContext, CustomEventDisposition, CustomEventHandler, Extension, ExtensionCall,
-        ExtensionCallContext, ExtensionCommandResult, ExtensionConfigUpdate, ExtensionError,
-        ExtensionHttpHandler, ExtensionHttpResponse, ExtensionPackageManifest,
-        ExtensionStartContext, ExtensionStopContext, HookResult, HttpContext, LifecycleContext,
-        LifecycleEvent, LifecycleHandler, PostCompactContext, PostCompactHandler,
-        PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
-        PreCompactHandler, PreCompactResult, PreToolUseContext, PreToolUseHandler,
-        PreToolUseResult, PreparedProviderContribution, PromptBuildContext, PromptBuildHandler,
-        PromptContributions, ProviderContext, ProviderContributionHandler, ProviderHandler,
+        BeforeProviderRequestHandler, CommandCompletionContext, CommandCompletions, CommandContext,
+        CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
+        ContinueAfterStopResult, CustomEventContext, CustomEventDisposition, CustomEventHandler,
+        Extension, ExtensionCall, ExtensionCallContext, ExtensionCommandResult,
+        ExtensionConfigUpdate, ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse,
+        ExtensionPackageManifest, ExtensionStartContext, ExtensionStopContext, HookMode,
+        HookResult, HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler,
+        PostCompactContext, PostCompactHandler, PostToolUseContext, PostToolUseHandler,
+        PostToolUseResult, PreCompactContext, PreCompactHandler, PreCompactResult,
+        PreToolUseContext, PreToolUseHandler, PreToolUseResult, PreparedProviderContribution,
+        PromptBuildContext, PromptBuildHandler, PromptContributions, ProviderContext,
+        ProviderContributionHandler, ProviderHandler, ProviderRequestEffect,
+        ProviderRequestErrorContext, ProviderRequestErrorEffect, ProviderRequestErrorHandler,
         ProviderResult, ProviderSettlementContext, Registrar, SlashCommand, ToolContext,
         ToolHandler, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::extension_config_value,
     },
     tool::{ExecutionMode, ToolPlan},
 };
 use astrcode_s5r_runtime::{
     s5r::{
-        ToolInvocationPhase, ToolInvocationRequest, ToolInvocationScope, ToolPlanDto,
+        ResourceAccessDto, ToolInvocationPhase, ToolInvocationRequest, ToolInvocationScope,
+        ToolPlanDto,
         hooks::{
-            ContinueAfterStopHookInput, LifecycleHookInput, PostCompactHookInput,
-            PostToolUseHookInput, PreCompactHookInput, PromptBuildHookInput,
-            ProviderContributionHookInput, ProviderHookInput, ToolUseHookInput,
+            CandidateModelDto, ContinueAfterStopHookInput, ExchangeSummaryDto, LifecycleHookInput,
+            MessageAttachmentDto, PostCompactHookInput, PostToolUseHookInput, PreCompactHookInput,
+            PromptBuildHookInput, ProviderContributionHookInput, ProviderHookInput,
+            ProviderRequestErrorHookInput, ToolUseHookInput, UserMessageEnvelopeHookInput,
         },
     },
     wire::{HandlerEffect, HandlerId, HandlerKind, HandlerResult},
@@ -52,11 +57,12 @@ use crate::{
     host_router::{HostRouter, InvokeContext},
     s5r_ext::v3_session::S5rV3Session as S5rSession,
     s5r_handler::{
-        handler_id, parse_command_completions, parse_command_result,
-        parse_continue_after_stop_result, parse_http_response, parse_lifecycle_result,
-        parse_post_compact_result, parse_post_tool_use_result, parse_pre_compact_result,
-        parse_pre_tool_use_result, parse_prompt_build_result, parse_provider_contribution,
-        parse_provider_result, parse_tool_input_transform_result, parse_tool_result,
+        handler_id, parse_before_provider_request_effect, parse_command_completions,
+        parse_command_result, parse_continue_after_stop_result, parse_http_response,
+        parse_lifecycle_result, parse_post_compact_result, parse_post_tool_use_result,
+        parse_pre_compact_result, parse_pre_tool_use_result, parse_prompt_build_result,
+        parse_provider_contribution, parse_provider_request_error_effect, parse_provider_result,
+        parse_tool_input_transform_result, parse_tool_result, parse_user_message_envelope_result,
     },
 };
 
@@ -290,17 +296,40 @@ impl Extension for S5rExtension {
                         }),
                     );
                 },
+                HookSubscriptionKind::ProviderRequestError { options } => {
+                    reg.on_provider_request_error(
+                        priority,
+                        *options,
+                        Arc::new(S5rProviderRequestErrorHandler {
+                            session,
+                            ext_id,
+                            on: event_name.into(),
+                        }),
+                    );
+                },
                 HookSubscriptionKind::Lifecycle { event, mode } => match event {
                     LifecycleEvent::BeforeProviderRequest => {
-                        reg.on_before_provider_request(
-                            *mode,
-                            priority,
-                            Arc::new(S5rProviderHandler {
-                                session,
-                                ext_id,
-                                on: event_name.into(),
-                            }),
-                        );
+                        if *mode == HookMode::Blocking {
+                            reg.on_before_provider_request_rewrite(
+                                priority,
+                                Arc::new(S5rBeforeProviderRequestHandler {
+                                    session,
+                                    ext_id,
+                                    on: event_name.into(),
+                                }),
+                            );
+                        } else {
+                            reg.on_before_provider_request(
+                                *mode,
+                                priority,
+                                Arc::new(S5rProviderHandler {
+                                    session,
+                                    ext_id,
+                                    on: event_name.into(),
+                                    phase: ProviderHookPhase::BeforeRequestObserver,
+                                }),
+                            );
+                        }
                     },
                     LifecycleEvent::ProviderContribution => {
                         reg.on_provider_contribution(
@@ -319,6 +348,7 @@ impl Extension for S5rExtension {
                                 session,
                                 ext_id,
                                 on: event_name.into(),
+                                phase: ProviderHookPhase::AfterResponse,
                             }),
                         );
                     },
@@ -333,10 +363,13 @@ impl Extension for S5rExtension {
                         );
                     },
                     LifecycleEvent::UserMessageEnvelope => {
-                        tracing::warn!(
-                            extension_id = %ext_id,
-                            hook = event_name,
-                            "s5r manifest requested an internal typed decision hook; ignoring"
+                        reg.on_user_message_envelope(
+                            priority,
+                            Arc::new(S5rUserMessageEnvelopeHandler {
+                                session,
+                                ext_id,
+                                on: event_name.into(),
+                            }),
                         );
                     },
                     other => {
@@ -669,12 +702,8 @@ impl CommandHandler for S5rCommandHandler {
     }
 }
 
-s5r_hook_handler!(
-    S5rPreToolUseHandler,
-    PreToolUseHandler,
-    PreToolUseContext,
-    PreToolUseResult,
-    |ctx| ToolUseHookInput {
+fn build_tool_use_hook_input(ctx: &PreToolUseContext) -> ToolUseHookInput {
+    ToolUseHookInput {
         session_id: ctx.session_id().to_string(),
         working_dir: ctx.working_dir().display().to_string(),
         model: ctx.model().clone(),
@@ -682,7 +711,21 @@ s5r_hook_handler!(
         tool_name: ctx.tool_name().to_owned(),
         tool_input: ctx.tool_input().clone(),
         available_tools: ctx.available_tools().to_vec(),
-    },
+        approval_mode: Some(ctx.approval_mode()),
+        planned_resources: ctx
+            .planned_resources()
+            .iter()
+            .map(ResourceAccessDto::from)
+            .collect(),
+    }
+}
+
+s5r_hook_handler!(
+    S5rPreToolUseHandler,
+    PreToolUseHandler,
+    PreToolUseContext,
+    PreToolUseResult,
+    |ctx| build_tool_use_hook_input(&ctx),
     parse_pre_tool_use_result
 );
 
@@ -699,15 +742,7 @@ impl ToolInputTransformHandler for S5rToolInputTransformHandler {
         ctx: PreToolUseContext,
     ) -> Result<ToolInputTransformResult, ExtensionError> {
         let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let input = serialize_hook_input(ToolUseHookInput {
-            session_id: ctx.session_id().to_string(),
-            working_dir: ctx.working_dir().display().to_string(),
-            model: ctx.model().clone(),
-            tool_call_id: ctx.call_id().to_string(),
-            tool_name: ctx.tool_name().to_owned(),
-            tool_input: ctx.tool_input().clone(),
-            available_tools: ctx.available_tools().to_vec(),
-        })?;
+        let input = serialize_hook_input(build_tool_use_hook_input(&ctx))?;
         let response =
             invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
         parse_tool_input_transform_result(&response)
@@ -732,12 +767,12 @@ s5r_hook_handler!(
     parse_post_tool_use_result
 );
 
-s5r_hook_handler!(
-    S5rProviderHandler,
-    ProviderHandler,
-    ProviderContext,
-    ProviderResult,
-    |ctx| ProviderHookInput {
+fn build_provider_hook_input(
+    ctx: &ProviderContext,
+    include_rewrite_fields: bool,
+    include_response_meta: bool,
+) -> ProviderHookInput {
+    ProviderHookInput {
         request_id: ctx.request_id().to_string(),
         session_id: ctx.session_id().to_string(),
         working_dir: ctx.working_dir().display().to_string(),
@@ -747,8 +782,113 @@ s5r_hook_handler!(
             .iter()
             .map(|m| (**m).clone())
             .collect(),
+        tools: if include_rewrite_fields {
+            ctx.tools().to_vec()
+        } else {
+            Vec::new()
+        },
+        candidate_models: if include_rewrite_fields {
+            ctx.candidate_models()
+                .iter()
+                .map(CandidateModelDto::from)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        max_output_tokens: if include_rewrite_fields {
+            ctx.max_output_tokens()
+        } else {
+            None
+        },
+        response_usage: if include_response_meta {
+            ctx.response_usage().cloned()
+        } else {
+            None
+        },
+        response_finish_reason: if include_response_meta {
+            ctx.response_finish_reason()
+        } else {
+            None
+        },
+    }
+}
+
+struct S5rBeforeProviderRequestHandler {
+    session: Arc<S5rSession>,
+    ext_id: String,
+    on: String,
+}
+
+#[async_trait::async_trait]
+impl BeforeProviderRequestHandler for S5rBeforeProviderRequestHandler {
+    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderRequestEffect, ExtensionError> {
+        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
+        let supports_rewrite = self.session.supports_provider_rewrite();
+        let input = serialize_hook_input(build_provider_hook_input(&ctx, supports_rewrite, false))?;
+        let response =
+            invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
+        parse_before_provider_request_effect(&response, supports_rewrite)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProviderHookPhase {
+    BeforeRequestObserver,
+    AfterResponse,
+}
+
+struct S5rProviderHandler {
+    session: Arc<S5rSession>,
+    ext_id: String,
+    on: String,
+    phase: ProviderHookPhase,
+}
+
+#[async_trait::async_trait]
+impl ProviderHandler for S5rProviderHandler {
+    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
+        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
+        let supports_rewrite = self.session.supports_provider_rewrite();
+        let (include_rewrite_fields, include_response_meta) = match self.phase {
+            ProviderHookPhase::BeforeRequestObserver => (supports_rewrite, false),
+            ProviderHookPhase::AfterResponse => (false, supports_rewrite),
+        };
+        let input = serialize_hook_input(build_provider_hook_input(
+            &ctx,
+            include_rewrite_fields,
+            include_response_meta,
+        ))?;
+        let response =
+            invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
+        parse_provider_result(&response)
+    }
+}
+
+s5r_hook_handler!(
+    S5rProviderRequestErrorHandler,
+    ProviderRequestErrorHandler,
+    ProviderRequestErrorContext,
+    ProviderRequestErrorEffect,
+    |ctx| ProviderRequestErrorHookInput {
+        request_id: ctx.request_id().to_string(),
+        session_id: ctx.session_id().to_string(),
+        working_dir: ctx.working_dir().display().to_string(),
+        model: ctx.model().clone(),
+        attempt: ctx.attempt(),
+        error: ctx.error().clone(),
+        messages: ctx
+            .shared_messages()
+            .iter()
+            .map(|m| (**m).clone())
+            .collect(),
+        tools: ctx.tools().to_vec(),
+        candidate_models: ctx
+            .candidate_models()
+            .iter()
+            .map(CandidateModelDto::from)
+            .collect(),
     },
-    parse_provider_result
+    parse_provider_request_error_effect
 );
 
 struct S5rProviderContributionHandler {
@@ -876,8 +1016,34 @@ s5r_hook_handler!(
         working_dir: ctx.working_dir().display().to_string(),
         model: ctx.model().clone(),
         mid_turn_user_messages_synced: ctx.mid_turn_user_messages_synced(),
+        last_exchange: ctx.last_exchange().map(ExchangeSummaryDto::from),
+        metadata: ctx.metadata().cloned(),
+        step_index: ctx.step_index(),
+        attempt: ctx.attempt(),
+        step_end_reason: ctx.step_end_reason().cloned(),
+        turn_end_reason: ctx.turn_end_reason().cloned(),
+        turn_step_count: ctx.turn_step_count(),
     },
     parse_lifecycle_result
+);
+
+s5r_hook_handler!(
+    S5rUserMessageEnvelopeHandler,
+    UserMessageEnvelopeHandler,
+    UserMessageEnvelopeContext,
+    UserMessageEnvelopeResult,
+    |ctx| UserMessageEnvelopeHookInput {
+        session_id: ctx.session_id().to_string(),
+        working_dir: ctx.working_dir().display().to_string(),
+        model: ctx.model().clone(),
+        text: ctx.text().to_owned(),
+        attachments: ctx
+            .attachments()
+            .iter()
+            .map(MessageAttachmentDto::from)
+            .collect(),
+    },
+    parse_user_message_envelope_result
 );
 
 struct S5rCustomEventHandler {
@@ -978,5 +1144,92 @@ impl astrcode_extension_sdk::extension::ServiceHandler for S5rServiceHandler {
             ));
         }
         Ok(result.data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_extension_sdk::{
+        event::TurnCompletionReason,
+        extension::internal::{RuntimeHookCallContext, runtime_provider_context},
+        llm::{ConfiguredModelInfo, LlmMessage, LlmTokenUsage},
+        tool::{ToolDefinition, ToolOrigin},
+    };
+
+    use super::*;
+
+    #[test]
+    fn provider_hook_input_omits_v1_fields_when_feature_not_negotiated() {
+        let rt = runtime_provider_context(
+            RuntimeHookCallContext::new(
+                "s-1",
+                std::path::PathBuf::from("/workspace"),
+                astrcode_extension_sdk::config::ModelSelection {
+                    profile_name: "default".into(),
+                    model: "primary".into(),
+                    provider_kind: "openai".into(),
+                },
+                None,
+            ),
+            astrcode_extension_sdk::extension::ProviderRequestId::new("req-1"),
+            vec![Arc::new(LlmMessage::user("hi"))],
+        )
+        .map_payload(|p| {
+            p.with_tools(vec![ToolDefinition {
+                name: "read".into(),
+                description: "read".into(),
+                parameters: serde_json::json!({ "type": "object" }),
+                strict: false,
+                origin: ToolOrigin::Bundled,
+            }])
+            .with_candidate_models(vec![ConfiguredModelInfo {
+                profile_name: "fast".into(),
+                model_id: "mini".into(),
+                provider_kind: "openai".into(),
+            }])
+            .with_max_output_tokens(Some(512))
+            .with_response_meta(
+                Some(LlmTokenUsage {
+                    input_tokens: Some(10),
+                    ..Default::default()
+                }),
+                Some(TurnCompletionReason::Stop),
+            )
+        });
+        let call = astrcode_extension_sdk::testing::HookContextBuilder::new("test-ext")
+            .build_provider(Vec::new())
+            .call()
+            .clone();
+        let ctx = astrcode_extension_sdk::extension::internal::author_hook_context(call, &rt);
+
+        let legacy_json =
+            serde_json::to_value(build_provider_hook_input(&ctx, false, false)).unwrap();
+        let obj = legacy_json.as_object().unwrap();
+        for forbidden in [
+            "tools",
+            "candidate_models",
+            "max_output_tokens",
+            "response_usage",
+            "response_finish_reason",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "legacy ProviderHookInput must omit {forbidden} when provider_rewrite_v1 is not \
+                 negotiated"
+            );
+        }
+
+        let rewrite_json =
+            serde_json::to_value(build_provider_hook_input(&ctx, true, false)).unwrap();
+        assert_eq!(rewrite_json["tools"][0]["name"], "read");
+        assert_eq!(rewrite_json["candidate_models"][0]["model_id"], "mini");
+        assert_eq!(rewrite_json["max_output_tokens"], 512);
+        assert!(rewrite_json.get("response_usage").is_none());
+
+        let response_json =
+            serde_json::to_value(build_provider_hook_input(&ctx, false, true)).unwrap();
+        assert!(response_json.get("tools").is_none());
+        assert_eq!(response_json["response_usage"]["input_tokens"], 10);
+        assert_eq!(response_json["response_finish_reason"], "stop");
     }
 }

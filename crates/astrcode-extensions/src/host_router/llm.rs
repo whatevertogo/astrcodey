@@ -206,6 +206,12 @@ impl LlmGroup {
                             },
                             true,
                         ),
+                        LlmEvent::Failed { error } => (
+                            ModelStreamEvent::Failed {
+                                error: llm_error_payload(*error),
+                            },
+                            true,
+                        ),
                     };
                     Some((event, (receiver, content, retry_attempt, terminal)))
                 }
@@ -340,6 +346,7 @@ async fn run_host_llm_chat(
                 payload.details = Some(Box::new(serde_json::json!({ "kind": "stream_error" })));
                 return Err(payload);
             },
+            LlmEvent::Failed { error } => return Err(llm_error_payload(*error)),
             _ => {},
         }
     }

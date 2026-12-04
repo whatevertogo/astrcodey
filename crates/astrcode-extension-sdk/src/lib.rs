@@ -238,14 +238,15 @@ pub mod config {
 
 pub mod llm {
     pub use astrcode_core::llm::{
-        LlmContent, LlmEvent, LlmMessage, LlmProvider, LlmRequest, LlmRole, LlmTokenUsage,
-        ModelLimits, collect_stream_text,
+        ConfiguredModelInfo, LlmContent, LlmEvent, LlmMessage, LlmProvider, LlmRequest, LlmRole,
+        LlmTokenUsage, ModelLimits, collect_stream_text,
     };
 }
 
 pub mod event {
     pub use astrcode_core::event::{
-        Event, EventDeliveryReceipt, EventPayload, EventSendError, EventSender,
+        Event, EventDeliveryReceipt, EventPayload, EventSendError, EventSender, StepEndReason,
+        TurnCompletionReason, TurnEndReason,
     };
 }
 
@@ -268,6 +269,10 @@ pub mod types {
 /// Tool Gate permission types (extensions only read `PreToolUseContext::approval_mode`).
 pub mod permission {
     pub use astrcode_core::permission::{ApprovalDecision, ApprovalMode};
+}
+
+pub mod message_attachment {
+    pub use astrcode_core::message_attachment::MessageAttachment;
 }
 
 pub mod builder;

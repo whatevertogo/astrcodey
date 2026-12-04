@@ -8,12 +8,13 @@ use super::{
         CommandCompletionContext, CommandContext, CommandDiscoveryContext,
         ContinueAfterStopContext, LifecycleContext, PostCompactContext, PostToolUseContext,
         PreCompactContext, PreToolUseContext, PromptBuildContext, ProviderContext,
-        ProviderSettlementContext, ToolDiscoveryContext, UserMessageEnvelopeContext,
+        ProviderRequestErrorContext, ProviderSettlementContext, ToolDiscoveryContext,
+        UserMessageEnvelopeContext,
     },
     results::{
         ContinueAfterStopResult, HookResult, PostToolUseResult, PreCompactResult, PreToolUseResult,
-        PreparedProviderContribution, ProviderResult, ToolInputTransformResult,
-        UserMessageEnvelopeResult,
+        PreparedProviderContribution, ProviderRequestEffect, ProviderRequestErrorEffect,
+        ProviderResult, ToolInputTransformResult, UserMessageEnvelopeResult,
     },
     types::ExtensionError,
 };
@@ -49,6 +50,21 @@ pub trait PostToolUseHandler: Send + Sync {
 #[async_trait::async_trait]
 pub trait ProviderHandler: Send + Sync {
     async fn handle(&self, ctx: ProviderContext) -> Result<ProviderResult, ExtensionError>;
+}
+
+/// Request-local rewrite handler invoked on `BeforeProviderRequest`.
+#[async_trait::async_trait]
+pub trait BeforeProviderRequestHandler: Send + Sync {
+    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderRequestEffect, ExtensionError>;
+}
+
+/// Recovery handler invoked when starting a provider stream fails pre-stream.
+#[async_trait::async_trait]
+pub trait ProviderRequestErrorHandler: Send + Sync {
+    async fn handle(
+        &self,
+        ctx: ProviderRequestErrorContext,
+    ) -> Result<ProviderRequestErrorEffect, ExtensionError>;
 }
 
 /// Stateful request-local contribution with an explicit prepare/acknowledge lifecycle.

@@ -3,13 +3,15 @@ use std::{collections::HashSet, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CommandDiscoveryHandler, CommandExecution, CommandHandler, ContinueAfterStopHandler,
-    ContinueAfterStopOptions, ContinueAfterStopRegistration, CustomEventDeclaration,
-    CustomEventHandler, CustomEventSubscription, ExtensionCapability, ExtensionHttpAccess,
-    ExtensionHttpHandler, ExtensionHttpRoute, ExtensionHttpRouteRegistration, ExtensionManifest,
-    HookMode, LifecycleEvent, LifecycleHandler, MAX_CUSTOM_EVENT_PAYLOAD_BYTES, PostCompactHandler,
-    PostToolUseHandler, PreCompactHandler, PreToolUseHandler, PromptBuildHandler,
-    ProviderContributionHandler, ProviderEvent, ProviderHandler, SlashCommand,
+    BeforeProviderRequestHandler, CommandDiscoveryHandler, CommandExecution, CommandHandler,
+    ContinueAfterStopHandler, ContinueAfterStopOptions, ContinueAfterStopRegistration,
+    CustomEventDeclaration, CustomEventHandler, CustomEventSubscription, ExtensionCapability,
+    ExtensionError, ExtensionHttpAccess, ExtensionHttpHandler, ExtensionHttpRoute,
+    ExtensionHttpRouteRegistration, ExtensionManifest, HookMode, LifecycleEvent, LifecycleHandler,
+    MAX_CUSTOM_EVENT_PAYLOAD_BYTES, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
+    PreToolUseHandler, PromptBuildHandler, ProviderContext, ProviderContributionHandler,
+    ProviderHandler, ProviderRequestEffect, ProviderRequestErrorHandler,
+    ProviderRequestErrorOptions, ProviderRequestErrorRegistration, SlashCommand,
     ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
     ToolInputTransformHandler, ToolUseRegistration, UserMessageEnvelopeHandler,
     UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
@@ -66,8 +68,10 @@ pub struct ExtensionRegistrations {
     tool_input_transform: Vec<ToolUseRegistration<dyn ToolInputTransformHandler>>,
     pre_tool_use: Vec<ToolUseRegistration<dyn PreToolUseHandler>>,
     post_tool_use: Vec<ToolHookRegistration<dyn PostToolUseHandler>>,
-    provider: Vec<(ProviderEvent, HookMode, i32, Arc<dyn ProviderHandler>)>,
+    before_provider_request: Vec<(HookMode, i32, Arc<dyn BeforeProviderRequestHandler>)>,
+    after_provider_response: Vec<(i32, Arc<dyn ProviderHandler>)>,
     provider_contributions: Vec<(i32, Arc<dyn ProviderContributionHandler>)>,
+    provider_request_error: Vec<ProviderRequestErrorRegistration<dyn ProviderRequestErrorHandler>>,
     prompt_build: Vec<(i32, Arc<dyn PromptBuildHandler>)>,
     pre_compact: Vec<(i32, Arc<dyn PreCompactHandler>)>,
     post_compact: Vec<(i32, Arc<dyn PostCompactHandler>)>,
@@ -301,9 +305,50 @@ impl Registrar {
         priority: i32,
         handler: Arc<dyn ProviderHandler>,
     ) {
+        struct ProviderHandlerAdapter(Arc<dyn ProviderHandler>);
+
+        #[async_trait::async_trait]
+        impl BeforeProviderRequestHandler for ProviderHandlerAdapter {
+            async fn handle(
+                &self,
+                ctx: ProviderContext,
+            ) -> Result<ProviderRequestEffect, ExtensionError> {
+                self.0.handle(ctx).await.map(ProviderRequestEffect::from)
+            }
+        }
+
+        self.registrations.before_provider_request.push((
+            mode,
+            priority,
+            Arc::new(ProviderHandlerAdapter(handler)),
+        ));
+    }
+
+    /// Register a blocking provider request rewrite hook returning [`ProviderRequestEffect`].
+    pub fn on_before_provider_request_rewrite(
+        &mut self,
+        priority: i32,
+        handler: Arc<dyn BeforeProviderRequestHandler>,
+    ) {
         self.registrations
-            .provider
-            .push((ProviderEvent::BeforeRequest, mode, priority, handler));
+            .before_provider_request
+            .push((HookMode::Blocking, priority, handler));
+    }
+
+    /// Register a pre-stream provider error recovery hook.
+    pub fn on_provider_request_error(
+        &mut self,
+        priority: i32,
+        options: ProviderRequestErrorOptions,
+        handler: Arc<dyn ProviderRequestErrorHandler>,
+    ) {
+        self.registrations
+            .provider_request_error
+            .push(ProviderRequestErrorRegistration {
+                priority,
+                options,
+                handler,
+            });
     }
 
     /// Register a provider response observer.
@@ -311,12 +356,9 @@ impl Registrar {
     /// The response phase only observes the result; blocking or rewriting the subsequent flow
     /// is not allowed.
     pub fn on_after_provider_response(&mut self, priority: i32, handler: Arc<dyn ProviderHandler>) {
-        self.registrations.provider.push((
-            ProviderEvent::AfterResponse,
-            HookMode::Advisory,
-            priority,
-            handler,
-        ));
+        self.registrations
+            .after_provider_response
+            .push((priority, handler));
     }
 
     /// Register a request-local contribution whose pending state is settled only after durable
@@ -446,12 +488,24 @@ impl ExtensionRegistrations {
         &self.post_tool_use
     }
 
-    pub fn provider(&self) -> &[(ProviderEvent, HookMode, i32, Arc<dyn ProviderHandler>)] {
-        &self.provider
+    pub fn before_provider_request(
+        &self,
+    ) -> &[(HookMode, i32, Arc<dyn BeforeProviderRequestHandler>)] {
+        &self.before_provider_request
+    }
+
+    pub fn after_provider_response(&self) -> &[(i32, Arc<dyn ProviderHandler>)] {
+        &self.after_provider_response
     }
 
     pub fn provider_contributions(&self) -> &[(i32, Arc<dyn ProviderContributionHandler>)] {
         &self.provider_contributions
+    }
+
+    pub fn provider_request_error(
+        &self,
+    ) -> &[ProviderRequestErrorRegistration<dyn ProviderRequestErrorHandler>] {
+        &self.provider_request_error
     }
 
     pub fn prompt_build(&self) -> &[(i32, Arc<dyn PromptBuildHandler>)] {
@@ -547,7 +601,10 @@ impl ExtensionRegistrations {
         require_capability(
             extension_id,
             capabilities,
-            !self.provider.is_empty() || !self.provider_contributions.is_empty(),
+            !self.before_provider_request.is_empty()
+                || !self.after_provider_response.is_empty()
+                || !self.provider_contributions.is_empty()
+                || !self.provider_request_error.is_empty(),
             "provider",
             ExtensionCapability::ProviderRequest,
         )?;
@@ -592,6 +649,8 @@ impl ExtensionRegistrations {
                     | LifecycleEvent::PostToolUse
                     | LifecycleEvent::BeforeProviderRequest
                     | LifecycleEvent::ProviderContribution
+                    | LifecycleEvent::AfterProviderResponse
+                    | LifecycleEvent::ProviderRequestError
                     | LifecycleEvent::ContinueAfterStop
                     | LifecycleEvent::UserMessageEnvelope
                     | LifecycleEvent::PromptBuild
@@ -1169,6 +1228,38 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn on_lifecycle_rejects_provider_typed_hooks() {
+        struct NoopLifecycle;
+
+        #[async_trait::async_trait]
+        impl LifecycleHandler for NoopLifecycle {
+            async fn handle(
+                &self,
+                _ctx: super::super::LifecycleContext,
+            ) -> Result<super::super::HookResult, ExtensionError> {
+                Ok(super::super::HookResult::Allow)
+            }
+        }
+
+        for (event, mode) in [
+            (LifecycleEvent::AfterProviderResponse, HookMode::Advisory),
+            (LifecycleEvent::ProviderRequestError, HookMode::Blocking),
+        ] {
+            let mut registrar = Registrar::new();
+            registrar.on_lifecycle(event.clone(), mode, 0, Arc::new(NoopLifecycle));
+            let err = registrar
+                .finish(manifest("provider-lifecycle-test").version("1.0.0").build())
+                .err()
+                .unwrap_or_else(|| panic!("on_lifecycle must reject {event:?}"));
+            assert!(matches!(err, RegistrationError::Invalid { .. }));
+            assert!(
+                err.to_string()
+                    .contains("requires its typed registration method")
+            );
+        }
     }
 }
 

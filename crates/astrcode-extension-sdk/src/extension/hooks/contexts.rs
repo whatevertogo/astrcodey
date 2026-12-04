@@ -9,7 +9,7 @@ use std::{
 pub use astrcode_core::hooks::{
     ContinueAfterStopPayload, LifecyclePayload, PostCompactPayload, PostToolUsePayload,
     PreCompactPayload, PreToolUsePayload, PromptBuildPayload, ProviderPayload,
-    ProviderSettlementPayload, UserMessageEnvelopePayload,
+    ProviderRequestErrorPayload, ProviderSettlementPayload, UserMessageEnvelopePayload,
 };
 use astrcode_core::{hooks::HookInput, types::SessionId};
 
@@ -105,8 +105,12 @@ pub type PreToolUseContext = HookContext<PreToolUsePayload>;
 /// PostToolUse hook context.
 pub type PostToolUseContext = HookContext<PostToolUsePayload>;
 
-/// Provider hook context.
+/// Context shared by provider lifecycle hooks (`BeforeProviderRequest`, `ProviderContribution`,
+/// and `AfterProviderResponse`).
 pub type ProviderContext = HookContext<ProviderPayload>;
+
+/// Context for the extension recovery hook invoked when starting a provider stream fails.
+pub type ProviderRequestErrorContext = HookContext<ProviderRequestErrorPayload>;
 
 /// Extension-attributed acknowledgement delivered after the provider request and its assistant
 /// durable facts have committed.

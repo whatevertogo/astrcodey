@@ -333,24 +333,47 @@ struct BusyCompactProbeExtension;
 #[async_trait::async_trait]
 impl Extension for RecordingLifecycleExtension {
     fn manifest(&self) -> ExtensionManifest {
-        test_extension_manifest("recording-lifecycle")
+        manifest("recording-lifecycle")
+            .version("test")
+            .description("Server handler test extension")
+            .capability(astrcode_extension_sdk::extension::ExtensionCapability::ProviderRequest)
+            .build()
     }
 
     fn register(&self, reg: &mut Registrar) {
-        for event in [
-            LifecycleEvent::AfterProviderResponse,
+        reg.on_after_provider_response(
+            0,
+            Arc::new(RecordingAfterProviderResponseHandler {
+                events: Arc::clone(&self.events),
+            }),
+        );
+        reg.on_lifecycle(
             LifecycleEvent::TurnEnd,
-        ] {
-            reg.on_lifecycle(
-                event.clone(),
-                HookMode::Advisory,
-                0,
-                Arc::new(RecordingLifecycleHandler {
-                    event,
-                    events: Arc::clone(&self.events),
-                }),
-            );
-        }
+            HookMode::Advisory,
+            0,
+            Arc::new(RecordingLifecycleHandler {
+                event: LifecycleEvent::TurnEnd,
+                events: Arc::clone(&self.events),
+            }),
+        );
+    }
+}
+
+struct RecordingAfterProviderResponseHandler {
+    events: Arc<Mutex<Vec<LifecycleEvent>>>,
+}
+
+#[async_trait::async_trait]
+impl astrcode_extension_sdk::extension::ProviderHandler for RecordingAfterProviderResponseHandler {
+    async fn handle(
+        &self,
+        _ctx: astrcode_extension_sdk::extension::ProviderContext,
+    ) -> Result<astrcode_extension_sdk::extension::ProviderResult, ExtensionError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(LifecycleEvent::AfterProviderResponse);
+        Ok(astrcode_extension_sdk::extension::ProviderResult::Allow)
     }
 }
 

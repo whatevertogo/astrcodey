@@ -71,6 +71,7 @@ pub fn fixed_hook_mode(event: &LifecycleEvent) -> Option<HookMode> {
         | LifecycleEvent::ProviderContribution
         | LifecycleEvent::ContinueAfterStop
         | LifecycleEvent::UserMessageEnvelope
+        | LifecycleEvent::ProviderRequestError
         | LifecycleEvent::PromptBuild => Some(HookMode::Blocking),
         _ => None,
     }

@@ -5,12 +5,15 @@ use std::sync::Arc;
 use astrcode_core::{
     config::ModelSelection,
     hooks::{
-        ExchangeSummary, LifecycleEvent, ProviderRequestId, RuntimeHookCallContext,
-        RuntimeLifecycleContext, RuntimeProviderContext, runtime_lifecycle_context,
+        ExchangeSummary, LifecycleEvent, LlmErrorSummary, ProviderRequestId,
+        RuntimeHookCallContext, RuntimeLifecycleContext, RuntimeProviderContext,
+        RuntimeProviderRequestErrorContext, runtime_lifecycle_context,
         runtime_lifecycle_context_with_metadata, runtime_provider_context,
+        runtime_provider_request_error_context,
     },
-    llm::{LlmMessage, LlmProvider},
+    llm::{ConfiguredModelInfo, LlmMessage, LlmProvider},
     runtime_ports::{RuntimePortError, TurnHooks},
+    tool::ToolDefinition,
     types::*,
 };
 use astrcode_session_projection::SessionReadModel;
@@ -128,13 +131,61 @@ impl SharedTurnContext {
         .with_turn_id(self.turn_id.to_string())
     }
 
-    /// 构造 provider hook 的 ctx，附带本次 LLM 请求的 messages（共享 `Arc`，零拷贝）。
-    pub(crate) fn provider_ctx(
+    /// 构造 provider hook 的 ctx，附带本次 LLM 请求的 messages（共享
+    /// `Arc`，零拷贝）与实际生效模型。
+    pub(crate) fn provider_ctx_for_model(
         &self,
         request_id: ProviderRequestId,
         messages: Vec<Arc<LlmMessage>>,
+        effective_model: ModelSelection,
     ) -> RuntimeProviderContext {
-        runtime_provider_context(self.hook_call_context(), request_id, messages)
+        runtime_provider_context(
+            self.hook_call_context().with_model(effective_model),
+            request_id,
+            messages,
+        )
+    }
+
+    pub(crate) fn provider_request_ctx(
+        &self,
+        request_id: ProviderRequestId,
+        messages: Vec<Arc<LlmMessage>>,
+        tools: Vec<ToolDefinition>,
+        candidate_models: Vec<ConfiguredModelInfo>,
+        max_output_tokens: Option<usize>,
+    ) -> RuntimeProviderContext {
+        runtime_provider_context(self.hook_call_context(), request_id, messages).map_payload(
+            |payload| {
+                payload
+                    .with_tools(tools)
+                    .with_candidate_models(candidate_models)
+                    .with_max_output_tokens(max_output_tokens)
+            },
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn provider_request_error_ctx(
+        &self,
+        request_id: ProviderRequestId,
+        attempt: u32,
+        error: LlmErrorSummary,
+        messages: Vec<Arc<LlmMessage>>,
+        tools: Vec<ToolDefinition>,
+        candidate_models: Vec<ConfiguredModelInfo>,
+        effective_model: ModelSelection,
+    ) -> RuntimeProviderRequestErrorContext {
+        let mut ctx = runtime_provider_request_error_context(
+            self.hook_call_context(),
+            request_id,
+            attempt,
+            error,
+            messages,
+            tools,
+            candidate_models,
+        );
+        ctx.replace_model(effective_model);
+        ctx
     }
 }
 

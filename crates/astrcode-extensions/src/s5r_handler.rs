@@ -4,13 +4,17 @@ use astrcode_extension_sdk::{
     extension::{
         CommandCompletions, ContinueAfterStopResult, ExtensionCommandResult, ExtensionError,
         ExtensionHttpResponse, HookResult, PostToolUseResult, PreCompactResult, PreToolUseResult,
-        PreparedProviderContribution, PromptContributions, ProviderResult,
-        ToolInputTransformResult,
+        PreparedProviderContribution, PromptContributions, ProviderRequestEffect,
+        ProviderRequestErrorEffect, ProviderResult, ToolInputTransformResult,
+        UserMessageEnvelopeResult,
     },
     tool::ToolResult,
 };
 use astrcode_s5r_runtime::{
-    s5r::hooks::{decode_post_compact_result, provider_contribution_from_wire},
+    s5r::hooks::{
+        decode_post_compact_result, provider_contribution_from_wire,
+        provider_request_effect_requires_rewrite_feature,
+    },
     wire::{HandlerEffect, HandlerId, HandlerKind, HandlerResult, ToolOutcome},
 };
 
@@ -99,6 +103,35 @@ pub(crate) fn parse_provider_result(
     resp: &HandlerResult,
 ) -> Result<ProviderResult, ExtensionError> {
     ProviderResult::try_from(resp)
+}
+
+pub(crate) fn parse_before_provider_request_effect(
+    resp: &HandlerResult,
+    allow_rewrite: bool,
+) -> Result<ProviderRequestEffect, ExtensionError> {
+    let effect = ProviderRequestEffect::try_from(resp)?;
+    if !allow_rewrite && provider_request_effect_requires_rewrite_feature(&effect) {
+        tracing::warn!(
+            effect = ?resp.effect,
+            "s5r before_provider_request returned rewrite effect without negotiated provider_rewrite_v1"
+        );
+        return Err(ExtensionError::Internal(
+            "before_provider_request rewrite effect requires negotiated provider_rewrite_v1".into(),
+        ));
+    }
+    Ok(effect)
+}
+
+pub(crate) fn parse_provider_request_error_effect(
+    resp: &HandlerResult,
+) -> Result<ProviderRequestErrorEffect, ExtensionError> {
+    ProviderRequestErrorEffect::try_from(resp)
+}
+
+pub(crate) fn parse_user_message_envelope_result(
+    resp: &HandlerResult,
+) -> Result<UserMessageEnvelopeResult, ExtensionError> {
+    UserMessageEnvelopeResult::try_from(resp)
 }
 
 pub(crate) fn parse_continue_after_stop_result(
@@ -219,5 +252,15 @@ mod tests {
         assert!(parse_post_compact_result(&HandlerResult::ok()).is_ok());
         assert!(parse_post_compact_result(&post_with_data).is_err());
         assert!(parse_post_compact_result(&compact).is_err());
+
+        let override_model = HandlerResult::from(ProviderRequestEffect::OverrideModel {
+            profile_name: "fast".into(),
+            model_id: "mini".into(),
+        });
+        assert!(parse_before_provider_request_effect(&override_model, false).is_err());
+        assert!(matches!(
+            parse_before_provider_request_effect(&override_model, true).unwrap(),
+            ProviderRequestEffect::OverrideModel { ref model_id, .. } if model_id == "mini"
+        ));
     }
 }

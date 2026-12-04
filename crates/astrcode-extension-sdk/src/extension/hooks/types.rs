@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 pub use astrcode_core::hooks::{
     CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
-    ContinueAfterStopOptions, ExchangeSummary, HookMode, PromptContributions,
-    ProviderContributionId, ProviderEvent, ProviderRequestId, StatusItemUpdatePayload,
-    ToolHookTarget,
+    ContinueAfterStopOptions, ExchangeSummary, HookMode, LlmErrorSummary, PromptContributions,
+    ProviderContributionId, ProviderEvent, ProviderRequestErrorOptions, ProviderRequestId,
+    StatusItemUpdatePayload, ToolHookTarget,
 };
 use astrcode_core::{event::EventSendError, runtime_ports::RuntimePortError};
 
@@ -43,6 +43,13 @@ pub struct ContinueAfterStopRegistration<H: ?Sized> {
 #[derive(Clone)]
 pub struct UserMessageEnvelopeRegistration<H: ?Sized> {
     pub priority: i32,
+    pub handler: Arc<H>,
+}
+
+#[derive(Clone)]
+pub struct ProviderRequestErrorRegistration<H: ?Sized> {
+    pub priority: i32,
+    pub options: ProviderRequestErrorOptions,
     pub handler: Arc<H>,
 }
 

@@ -59,7 +59,8 @@ async fn registered_handlers_deliver_continuation_and_budget_wrap_up_on_demand()
     let mut registrar = Registrar::new();
     extension.register(&mut registrar);
     let (_, registrations) = registrar.finish(extension.manifest()).unwrap();
-    assert!(registrations.provider().is_empty());
+    assert!(registrations.before_provider_request().is_empty());
+    assert!(registrations.after_provider_response().is_empty());
 
     let (usage, host) = test_host();
     let session = tempfile::tempdir().unwrap();
