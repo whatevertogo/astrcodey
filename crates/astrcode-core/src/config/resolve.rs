@@ -10,7 +10,10 @@ use crate::{
     config::{
         defaults,
         effective::*,
-        provider_catalog::{fallback_api_key_env_vars, resolve_thinking_capability},
+        provider_catalog::{
+            default_supports_prompt_cache_key, fallback_api_key_env_vars,
+            resolve_thinking_capability,
+        },
         raw::*,
     },
     llm::thinking::validate_thinking,
@@ -267,7 +270,9 @@ fn resolve_llm_settings(
         supports_prompt_cache_key: profile
             .capabilities
             .supports_prompt_cache_key
-            .unwrap_or(false),
+            .unwrap_or_else(|| {
+                default_supports_prompt_cache_key(&profile.base_url, profile.wire_format)
+            }),
         supports_stream_usage: profile.capabilities.supports_stream_usage.unwrap_or(false),
         supports_strict_tool_use: profile
             .capabilities
@@ -914,5 +919,118 @@ mod tests {
         let effective = config.into_effective().unwrap();
         assert!(effective.llm.thinking.enabled);
         assert_eq!(effective.llm.thinking.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn default_prompt_cache_key_only_for_official_openai_and_anthropic_retains_one_hour_ttl() {
+        use crate::llm::{LlmClientConfig, PromptCacheRetention};
+
+        let make_config = |name: &str,
+                           provider_kind: &str,
+                           base_url: &str,
+                           wire_format: ProviderWireFormat,
+                           auth_scheme: ProviderAuthScheme,
+                           capabilities: ProviderCapabilities,
+                           model_id: &str| Config {
+            profiles: vec![Profile {
+                name: name.into(),
+                provider_kind: provider_kind.into(),
+                base_url: base_url.into(),
+                api_key: Some("sk-test".into()),
+                wire_format,
+                auth_scheme,
+                capabilities,
+                models: vec![ModelConfig {
+                    id: model_id.into(),
+                    max_tokens: Some(4096),
+                    context_limit: Some(128000),
+                    model_options: None,
+                    thinking_capability: None,
+                }],
+            }],
+            active_profile: name.into(),
+            active_model: model_id.into(),
+            ..Config::default()
+        };
+
+        let openai_responses = make_config(
+            "openai",
+            "openai",
+            "https://api.openai.com/v1",
+            ProviderWireFormat::OpenAiResponses,
+            ProviderAuthScheme::Bearer,
+            ProviderCapabilities::default(),
+            "gpt-4.1",
+        )
+        .into_effective()
+        .unwrap();
+        assert!(openai_responses.llm.supports_prompt_cache_key);
+
+        let openai_chat = make_config(
+            "openai-chat",
+            "openai",
+            "https://api.openai.com/v1",
+            ProviderWireFormat::OpenAiChatCompletions,
+            ProviderAuthScheme::Bearer,
+            ProviderCapabilities::default(),
+            "gpt-4.1",
+        )
+        .into_effective()
+        .unwrap();
+        assert!(openai_chat.llm.supports_prompt_cache_key);
+
+        let openai_disabled = make_config(
+            "openai-off",
+            "openai",
+            "https://api.openai.com/v1",
+            ProviderWireFormat::OpenAiResponses,
+            ProviderAuthScheme::Bearer,
+            ProviderCapabilities {
+                supports_prompt_cache_key: Some(false),
+                ..ProviderCapabilities::default()
+            },
+            "gpt-4.1",
+        )
+        .into_effective()
+        .unwrap();
+        assert!(!openai_disabled.llm.supports_prompt_cache_key);
+
+        let deepseek = make_config(
+            "deepseek",
+            "openai",
+            "https://api.deepseek.com",
+            ProviderWireFormat::OpenAiChatCompletions,
+            ProviderAuthScheme::Bearer,
+            ProviderCapabilities::default(),
+            "deepseek-chat",
+        )
+        .into_effective()
+        .unwrap();
+        assert!(!deepseek.llm.supports_prompt_cache_key);
+
+        let anthropic = make_config(
+            "anthropic",
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            ProviderWireFormat::AnthropicMessages,
+            ProviderAuthScheme::XApiKey,
+            ProviderCapabilities {
+                prompt_cache_retention: Some(PromptCacheRetention::OneHour),
+                ..ProviderCapabilities::default()
+            },
+            "claude-sonnet-4-6",
+        )
+        .into_effective()
+        .unwrap();
+        assert!(!anthropic.llm.supports_prompt_cache_key);
+        assert_eq!(
+            anthropic.llm.prompt_cache_retention,
+            Some(PromptCacheRetention::OneHour)
+        );
+        let client_config = LlmClientConfig::from_llm_settings(&anthropic.llm);
+        assert_eq!(
+            client_config.prompt_cache_retention(),
+            Some(PromptCacheRetention::OneHour)
+        );
     }
 }

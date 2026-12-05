@@ -2555,6 +2555,7 @@ async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapsh
                         message_id: new_message_id(),
                         text: format!("assistant-{index}"),
                         reasoning_content: None,
+                        thinking_blocks: Vec::new(),
                         outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                     },
                 ),
@@ -2694,6 +2695,7 @@ async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
                 message_id: "settled-message".into(),
                 text: "durable answer".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ))
@@ -3187,6 +3189,7 @@ async fn stream_replays_events_after_snapshot_cursor() {
                 message_id: "missed-assistant".into(),
                 text: "completed response after snapshot".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ))
@@ -3647,6 +3650,7 @@ async fn prompt_route_compact_returns_handled_and_rewrites_transcript() {
                     message_id: new_message_id(),
                     text: format!("answer {text}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             ))
@@ -3750,6 +3754,7 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
                     message_id: new_message_id(),
                     text: format!("answer {text}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             ))

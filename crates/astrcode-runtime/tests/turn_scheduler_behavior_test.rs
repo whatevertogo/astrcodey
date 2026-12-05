@@ -521,6 +521,7 @@ async fn durable_queue_recovers_fifo_after_scheduler_restart() {
             message_id: new_message_id(),
             text: "done".into(),
             reasoning_content: None,
+            thinking_blocks: Vec::new(),
             outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
         },
         DurableEventPayload::StepEnded {
@@ -1170,6 +1171,7 @@ async fn repair_stale_repairs_trailing_unanswered_tool_call() {
             message_id: new_message_id(),
             text: String::new(),
             reasoning_content: None,
+            thinking_blocks: Vec::new(),
             outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
         },
         DurableEventPayload::ToolCallRequested {

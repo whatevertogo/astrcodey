@@ -103,6 +103,7 @@ impl LlmProvider for StandardProvider {
             messages,
             mut tools,
             max_output_tokens,
+            cache_policy: _,
         } = request;
         prepare_strict_tools(
             &mut tools,

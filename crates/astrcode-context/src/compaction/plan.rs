@@ -20,7 +20,9 @@ use super::{
 pub(crate) enum CompactPromptMode {
     /// 首次压缩，没有可合并的旧 summary。
     Fresh,
-    /// 已有旧 summary，本次要求模型输出合并后的完整 summary。
+    /// 原始前缀已原样保留上一轮 `<compact_summary>`（cache-sharing 路径），指令提示就地合并。
+    IncrementalInTranscript,
+    /// 降级路径（已剥离旧 `<compact_summary>` 并归一化消息），把旧 summary 内嵌到尾部指令。
     Incremental { previous_summary: String },
 }
 
@@ -55,19 +57,20 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
     message
         .content
         .iter()
-        .map(|content| match content {
-            LlmContent::Text { text } => text.clone(),
-            LlmContent::Image { .. } => "[image]".to_string(),
+        .filter_map(|content| match content {
+            LlmContent::Text { text } => Some(text.clone()),
+            LlmContent::Image { .. } => Some("[image]".to_string()),
             LlmContent::ToolCall {
                 name, arguments, ..
-            } => format!("requested tool {name} with {arguments}"),
+            } => Some(format!("requested tool {name} with {arguments}")),
             LlmContent::ToolResult { content, .. } => {
-                if ReadToolInlinePayload::is_inline_image_json(content) {
+                Some(if ReadToolInlinePayload::is_inline_image_json(content) {
                     "[image]".to_string()
                 } else {
                     content.clone()
-                }
+                })
             },
+            LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

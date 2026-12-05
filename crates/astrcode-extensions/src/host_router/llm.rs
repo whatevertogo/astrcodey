@@ -127,18 +127,25 @@ impl LlmGroup {
                     if terminal {
                         return None;
                     }
-                    let Some(event) = receiver.recv().await else {
-                        return Some((
-                            ModelStreamEvent::Failed {
-                                error: ErrorPayload::new(
-                                    WireErrorCode::StreamClosed,
-                                    "model provider closed before a terminal event",
-                                ),
-                            },
-                            (receiver, content, retry_attempt, true),
-                        ));
+                    let event = loop {
+                        let Some(event) = receiver.recv().await else {
+                            return Some((
+                                ModelStreamEvent::Failed {
+                                    error: ErrorPayload::new(
+                                        WireErrorCode::StreamClosed,
+                                        "model provider closed before a terminal event",
+                                    ),
+                                },
+                                (receiver, content, retry_attempt, true),
+                            ));
+                        };
+                        if matches!(event, LlmEvent::ThinkingBlock { .. }) {
+                            continue;
+                        }
+                        break event;
                     };
                     let (event, terminal) = match event {
+                        LlmEvent::ThinkingBlock { .. } => unreachable!("filtered above"),
                         LlmEvent::Retrying {
                             attempt, delay_ms, ..
                         } => {

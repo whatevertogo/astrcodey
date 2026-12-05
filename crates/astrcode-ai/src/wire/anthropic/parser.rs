@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use astrcode_core::llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource};
+use astrcode_core::llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource, ThinkingBlock};
 use tokio::sync::mpsc;
 
 use crate::common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value};
@@ -57,6 +57,8 @@ fn block_index(event: &serde_json::Value, what: &str) -> Option<u64> {
 struct BlockStreamState {
     text: TextDeltaAccumulator,
     thinking: TextDeltaAccumulator,
+    is_thinking: bool,
+    signature: String,
 }
 
 fn emit_block_stream_delta(
@@ -140,13 +142,40 @@ fn handle_anthropic_event(
                         let block_state = state
                             .block_stream_state
                             .entry(index)
-                            .insert_entry(BlockStreamState::default())
+                            .insert_entry(BlockStreamState {
+                                is_thinking: true,
+                                ..BlockStreamState::default()
+                            })
                             .into_mut();
+                        if let Some(signature) = block.get("signature").and_then(|v| v.as_str()) {
+                            block_state.signature.push_str(signature);
+                        }
                         if let Some(thinking) = block.get("thinking").and_then(|v| v.as_str()) {
                             emit_block_stream_delta(block_state, tx, thinking, true)
                         } else {
                             true
                         }
+                    },
+                    Some("redacted_thinking") => {
+                        let Some(data) = block
+                            .get("data")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        else {
+                            tracing::warn!(
+                                "Anthropic content_block_start redacted_thinking missing or empty \
+                                 `data`; skipping event"
+                            );
+                            return true;
+                        };
+                        send_event(
+                            tx,
+                            LlmEvent::ThinkingBlock {
+                                block: ThinkingBlock::RedactedThinking {
+                                    data: data.to_string(),
+                                },
+                            },
+                        )
                     },
                     Some("text") => {
                         let Some(index) = block_index(event, "content_block_start text") else {
@@ -191,10 +220,23 @@ fn handle_anthropic_event(
                         };
                         if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str()) {
                             let block_state = state.block_stream_state.entry(index).or_default();
+                            block_state.is_thinking = true;
                             emit_block_stream_delta(block_state, tx, thinking, true)
                         } else {
                             true
                         }
+                    },
+                    Some("signature_delta") => {
+                        let Some(index) = block_index(event, "content_block_delta signature_delta")
+                        else {
+                            return true;
+                        };
+                        if let Some(signature) = delta.get("signature").and_then(|v| v.as_str()) {
+                            let block_state = state.block_stream_state.entry(index).or_default();
+                            block_state.is_thinking = true;
+                            block_state.signature.push_str(signature);
+                        }
+                        true
                     },
                     Some("input_json_delta") => {
                         let Some(index) =
@@ -233,6 +275,21 @@ fn handle_anthropic_event(
                 );
                 return true;
             };
+            if let Some(block_state) = state.block_stream_state.remove(&index)
+                && block_state.is_thinking
+                && !block_state.signature.is_empty()
+                && !send_event(
+                    tx,
+                    LlmEvent::ThinkingBlock {
+                        block: ThinkingBlock::Thinking {
+                            thinking: block_state.thinking.accumulated().to_string(),
+                            signature: block_state.signature,
+                        },
+                    },
+                )
+            {
+                return false;
+            }
             if let Some(call_id) = state.index_to_call_id.get(&index) {
                 state.started_tool_call_ids.remove(call_id);
                 return send_event(
@@ -711,5 +768,112 @@ mod tests {
                 LlmEvent::Error { message }
             ] if call_id == "call_err" && message == "overloaded"
         ));
+    }
+
+    #[test]
+    fn thinking_block_emits_deltas_signed_block_and_redacted_thinking() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+
+        // 1. Signed thinking block with chunked thinking + signature deltas.
+        assert!(handle_anthropic_event(
+            "content_block_start",
+            &serde_json::json!({
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "Plan: "}
+            }),
+            &tx,
+            &mut state,
+        ));
+        assert!(handle_anthropic_event(
+            "content_block_delta",
+            &serde_json::json!({
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "inspect files"}
+            }),
+            &tx,
+            &mut state,
+        ));
+        assert!(handle_anthropic_event(
+            "content_block_delta",
+            &serde_json::json!({
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig-part-1"}
+            }),
+            &tx,
+            &mut state,
+        ));
+        assert!(handle_anthropic_event(
+            "content_block_delta",
+            &serde_json::json!({
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "-part-2"}
+            }),
+            &tx,
+            &mut state,
+        ));
+        assert!(handle_anthropic_event(
+            "content_block_stop",
+            &serde_json::json!({"index": 0}),
+            &tx,
+            &mut state,
+        ));
+
+        // 2. Unsigned thinking block must NOT emit ThinkingBlock on stop.
+        assert!(handle_anthropic_event(
+            "content_block_start",
+            &serde_json::json!({
+                "index": 1,
+                "content_block": {"type": "thinking", "thinking": "unsigned"}
+            }),
+            &tx,
+            &mut state,
+        ));
+        assert!(handle_anthropic_event(
+            "content_block_stop",
+            &serde_json::json!({"index": 1}),
+            &tx,
+            &mut state,
+        ));
+
+        // 3. Redacted thinking block emits immediately on start.
+        assert!(handle_anthropic_event(
+            "content_block_start",
+            &serde_json::json!({
+                "index": 2,
+                "content_block": {"type": "redacted_thinking", "data": "opaque-ciphertext"}
+            }),
+            &tx,
+            &mut state,
+        ));
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let blocks: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ThinkingBlock { block } => Some(block.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                ThinkingBlock::Thinking {
+                    thinking: "Plan: inspect files".into(),
+                    signature: "sig-part-1-part-2".into(),
+                },
+                ThinkingBlock::RedactedThinking {
+                    data: "opaque-ciphertext".into(),
+                },
+            ]
+        );
+        let deltas: String = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ThinkingDelta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, "Plan: inspect filesunsigned");
     }
 }

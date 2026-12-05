@@ -148,7 +148,6 @@ impl TextDeltaAccumulator {
         Some(fragment.to_string())
     }
 
-    #[cfg(test)]
     pub(crate) fn accumulated(&self) -> &str {
         &self.accumulated
     }

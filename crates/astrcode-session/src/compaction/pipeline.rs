@@ -5,8 +5,8 @@ use std::sync::Arc;
 use astrcode_context::{
     CompactError, CompactResult, CompactSummaryRenderOptions, ContextSettings, ContextSnapshot,
     compaction::{
-        LlmCompactAttempt, append_compact_retained_context, compact_messages_deterministic,
-        compact_messages_with_fallback,
+        CompactLlmRequest, LlmCompactAttempt, append_compact_retained_context,
+        compact_messages_deterministic, compact_messages_with_fallback,
     },
 };
 use astrcode_core::{
@@ -209,10 +209,11 @@ impl CompactionPipeline<'_> {
                 self.context_settings,
                 &render_options,
                 keep_recent_turns,
-                |messages| {
+                |compact_request| {
                     request_compact_summary(
                         Arc::clone(&self.llm),
-                        messages,
+                        compact_request,
+                        self.tools.to_vec(),
                         max_output_tokens,
                         cancel_for_llm.clone(),
                     )
@@ -453,12 +454,25 @@ async fn dispatch_post_compact(
 
 async fn request_compact_summary(
     llm: Arc<dyn LlmProvider>,
-    messages: Vec<LlmMessage>,
+    compact_request: CompactLlmRequest,
+    tools: Vec<ToolDefinition>,
     max_output_tokens: usize,
     cancellation: CancellationToken,
 ) -> Result<String, CompactError> {
-    let request = LlmRequest::new(messages.into_iter().map(Arc::new).collect(), vec![])
-        .with_max_output_tokens(max_output_tokens);
+    let (tools, cache_policy) = match compact_request.durable_prefix_len {
+        Some(durable_prefix_len) => (
+            tools,
+            llm::LlmCachePolicy::ConversationPrefix { durable_prefix_len },
+        ),
+        // PTL 降级路径已改写/裁剪前缀，不复用主对话缓存；省去工具 schema 腾出窗口空间。
+        None => (Vec::new(), llm::LlmCachePolicy::FullConversation),
+    };
+    let request = LlmRequest::new(
+        compact_request.messages.into_iter().map(Arc::new).collect(),
+        tools,
+    )
+    .with_max_output_tokens(max_output_tokens)
+    .with_cache_policy(cache_policy);
     let rx = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {

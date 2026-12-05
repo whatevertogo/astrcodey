@@ -90,6 +90,7 @@ fn durable_payload_type(payload: &DurableEventPayload) -> &'static str {
         DurableEventPayload::SessionModelConfigured { .. } => "session_model_configured",
         DurableEventPayload::ModelIdChanged { .. } => "model_id_changed",
         DurableEventPayload::SessionToolsConfigured { .. } => "session_tools_configured",
+        DurableEventPayload::DeferredToolsActivated { .. } => "deferred_tools_activated",
         DurableEventPayload::SystemPromptConfigured(_) => "system_prompt_configured",
         DurableEventPayload::AgentSessionSpawned { .. } => "agent_session_spawned",
         DurableEventPayload::AgentSessionSettled { .. } => "agent_session_settled",
@@ -217,6 +218,9 @@ fn durable_payload_details(payload: &DurableEventPayload) -> String {
             "source_seq={source_seq} pre_tokens={} post_tokens={}",
             details.pre_tokens, details.post_tokens
         ),
+        DurableEventPayload::DeferredToolsActivated { tool_names } => {
+            format!("count={}", tool_names.len())
+        },
         DurableEventPayload::SessionForked {
             source_session_id, ..
         } => format!("source={source_session_id}"),

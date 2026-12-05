@@ -93,7 +93,8 @@ impl Session {
         let (llm, model_selection) = runtime_generation
             .resolve_session_llm(&initial_state.identity)
             .map_err(TurnError::ModelResolution)?;
-        if initial_state.identity.model_id != model_selection.model {
+        let model_changed = initial_state.identity.model_id != model_selection.model;
+        if model_changed {
             self.emit_durable(
                 None,
                 DurableEventPayload::ModelIdChanged {
@@ -102,9 +103,12 @@ impl Session {
             )
             .await?;
         }
-        let (registry, tool_selection) = if initial_state.system_prompt.source
+        // 已形成有效对话上下文后冻结原生 system_prompt，避免中途编辑 AGENTS.md、MCP 缓存抖动或
+        // 进程重启改写 token 0 击穿整个会话的 KV cache；compact、换模型或改工具边界后自动解锁刷新。
+        let keep_frozen_prompt = initial_state.system_prompt.source
             == astrcode_core::event::SystemPromptSource::Inherited
-        {
+            || (!model_changed && initial_state.model_context.prompt_locked);
+        let (registry, tool_selection) = if keep_frozen_prompt {
             self.tool_registry_snapshot_for_model(runtime_view, initial_state)
                 .await?
         } else {

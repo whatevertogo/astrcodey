@@ -19,8 +19,8 @@ use super::{
     pipeline::{CompactionPipeline, CompactionPipelineOutcome, try_provider_input_tokens},
 };
 use crate::{
-    deferred_tools::append_deferred_tools_reminder, projection_context::context_snapshot,
-    session::Session, turn_context::TurnError, turn_stages::TurnState,
+    projection_context::context_snapshot, session::Session, turn_context::TurnError,
+    turn_stages::TurnState,
 };
 
 pub(crate) struct CompactionPlan {
@@ -53,6 +53,7 @@ pub(crate) async fn plan_auto_compaction(
     snapshot: &ContextSnapshot,
     tools: &[ToolDefinition],
     tools_tokens: usize,
+    unanchored_tools_tokens: usize,
 ) -> Option<CompactionPlan> {
     if !host.context_settings.auto_compact_enabled {
         return None;
@@ -66,8 +67,11 @@ pub(crate) async fn plan_auto_compaction(
         host.context_settings.compact_threshold_percent,
     );
     let gate_floor = (threshold_tokens as f64 * PROVIDER_COUNT_GATE_RATIO) as usize;
-    let estimated_input_tokens =
-        snapshot.estimate_own_input_tokens(tools_tokens, model_limits.max_input_tokens);
+    let estimated_input_tokens = snapshot.estimate_own_input_tokens(
+        tools_tokens,
+        unanchored_tools_tokens,
+        model_limits.max_input_tokens,
+    );
     let provider_input_tokens = if estimated_input_tokens >= gate_floor {
         let request_messages = snapshot.request_messages(snapshot.messages.clone());
         try_provider_input_tokens(
@@ -103,7 +107,6 @@ pub(crate) async fn plan_auto_compaction(
 
 pub(crate) async fn prepare_provider_history(
     host: &CompactionHost<'_>,
-    state: &TurnState,
     initial_snapshot: ContextSnapshot,
     plan: Option<CompactionPlan>,
     tools: &[ToolDefinition],
@@ -117,15 +120,10 @@ pub(crate) async fn prepare_provider_history(
         None => initial_snapshot,
     };
 
-    let mut messages = snapshot.messages.clone();
-    append_deferred_tools_reminder(
-        &mut messages,
-        state.all_tool_snapshots(),
-        state.active_deferred_tools(),
-    );
     // 仅做 provider 可见消息规范化；不再调用 prepare_messages(..., None) 触发会被丢弃的全量 token
-    // 估算。
-    let messages = provider_visible_shared_messages(messages);
+    // 估算。deferred MCP 工具清单已静态包含在 system prompt 的 [Tool Summary] 中，不再注入尾部
+    // system 消息。
+    let messages = provider_visible_shared_messages(snapshot.messages.clone());
 
     Ok(PreparedProviderHistory { snapshot, messages })
 }

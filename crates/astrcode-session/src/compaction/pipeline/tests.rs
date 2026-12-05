@@ -151,6 +151,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
                         message_id: new_message_id(),
                         text: format!("old answer {index}"),
                         reasoning_content: None,
+                        thinking_blocks: Vec::new(),
                         outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                     },
                 )
@@ -312,6 +313,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
                     message_id: new_message_id(),
                     text: format!("assistant {index}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             )
@@ -384,5 +386,235 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             .compactions
             .is_empty(),
         "cancelled compaction must not persist a TranscriptRewritten event"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_forwards_tools_and_prefix_cache_policy_then_drops_them_on_ptl_fallback() {
+    use astrcode_core::{
+        llm::{LlmCachePolicy, LlmError, LlmEvent, LlmProvider, LlmRequest, LlmRole, ModelLimits},
+        tool::{ToolDefinition, ToolOrigin},
+        types::ToolCallId,
+    };
+
+    const VALID_SUMMARY: &str = "\
+<analysis>
+check
+</analysis>
+<summary>
+1. Primary Request and Intent:
+   keep cache
+2. Key Technical Concepts:
+   - compact
+3. Files and Code Sections:
+   - src/lib.rs
+4. Errors and fixes:
+   - (none)
+5. Problem Solving:
+   compacted
+6. All user messages:
+   - read lib.rs
+7. Pending Tasks:
+   - (none)
+8. Current Work:
+   done
+9. Optional Next Step:
+   - (none)
+</summary>";
+
+    struct CapturingCompactLlm {
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CapturingCompactLlm {
+        async fn generate_request(
+            &self,
+            request: LlmRequest,
+        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+            let attempt = {
+                let mut guard = self.requests.lock();
+                guard.push(request);
+                guard.len()
+            };
+            if attempt == 1 {
+                return Err(LlmError::ContextWindowExceeded {
+                    message: "prompt too long".into(),
+                });
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(LlmEvent::ContentDelta {
+                delta: VALID_SUMMARY.into(),
+            })
+            .unwrap();
+            tx.send(LlmEvent::Done {
+                finish_reason: "stop".into(),
+            })
+            .unwrap();
+            Ok(rx)
+        }
+
+        fn model_limits(&self) -> ModelLimits {
+            ModelLimits::testing(8192)
+        }
+    }
+
+    let store = Arc::new(InMemoryEventStore::new());
+    let store_port: Arc<dyn SessionStore> = store;
+    let services = crate::test_support::test_runtime_services();
+    let runtime = Arc::new(SessionRuntimeState::new(new_session_id(), store_port));
+    let working_dir = tempfile::tempdir().unwrap();
+    let session = Session::create_with_params(SessionCreateParams {
+        working_dir: working_dir.path().to_string_lossy().into_owned(),
+        model_id: "mock-model".into(),
+        model_override: None,
+        parent_session_id: None,
+        tool_selection: None,
+        source_extension: None,
+        extra_system_prompt: None,
+        initial_system_prompt: None,
+        runtime,
+        runtime_services: services,
+    })
+    .await
+    .unwrap();
+
+    session
+        .emit_durable(
+            None,
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: "read lib.rs".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+    let call_id = ToolCallId::new("call-read-1");
+    session
+        .emit_durable(
+            None,
+            DurableEventPayload::ToolCallRequested {
+                call_id: call_id.clone(),
+                provider_call_id: "toolu_read_1".into(),
+                tool_name: "read".into(),
+                arguments: r#"{"path":"src/lib.rs"}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .emit_durable(
+            None,
+            DurableEventPayload::ToolCallSettled {
+                call_id,
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                result: astrcode_core::tool::ToolResult::success("pub fn lib() {}"),
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .emit_durable(
+            None,
+            DurableEventPayload::AssistantMessage {
+                message_id: new_message_id(),
+                text: "inspected lib.rs".into(),
+                reasoning_content: None,
+                thinking_blocks: Vec::new(),
+                outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .emit_durable(
+            None,
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: "next question".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let llm = Arc::new(CapturingCompactLlm {
+        requests: Mutex::new(Vec::new()),
+    });
+    let tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "Read a file".into(),
+        parameters: serde_json::json!({"type": "object"}),
+        strict: false,
+        origin: ToolOrigin::Bundled,
+    }];
+    let model = session.read_model().await.unwrap();
+    let hook_call = hook_call_context_for_read_model(
+        session.id(),
+        &model,
+        session.session_store_dir().await.unwrap(),
+    );
+    let pre_hook_messages = crate::projection_context::context_snapshot(&model).messages;
+    let (runtime_generation, _) = session
+        .runtime_services()
+        .pin_turn_generation()
+        .await
+        .unwrap();
+    let hooks = astrcode_core::runtime_ports::NoopRuntimePorts;
+
+    let outcome = CompactionPipeline {
+        session: &session,
+        llm: llm.clone(),
+        context_settings: &runtime_generation.effective().context,
+        extension_runner: &hooks,
+        hook_call,
+        pre_hook_messages,
+        tools: &tools,
+        strategy: CompactStrategy::Manual {
+            keep_recent_turns: Some(1),
+        },
+        use_llm: true,
+        pre_tokens_hint: None,
+    }
+    .run()
+    .await;
+    assert!(matches!(
+        outcome,
+        CompactionPipelineOutcome::Compacted { .. }
+    ));
+
+    let captured = llm.requests.lock();
+    assert_eq!(captured.len(), 2);
+
+    // 主路径：保留 tools、原始 Tool 消息与 durable_prefix_len（指向 compact 指令之前）以命中主对话
+    // KV cache。
+    assert_eq!(captured[0].tools.len(), 1);
+    assert_eq!(captured[0].tools[0].name, "read");
+    assert_eq!(
+        captured[0].cache_policy,
+        LlmCachePolicy::ConversationPrefix {
+            durable_prefix_len: captured[0].messages.len() - 1,
+        }
+    );
+    assert!(
+        captured[0]
+            .messages
+            .iter()
+            .any(|msg| msg.role == LlmRole::Tool),
+        "primary compact request must keep raw tool transcript"
+    );
+
+    // PTL 降级路径：清空 tools、归一化为纯文本转录，回到 FullConversation。
+    assert!(captured[1].tools.is_empty());
+    assert_eq!(captured[1].cache_policy, LlmCachePolicy::FullConversation);
+    assert!(
+        captured[1]
+            .messages
+            .iter()
+            .all(|msg| msg.role != LlmRole::Tool),
+        "PTL fallback compact request must normalize tool messages"
     );
 }

@@ -26,8 +26,8 @@ use astrcode_core::{
         runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
     },
     llm::{
-        ConfiguredModelInfo, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest,
-        LlmTokenUsage, LlmTokenUsageSource, provider_visible_messages,
+        ConfiguredModelInfo, LlmCachePolicy, LlmError, LlmEvent, LlmMessage, LlmProvider,
+        LlmRequest, LlmTokenUsage, LlmTokenUsageSource, provider_visible_messages,
         provider_visible_shared_messages,
     },
     runtime_ports::{ProviderRequestAcknowledgements, TurnHooks},
@@ -225,6 +225,11 @@ impl TurnLoop {
                 .as_ref()
                 .ok()
                 .and_then(|model| model.execution.active_step.as_ref()),
+            initial_model
+                .as_ref()
+                .ok()
+                .map(|model| model.model_context.activated_deferred_tools.as_slice())
+                .unwrap_or(&[]),
         );
         if let Err(error) = &initial_model {
             // 拿不到快照就丢失 active_step 恢复信息,必须可观测。
@@ -393,13 +398,14 @@ impl TurnLoop {
         let StreamResponse {
             text,
             reasoning_content,
+            thinking_blocks,
             ..
         } = response;
         let reasoning_content = non_empty_reasoning_content(reasoning_content);
         let assistant_text_for_continue = text.clone();
         state
             .transcript
-            .record_assistant_text(&text, reasoning_content);
+            .record_assistant_text(&text, reasoning_content, thinking_blocks);
         self.acknowledge_provider_request(
             publisher,
             &prepared.request_id,
@@ -453,12 +459,14 @@ impl TurnLoop {
         let StreamResponse {
             text,
             reasoning_content,
+            thinking_blocks,
             tool_calls,
             ..
         } = outcome.response;
         state.transcript.record_assistant_tool_calls(
             &text,
             non_empty_reasoning_content(reasoning_content),
+            thinking_blocks,
             &tool_calls,
         );
         self.tools_stage(
@@ -492,18 +500,37 @@ impl TurnLoop {
         let model = publisher.snapshot_model().await?;
         let snapshot = context_snapshot(&model);
         let tools_tokens = state.tools_token_estimate();
-        let compaction_plan =
-            plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;
+        let unanchored_tools_tokens =
+            state.unanchored_tools_token_estimate(&model.model_context.unanchored_deferred_tools);
+        let compaction_plan = plan_auto_compaction(
+            &host,
+            &snapshot,
+            visible_tools,
+            tools_tokens,
+            unanchored_tools_tokens,
+        )
+        .await;
+        let compaction_attempted = compaction_plan.is_some();
 
         let PreparedProviderHistory { snapshot, messages } =
-            prepare_provider_history(&host, state, snapshot, compaction_plan, visible_tools)
-                .await?;
+            prepare_provider_history(&host, snapshot, compaction_plan, visible_tools).await?;
+        let unanchored_tools_tokens = if compaction_attempted {
+            0
+        } else {
+            unanchored_tools_tokens
+        };
 
         let mut messages = snapshot.request_messages(messages);
+        let durable_prefix_len = messages.len();
         if let Some(reminder) = state.tool_deduplicator.check_reminder() {
             tracing::debug!("injecting tool deduplication system-reminder");
             messages.push(Arc::new(LlmMessage::user(reminder)));
         }
+        let initial_cache_policy = if messages.len() > durable_prefix_len {
+            LlmCachePolicy::ConversationPrefix { durable_prefix_len }
+        } else {
+            LlmCachePolicy::FullConversation
+        };
         let request_id = ProviderRequestId::new(uuid::Uuid::new_v4().to_string());
         let candidate_models = self.runtime_generation.candidate_models();
         let baseline_limits = self.llm.model_limits();
@@ -511,6 +538,7 @@ impl TurnLoop {
             self.llm.as_ref(),
             &messages,
             tools_tokens,
+            unanchored_tools_tokens,
             Some(&snapshot),
         );
         let preparation = self
@@ -527,8 +555,10 @@ impl TurnLoop {
         let mut prepared = PreparedProviderRequest {
             request_id,
             messages,
+            cache_policy: initial_cache_policy,
             tools: visible_tools.to_vec(),
             tools_token_estimate: tools_tokens,
+            unanchored_tools_token_estimate: unanchored_tools_tokens,
             llm: Arc::clone(&self.llm),
             model: self.shared().model_selection.clone(),
             max_output_tokens: baseline_max_output_tokens
@@ -563,6 +593,7 @@ impl TurnLoop {
                     prepared.messages.clone(),
                     &prepared.tools,
                     prepared.max_output_tokens,
+                    prepared.cache_policy,
                 )
                 .await
             {
@@ -892,7 +923,14 @@ impl TurnLoop {
             .tools
             .execute_and_commit(plan, visible_tools, state, publisher)
             .await?;
-        state.activate_deferred_tools(discovered_tools);
+        let newly_activated = state.activate_deferred_tools(discovered_tools);
+        if !newly_activated.is_empty() {
+            publisher
+                .durable(DurableEventPayload::DeferredToolsActivated {
+                    tool_names: newly_activated,
+                })
+                .await?;
+        }
         Ok(())
     }
 
@@ -901,14 +939,18 @@ impl TurnLoop {
         llm: &dyn LlmProvider,
         messages: &[Arc<LlmMessage>],
         tools_token_estimate: usize,
+        unanchored_tools_token_estimate: usize,
         snapshot: Option<&astrcode_context::ContextSnapshot>,
     ) -> Option<usize> {
         let model_limits = llm.model_limits();
         let model_context_window = model_limits.max_input_tokens;
         let context_tokens = match snapshot {
-            Some(snapshot) => {
-                snapshot.estimate_input_tokens(messages, tools_token_estimate, model_context_window)
-            },
+            Some(snapshot) => snapshot.estimate_input_tokens(
+                messages,
+                tools_token_estimate,
+                unanchored_tools_token_estimate,
+                model_context_window,
+            ),
             None => token_estimate::estimate_request_tokens(messages)
                 .saturating_add(tools_token_estimate),
         };
@@ -941,17 +983,18 @@ impl TurnLoop {
         }
 
         if let Some(rewrite) = chain.messages_rewrite {
-            prepared.messages = match rewrite {
+            match rewrite {
                 MessagesRewrite::Replace(messages) => {
                     tracing::debug!(
                         message_count = messages.len(),
                         "BeforeProviderRequest ReplaceMessages applies only to this LLM request \
                          (not durable)"
                     );
-                    provider_visible_messages(messages)
+                    prepared.messages = provider_visible_messages(messages)
                         .into_iter()
                         .map(Arc::new)
-                        .collect()
+                        .collect();
+                    prepared.cache_policy = LlmCachePolicy::FullConversation;
                 },
                 MessagesRewrite::Append(messages) => {
                     tracing::debug!(
@@ -959,11 +1002,25 @@ impl TurnLoop {
                         "BeforeProviderRequest AppendMessages applies only to this LLM request \
                          (not durable)"
                     );
+                    let durable_prefix_len = match prepared.cache_policy {
+                        LlmCachePolicy::ConversationPrefix { durable_prefix_len } => {
+                            durable_prefix_len
+                        },
+                        LlmCachePolicy::FullConversation => prepared.messages.len(),
+                    };
                     let mut combined = std::mem::take(&mut prepared.messages);
                     combined.extend(messages.into_iter().map(Arc::new));
-                    provider_visible_shared_messages(combined)
+                    prepared.messages = provider_visible_shared_messages(combined);
+                    let clamped_prefix = durable_prefix_len.min(prepared.messages.len());
+                    prepared.cache_policy = if prepared.messages.len() > clamped_prefix {
+                        LlmCachePolicy::ConversationPrefix {
+                            durable_prefix_len: clamped_prefix,
+                        }
+                    } else {
+                        LlmCachePolicy::FullConversation
+                    };
                 },
-            };
+            }
         }
 
         if let Some((profile_name, model_id)) = chain.model_override {
@@ -1012,6 +1069,7 @@ impl TurnLoop {
                 prepared.llm.as_ref(),
                 &prepared.messages,
                 prepared.tools_token_estimate,
+                prepared.unanchored_tools_token_estimate,
                 snapshot,
             )
             .ok_or_else(|| {
@@ -1032,6 +1090,7 @@ impl TurnLoop {
         send_messages: Vec<Arc<LlmMessage>>,
         tools: &[ToolDefinition],
         max_output_tokens: usize,
+        cache_policy: LlmCachePolicy,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, TurnError> {
         let result = tokio::select! {
             biased;
@@ -1039,6 +1098,7 @@ impl TurnLoop {
             result = llm.generate_request(
                 LlmRequest::new(send_messages, tools.to_vec())
                     .with_max_output_tokens(max_output_tokens)
+                    .with_cache_policy(cache_policy)
             ) => result,
         };
         result.map_err(TurnError::Llm)

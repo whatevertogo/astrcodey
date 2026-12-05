@@ -18,6 +18,18 @@ pub(crate) fn render_compact_contract(
 ) -> String {
     let incremental_block = match mode {
         CompactPromptMode::Fresh => String::new(),
+        CompactPromptMode::IncrementalInTranscript => concat!(
+            "## Incremental Mode\n",
+            "A prior `<compact_summary>` already appears in the conversation above. ",
+            "Do not rewrite from scratch.\n",
+            "1. Read the prior `<compact_summary>` carefully.\n",
+            "2. Identify what is new since that summary.\n",
+            "3. Merge new information into the existing summary.\n",
+            "4. Preserve important details from the prior summary unless they are clearly \
+             obsolete.\n",
+            "5. Output the complete merged summary, not a delta."
+        )
+        .to_string(),
         CompactPromptMode::Incremental { previous_summary } => INCREMENTAL_COMPACT_PROMPT_TEMPLATE
             .replace("{{PREVIOUS_SUMMARY}}", previous_summary.trim()),
     };

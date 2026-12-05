@@ -48,7 +48,15 @@ impl LlmRole {
     }
 }
 
-/// LLM 消息的内容——可以是文本、图片、工具调用或工具结果。
+/// 带签名或密文载荷的结构化思维块（如 Anthropic `thinking`+`signature` / `redacted_thinking`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThinkingBlock {
+    Thinking { thinking: String, signature: String },
+    RedactedThinking { data: String },
+}
+
+/// LLM 消息的内容——可以是文本、图片、工具调用、工具结果或结构化思维块。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LlmContent {
@@ -88,6 +96,25 @@ pub enum LlmContent {
         /// 是否为错误结果。
         is_error: bool,
     },
+    /// 带签名的思维链内容块（回放给支持签名验证的 provider）。
+    Thinking { thinking: String, signature: String },
+    /// 加密的 redacted thinking 内容块（必须原样回放以保持签名链与 KV cache）。
+    RedactedThinking { data: String },
+}
+
+impl From<ThinkingBlock> for LlmContent {
+    fn from(block: ThinkingBlock) -> Self {
+        match block {
+            ThinkingBlock::Thinking {
+                thinking,
+                signature,
+            } => Self::Thinking {
+                thinking,
+                signature,
+            },
+            ThinkingBlock::RedactedThinking { data } => Self::RedactedThinking { data },
+        }
+    }
 }
 
 impl LlmContent {
@@ -124,6 +151,7 @@ impl LlmContent {
             LlmContent::Image { .. } => "[image]".into(),
             LlmContent::ToolCall { name, .. } => format!("tool call: {name}"),
             LlmContent::ToolResult { content, .. } => content.clone(),
+            LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => String::new(),
         }
     }
 }
@@ -279,11 +307,15 @@ impl LlmMessage {
         }
     }
 
-    /// 将各 content 块经 [`LlmContent::to_display_text`] 转换后用 `separator` 拼接。
+    /// 将各可见 content 块经 [`LlmContent::to_display_text`] 转换后用 `separator`
+    /// 拼接（跳过思维块）。
     pub fn joined_display_text(&self, separator: &str) -> String {
         self.content
             .iter()
-            .map(LlmContent::to_display_text)
+            .filter_map(|content| match content {
+                LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => None,
+                other => Some(other.to_display_text()),
+            })
             .collect::<Vec<_>>()
             .join(separator)
     }
@@ -300,6 +332,11 @@ impl LlmMessage {
             LlmContent::Image { .. }
             | LlmContent::ToolCall { .. }
             | LlmContent::ToolResult { .. } => true,
+            LlmContent::Thinking {
+                thinking,
+                signature,
+            } => !thinking.trim().is_empty() || !signature.is_empty(),
+            LlmContent::RedactedThinking { data } => !data.is_empty(),
         }) {
             return true;
         }
@@ -687,6 +724,20 @@ impl LlmTokenUsage {
     }
 }
 
+/// Provider prompt cache 历史断点策略。
+///
+/// 默认把整条 `messages` 视为可复用前缀；当请求尾部带有仅生效一次的临时注入
+/// （如去重提醒、extension `AppendMessages` 或 compact 指令）时，调用方将
+/// `durable_prefix_len` 指向最后一条稳定对话消息之后，避免缓存断点落在瞬态尾部。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LlmCachePolicy {
+    #[default]
+    FullConversation,
+    ConversationPrefix {
+        durable_prefix_len: usize,
+    },
+}
+
 /// 单次 LLM 生成请求。
 ///
 /// `max_output_tokens` 是请求级上限；缺失时 provider 使用模型配置上限。该字段必须
@@ -699,6 +750,7 @@ pub struct LlmRequest {
     pub messages: Vec<Arc<LlmMessage>>,
     pub tools: Vec<ToolDefinition>,
     pub max_output_tokens: Option<usize>,
+    pub cache_policy: LlmCachePolicy,
 }
 
 /// 按消息顺序将运行时 `call_id` 还原为出站 wire 所需的 `provider_call_id`。
@@ -747,11 +799,17 @@ impl LlmRequest {
             messages,
             tools,
             max_output_tokens: None,
+            cache_policy: LlmCachePolicy::FullConversation,
         }
     }
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: usize) -> Self {
         self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    pub fn with_cache_policy(mut self, cache_policy: LlmCachePolicy) -> Self {
+        self.cache_policy = cache_policy;
         self
     }
 }
@@ -774,6 +832,8 @@ pub enum LlmEvent {
     ContentDelta { delta: String },
     /// 推理模型思维链增量。
     ThinkingDelta { delta: String },
+    /// 完整的签名/加密思维块（用于后续请求原样回放以保持缓存与签名链）。
+    ThinkingBlock { block: ThinkingBlock },
     /// 工具调用已开始。
     ToolCallStart {
         /// 工具调用 ID。
@@ -896,13 +956,16 @@ impl LlmError {
     }
 }
 
-/// OpenAI prompt cache retention 声明。
+/// Prompt cache retention / TTL 声明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCacheRetention {
-    /// 使用服务端默认的短期内存缓存。
+    /// OpenAI 短期内存缓存。
     InMemory,
-    /// 请求保留更长的 24 小时缓存。
+    /// Anthropic 1 小时扩展缓存 TTL（`ttl: "1h"`）。
+    #[serde(rename = "1h")]
+    OneHour,
+    /// OpenAI 24 小时扩展缓存。
     #[serde(rename = "24h")]
     TwentyFourHours,
 }
@@ -918,6 +981,13 @@ pub struct OpenAiProviderExtras {
     pub prompt_cache_retention: Option<PromptCacheRetention>,
 }
 
+/// Anthropic Messages API 的 provider 特有选项。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AnthropicProviderExtras {
+    /// 可选的 Anthropic prompt cache TTL（`OneHour` 映射为 `ttl: "1h"`）。
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
+}
+
 /// Provider 特有配置；通用字段留在 [`LlmClientConfig`]。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -925,6 +995,7 @@ pub enum ProviderExtras {
     #[default]
     None,
     OpenAi(OpenAiProviderExtras),
+    Anthropic(AnthropicProviderExtras),
 }
 
 /// LLM 客户端配置（跨 provider 通用字段 + [`ProviderExtras`]）。
@@ -967,14 +1038,20 @@ impl LlmClientConfig {
     /// 两个结构都在本 crate，由本函数集中完成边界映射；调用方不再逐字段拷贝。
     /// `extra_headers` 目前无配置来源，保留为空。
     pub fn from_llm_settings(settings: &crate::config::LlmSettings) -> Self {
-        let extras = if settings.wire_format.is_openai_compatible() {
-            ProviderExtras::OpenAi(OpenAiProviderExtras {
-                supports_prompt_cache_key: settings.supports_prompt_cache_key,
-                supports_stream_usage: settings.supports_stream_usage,
-                prompt_cache_retention: settings.prompt_cache_retention,
-            })
-        } else {
-            ProviderExtras::None
+        let extras = match settings.wire_format {
+            crate::config::ProviderWireFormat::OpenAiChatCompletions
+            | crate::config::ProviderWireFormat::OpenAiResponses => {
+                ProviderExtras::OpenAi(OpenAiProviderExtras {
+                    supports_prompt_cache_key: settings.supports_prompt_cache_key,
+                    supports_stream_usage: settings.supports_stream_usage,
+                    prompt_cache_retention: settings.prompt_cache_retention,
+                })
+            },
+            crate::config::ProviderWireFormat::AnthropicMessages => {
+                ProviderExtras::Anthropic(AnthropicProviderExtras {
+                    prompt_cache_retention: settings.prompt_cache_retention,
+                })
+            },
         };
         Self {
             base_url: settings.base_url.clone(),
@@ -996,7 +1073,7 @@ impl LlmClientConfig {
     fn openai_extras(&self) -> Option<&OpenAiProviderExtras> {
         match &self.extras {
             ProviderExtras::OpenAi(extras) => Some(extras),
-            ProviderExtras::None => None,
+            ProviderExtras::None | ProviderExtras::Anthropic(_) => None,
         }
     }
 
@@ -1011,7 +1088,11 @@ impl LlmClientConfig {
     }
 
     pub fn prompt_cache_retention(&self) -> Option<PromptCacheRetention> {
-        self.openai_extras().and_then(|e| e.prompt_cache_retention)
+        match &self.extras {
+            ProviderExtras::OpenAi(extras) => extras.prompt_cache_retention,
+            ProviderExtras::Anthropic(extras) => extras.prompt_cache_retention,
+            ProviderExtras::None => None,
+        }
     }
 
     /// wire 请求中生效的 thinking 能力;未显式配置 thinking 时为 `None`,

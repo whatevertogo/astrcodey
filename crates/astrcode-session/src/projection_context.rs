@@ -151,14 +151,18 @@ mod tests {
                 covered_message_count: 3,
             });
             let covered = context_snapshot(&model);
-            assert_eq!(covered.estimate_own_input_tokens(0, 200_000), 180_000);
+            assert_eq!(covered.estimate_own_input_tokens(0, 0, 200_000), 180_000);
+            assert_eq!(
+                covered.estimate_own_input_tokens(4_500, 0, 200_000),
+                180_000
+            );
             model.model_context.messages.push(SequencedLlmMessage {
                 message: Arc::new(LlmMessage::user("tail ".repeat(400))),
                 updated_seq: 4,
                 origin: None,
             });
             let with_tail = context_snapshot(&model);
-            assert!(with_tail.estimate_own_input_tokens(0, 200_000) > 180_400);
+            assert!(with_tail.estimate_own_input_tokens(0, 0, 200_000) > 180_400);
         }
     }
 }

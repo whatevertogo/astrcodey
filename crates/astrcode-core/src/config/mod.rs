@@ -50,7 +50,7 @@ pub use effective::{
 };
 pub use provider_catalog::{
     ProviderEndpointPreset, ProviderSpec, ProviderSpecCapabilities, builtin_provider_catalog,
-    resolve_thinking_capability,
+    default_supports_prompt_cache_key, resolve_thinking_capability,
 };
 pub use raw::{
     Config, ConfigOverlay, ExtensionRawConfig, ModelConfig, ModelOptionsConfig, ModelSelection,

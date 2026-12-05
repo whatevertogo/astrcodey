@@ -10,6 +10,9 @@ const TOOL_SECTION_EXTERNAL_MCP: &str = "External MCP Tools";
 const TOOL_SECTION_EXTENSION: &str = "Extension Tools";
 const TOOL_AGENT_COLLABORATION_GUIDANCE: &str =
     "- `subagentType` from [Agents]; see detailed guide for delegation patterns.";
+const TOOL_DEFERRED_MCP_GUIDANCE: &str = "- Listed by name only until loaded; call \
+                                          `tool_search_tool` to fetch full schemas before \
+                                          invoking.";
 
 pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
     if input.tools.is_empty() {
@@ -47,7 +50,18 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
     }
 
     if !mcp_tools.is_empty() {
-        push_tool_section(&mut lines, TOOL_SECTION_EXTERNAL_MCP, None);
+        let has_deferred_mcp = mcp_tools.iter().any(|tool| {
+            input
+                .tool_prompt_metadata
+                .get(&tool.name)
+                .and_then(|metadata| metadata.deferred_discovery_group.as_deref())
+                .is_some()
+        });
+        push_tool_section(
+            &mut lines,
+            TOOL_SECTION_EXTERNAL_MCP,
+            has_deferred_mcp.then_some(TOOL_DEFERRED_MCP_GUIDANCE),
+        );
         push_tool_list_entries(&mut lines, &mcp_tools);
     }
 

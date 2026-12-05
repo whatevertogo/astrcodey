@@ -1245,6 +1245,7 @@ async fn manual_compact_uses_session_model_override_and_wires_hook_llm_provider(
                     message_id: new_message_id(),
                     text: format!("assistant turn {i}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             )

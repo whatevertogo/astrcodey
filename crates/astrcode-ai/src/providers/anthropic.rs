@@ -51,6 +51,7 @@ impl AnthropicProvider {
     fn wire_config(
         &self,
         max_output_tokens: Option<usize>,
+        cache_policy: LlmCachePolicy,
     ) -> anthropic_wire::AnthropicRequestConfig<'_> {
         anthropic_wire::AnthropicRequestConfig {
             model_id: &self.model_id,
@@ -58,6 +59,8 @@ impl AnthropicProvider {
                 .model_limits_val
                 .effective_output_cap(max_output_tokens),
             supports_strict_tool_use: self.config.supports_strict_tool_use,
+            prompt_cache_retention: self.config.prompt_cache_retention(),
+            cache_policy,
             thinking: &self.config.thinking,
             thinking_capability: self.config.effective_thinking_capability(),
         }
@@ -68,10 +71,11 @@ impl AnthropicProvider {
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
         max_output_tokens: Option<usize>,
+        cache_policy: LlmCachePolicy,
         stream: bool,
     ) -> Result<serde_json::Value, LlmError> {
         anthropic_wire::build_request_body(
-            self.wire_config(max_output_tokens),
+            self.wire_config(max_output_tokens, cache_policy),
             messages,
             tools,
             stream,
@@ -83,7 +87,11 @@ impl AnthropicProvider {
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
     ) -> serde_json::Value {
-        anthropic_wire::build_count_tokens_body(self.wire_config(None), messages, tools)
+        anthropic_wire::build_count_tokens_body(
+            self.wire_config(None, LlmCachePolicy::FullConversation),
+            messages,
+            tools,
+        )
     }
 
     /// count_tokens（JSON）路径用的连接快照：基础头 + 重试策略，附 Anthropic 版本头。
@@ -109,13 +117,15 @@ impl LlmProvider for AnthropicProvider {
             messages,
             mut tools,
             max_output_tokens,
+            cache_policy,
         } = request;
         prepare_strict_tools(
             &mut tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
-        let request_body = self.build_request_body(&messages, &tools, max_output_tokens, true)?;
+        let request_body =
+            self.build_request_body(&messages, &tools, max_output_tokens, cache_policy, true)?;
         let endpoint = self.endpoint();
         let client = self.client.clone();
         let snapshot = ConnectionSnapshot::from_config(&self.config);
@@ -210,7 +220,13 @@ mod tests {
         )
         .unwrap();
         let body = provider
-            .build_request_body(&[Arc::new(LlmMessage::user("hi"))], &[], Some(123), true)
+            .build_request_body(
+                &[Arc::new(LlmMessage::user("hi"))],
+                &[],
+                Some(123),
+                LlmCachePolicy::FullConversation,
+                true,
+            )
             .unwrap();
         assert_eq!(body["max_tokens"], 123);
 

@@ -1153,6 +1153,7 @@ async fn append_user_assistant_pair(
                 message_id: new_message_id(),
                 text: assistant.into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ))
@@ -2726,6 +2727,7 @@ async fn auto_compact_applies_in_memory_during_turn() {
                     message_id: new_message_id(),
                     text: format!("old answer {index} {}", "y ".repeat(20)),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             ))
@@ -2805,6 +2807,7 @@ async fn prompt_too_long_triggers_reactive_compact_and_retries_once() {
                     message_id: new_message_id(),
                     text: format!("old answer {index} {}", "y ".repeat(20)),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             ))

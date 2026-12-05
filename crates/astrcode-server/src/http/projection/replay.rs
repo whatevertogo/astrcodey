@@ -133,6 +133,7 @@ mod tests {
             | ModelIdChanged { .. }
             | SessionModelConfigured { .. }
             | SessionToolsConfigured { .. }
+            | DeferredToolsActivated { .. }
             | SystemPromptConfigured(_)
             | StepStarted { .. }
             | StepEnded { .. }

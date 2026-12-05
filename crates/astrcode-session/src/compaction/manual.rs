@@ -1,6 +1,6 @@
 //! Idle session 的 manual compact 入口。
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use astrcode_core::compaction::CompactStrategy;
 
@@ -42,7 +42,7 @@ pub async fn compact_manual_session(
         .tool_registry_snapshot_for_model(&runtime_view, &state)
         .await?;
     let snapshots = tool_registry.list_tool_snapshots();
-    let visible = provider_visible_tools(&snapshots, &HashSet::new());
+    let visible = provider_visible_tools(&snapshots, &state.model_context.activated_deferred_tools);
     let tools = ToolSnapshot::definitions(&visible);
 
     let outcome = CompactionPipeline {

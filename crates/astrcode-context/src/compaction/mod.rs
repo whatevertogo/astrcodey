@@ -25,13 +25,22 @@ mod post_compact;
 mod prompt;
 
 use parse::{CompactParseError, parse_compact_output};
-use plan::{PreparedCompactInput, visible_message_text};
+use plan::{CompactPromptMode, PreparedCompactInput, visible_message_text};
 pub use post_compact::append_compact_retained_context;
 
 use crate::{
     CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions,
     is_prompt_too_long_message, is_synthetic_context_message,
 };
+
+/// 一次 LLM compact 摘要请求的消息序列与缓存前缀边界。
+#[derive(Debug, Clone)]
+pub struct CompactLlmRequest {
+    pub messages: Vec<LlmMessage>,
+    /// `messages` 中与主对话共享 KV cache 的稳定前缀长度（不含尾部一次性 compact 指令）。
+    /// 当 PTL 降级到归一化/裁剪路径时为 `None`。
+    pub durable_prefix_len: Option<usize>,
+}
 
 pub struct CompactExecution {
     pub result: CompactResult,
@@ -78,6 +87,9 @@ fn compact_messages_with_render_options_and_keep(
 }
 
 /// 使用调用方提供的文本请求函数生成 compact summary。
+///
+/// 主路径（forked cache-sharing）原样保留主对话前缀消息，使 provider KV cache 直接命中；
+/// 仅在触发上下文窗口溢出（PTL）时降级到归一化转录并逐轮裁剪最早历史。
 async fn compact_messages_with_request<F, Fut>(
     messages: &[LlmMessage],
     system_prompt: Option<&str>,
@@ -87,32 +99,57 @@ async fn compact_messages_with_request<F, Fut>(
     mut request_text: F,
 ) -> Result<CompactResult, CompactError>
 where
-    F: FnMut(Vec<LlmMessage>) -> Fut,
+    F: FnMut(CompactLlmRequest) -> Fut,
     Fut: Future<Output = Result<String, CompactError>>,
 {
     let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
     let round_starts = api_round_starts(&parts.prepared_input.messages);
+    let has_previous_summary = matches!(
+        parts.prepared_input.prompt_mode,
+        CompactPromptMode::Incremental { .. }
+    );
     let mut repair_feedback: Option<String> = None;
+    let mut use_normalized_fallback = false;
     let mut ptl_rounds_dropped = 0usize;
     let mut repair_attempts = 0u8;
     let max_attempts = settings.compact_max_retry_attempts.max(1);
     let mut last_error: Option<CompactError> = None;
 
     while repair_attempts < max_attempts {
-        let Some(message_start) = round_starts.get(ptl_rounds_dropped).copied() else {
-            break;
+        let compact_request = if !use_normalized_fallback {
+            raw_compact_request(
+                &parts.prefix,
+                has_previous_summary,
+                system_prompt,
+                settings,
+                repair_feedback.as_deref(),
+                &render_options.custom_instructions,
+            )
+        } else {
+            let Some(message_start) = round_starts.get(ptl_rounds_dropped).copied() else {
+                break;
+            };
+            fallback_compact_request(
+                &parts.prepared_input,
+                message_start,
+                system_prompt,
+                settings,
+                repair_feedback.as_deref(),
+                &render_options.custom_instructions,
+            )
         };
-        let compact_messages = request_messages(
-            &parts.prepared_input,
-            message_start,
-            system_prompt,
-            settings,
-            repair_feedback.as_deref(),
-            &render_options.custom_instructions,
-        );
-        let output = match request_text(compact_messages).await {
+        let output = match request_text(compact_request).await {
             Ok(output) => output,
             Err(error) if should_retry_prompt_too_long(&error) => {
+                if !use_normalized_fallback {
+                    use_normalized_fallback = true;
+                    ptl_rounds_dropped = usize::from(round_starts.len() > 1);
+                    if ptl_rounds_dropped >= round_starts.len() {
+                        last_error = Some(error);
+                        break;
+                    }
+                    continue;
+                }
                 let next_drop = ptl_rounds_dropped + 1;
                 if next_drop > MAX_PTL_RETRIES || next_drop >= round_starts.len() {
                     last_error = Some(error);
@@ -163,7 +200,7 @@ pub async fn compact_messages_with_fallback<F, Fut>(
     request_text: F,
 ) -> Result<CompactExecution, CompactSkipReason>
 where
-    F: FnMut(Vec<LlmMessage>) -> Fut,
+    F: FnMut(CompactLlmRequest) -> Fut,
     Fut: Future<Output = Result<String, CompactError>>,
 {
     match compact_messages_with_request(
@@ -352,16 +389,49 @@ fn user_turn_starts(messages: &[LlmMessage]) -> Vec<usize> {
         .collect()
 }
 
-fn request_messages(
+fn raw_compact_request(
+    prefix: &[LlmMessage],
+    has_previous_summary: bool,
+    system_prompt: Option<&str>,
+    settings: &ContextSettings,
+    repair_feedback: Option<&str>,
+    custom_instructions: &[String],
+) -> CompactLlmRequest {
+    let mut messages = Vec::with_capacity(prefix.len() + 3);
+    if let Some(system_prompt) = system_prompt {
+        messages.extend(crate::prompt_engine::system_messages_from_prompt(
+            system_prompt,
+        ));
+    }
+    messages.extend_from_slice(prefix);
+    let durable_prefix_len = messages.len();
+    let mode = if has_previous_summary {
+        CompactPromptMode::IncrementalInTranscript
+    } else {
+        CompactPromptMode::Fresh
+    };
+    messages.push(LlmMessage::user(prompt::render_compact_request(
+        &mode,
+        settings,
+        repair_feedback,
+        custom_instructions,
+    )));
+    CompactLlmRequest {
+        messages,
+        durable_prefix_len: Some(durable_prefix_len),
+    }
+}
+
+fn fallback_compact_request(
     prepared_input: &PreparedCompactInput,
     message_start: usize,
     system_prompt: Option<&str>,
     settings: &ContextSettings,
     repair_feedback: Option<&str>,
     custom_instructions: &[String],
-) -> Vec<LlmMessage> {
+) -> CompactLlmRequest {
     let input_messages = &prepared_input.messages[message_start..];
-    let mut messages = Vec::with_capacity(input_messages.len() + 2);
+    let mut messages = Vec::with_capacity(input_messages.len() + 3);
     if let Some(system_prompt) = system_prompt {
         messages.extend(crate::prompt_engine::system_messages_from_prompt(
             system_prompt,
@@ -374,7 +444,10 @@ fn request_messages(
         repair_feedback,
         custom_instructions,
     )));
-    messages
+    CompactLlmRequest {
+        messages,
+        durable_prefix_len: None,
+    }
 }
 
 fn api_round_starts(messages: &[LlmMessage]) -> Vec<usize> {
@@ -807,7 +880,7 @@ scratchpad that should not survive
             LlmMessage::assistant("old answer"),
             LlmMessage::user("recent user"),
         ];
-        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(Mutex::new(None::<CompactLlmRequest>));
         let captured_for_request = Arc::clone(&captured);
 
         let result = compact_messages_with_request(
@@ -820,7 +893,7 @@ scratchpad that should not survive
             },
             None,
             move |request| {
-                *captured_for_request.lock().unwrap() = request;
+                *captured_for_request.lock().unwrap() = Some(request);
                 async { Ok(valid_compact_summary().to_string()) }
             },
         )
@@ -828,12 +901,17 @@ scratchpad that should not survive
         .unwrap();
 
         assert_eq!(result.messages_removed, 2);
-        let request = captured.lock().unwrap();
+        let captured = captured.lock().unwrap();
+        let request = captured.as_ref().unwrap();
 
-        assert_eq!(request[0].role, LlmRole::System);
-        assert_eq!(visible_message_text(&request[0]), "main system prompt");
-        assert_eq!(request.last().unwrap().role, LlmRole::User);
-        let summary_request = visible_message_text(request.last().unwrap());
+        assert_eq!(request.durable_prefix_len, Some(3));
+        assert_eq!(request.messages[0].role, LlmRole::System);
+        assert_eq!(
+            visible_message_text(&request.messages[0]),
+            "main system prompt"
+        );
+        assert_eq!(request.messages.last().unwrap().role, LlmRole::User);
+        let summary_request = visible_message_text(request.messages.last().unwrap());
         assert!(summary_request.contains("Do not call tools"));
         assert!(summary_request.contains("<analysis>"));
         assert!(summary_request.contains("1. Primary Request and Intent:"));
@@ -843,7 +921,7 @@ scratchpad that should not survive
     }
 
     #[tokio::test]
-    async fn compact_request_renders_tool_results_as_transcript_text() {
+    async fn compact_primary_preserves_raw_tool_transcript_and_ptl_falls_back_to_normalized() {
         let settings = ContextSettings::default();
         let messages = vec![
             LlmMessage::user("read a file"),
@@ -863,29 +941,52 @@ scratchpad that should not survive
             LlmMessage::assistant("The file defines compact_fixture."),
             LlmMessage::user("current request"),
         ];
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let captured_for_request = Arc::clone(&captured);
+        let requests = Arc::new(Mutex::new(Vec::<CompactLlmRequest>::new()));
+        let requests_for_closure = Arc::clone(&requests);
 
         compact_messages_with_request(
             &messages,
-            None,
+            Some("sys"),
             &settings,
             &CompactSummaryRenderOptions::default(),
             None,
             move |request| {
-                *captured_for_request.lock().unwrap() = request;
-                async { Ok(valid_compact_summary().to_string()) }
+                let attempt = {
+                    let mut guard = requests_for_closure.lock().unwrap();
+                    guard.push(request);
+                    guard.len()
+                };
+                async move {
+                    if attempt == 1 {
+                        Err(LlmError::ContextWindowExceeded {
+                            message: "prompt too long".into(),
+                        }
+                        .into())
+                    } else {
+                        Ok(valid_compact_summary().to_string())
+                    }
+                }
             },
         )
         .await
         .unwrap();
 
-        let request = captured.lock().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        // 首次尝试保持原始 provider transcript 与 durable_prefix_len 以命中 KV cache。
+        assert_eq!(requests[0].durable_prefix_len, Some(5));
+        assert_eq!(requests[0].messages[1..5], messages[..4]);
+        assert_eq!(requests[0].messages[3].role, LlmRole::Tool);
+
+        // PTL 降级切回归一化纯文本转录，且不再声明共享前缀断点。
+        assert_eq!(requests[1].durable_prefix_len, None);
         assert!(
-            request.iter().all(|message| message.role != LlmRole::Tool),
-            "compact request should be plain transcript text, not provider tool protocol"
+            requests[1]
+                .messages
+                .iter()
+                .all(|message| message.role != LlmRole::Tool)
         );
-        assert!(request.iter().any(|message| {
+        assert!(requests[1].messages.iter().any(|message| {
             visible_message_text(message).contains("tool read result")
                 && visible_message_text(message).contains("pub fn compact_fixture()")
         }));
@@ -904,7 +1005,7 @@ scratchpad that should not survive
             LlmMessage::user("current user"),
         ];
         let attempts = Arc::new(Mutex::new(0usize));
-        let requests = Arc::new(Mutex::new(Vec::<Vec<LlmMessage>>::new()));
+        let requests = Arc::new(Mutex::new(Vec::<CompactLlmRequest>::new()));
         let attempts_for_request = Arc::clone(&attempts);
         let requests_for_request = Arc::clone(&requests);
 
@@ -937,17 +1038,21 @@ scratchpad that should not survive
         assert_eq!(result.messages_removed, 6);
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].durable_prefix_len, Some(6));
         assert!(
             requests[0]
+                .messages
                 .iter()
                 .any(|message| { visible_message_text(message).contains("round one user") })
         );
-        assert!(!requests[1].iter().any(|message| {
+        assert_eq!(requests[1].durable_prefix_len, None);
+        assert!(!requests[1].messages.iter().any(|message| {
             visible_message_text(message).contains("round one user")
                 || visible_message_text(message).contains("round one assistant")
         }));
         assert!(
             requests[1]
+                .messages
                 .iter()
                 .any(|message| { visible_message_text(message).contains("round two user") })
         );

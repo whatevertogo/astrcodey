@@ -80,6 +80,7 @@ async fn seed_history(session: &Session, pairs: usize) {
                     message_id: new_message_id(),
                     text: format!("old answer {index} {}", "y ".repeat(24)),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             )

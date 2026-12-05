@@ -1,13 +1,16 @@
 //! Turn pipeline stage state shared by the turn runner.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
 use astrcode_core::{
     hooks::ProviderRequestId,
-    llm::{LlmContent, LlmMessage, LlmRole, provider_visible_shared_messages},
+    llm::{
+        LlmCachePolicy, LlmContent, LlmMessage, LlmRole, ThinkingBlock,
+        provider_visible_shared_messages,
+    },
     runtime_ports::ProviderRequestAcknowledgements,
     tool::ToolDefinition,
 };
@@ -30,24 +33,35 @@ pub(crate) struct TurnTranscript {
 }
 
 impl TurnTranscript {
-    pub(crate) fn record_assistant_text(&mut self, text: &str, reasoning_content: Option<String>) {
+    pub(crate) fn record_assistant_text(
+        &mut self,
+        text: &str,
+        reasoning_content: Option<String>,
+        thinking_blocks: Vec<ThinkingBlock>,
+    ) {
         self.output_text.push_str(text);
-        self.remember_latest_visible_response(
-            vec![LlmContent::Text {
+        let mut content = Vec::with_capacity(thinking_blocks.len() + usize::from(!text.is_empty()));
+        content.extend(thinking_blocks.into_iter().map(LlmContent::from));
+        if !text.is_empty() || content.is_empty() {
+            content.push(LlmContent::Text {
                 text: text.to_string(),
-            }],
-            reasoning_content,
-        );
+            });
+        }
+        self.remember_latest_visible_response(content, reasoning_content);
     }
 
     pub(crate) fn record_assistant_tool_calls(
         &mut self,
         text: &str,
         reasoning_content: Option<String>,
+        thinking_blocks: Vec<ThinkingBlock>,
         tool_calls: &[StreamedToolCall],
     ) {
         self.output_text.push_str(text);
-        let mut content = Vec::new();
+        let mut content = Vec::with_capacity(
+            thinking_blocks.len() + usize::from(!text.is_empty()) + tool_calls.len(),
+        );
+        content.extend(thinking_blocks.into_iter().map(LlmContent::from));
         if !text.is_empty() {
             content.push(LlmContent::Text {
                 text: text.to_string(),
@@ -120,7 +134,7 @@ pub(crate) struct TurnState {
     /// 最近一个 step 的 provider `input_tokens` 与连续相同计数(frozen 视图检测)。
     last_step_input_tokens: Option<u64>,
     same_input_tokens_streak: u32,
-    active_deferred_tools: HashSet<String>,
+    active_deferred_tools: Vec<String>,
     all_tools: Vec<ToolSnapshot>,
     visible_tool_defs: Arc<[ToolDefinition]>,
     /// `visible_tool_defs` 定义序列化估算;可见集变更时重算。
@@ -131,8 +145,17 @@ pub(crate) struct TurnState {
 }
 
 impl TurnState {
-    pub(crate) fn new(all_tools: Vec<ToolSnapshot>, active_step: Option<&ActiveStepView>) -> Self {
-        let active_deferred_tools = HashSet::new();
+    pub(crate) fn new(
+        all_tools: Vec<ToolSnapshot>,
+        active_step: Option<&ActiveStepView>,
+        initial_active_deferred_tools: &[String],
+    ) -> Self {
+        let mut active_deferred_tools = Vec::new();
+        let _ = activate_deferred_tools(
+            &mut active_deferred_tools,
+            &all_tools,
+            initial_active_deferred_tools.to_vec(),
+        );
         let (visible_tool_defs, tools_token_estimate) =
             build_visible_tool_defs(&all_tools, &active_deferred_tools);
 
@@ -202,10 +225,6 @@ impl TurnState {
         self.reactive_compact_used = true;
     }
 
-    pub(crate) fn all_tool_snapshots(&self) -> &[ToolSnapshot] {
-        &self.all_tools
-    }
-
     pub(crate) fn visible_tools(&self) -> &[ToolDefinition] {
         &self.visible_tool_defs
     }
@@ -221,28 +240,42 @@ impl TurnState {
         self.tools_token_estimate
     }
 
-    pub(crate) fn active_deferred_tools(&self) -> &HashSet<String> {
-        &self.active_deferred_tools
+    /// 估算自上次 provider usage 之后新增的未锚定工具 token，稳态为 0。
+    pub(crate) fn unanchored_tools_token_estimate(&self, unanchored_names: &[String]) -> usize {
+        if unanchored_names.is_empty() {
+            return 0;
+        }
+        let unanchored: Vec<ToolDefinition> = self
+            .visible_tool_defs
+            .iter()
+            .filter(|tool| unanchored_names.iter().any(|name| name == &tool.name))
+            .cloned()
+            .collect();
+        if unanchored.is_empty() {
+            return 0;
+        }
+        astrcode_context::token_estimate::estimate_tool_definition_tokens(&unanchored)
     }
 
-    pub(crate) fn activate_deferred_tools(&mut self, discovered_tools: Vec<String>) {
-        let changed = activate_deferred_tools(
+    pub(crate) fn activate_deferred_tools(&mut self, discovered_tools: Vec<String>) -> Vec<String> {
+        let newly_activated = activate_deferred_tools(
             &mut self.active_deferred_tools,
             &self.all_tools,
             discovered_tools,
         );
-        if changed {
+        if !newly_activated.is_empty() {
             let (visible_tool_defs, tools_token_estimate) =
                 build_visible_tool_defs(&self.all_tools, &self.active_deferred_tools);
             self.visible_tool_defs = visible_tool_defs;
             self.tools_token_estimate = tools_token_estimate;
         }
+        newly_activated
     }
 }
 
 fn build_visible_tool_defs(
     all_tools: &[ToolSnapshot],
-    active_deferred_tools: &HashSet<String>,
+    active_deferred_tools: &[String],
 ) -> (Arc<[ToolDefinition]>, usize) {
     let visible_snapshots = provider_visible_tools(all_tools, active_deferred_tools);
     let definitions: Arc<[ToolDefinition]> =
@@ -255,8 +288,10 @@ fn build_visible_tool_defs(
 pub(crate) struct PreparedProviderRequest {
     pub(crate) request_id: ProviderRequestId,
     pub(crate) messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
+    pub(crate) cache_policy: LlmCachePolicy,
     pub(crate) tools: Vec<ToolDefinition>,
     pub(crate) tools_token_estimate: usize,
+    pub(crate) unanchored_tools_token_estimate: usize,
     pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
     pub(crate) model: astrcode_core::config::ModelSelection,
     pub(crate) max_output_tokens: usize,
@@ -275,6 +310,7 @@ mod tests {
         transcript.record_assistant_tool_calls(
             "",
             None,
+            Vec::new(),
             &[StreamedToolCall {
                 provider_call_id: "call-bad".to_owned(),
                 call_id: "call-bad".into(),

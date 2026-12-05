@@ -3,7 +3,8 @@
 use astrcode_core::{
     config::{
         Config, ModelConfig, ModelOptionsConfig, Profile, ProviderAuthScheme, ProviderCapabilities,
-        ProviderSpec, ProviderWireFormat, builtin_provider_catalog, profile_has_resolvable_api_key,
+        ProviderSpec, ProviderWireFormat, builtin_provider_catalog,
+        default_supports_prompt_cache_key, profile_has_resolvable_api_key,
         resolve_thinking_capability,
     },
     llm::thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping, validate_thinking},
@@ -53,7 +54,9 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
             has_api_key: profile_has_resolvable_api_key(p),
             api_key_hint: safe_api_key_hint(p.api_key.as_deref()),
             capabilities: ProfileCapabilitiesDto {
-                prompt_cache_key: p.capabilities.supports_prompt_cache_key.unwrap_or(false),
+                prompt_cache_key: p.capabilities.supports_prompt_cache_key.unwrap_or_else(|| {
+                    default_supports_prompt_cache_key(&p.base_url, p.wire_format)
+                }),
                 stream_usage: p.capabilities.supports_stream_usage.unwrap_or(false),
                 strict_tool_use: p.capabilities.supports_strict_tool_use.unwrap_or(false),
             },

@@ -11,8 +11,9 @@
 //! re-export）。Session 通过 `PromptContributor::collect_prompt_contributions()` 收集
 //! 最新贡献，映射为 [`ExtensionPromptBlock`] 后由 [`PromptEngine::assemble`] 组装完整 prompt。
 //!
-//! Native session 会在下一轮把 MCP 断连/重连、skill 文件变化等反映到 prompt；
-//! fork 继承的 prompt 则保持创建时文本不变。
+//! Native session 在首轮确立对话上下文（或 compact、切换模型、调整工具边界后的下一轮）
+//! 采集最新 prompt 并冻结，避免对话中途重写 token 0 击穿 KV cache；fork 继承的 prompt
+//! 则始终保持创建时文本不变。
 
 use std::{borrow::Cow, collections::HashMap};
 
