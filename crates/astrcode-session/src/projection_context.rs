@@ -2,11 +2,23 @@
 
 use std::sync::Arc;
 
-use astrcode_context::ContextSnapshot;
-use astrcode_core::llm::{SharedTranscriptMessage, provider_transcript_shared_messages};
+use astrcode_context::{ContextSnapshot, token_estimate::estimate_tool_definition_tokens};
+use astrcode_core::{
+    llm::{SharedTranscriptMessage, provider_transcript_shared_messages},
+    tool::ToolDefinition,
+};
 use astrcode_session_projection::SessionReadModel;
 
 pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
+    context_snapshot_for_tools(model, &[])
+}
+
+/// 构造运行时 provider context 快照，并在刚激活新 deferred 工具的过渡步将未锚定工具定义
+/// 估算直接折算进 `usage` 锚点，避免单步批量激活时低估输入 token。
+pub(crate) fn context_snapshot_for_tools(
+    model: &SessionReadModel,
+    visible_tools: &[ToolDefinition],
+) -> ContextSnapshot {
     let transcript: Vec<_> = model
         .model_context
         .messages
@@ -50,8 +62,22 @@ pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
     } else {
         return snapshot;
     };
+    let unanchored_names = model
+        .model_context
+        .activated_deferred_tools
+        .get(model.model_context.usage_deferred_tool_count..)
+        .unwrap_or(&[]);
+    let unanchored_tools_tokens = if unanchored_names.is_empty() || visible_tools.is_empty() {
+        0
+    } else {
+        let unanchored_defs: Vec<&ToolDefinition> = visible_tools
+            .iter()
+            .filter(|tool| unanchored_names.iter().any(|name| name == &tool.name))
+            .collect();
+        estimate_tool_definition_tokens(&unanchored_defs)
+    };
     snapshot.with_input_token_anchor(
-        usage.context_tokens,
+        usage.context_tokens.saturating_add(unanchored_tools_tokens),
         usage.model_context_window,
         covered_message_count,
     )
@@ -161,5 +187,44 @@ mod tests {
             let with_tail = context_snapshot(&model);
             assert!(with_tail.estimate_own_input_tokens(0, 200_000) > 180_400);
         }
+    }
+
+    #[test]
+    fn usage_anchor_folds_only_unanchored_deferred_tools() {
+        let mut model = sample_model();
+        model.model_context.usage = Some(ContextTokenAnchor {
+            context_tokens: 180_000,
+            model_context_window: 200_000,
+            covered_message_count: 3,
+        });
+        model.model_context.activated_deferred_tools = vec!["mcp__old".into(), "mcp__new".into()];
+        model.model_context.usage_deferred_tool_count = 1;
+
+        let tool = |name: &str, desc: &str| ToolDefinition {
+            name: name.into(),
+            description: desc.into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            strict: false,
+            origin: astrcode_core::tool::ToolOrigin::Bundled,
+        };
+        let old_tool = tool("mcp__old", "already anchored");
+        let new_tool = tool("mcp__new", &"newly activated schema ".repeat(40));
+        let visible = [old_tool.clone(), new_tool.clone()];
+        let new_tokens = estimate_tool_definition_tokens(&[&new_tool]);
+        let all_tokens = estimate_tool_definition_tokens(&visible);
+
+        let unanchored = context_snapshot_for_tools(&model, &visible);
+        assert_eq!(
+            unanchored.estimate_own_input_tokens(all_tokens, 200_000),
+            180_000 + new_tokens
+        );
+
+        // 下一步 usage 重新锚定后，不再叠加新增工具增量。
+        model.model_context.usage_deferred_tool_count = 2;
+        let anchored = context_snapshot_for_tools(&model, &visible);
+        assert_eq!(
+            anchored.estimate_own_input_tokens(all_tokens, 200_000),
+            180_000
+        );
     }
 }

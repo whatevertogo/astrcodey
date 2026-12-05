@@ -627,7 +627,7 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
     assert_eq!(names(2), names(1));
     assert_eq!(sys(0), sys(2));
     assert_ne!(sys(2), sys(3));
-    assert!(sys(0).contains("Listed by name only until loaded"));
+    assert!(sys(0).contains("Listed as name + summary until loaded"));
 
     for req in requests.iter() {
         assert!(req.messages.iter().all(|m| {

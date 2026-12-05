@@ -73,6 +73,8 @@ impl SessionManager {
                 let input_token_anchor = if truncated_model.identity.model_id
                     == source_model.identity.model_id
                     && truncated_model.system_prompt.text == source_model.system_prompt.text
+                    && truncated_model.model_context.usage_deferred_tool_count
+                        == truncated_model.model_context.activated_deferred_tools.len()
                 {
                     truncated_model.model_context.usage
                 } else {
@@ -85,11 +87,18 @@ impl SessionManager {
                     input_token_anchor,
                 )
             } else {
+                let input_token_anchor = if source_model.model_context.usage_deferred_tool_count
+                    == source_model.model_context.activated_deferred_tools.len()
+                {
+                    source_model.model_context.usage.clone()
+                } else {
+                    None
+                };
                 (
                     source_model.model_context.messages.clone(),
                     source_model.first_user_message().map(str::to_owned),
                     source_model.model_context.activated_deferred_tools.clone(),
-                    source_model.model_context.usage.clone(),
+                    input_token_anchor,
                 )
             };
 

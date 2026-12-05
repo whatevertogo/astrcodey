@@ -46,7 +46,7 @@ use crate::{
         StreamFailure, StreamOutcome, StreamResponse, consume_llm_stream,
         non_empty_reasoning_content,
     },
-    projection_context::context_snapshot,
+    projection_context::context_snapshot_for_tools,
     session::Session,
     session_runtime_services::RuntimeGenerationView,
     steer::absorbable_inputs_for_turn,
@@ -498,7 +498,7 @@ impl TurnLoop {
     ) -> Result<PreparedProviderRequest, TurnError> {
         let host = self.compaction_host();
         let model = publisher.snapshot_model().await?;
-        let snapshot = context_snapshot(&model);
+        let snapshot = context_snapshot_for_tools(&model, visible_tools);
         let tools_tokens = state.tools_token_estimate();
         let compaction_plan =
             plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;

@@ -108,8 +108,8 @@ fn tool_failure_outcome(
             } else if name.starts_with("mcp__") {
                 (
                     format!("Tool `{name}` not found."),
-                    "Call `tool_search_tool` first to load the MCP tool schema, then retry with \
-                     the exact `mcp__...` name from the search result."
+                    "Call `tool_search_tool` first to load the MCP tool into the active tool \
+                     list, then retry with the exact `mcp__...` name and schema."
                         .to_string(),
                 )
             } else {

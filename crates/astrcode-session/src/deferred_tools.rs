@@ -116,7 +116,7 @@ pub(crate) fn unavailable_tool_guidance(
         return format!(
             "Tool `{requested}` is registered but not loaded for this turn yet. For external MCP \
              tools, call `tool_search_tool` with a keyword from the tool name, then call the \
-             matching `mcp__...` tool using the returned schema."
+             matching `mcp__...` tool using its schema from the provider tool list."
         );
     }
 

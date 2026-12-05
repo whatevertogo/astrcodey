@@ -45,6 +45,9 @@ mod search;
 const EXTENSION_ID: &str = "astrcode-mcp";
 const TOOL_SEARCH_TOOL_NAME: &str = "tool_search_tool";
 const MCP_DEFERRED_GROUP: &str = "mcp";
+/// 少工具阈值惰性：MCP 工具总数不超过该值时直接常驻 `tools[]`，免去 `tool_search_tool`
+/// 额外一轮往返与首次激活时的前缀缓存击穿。
+const DEFERRED_MCP_THRESHOLD: usize = 5;
 const POOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 // ─── Extension entry point ────────────────────────────────────────────────
@@ -281,6 +284,15 @@ impl McpToolDiscovery {
         let handler = Arc::new(McpToolHandler {
             shared: self.shared.clone(),
         });
+        if entry.candidates.len() <= DEFERRED_MCP_THRESHOLD {
+            return entry
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    DiscoveredTool::new(candidate.clone(), handler.clone() as Arc<dyn ToolHandler>)
+                })
+                .collect();
+        }
         let mut result = vec![
             DiscoveredTool::new(
                 tool_search_tool_definition(),
@@ -399,8 +411,9 @@ impl PromptBuildHandler for McpPromptBuildHandler {
 fn tool_search_metadata() -> ToolPromptMetadata {
     ToolPromptMetadata::new(String::new())
         .caveat(
-            "After `tool_search_tool` returns, call the concrete `mcp__...` tool directly with \
-             the shown schema. Do not call `tool_search_tool` again with the same query.",
+            "After `tool_search_tool` loads matching `mcp__...` tools into the active tool list, \
+             call the concrete tool directly using its schema from the provider tool list. Do not \
+             call `tool_search_tool` again with the same query.",
         )
         .caveat(
             "If the result reports zero matches, broaden the query or accept that no MCP tool \
@@ -465,6 +478,9 @@ async fn discover_from_pool(pool: &McpProcessPool, config: &McpConfig) -> McpCac
         }
     }
 
+    // 固定按工具名排序，消除不同 MCP server 返回顺序漂移对 prompt cache 前缀的扰动。
+    candidates.sort_by(|left, right| left.name.cmp(&right.name));
+
     McpCacheEntry {
         candidates,
         servers: config.servers.clone(),
@@ -498,16 +514,17 @@ fn tool_definition(server_name: &str, tool: &McpTool) -> Option<ToolDefinition> 
 fn tool_search_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_SEARCH_TOOL_NAME.into(),
-        description: "Find an external MCP tool by name or keyword and return its input schema \
-                      (not execute it).\n\nWhen NOT to use:\n- First-party coding tools suffice: \
-                      `read`/`grep`/`glob`/`edit`/`patch`/`write`/`shell`\n- Guessing `mcp__...` \
-                      argument names without a schema\n\nTips:\n- Task needs an external MCP \
-                      capability\n- A visible `mcp__...` tool has unclear \
-                      parameters\n\nWorkflow:\n1. Call `tool_search_tool` with tool name or task \
+        description: "Find and load external MCP tool(s) by name or keyword into the active tool \
+                      list (does not execute them).\n\nWhen NOT to use:\n- First-party coding \
+                      tools suffice: `read`/`grep`/`glob`/`edit`/`patch`/`write`/`shell`\n- \
+                      Guessing `mcp__...` argument names without loading the tool \
+                      first\n\nTips:\n- Task needs an external MCP capability\n- Prefer \
+                      `select:mcp__...` or specific keywords so only needed tools are \
+                      loaded\n\nWorkflow:\n1. Call `tool_search_tool` with tool name or task \
                       keywords (e.g. `\"webReader\"`, `\"github repo structure\"`; \
-                      `select:mcp__server__tool` for exact pick).\n2. Read the returned input \
-                      schema.\n3. Call the matching `mcp__...` tool directly — do not guess \
-                      argument names."
+                      `select:mcp__server__tool` for exact pick).\n2. Read the loaded tool's full \
+                      input schema from the provider tool list.\n3. Call the matching `mcp__...` \
+                      tool directly — do not guess argument names."
             .into(),
         parameters: json!({
             "type": "object",
@@ -520,9 +537,9 @@ fn tool_search_tool_definition() -> ToolDefinition {
                 "max_results": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 50,
-                    "default": 5,
-                    "description": "Max matches to return."
+                    "maximum": search::MAX_RESULTS_LIMIT,
+                    "default": search::DEFAULT_MAX_RESULTS,
+                    "description": "Max matches to load into the active tool list."
                 }
             },
             "required": ["query"]
@@ -533,8 +550,9 @@ fn tool_search_tool_definition() -> ToolDefinition {
 }
 
 fn mcp_discovery_instructions() -> &'static str {
-    "MCP discovery workflow: covered by `tool_search_tool` — discover schema first, then call the \
-     concrete `mcp__...` tool with returned arguments (never guess names)."
+    "MCP discovery workflow: covered by `tool_search_tool` — load matching `mcp__...` tools into \
+     the active tool list first, then call them using their schema from the provider tool list \
+     (never guess names)."
 }
 
 fn call_result(server: &str, tool: &str, result: crate::protocol::CallToolResult) -> ToolResult {
@@ -614,5 +632,50 @@ mod tests {
         assert!(instruction.starts_with("MCP discovery workflow:"));
         assert!(instruction.contains("`tool_search_tool`"));
         assert!(!instruction.contains("[Example Workflow]"));
+    }
+
+    #[test]
+    fn small_mcp_catalog_stays_resident_and_large_catalog_defers_behind_search_gate() {
+        let discovery = McpToolDiscovery {
+            shared: Arc::new(McpShared::new(McpProcessPool::new(Duration::from_secs(1)))),
+        };
+        let make_entry = |count: usize| McpCacheEntry {
+            config_fingerprint: 1,
+            discovery_failed: false,
+            servers: Vec::new(),
+            tool_lookup: HashMap::new(),
+            candidates: (0..count)
+                .map(|idx| {
+                    tool_definition(
+                        "demo",
+                        &McpTool {
+                            name: format!("tool_{idx}"),
+                            description: Some(format!("Action {idx}")),
+                            input_schema: None,
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        };
+
+        let resident = discovery.build_discovered_tools(&make_entry(DEFERRED_MCP_THRESHOLD));
+        assert_eq!(resident.len(), DEFERRED_MCP_THRESHOLD);
+        assert!(
+            resident
+                .iter()
+                .all(|tool| tool.definition().name != TOOL_SEARCH_TOOL_NAME
+                    && tool.prompt().is_none())
+        );
+
+        let deferred = discovery.build_discovered_tools(&make_entry(DEFERRED_MCP_THRESHOLD + 1));
+        assert_eq!(deferred.len(), DEFERRED_MCP_THRESHOLD + 2);
+        assert_eq!(deferred[0].definition().name, TOOL_SEARCH_TOOL_NAME);
+        assert!(deferred[1..].iter().all(|tool| {
+            tool.prompt()
+                .and_then(|meta| meta.deferred_discovery_group.as_deref())
+                == Some(MCP_DEFERRED_GROUP)
+        }));
     }
 }

@@ -76,6 +76,9 @@ pub struct SessionModelContext {
     pub compactions: Vec<CompactionView>,
     /// 会话内已激活的 deferred 工具名（按激活顺序单调追加，跨 turn/重启/fork 保持稳定）。
     pub activated_deferred_tools: Vec<String>,
+    /// 最近一次 `usage` 锚点覆盖时已激活的 deferred 工具数量（超出部分为尚未被 provider
+    /// 计量的增量）。
+    pub usage_deferred_tool_count: usize,
     /// 当前会话已有已完成的模型响应且尚未因 compact/换模型/改工具边界重置；
     /// 为真时原生会话应冻结 `system_prompt` 以复用 provider KV cache。
     pub prompt_locked: bool,
@@ -158,6 +161,7 @@ pub(crate) fn apply_event(
         | DurableEventPayload::SessionModelConfigured { .. }
         | DurableEventPayload::SessionToolsConfigured { .. } => {
             context.usage = None;
+            context.usage_deferred_tool_count = 0;
             context.prompt_locked = false;
         },
         DurableEventPayload::DeferredToolsActivated { tool_names } => {
@@ -177,6 +181,11 @@ pub(crate) fn apply_event(
             ..
         } => {
             context.usage = input_token_anchor.clone();
+            context.usage_deferred_tool_count = if context.usage.is_some() {
+                context.activated_deferred_tools.len()
+            } else {
+                0
+            };
             context.prompt_locked = !messages.is_empty();
         },
         DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
@@ -189,11 +198,13 @@ pub(crate) fn apply_event(
             system_prompt.fingerprint = fingerprint.clone();
             system_prompt.source = *source;
             context.usage = None;
+            context.usage_deferred_tool_count = 0;
         },
         DurableEventPayload::TranscriptRewritten {
             source_seq, reason, ..
         } => {
             context.usage = None;
+            context.usage_deferred_tool_count = 0;
             context.prompt_locked = false;
             match reason {
                 TranscriptRewriteReason::Compaction(details) => {
@@ -229,6 +240,7 @@ pub(crate) fn apply_event(
                     model_context_window: *model_context_window,
                     covered_message_count: context.messages.len(),
                 });
+                context.usage_deferred_tool_count = context.activated_deferred_tools.len();
             }
         },
         _ => {},
@@ -710,12 +722,25 @@ mod tests {
             DurableEventPayload::TokenUsageRecorded {
                 usage: LlmTokenUsage {
                     input_tokens: Some(1_500),
+                    output_tokens: Some(100),
                     ..Default::default()
                 },
                 model_context_window: 200_000,
             },
         );
         assert!(context.prompt_locked);
+        assert_eq!(context.usage_deferred_tool_count, 3);
+
+        apply(
+            &mut seq,
+            &mut system_prompt,
+            &mut context,
+            DurableEventPayload::DeferredToolsActivated {
+                tool_names: vec!["mcp__d".into()],
+            },
+        );
+        assert_eq!(context.activated_deferred_tools.len(), 4);
+        assert_eq!(context.usage_deferred_tool_count, 3);
 
         let rewrite_seq = seq;
         apply(
@@ -739,5 +764,6 @@ mod tests {
             },
         );
         assert!(!context.prompt_locked);
+        assert_eq!(context.usage_deferred_tool_count, 0);
     }
 }
