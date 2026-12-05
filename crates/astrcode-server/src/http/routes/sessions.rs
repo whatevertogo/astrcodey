@@ -1,6 +1,7 @@
 //! Session 生命周期与对话快照路由。
 
 use astrcode_core::{
+    blob::validate_blob_id,
     config::{SessionModelOverride, SessionModelTarget},
     tool::SessionToolSelection,
     types::SessionId,
@@ -23,11 +24,11 @@ use astrcode_runtime::session_command_contract::{
 };
 use astrcode_session::compaction::ManualCompactionOutcome;
 use astrcode_session_projection::SessionSummary;
-use astrcode_storage::SessionQuery;
+use astrcode_storage::{SessionQuery, StorageError};
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -40,6 +41,7 @@ use super::super::{
     },
     handler_error_response, internal_error_response, not_found_response,
     projection::{
+        blocks::hydrate_snapshot_user_blocks,
         session_title_from_working_dir,
         snapshot::{conversation_state_to_dto, conversation_to_dto, decorate_timeline_items},
     },
@@ -312,7 +314,15 @@ pub(in crate::http) async fn conversation_snapshot(
     {
         Ok(snapshot) => {
             let streaming = state.app.event_bus().streaming_snapshot(&session_id);
-            Json(conversation_to_dto(&snapshot, streaming.as_ref())).into_response()
+            let mut dto = conversation_to_dto(&snapshot, streaming.as_ref());
+            hydrate_snapshot_user_blocks(
+                &session_id,
+                state.app.runtime().event_store().as_ref(),
+                &snapshot.model_context.messages,
+                &mut dto.blocks,
+            )
+            .await;
+            Json(dto).into_response()
         },
         Err(error) => session_read_error_response(error),
     }
@@ -400,6 +410,54 @@ pub(in crate::http) async fn conversation_items(
         },
     })
     .into_response()
+}
+
+pub(in crate::http) async fn get_session_blob(
+    State(state): State<HttpState>,
+    Path((session_id, blob_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(reason) = validate_blob_id(&blob_id) {
+        return bad_request_response("invalid_blob_id", reason);
+    }
+    let session_id = SessionId::from(session_id);
+    match state
+        .app
+        .runtime()
+        .event_store()
+        .read_session_blob(&session_id, &blob_id)
+        .await
+    {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=31536000, immutable"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(StorageError::NotFound(_)) => {
+            not_found_response("session_not_found", "Session not found")
+        },
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            not_found_response("blob_not_found", "Session blob not found")
+        },
+        Err(StorageError::InvalidId(message)) => bad_request_response("invalid_blob_id", message),
+        Err(error) => {
+            tracing::warn!(%session_id, %blob_id, %error, "failed to read session blob");
+            internal_error_response("blob_read_failed", "Failed to read session blob")
+        },
+    }
 }
 
 pub(in crate::http) async fn inject_message(
@@ -678,7 +736,13 @@ pub(in crate::http) async fn delete_session(
         .delete_session(&session_id)
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state
+                .conversation_timeline
+                .invalidate_session(&session_id)
+                .await;
+            StatusCode::NO_CONTENT.into_response()
+        },
         Err(error) => handler_error_response(error, "delete_failed"),
     }
 }

@@ -291,6 +291,9 @@ impl AnthropicMapper {
                 LlmContent::Image {
                     base64, media_type, ..
                 } => Some(Self::image(base64, media_type)),
+                LlmContent::BlobRef { blob_id, .. } => {
+                    Some(Self::text(&format!("[unhydrated blob: {blob_id}]")))
+                },
                 LlmContent::ToolResult {
                     tool_call_id,
                     content,

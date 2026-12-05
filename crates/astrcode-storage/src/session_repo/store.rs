@@ -173,6 +173,9 @@ impl SessionStore for FileSystemSessionRepository {
             })
             .await;
         }
+        self.catalog_sync
+            .write()
+            .invalidate_if_diagnostics_present();
         Ok(())
     }
 
@@ -209,7 +212,7 @@ impl SessionStore for FileSystemSessionRepository {
             tokio::fs::rename(&dir, &dest).await?;
             let index = Arc::clone(&self.index);
             let _ = spawn_blocking_storage("session index recycle", move || {
-                index.move_subtree(&dir, &dest, true);
+                let _ = index.move_subtree(&dir, &dest, true);
                 Ok(())
             })
             .await;
@@ -224,6 +227,9 @@ impl SessionStore for FileSystemSessionRepository {
             Ok(())
         })
         .await;
+        self.catalog_sync
+            .write()
+            .invalidate_if_diagnostics_present();
         Ok(())
     }
 
@@ -259,11 +265,16 @@ impl SessionStore for FileSystemSessionRepository {
 
         tokio::fs::rename(&recycled_path, &dest).await?;
         let index = Arc::clone(&self.index);
-        let _ = spawn_blocking_storage("session index restore", move || {
-            index.move_subtree(&recycled_path, &dest, false);
-            Ok(())
+        let updated = spawn_blocking_storage("session index restore", move || {
+            Ok(index.move_subtree(&recycled_path, &dest, false))
         })
-        .await;
+        .await
+        .unwrap_or(0);
+        if updated == 0 {
+            let mut sync = self.catalog_sync.write();
+            sync.root_synced_gen = None;
+            sync.all_synced_gen = None;
+        }
 
         Ok(())
     }

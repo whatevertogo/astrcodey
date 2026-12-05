@@ -446,12 +446,104 @@ fn visible_ui_text(message: &LlmMessage) -> String {
         .filter_map(|content| match content {
             LlmContent::ToolCall { .. }
             | LlmContent::Image { .. }
+            | LlmContent::BlobRef { .. }
             | LlmContent::Thinking { .. }
             | LlmContent::RedactedThinking { .. }
             | LlmContent::ToolReference { .. } => None,
             other => Some(other.to_display_text()),
         })
         .collect()
+}
+
+pub(in crate::http) async fn hydrate_attachments_to_dtos(
+    session_id: &astrcode_core::types::SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    attachments: &[astrcode_core::message_attachment::MessageAttachment],
+) -> Vec<astrcode_protocol::http::PromptAttachmentDto> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+    let mut dtos = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let content = if let Some(blob_ref) = &attachment.blob_ref {
+            match store.read_session_blob(session_id, &blob_ref.blob_id).await {
+                Ok(bytes) if attachment.is_image() => BASE64_STANDARD.encode(&bytes),
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        blob_id = %blob_ref.blob_id,
+                        %error,
+                        "failed to hydrate session attachment blob for HTTP response"
+                    );
+                    String::new()
+                },
+            }
+        } else {
+            attachment.content.clone()
+        };
+        dtos.push(astrcode_protocol::http::PromptAttachmentDto {
+            filename: attachment.filename.clone(),
+            content,
+            media_type: attachment.media_type.clone(),
+        });
+    }
+    dtos
+}
+
+pub(in crate::http) async fn hydrate_event_for_http(
+    session_id: &astrcode_core::types::SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    event: &astrcode_core::event::Event,
+) -> Option<astrcode_core::event::Event> {
+    let EventPayload::Durable(DurableEventPayload::UserMessage { attachments, .. }) =
+        &event.payload
+    else {
+        return None;
+    };
+    if !attachments.iter().any(|att| att.blob_ref.is_some()) {
+        return None;
+    }
+    let mut cloned = event.clone();
+    if let EventPayload::Durable(DurableEventPayload::UserMessage { attachments, .. }) =
+        &mut cloned.payload
+    {
+        let hydrated = hydrate_attachments_to_dtos(session_id, store, attachments).await;
+        *attachments = hydrated.into_iter().map(Into::into).collect();
+    }
+    Some(cloned)
+}
+
+pub(in crate::http) async fn hydrate_snapshot_user_blocks(
+    session_id: &astrcode_core::types::SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    messages: &[SequencedLlmMessage],
+    blocks: &mut [ConversationBlockDto],
+) {
+    let mut raw_by_block_id = std::collections::HashMap::new();
+    for (index, seq_msg) in messages.iter().enumerate() {
+        if seq_msg.message.role != LlmRole::User
+            || seq_msg.origin == Some(TranscriptMessageOrigin::TurnAborted)
+            || is_synthetic_context_message(&seq_msg.message)
+        {
+            continue;
+        }
+        let raw = attachments_from_user_message(&seq_msg.message);
+        if raw.iter().any(|att| att.blob_ref.is_some()) {
+            raw_by_block_id.insert(format!("snapshot-message-{index}"), raw);
+        }
+    }
+    if raw_by_block_id.is_empty() {
+        return;
+    }
+    for block in blocks {
+        if let ConversationBlockDto::User {
+            id, attachments, ..
+        } = block
+            && let Some(raw) = raw_by_block_id.get(id.as_str())
+        {
+            *attachments = hydrate_attachments_to_dtos(session_id, store, raw).await;
+        }
+    }
 }
 
 #[cfg(test)]

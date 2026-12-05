@@ -31,10 +31,18 @@ mod tests;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
-use astrcode_core::{config::defaults::astrcode_dir, event::DurableEvent, types::SessionId};
+use astrcode_core::{
+    config::defaults::astrcode_dir,
+    event::{DurableEvent, Phase},
+    types::SessionId,
+};
 use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSummary};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
@@ -70,6 +78,72 @@ fn append_session_id(events: &[DurableEvent]) -> Result<SessionId, StorageError>
         .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))
 }
 
+/// 热会话元数据缓存的默认容量上限；超出后按 LRU 驱逐空闲且已落盘的 `SessionMeta`。
+const DEFAULT_MAX_HOT_SESSIONS: usize = 64;
+/// 空闲热会话的默认驱逐 TTL；在打开/创建新会话时惰性触发，不启额外后台线程。
+const DEFAULT_HOT_SESSION_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// `query_session_catalog()` 的全量磁盘对账快照，按 root/all 视图分别缓存对应的 SQLite 索引代数与
+/// 坏日志/旧格式诊断计数；稳态查询无需重复扫描目录或打开冷 `.jsonl` 读 `LogStamp`。
+#[derive(Default)]
+pub(super) struct CatalogSyncState {
+    pub(super) root_synced_gen: Option<u64>,
+    pub(super) root_unsupported_log_count: u32,
+    pub(super) root_corrupt_log_count: u32,
+    pub(super) all_synced_gen: Option<u64>,
+    pub(super) all_unsupported_log_count: u32,
+    pub(super) all_corrupt_log_count: u32,
+}
+
+impl CatalogSyncState {
+    pub(super) fn synced_diagnostics(&self, root_only: bool) -> Option<(u64, u32, u32)> {
+        if root_only {
+            self.root_synced_gen.map(|generation| {
+                (
+                    generation,
+                    self.root_unsupported_log_count,
+                    self.root_corrupt_log_count,
+                )
+            })
+        } else {
+            self.all_synced_gen.map(|generation| {
+                (
+                    generation,
+                    self.all_unsupported_log_count,
+                    self.all_corrupt_log_count,
+                )
+            })
+        }
+    }
+
+    pub(super) fn record_synced(
+        &mut self,
+        root_only: bool,
+        generation: u64,
+        unsupported_log_count: u32,
+        corrupt_log_count: u32,
+    ) {
+        if root_only {
+            self.root_synced_gen = Some(generation);
+            self.root_unsupported_log_count = unsupported_log_count;
+            self.root_corrupt_log_count = corrupt_log_count;
+        } else {
+            self.all_synced_gen = Some(generation);
+            self.all_unsupported_log_count = unsupported_log_count;
+            self.all_corrupt_log_count = corrupt_log_count;
+        }
+    }
+
+    pub(super) fn invalidate_if_diagnostics_present(&mut self) {
+        if self.root_unsupported_log_count > 0 || self.root_corrupt_log_count > 0 {
+            self.root_synced_gen = None;
+        }
+        if self.all_unsupported_log_count > 0 || self.all_corrupt_log_count > 0 {
+            self.all_synced_gen = None;
+        }
+    }
+}
+
 /// 基于文件系统的会话仓库。
 ///
 /// 管理按项目组织的会话事件日志，目录结构为：
@@ -88,6 +162,15 @@ pub struct FileSystemSessionRepository {
     open_lanes: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
     /// 可重建的 SQLite WAL 会话索引层。
     index: Arc<SessionIndex>,
+    /// `query_session_catalog()` 的全量磁盘对账状态。
+    catalog_sync: RwLock<CatalogSyncState>,
+    #[cfg(test)]
+    catalog_reconcile_runs: std::sync::atomic::AtomicUsize,
+    /// 热会话驱逐策略与单调访问时钟。
+    max_hot_sessions: usize,
+    hot_session_idle_ttl: Duration,
+    access_clock: AtomicU64,
+    started_at: Instant,
     /// 所有项目目录的父目录：`~/.astrcode/projects/`
     projects_base: PathBuf,
 }
@@ -112,6 +195,9 @@ struct SessionMeta {
     last_indexed_state: Arc<Mutex<Option<(u64, bool)>>>,
     /// 串行化 durable consumer 状态，避免慢订阅者阻塞事件日志提交。
     consumer_state_lane: Semaphore,
+    /// LRU 访问序号（单调递增）与相对仓库启动时间的最后访问毫秒数。
+    last_accessed_tick: AtomicU64,
+    last_accessed_ms: AtomicU64,
 }
 
 impl SessionMeta {
@@ -121,6 +207,8 @@ impl SessionMeta {
         log: EventLog,
         projection: SessionReadModel,
         indexed_on_open: bool,
+        access_tick: u64,
+        elapsed_ms: u64,
     ) -> Self {
         let canonical_dir = owner_lease.canonical_dir().to_path_buf();
         let settled = !projection.needs_startup_repair();
@@ -134,7 +222,31 @@ impl SessionMeta {
             visibility: Arc::new(SessionVisibility::new(projection, published)),
             last_indexed_state: Arc::new(Mutex::new(last_indexed_state)),
             consumer_state_lane: Semaphore::new(1),
+            last_accessed_tick: AtomicU64::new(access_tick),
+            last_accessed_ms: AtomicU64::new(elapsed_ms),
         }
+    }
+
+    pub(super) fn touch(&self, access_tick: u64, elapsed_ms: u64) {
+        self.last_accessed_tick
+            .store(access_tick, Ordering::Relaxed);
+        self.last_accessed_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    /// 判断本热会话是否满足全部安全驱逐不变式：无未确认 durability、已处于 `Idle` 且无需启动修复、
+    /// 写句柄已落盘且空闲、SQLite 索引已追平当前 `last_seq`。
+    pub(super) fn is_evictable(&self) -> bool {
+        if self.visibility.pending_through_seq().is_some() {
+            return false;
+        }
+        let model = self.visibility.snapshot();
+        if model.execution.phase != Phase::Idle || model.needs_startup_repair() {
+            return false;
+        }
+        if *self.last_indexed_state.lock() != Some((model.stats.last_seq, true)) {
+            return false;
+        }
+        self.log.is_clean_for_eviction()
     }
 
     pub(super) fn canonical_dir(&self) -> &Path {
@@ -257,6 +369,18 @@ impl FileSystemSessionRepository {
     }
 
     pub(crate) fn with_projects_base(projects_base: PathBuf) -> Self {
+        Self::with_projects_base_and_eviction(
+            projects_base,
+            DEFAULT_MAX_HOT_SESSIONS,
+            DEFAULT_HOT_SESSION_IDLE_TTL,
+        )
+    }
+
+    pub(crate) fn with_projects_base_and_eviction(
+        projects_base: PathBuf,
+        max_hot_sessions: usize,
+        hot_session_idle_ttl: Duration,
+    ) -> Self {
         if let Err(e) = std::fs::create_dir_all(&projects_base) {
             tracing::warn!(
                 "Failed to create projects dir {}: {e}",
@@ -270,7 +394,114 @@ impl FileSystemSessionRepository {
             cold_summaries: RwLock::new(HashMap::new()),
             open_lanes: Mutex::new(HashMap::new()),
             index,
+            catalog_sync: RwLock::new(CatalogSyncState::default()),
+            #[cfg(test)]
+            catalog_reconcile_runs: std::sync::atomic::AtomicUsize::new(0),
+            max_hot_sessions: max_hot_sessions.max(1),
+            hot_session_idle_ttl,
+            access_clock: AtomicU64::new(0),
+            started_at: Instant::now(),
             projects_base,
+        }
+    }
+
+    pub(super) fn next_access_stamp(&self) -> (u64, u64) {
+        let tick = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        (tick, self.elapsed_ms())
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_hot_session_count(&self) -> usize {
+        self.sessions.read().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_reconcile_run_count(&self) -> usize {
+        self.catalog_reconcile_runs.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn evict_cold_sessions_for_test(&self) {
+        self.evict_cold_sessions(None).await;
+    }
+
+    /// 按容量上限（LRU）与空闲 TTL 驱逐已落盘且无活跃引用的冷 `SessionMeta`，释放内存与
+    /// `.astrcode-session-owner.lock` 文件句柄。
+    ///
+    /// 锁顺序不变式：调用方不得持有任何 `session_lifecycle_lane` 或 `sessions` 锁；本函数对每个候选
+    /// 仅非阻塞 `try_lock` 其 lane，并在 `sessions` 写锁内二次校验 `Arc::strong_count == 1` 与
+    /// `is_evictable()` 后再摘除并关闭。
+    pub(super) async fn evict_cold_sessions(&self, protect: Option<&SessionId>) {
+        let now_ms = self.elapsed_ms();
+        let ttl_ms = u64::try_from(self.hot_session_idle_ttl.as_millis()).unwrap_or(u64::MAX);
+
+        let candidates: Vec<(SessionId, bool)> = {
+            let sessions = self.sessions.read();
+            let over_capacity = sessions.len() > self.max_hot_sessions;
+            let mut expired = Vec::new();
+            let mut active = Vec::new();
+            for (id, meta) in sessions.iter() {
+                if protect.is_some_and(|protected| protected == id) {
+                    continue;
+                }
+                let last_ms = meta.last_accessed_ms.load(Ordering::Relaxed);
+                let tick = meta.last_accessed_tick.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= ttl_ms {
+                    expired.push((tick, id.clone(), true));
+                } else if over_capacity {
+                    active.push((tick, id.clone(), false));
+                }
+            }
+            if expired.is_empty() && !over_capacity {
+                return;
+            }
+            expired.sort_unstable_by_key(|(tick, _, _)| *tick);
+            active.sort_unstable_by_key(|(tick, _, _)| *tick);
+            expired
+                .into_iter()
+                .chain(active)
+                .map(|(_, id, is_expired)| (id, is_expired))
+                .collect()
+        };
+
+        for (candidate_id, is_expired) in candidates {
+            if !is_expired && self.sessions.read().len() <= self.max_hot_sessions {
+                break;
+            }
+            let lane = self.session_lifecycle_lane(&candidate_id);
+            let Ok(_permit) = lane.try_lock() else {
+                continue;
+            };
+            let evicted = {
+                let mut sessions = self.sessions.write();
+                let still_over_capacity = sessions.len() > self.max_hot_sessions;
+                let should_remove = sessions.get(&candidate_id).is_some_and(|meta| {
+                    let still_expired = self
+                        .elapsed_ms()
+                        .saturating_sub(meta.last_accessed_ms.load(Ordering::Relaxed))
+                        >= ttl_ms;
+                    (still_expired || still_over_capacity)
+                        && Arc::strong_count(meta) == 1
+                        && meta.is_evictable()
+                });
+                if should_remove {
+                    sessions.remove(&candidate_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(meta) = evicted {
+                meta.close_for_removal().await;
+                tracing::debug!(
+                    session_id = %candidate_id,
+                    expired = is_expired,
+                    "evicted idle session metadata from hot cache"
+                );
+            }
         }
     }
 
@@ -313,64 +544,78 @@ impl FileSystemSessionRepository {
         validate_storage_session_id(session_id)?;
 
         if let Some(meta) = self.sessions.read().get(session_id).cloned() {
+            let (tick, elapsed_ms) = self.next_access_stamp();
+            meta.touch(tick, elapsed_ms);
             return Ok(meta);
         }
 
-        let lane = self.session_lifecycle_lane(session_id);
-        let _permit = lane.lock().await;
+        let (result, newly_inserted) = {
+            let lane = self.session_lifecycle_lane(session_id);
+            let _permit = lane.lock().await;
 
-        // 拿到 lane 后再查一次:前一个 opener 可能已经完成了插入。
-        if let Some(meta) = self.sessions.read().get(session_id).cloned() {
-            return Ok(meta);
-        }
-
-        // 磁盘打开与 projection 恢复可能较慢；不得持 `sessions` 写锁跨越 await，
-        // 否则会阻塞同实例上的 append，并在 Windows 上与未释放的
-        // EventLog 句柄争用同一 JSONL 文件。
-        let dir = self.existing_session_dir(session_id).await?;
-        let owner_lease = SessionOwnerLease::acquire(&dir, &self.owner).await?;
-        let log_path = Self::event_log_path(&dir, session_id);
-        let index = Arc::clone(&self.index);
-        let dir_for_index = dir.clone();
-        let (log, projection, indexed_on_open) = EventLog::open_with_projection_and_hook(
-            log_path,
-            session_id.clone(),
-            move |model, stamp| {
-                let settled = !model.needs_startup_repair();
-                index.upsert_if_stale_with(
-                    &model.identity.session_id,
-                    &dir_for_index,
-                    settled,
-                    &stamp,
-                    || IndexedSessionUpsert {
-                        session_dir: dir_for_index.clone(),
-                        settled,
-                        stamp: stamp.clone(),
-                        summary: model.to_summary(),
-                        search_text: extract_search_text_from_model(model),
-                    },
-                )
-            },
-        )
-        .await?;
-        let opened = Arc::new(SessionMeta::new(
-            dir,
-            owner_lease,
-            log,
-            projection,
-            indexed_on_open,
-        ));
-
-        let result = {
-            let mut sessions = self.sessions.write();
-            if let Some(meta) = sessions.get(session_id) {
-                Arc::clone(meta)
-            } else {
-                sessions.insert(session_id.clone(), Arc::clone(&opened));
-                opened
+            // 拿到 lane 后再查一次:前一个 opener 可能已经完成了插入。
+            if let Some(meta) = self.sessions.read().get(session_id).cloned() {
+                let (tick, elapsed_ms) = self.next_access_stamp();
+                meta.touch(tick, elapsed_ms);
+                return Ok(meta);
             }
+
+            // 磁盘打开与 projection 恢复可能较慢；不得持 `sessions` 写锁跨越 await，
+            // 否则会阻塞同实例上的 append，并在 Windows 上与未释放的
+            // EventLog 句柄争用同一 JSONL 文件。
+            let dir = self.existing_session_dir(session_id).await?;
+            let owner_lease = SessionOwnerLease::acquire(&dir, &self.owner).await?;
+            let log_path = Self::event_log_path(&dir, session_id);
+            let index = Arc::clone(&self.index);
+            let dir_for_index = dir.clone();
+            let (log, projection, indexed_on_open) = EventLog::open_with_projection_and_hook(
+                log_path,
+                session_id.clone(),
+                move |model, stamp| {
+                    let settled = !model.needs_startup_repair();
+                    index.upsert_if_stale_with(
+                        &model.identity.session_id,
+                        &dir_for_index,
+                        settled,
+                        &stamp,
+                        || IndexedSessionUpsert {
+                            session_dir: dir_for_index.clone(),
+                            settled,
+                            stamp: stamp.clone(),
+                            summary: model.to_summary(),
+                            search_text: extract_search_text_from_model(model),
+                        },
+                    )
+                },
+            )
+            .await?;
+            let (tick, elapsed_ms) = self.next_access_stamp();
+            let opened = Arc::new(SessionMeta::new(
+                dir,
+                owner_lease,
+                log,
+                projection,
+                indexed_on_open,
+                tick,
+                elapsed_ms,
+            ));
+
+            let (result, inserted) = {
+                let mut sessions = self.sessions.write();
+                if let Some(meta) = sessions.get(session_id) {
+                    meta.touch(tick, elapsed_ms);
+                    (Arc::clone(meta), false)
+                } else {
+                    sessions.insert(session_id.clone(), Arc::clone(&opened));
+                    (opened, true)
+                }
+            };
+            self.cold_summaries.write().remove(session_id);
+            (result, inserted)
         };
-        self.cold_summaries.write().remove(session_id);
+        if newly_inserted {
+            self.evict_cold_sessions(Some(session_id)).await;
+        }
         Ok(result)
     }
 }

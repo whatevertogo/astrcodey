@@ -71,6 +71,7 @@ pub(crate) async fn plan_auto_compaction(
     let provider_input_tokens = if estimated_input_tokens >= gate_floor {
         let request_messages = snapshot.request_messages(snapshot.messages.clone());
         try_provider_input_tokens(
+            host.session,
             host.hook_call.model(),
             host.llm,
             request_messages,

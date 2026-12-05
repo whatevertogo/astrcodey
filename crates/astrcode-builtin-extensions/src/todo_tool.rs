@@ -248,7 +248,6 @@ impl ProgressListStore {
     async fn replace(&self, submitted: Vec<ProgressItem>) -> Result<TodoWriteOutcome, String> {
         validate_items(&submitted)?;
 
-        let old_todos = self.load_items().await?;
         let verification_nudge_needed = needs_verification_nudge(&submitted);
         let new_todos = if submitted
             .iter()
@@ -259,7 +258,31 @@ impl ProgressListStore {
             submitted
         };
 
-        self.save_items(&new_todos).await?;
+        let next_progress = ProgressList {
+            schema_version: PROGRESS_SCHEMA_VERSION,
+            items: new_todos.clone(),
+            updated_at: now_utc(),
+        };
+        let old_todos = astrcode_extension_sdk::hostpaths::update_json_state_async(
+            self.root.join(PROGRESS_FILE),
+            move |current: Option<ProgressList>| {
+                let old_todos = match current {
+                    Some(progress) => {
+                        if progress.schema_version != PROGRESS_SCHEMA_VERSION {
+                            return Err(std::io::Error::other(format!(
+                                "unsupported progress list schema version {}",
+                                progress.schema_version
+                            )));
+                        }
+                        progress.items
+                    },
+                    None => Vec::new(),
+                };
+                Ok((Some(next_progress), old_todos))
+            },
+        )
+        .await
+        .map_err(|error| format!("replace progress list: {error}"))?;
 
         Ok(TodoWriteOutcome {
             old_todos,
@@ -290,20 +313,6 @@ impl ProgressListStore {
                 updated_at: now_utc(),
             }),
         }
-    }
-
-    async fn save_items(&self, items: &[ProgressItem]) -> Result<(), String> {
-        let progress = ProgressList {
-            schema_version: PROGRESS_SCHEMA_VERSION,
-            items: items.to_vec(),
-            updated_at: now_utc(),
-        };
-        astrcode_extension_sdk::hostpaths::write_json_state_async(
-            self.root.join(PROGRESS_FILE),
-            &progress,
-        )
-        .await
-        .map_err(|error| format!("save progress list: {error}"))
     }
 }
 

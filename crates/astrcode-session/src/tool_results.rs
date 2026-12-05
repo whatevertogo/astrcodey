@@ -25,7 +25,7 @@ pub(crate) struct ToolResultPreview {
 /// 是否可以把结果自动替换为持久化 artifact 摘要。
 pub(crate) fn should_auto_persist_tool_result(result: &ToolResult) -> bool {
     result.content.len() > TOOL_RESULT_INLINE_LIMIT_BYTES
-        && (result.is_error || ReadToolInlinePayload::parse_image(&result.content).is_none())
+        && (result.is_error || !ReadToolInlinePayload::is_inline_image_json(&result.content))
 }
 
 /// 为大工具结果生成摘要预览。

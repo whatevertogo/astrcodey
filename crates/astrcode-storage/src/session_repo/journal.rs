@@ -53,12 +53,14 @@ impl SessionEventJournal for FileSystemSessionRepository {
         let projection = replay(session_id.clone(), std::slice::from_ref(&stored_event))
             .map_err(invalid_event)?;
 
-        let meta = SessionMeta::new(dir, owner_lease, log, projection, false);
+        let (tick, elapsed_ms) = self.next_access_stamp();
+        let meta = SessionMeta::new(dir, owner_lease, log, projection, false, tick, elapsed_ms);
         meta.record_index_if_clean(&self.index, stamp).await;
         self.sessions
             .write()
             .insert(session_id.clone(), Arc::new(meta));
         self.cold_summaries.write().remove(&session_id);
+        self.evict_cold_sessions(Some(&session_id)).await;
 
         Ok(stored_event)
     }

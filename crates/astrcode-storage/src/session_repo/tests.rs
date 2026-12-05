@@ -1513,3 +1513,314 @@ async fn sqlite_index_rebuilds_from_jsonl_after_corruption_or_schema_bump() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn session_blobs_round_trip_survive_recycle_and_are_ignored_by_dir_scan() {
+    use crate::SessionBlobStore;
+
+    let dir = tempdir().unwrap();
+    let root_id = SessionId::new("blob-root");
+    let child_id = SessionId::new("blob-child");
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    repo.create_session(started_event(&root_id)).await.unwrap();
+    repo.create_session(started_event_with(
+        &child_id,
+        "/workspace",
+        "model-a",
+        Some(&root_id),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+
+    let root_payload = b"\x89PNG\r\n\x1a\nfake-root-png-payload".to_vec();
+    let child_payload = b"\x89PNG\r\n\x1a\nfake-child-png-payload".to_vec();
+    let first_ref = repo
+        .write_session_blob(&root_id, root_payload.clone())
+        .await
+        .unwrap();
+    let second_ref = repo
+        .write_session_blob(&root_id, root_payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(first_ref, second_ref);
+    assert_eq!(first_ref.byte_len, root_payload.len() as u64);
+
+    let child_ref = repo
+        .write_session_blob(&child_id, child_payload.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        repo.read_session_blob(&root_id, &first_ref.blob_id)
+            .await
+            .unwrap(),
+        root_payload
+    );
+    assert!(matches!(
+        repo.read_session_blob(&root_id, "../session-blob-root.jsonl")
+            .await,
+        Err(StorageError::InvalidId(_))
+    ));
+    drop(repo);
+
+    // Reopen and verify dir_scan skips `<session>/blobs/` without flagging corruption.
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let listing = reopened
+        .query_session_catalog(&SessionQuery {
+            include_subagents: true,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listing.summaries.len(), 2);
+    assert_eq!(listing.corrupt_log_count, 0);
+    assert_eq!(listing.unsupported_log_count, 0);
+
+    // Recycled child sessions still serve their content-addressed blobs for inspection.
+    reopened.recycle_session(&child_id).await.unwrap();
+    assert_eq!(
+        reopened
+            .read_session_blob(&child_id, &child_ref.blob_id)
+            .await
+            .unwrap(),
+        child_payload
+    );
+
+    // Hard delete removes the root session directory and its blobs together.
+    reopened.restore_session(&child_id).await.unwrap();
+    reopened.delete_session(&root_id).await.unwrap();
+    assert!(matches!(
+        reopened
+            .read_session_blob(&root_id, &first_ref.blob_id)
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_uncertain_sessions() {
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let s1 = SessionId::new("evict-s1");
+    let s2 = SessionId::new("evict-s2");
+    let s3 = SessionId::new("evict-s3");
+    let s_dirty = SessionId::new("evict-dirty");
+    let s_running = SessionId::new("evict-running");
+    let s_uncertain = SessionId::new("evict-uncertain");
+
+    let repo = FileSystemSessionRepository::with_projects_base_and_eviction(
+        dir.path().into(),
+        2,
+        Duration::from_secs(300),
+    );
+    repo.create_session(started_event(&s1)).await.unwrap();
+    repo.create_session(started_event(&s2)).await.unwrap();
+    assert_eq!(repo.cached_hot_session_count(), 2);
+
+    // Touch s1 so s2 becomes the LRU victim when s3 opens.
+    let _ = repo.session_read_model(&s1).await.unwrap();
+    repo.create_session(started_event(&s3)).await.unwrap();
+    assert_eq!(repo.cached_hot_session_count(), 2);
+    assert!(repo.sessions.read().contains_key(&s1));
+    assert!(!repo.sessions.read().contains_key(&s2));
+    assert!(repo.sessions.read().contains_key(&s3));
+
+    // Evicted s2 reopens seamlessly from disk and evicts s1.
+    assert_eq!(
+        repo.session_read_model(&s2)
+            .await
+            .unwrap()
+            .identity
+            .session_id,
+        s2
+    );
+    assert_eq!(repo.cached_hot_session_count(), 2);
+    assert!(!repo.sessions.read().contains_key(&s1));
+
+    // Dirty (unsynced), Running, and UncertainDurability sessions must NEVER be evicted.
+    repo.create_session(started_event(&s_dirty)).await.unwrap();
+    repo.append_event(DurableEvent::session(
+        s_dirty.clone(),
+        DurableEventPayload::ModelIdChanged {
+            model_id: "unsynced-model".into(),
+        },
+    ))
+    .await
+    .unwrap();
+
+    repo.create_session(started_event(&s_running))
+        .await
+        .unwrap();
+    repo.append_events_and_sync(vec![DurableEvent::turn(
+        s_running.clone(),
+        TurnId::from("turn-active"),
+        DurableEventPayload::TurnStarted,
+    )])
+    .await
+    .unwrap();
+
+    repo.create_session(started_event(&s_uncertain))
+        .await
+        .unwrap();
+    {
+        let meta = repo.get_or_open_meta(&s_uncertain).await.unwrap();
+        meta.log.fail_next_sync().await.unwrap();
+    }
+    assert!(
+        repo.append_events_and_sync(vec![user_event(&s_uncertain, "uncertain")])
+            .await
+            .is_err()
+    );
+
+    repo.evict_cold_sessions_for_test().await;
+    assert!(repo.sessions.read().contains_key(&s_dirty));
+    assert!(repo.sessions.read().contains_key(&s_running));
+    assert!(repo.sessions.read().contains_key(&s_uncertain));
+
+    // Syncing s_dirty makes it evictable again.
+    repo.sync_durable_events(&s_dirty).await.unwrap();
+    repo.evict_cold_sessions_for_test().await;
+    assert!(!repo.sessions.read().contains_key(&s_dirty));
+    assert!(repo.sessions.read().contains_key(&s_running));
+    assert!(repo.sessions.read().contains_key(&s_uncertain));
+    drop(repo);
+
+    // Idle TTL eviction releases `.astrcode-session-owner.lock` so another repository can open it.
+    let ttl_repo = FileSystemSessionRepository::with_projects_base_and_eviction(
+        dir.path().into(),
+        64,
+        Duration::ZERO,
+    );
+    let _ = ttl_repo.session_read_model(&s1).await.unwrap();
+    assert_eq!(ttl_repo.cached_hot_session_count(), 1);
+    ttl_repo.evict_cold_sessions_for_test().await;
+    assert_eq!(ttl_repo.cached_hot_session_count(), 0);
+
+    let second_repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    assert_eq!(
+        second_repo
+            .session_read_model(&s1)
+            .await
+            .unwrap()
+            .identity
+            .session_id,
+        s1
+    );
+}
+
+#[tokio::test]
+async fn query_session_catalog_steady_state_skips_disk_scans_and_heals_after_index_removal() {
+    let dir = tempdir().unwrap();
+    let s1 = SessionId::new("fast-cat-1");
+    let s2 = SessionId::new("fast-cat-2");
+    let s3 = SessionId::new("fast-cat-3");
+    let child = SessionId::new("fast-cat-child");
+
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    for (id, keyword) in [
+        (&s1, "alpha-needle"),
+        (&s2, "beta-needle"),
+        (&s3, "gamma-needle"),
+    ] {
+        repo.create_session(started_event_with(id, "/workspace", "model-a", None, None))
+            .await
+            .unwrap();
+        repo.append_events_and_sync(vec![user_event(id, keyword)])
+            .await
+            .unwrap();
+    }
+    repo.create_session(started_event_with(
+        &child,
+        "/workspace",
+        "model-a",
+        Some(&s1),
+        Some("subagent"),
+    ))
+    .await
+    .unwrap();
+    drop(repo);
+
+    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    assert_eq!(reopened.catalog_reconcile_run_count(), 0);
+
+    // First query reconciles disk -> SQLite once.
+    let initial = reopened
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(initial.total_count, 3);
+    assert_eq!(reopened.catalog_reconcile_run_count(), 1);
+
+    // Subsequent filtered, searched, and paginated queries stay on the SQLite fast path
+    // with zero extra directory scans or cold `.jsonl` LogStamp opens.
+    let search = reopened
+        .query_session_catalog(&SessionQuery {
+            text: Some("beta-needle".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(search.summaries.len(), 1);
+    assert_eq!(search.summaries[0].session_id, s2);
+
+    let page = reopened
+        .query_session_catalog(&SessionQuery {
+            limit: Some(2),
+            offset: 0,
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.summaries.len(), 2);
+    assert_eq!(page.total_count, 3);
+    assert!(page.has_more);
+
+    // In-process create + delete stay consistent on the fast path without full rescan.
+    let s4 = SessionId::new("fast-cat-4");
+    reopened
+        .create_session(started_event_with(&s4, "/workspace", "model-b", None, None))
+        .await
+        .unwrap();
+    reopened
+        .append_events_and_sync(vec![user_event(&s4, "delta-needle")])
+        .await
+        .unwrap();
+    let delta = reopened
+        .query_session_catalog(&SessionQuery {
+            text: Some("delta-needle".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(delta.summaries.len(), 1);
+    assert_eq!(delta.summaries[0].session_id, s4);
+
+    reopened.delete_session(&s3).await.unwrap();
+    let after_delete = reopened
+        .query_session_catalog(&SessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(after_delete.total_count, 3);
+    assert_eq!(
+        reopened.catalog_reconcile_run_count(),
+        1,
+        "steady-state queries must not re-run full disk scans"
+    );
+
+    // External deletion of the SQLite index triggers automatic self-healing rebuild.
+    let index_path = reopened.index.db_path().to_path_buf();
+    reopened.index.close_connection();
+    std::fs::remove_file(&index_path).unwrap();
+    let healed = reopened
+        .query_session_catalog(&SessionQuery {
+            text: Some("alpha-needle".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(healed.summaries.len(), 1);
+    assert_eq!(healed.summaries[0].session_id, s1);
+    assert_eq!(reopened.catalog_reconcile_run_count(), 2);
+}

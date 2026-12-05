@@ -1065,6 +1065,10 @@ impl TurnLoop {
         max_output_tokens: usize,
         cache_policy: LlmCachePolicy,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, TurnError> {
+        let send_messages = self
+            .session
+            .hydrate_messages_for_provider(send_messages)
+            .await?;
         let (eager_tools, deferred_tools) = if llm.supports_native_deferred_tools() {
             split_native_deferred_tools(tools, deferred_catalog, &send_messages)
         } else {
@@ -1144,11 +1148,14 @@ impl TurnLoop {
                 },
                 Err(error) => return Err(error),
             };
+            let attachments =
+                crate::session_blobs::externalize_attachments(&self.session, input.attachments)
+                    .await?;
             publisher
                 .durable(DurableEventPayload::UserMessage {
                     message_id: new_message_id(),
                     text,
-                    attachments: input.attachments,
+                    attachments,
                     accepted_seq: Some(accepted_seq),
                 })
                 .await?;

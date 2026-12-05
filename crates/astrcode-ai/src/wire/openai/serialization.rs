@@ -149,7 +149,7 @@ fn set_reasoning_content(obj: &mut serde_json::Value, reasoning_content: &Option
 fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
     let has_image = content
         .iter()
-        .any(|p| matches!(p, LlmContent::Image { .. }));
+        .any(|p| matches!(p, LlmContent::Image { .. } | LlmContent::BlobRef { .. }));
     if !has_image {
         let text = LlmContent::join_text(content, "");
         return serde_json::json!(text);
@@ -166,6 +166,10 @@ fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
                 } => Some(serde_json::json!({
                     "type": "image_url",
                     "image_url": {"url": format!("data:{};base64,{}", media_type, base64)}
+                })),
+                LlmContent::BlobRef { blob_id, .. } => Some(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[unhydrated blob: {blob_id}]")
                 })),
                 _ => None,
             })
@@ -251,6 +255,10 @@ fn responses_message_content(content: &[LlmContent], input: bool) -> serde_json:
                 } if input => Some(serde_json::json!({
                     "type": "input_image",
                     "image_url": format!("data:{};base64,{}", media_type, base64)
+                })),
+                LlmContent::BlobRef { blob_id, .. } if input => Some(serde_json::json!({
+                    "type": "input_text",
+                    "text": format!("[unhydrated blob: {blob_id}]")
                 })),
                 _ => None,
             })

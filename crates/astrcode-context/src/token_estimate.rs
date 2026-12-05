@@ -92,6 +92,19 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
             // Base64 是 ASCII，字节长度等于字符数；视觉块 token 按上限封顶避免数 MB 图虚高。
             estimate_char_tokens(base64.len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
         },
+        LlmContent::BlobRef {
+            media_type,
+            byte_len,
+            ..
+        } => {
+            let bytes = usize::try_from(*byte_len).unwrap_or(usize::MAX);
+            if media_type.starts_with("image/") {
+                let base64_len = bytes.div_ceil(3).saturating_mul(4);
+                estimate_char_tokens(base64_len).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
+            } else {
+                estimate_char_tokens(bytes).max(1)
+            }
+        },
         LlmContent::ToolCall {
             call_id,
             name,
@@ -112,11 +125,12 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
             content,
             ..
         } => {
-            let content_tokens = if ReadToolInlinePayload::is_inline_image_json(content) {
-                estimate_char_tokens(content.len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
-            } else {
-                estimate_text_tokens(content)
-            };
+            let content_tokens =
+                if let Some(base64_len) = ReadToolInlinePayload::estimated_base64_len(content) {
+                    estimate_char_tokens(base64_len).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
+                } else {
+                    estimate_text_tokens(content)
+                };
             estimate_text_tokens(tool_call_id) + content_tokens
         },
         LlmContent::Thinking {

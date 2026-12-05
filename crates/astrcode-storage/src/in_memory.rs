@@ -12,6 +12,7 @@ use std::{
 };
 
 use astrcode_core::{
+    blob::{MAX_SESSION_BLOB_BYTES, SessionBlobRef, validate_blob_id},
     event::{DurableEvent, DurableEventPayload, StoredEvent},
     tool::ToolResultArtifactSlice,
     types::{Cursor, SessionId},
@@ -23,13 +24,14 @@ use parking_lot::Mutex;
 
 use crate::{
     EventConsumerCheckpointOutcome, EventConsumerCheckpointReset, EventConsumerFailureOutcome,
-    EventConsumerState, EventReader, SessionEventJournal, SessionPathResolver, SessionReader,
-    SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
+    EventConsumerState, EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver,
+    SessionReader, SessionStore, StorageError, ToolResultArtifactInput, ToolResultArtifactRef,
     ToolResultArtifactStore,
     event_consumer::{
         ConsumerStateEdit, validate_consumer_seq_bound, validate_event_consumer_id,
         validate_quarantine_after,
     },
+    session_blobs::blob_id_for_bytes,
     tool_artifacts::{slice_tool_result_content, tool_result_artifact_id},
     traits::parse_cursor,
 };
@@ -50,6 +52,7 @@ struct InMemorySession {
     events: Vec<StoredEvent>,
     projection: SessionReadModel,
     tool_results: HashMap<String, String>,
+    blobs: HashMap<String, Vec<u8>>,
     event_consumers: HashMap<String, EventConsumerState>,
 }
 
@@ -301,6 +304,7 @@ impl SessionEventJournal for InMemoryEventStore {
                 events: vec![stored.clone()],
                 projection,
                 tool_results: HashMap::new(),
+                blobs: HashMap::new(),
                 event_consumers: HashMap::new(),
             },
         );
@@ -366,6 +370,50 @@ impl SessionEventJournal for InMemoryEventStore {
             )));
         }
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBlobStore for InMemoryEventStore {
+    async fn write_session_blob(
+        &self,
+        session_id: &SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<SessionBlobRef, StorageError> {
+        if bytes.len() > MAX_SESSION_BLOB_BYTES {
+            return Err(StorageError::InvalidEvent(format!(
+                "session blob size {} exceeds maximum of {MAX_SESSION_BLOB_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        let blob_id = blob_id_for_bytes(&bytes);
+        let byte_len = u64::try_from(bytes.len()).map_err(|_| {
+            StorageError::InvalidEvent("session blob size exceeds u64 range".into())
+        })?;
+        let mut sessions = self.sessions.lock();
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
+        session.blobs.entry(blob_id.clone()).or_insert(bytes);
+        Ok(SessionBlobRef { blob_id, byte_len })
+    }
+
+    async fn read_session_blob(
+        &self,
+        session_id: &SessionId,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        validate_blob_id(blob_id).map_err(|message| StorageError::InvalidId(message.into()))?;
+        let sessions = self.sessions.lock();
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
+        session.blobs.get(blob_id).cloned().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("session blob `{blob_id}` not found"),
+            ))
+        })
     }
 }
 

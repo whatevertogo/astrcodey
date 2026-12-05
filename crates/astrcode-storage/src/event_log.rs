@@ -1682,6 +1682,15 @@ impl EventLog {
         *self.shared.published.read()
     }
 
+    /// 非阻塞判断写端是否空闲且全部写入已确认落盘（无活跃 `WriteHandle`、无脏缓冲、无损坏）。
+    pub(crate) fn is_clean_for_eviction(&self) -> bool {
+        self.writer.try_lock().ok().is_some_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|writer| !writer.dirty && writer.poisoned.is_none())
+        })
+    }
+
     /// 从头重放给定已发布水印内的全部事件。
     pub(crate) async fn replay_all_at(
         &self,

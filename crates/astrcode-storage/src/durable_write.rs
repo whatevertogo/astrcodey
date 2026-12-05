@@ -1,8 +1,9 @@
 //! 落盘写原语:临时文件 + fsync + 原子 rename + 目录 fsync。
 //!
-//! 供需要崩溃一致性的持久化写共用(consumer state、config store)。
+//! 委托给 `astrcode_core::hostpaths` 唯一原子写实现，供需要崩溃一致性的持久化写共用
+//! (consumer state、config store、storage domains)。
 
-use std::{io::Write as _, path::Path};
+use std::path::Path;
 
 use crate::StorageError;
 
@@ -23,73 +24,11 @@ where
 
 /// 以「写临时文件 → fsync → rename → fsync 目录」的顺序替换 `path` 的内容。
 pub(crate) fn replace_durable_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent_created = !parent.exists();
-    std::fs::create_dir_all(parent)?;
-    if parent_created {
-        sync_directory(parent.parent())?;
-    }
-
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".astrcode-durable-")
-        .tempfile_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    persist_durable_temp(temporary, path)?;
-    sync_directory(Some(parent))
+    astrcode_core::hostpaths::write_file_atomic_bytes(path, bytes)
 }
 
-#[cfg(not(windows))]
-fn persist_durable_temp(temporary: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
-    temporary
-        .persist(path)
-        .map(|_| ())
-        .map_err(|error| error.error)
-}
-
-#[cfg(windows)]
-fn persist_durable_temp(
-    mut temporary: tempfile::NamedTempFile,
-    path: &Path,
-) -> std::io::Result<()> {
-    // Windows MoveFileExW can report transient ERROR_ACCESS_DENIED (5) or
-    // ERROR_SHARING_VIOLATION (32) under concurrent replacements on the same target path.
-    const MAX_ATTEMPTS: usize = 20;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-
-    for attempt in 0..MAX_ATTEMPTS {
-        match temporary.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(error)
-                if attempt + 1 < MAX_ATTEMPTS
-                    && (error.error.kind() == std::io::ErrorKind::PermissionDenied
-                        || error.error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) =>
-            {
-                temporary = error.file;
-                std::thread::sleep(std::time::Duration::from_millis(
-                    (attempt as u64 + 1).min(10),
-                ));
-            },
-            Err(error) => return Err(error.error),
-        }
-    }
-    unreachable!("loop always returns on the final attempt")
-}
-
-#[cfg(unix)]
 pub(crate) fn sync_directory(directory: Option<&Path>) -> std::io::Result<()> {
-    if let Some(directory) = directory {
-        std::fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn sync_directory(_directory: Option<&Path>) -> std::io::Result<()> {
-    Ok(())
+    astrcode_core::hostpaths::sync_directory(directory)
 }
 
 #[cfg(test)]

@@ -205,7 +205,7 @@ impl Session {
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
         let session_store_dir = self.session_store_dir().await?;
-        let UserInput { text, attachments } = input;
+        let UserInput { text, attachments } = self.externalize_user_input(input).await?;
         let envelope_state = self.read_model().await?;
         let (envelope_llm, envelope_selection) = runtime_generation
             .resolve_session_llm(&envelope_state.identity)

@@ -18,7 +18,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use super::{
     HttpState,
     auth::collect_allowed_origins,
-    conversation_timeline::EventLogConversationTimeline,
+    conversation_timeline::{
+        ConversationTimelineReader, EventLogConversationTimeline,
+        sqlite::SqliteConversationTimeline,
+    },
     routes::{
         config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
     },
@@ -45,10 +48,32 @@ pub fn router(server_app: Arc<ServerApp>) -> Router {
     router_parts(server_app)
 }
 
+fn build_conversation_timeline(
+    event_store: Arc<dyn astrcode_storage::SessionStore>,
+) -> Arc<dyn ConversationTimelineReader> {
+    if std::env::var("ASTRCODE_TIMELINE_BACKEND")
+        .ok()
+        .is_some_and(|value| value.eq_ignore_ascii_case("jsonl"))
+    {
+        return Arc::new(EventLogConversationTimeline::new(event_store));
+    }
+    #[cfg(any(test, feature = "testing"))]
+    {
+        Arc::new(SqliteConversationTimeline::in_memory(event_store))
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let projects_base = astrcode_core::config::defaults::astrcode_dir().join("projects");
+        Arc::new(SqliteConversationTimeline::open_in_projects_dir(
+            &projects_base,
+            event_store,
+        ))
+    }
+}
+
 fn router_parts(server_app: Arc<ServerApp>) -> Router {
-    let conversation_timeline = Arc::new(EventLogConversationTimeline::new(Arc::clone(
-        server_app.runtime().event_store(),
-    )));
+    let conversation_timeline =
+        build_conversation_timeline(Arc::clone(server_app.runtime().event_store()));
     let state = HttpState {
         app: server_app,
         conversation_timeline,
@@ -87,6 +112,10 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route(
             "/api/sessions/{id}/conversation/items",
             get(sessions::conversation_items),
+        )
+        .route(
+            "/api/sessions/{id}/blobs/{blob_id}",
+            get(sessions::get_session_blob),
         )
         .route(
             "/api/sessions/{id}/tools",

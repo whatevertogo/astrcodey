@@ -106,11 +106,11 @@ impl From<MessageAttachment> for PromptAttachmentDto {
 
 impl From<PromptAttachmentDto> for MessageAttachment {
     fn from(attachment: PromptAttachmentDto) -> Self {
-        Self {
-            filename: attachment.filename,
-            content: attachment.content,
-            media_type: attachment.media_type,
-        }
+        Self::inline(
+            attachment.filename,
+            attachment.content,
+            attachment.media_type,
+        )
     }
 }
 

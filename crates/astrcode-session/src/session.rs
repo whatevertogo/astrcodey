@@ -138,6 +138,41 @@ impl Session {
             .write_tool_result_artifact(self.id(), artifact)
             .await?)
     }
+
+    pub(crate) async fn write_session_blob(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<astrcode_core::blob::SessionBlobRef, SessionError> {
+        Ok(self
+            .runtime
+            .store()
+            .write_session_blob(self.id(), bytes)
+            .await?)
+    }
+
+    pub(crate) async fn read_session_blob(&self, blob_id: &str) -> Result<Vec<u8>, SessionError> {
+        Ok(self
+            .runtime
+            .store()
+            .read_session_blob(self.id(), blob_id)
+            .await?)
+    }
+
+    /// Externalize eligible attachments in `input` into `<session>/blobs/` before durable logging.
+    pub async fn externalize_user_input(
+        &self,
+        input: astrcode_core::user_input::UserInput,
+    ) -> Result<astrcode_core::user_input::UserInput, SessionError> {
+        crate::session_blobs::externalize_user_input(self, input).await
+    }
+
+    /// Hydrate any blob-referenced attachments or image tool results for outbound LLM calls.
+    pub(crate) async fn hydrate_messages_for_provider(
+        &self,
+        messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
+    ) -> Result<Vec<Arc<astrcode_core::llm::LlmMessage>>, SessionError> {
+        crate::session_blobs::hydrate_messages_for_provider(self, messages).await
+    }
 }
 
 // ── Event emission ──

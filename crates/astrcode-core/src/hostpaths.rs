@@ -30,12 +30,27 @@ pub fn write_file_atomic(path: &Path, content: &str) -> io::Result<()> {
 
 #[doc(hidden)]
 pub fn write_file_atomic_bytes(path: &Path, content: &[u8]) -> io::Result<()> {
+    write_file_atomic_bytes_with_mode(path, content, None)
+}
+
+/// Atomically replace `path` with `content` (`write -> flush -> sync_all -> rename -> dir sync`),
+/// optionally applying a Unix permission mode (`0o600`, etc.) to the temporary file before commit.
+#[doc(hidden)]
+pub fn write_file_atomic_bytes_with_mode(
+    path: &Path,
+    content: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let parent_created = !parent.exists();
     std::fs::create_dir_all(parent)?;
-    let (mut temporary, temporary_path) = create_atomic_write_file(parent)?;
+    if parent_created {
+        sync_directory(parent.parent().filter(|p| !p.as_os_str().is_empty()))?;
+    }
+    let (mut temporary, temporary_path) = create_atomic_write_file(parent, unix_mode)?;
     let write_result = temporary
         .write_all(content)
         .and_then(|()| temporary.flush())
@@ -49,6 +64,21 @@ pub fn write_file_atomic_bytes(path: &Path, content: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(temporary_path);
         return Err(error);
     }
+    sync_directory(Some(parent))
+}
+
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn sync_directory(directory: Option<&Path>) -> io::Result<()> {
+    if let Some(directory) = directory.filter(|d| !d.as_os_str().is_empty()) {
+        File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[doc(hidden)]
+pub fn sync_directory(_directory: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
@@ -110,11 +140,21 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
 
 static NEXT_ATOMIC_WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
-fn create_atomic_write_file(parent: &Path) -> io::Result<(File, PathBuf)> {
+fn create_atomic_write_file(parent: &Path, unix_mode: Option<u32>) -> io::Result<(File, PathBuf)> {
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
     for _ in 0..100 {
         let id = NEXT_ATOMIC_WRITE_ID.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(".astrcode-write-{}-{id}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(mode);
+        }
+        match options.open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
             Err(error) => return Err(error),

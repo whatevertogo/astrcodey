@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeSet,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -8,8 +7,6 @@ use astrcode_core::permission::ApprovalDecision;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
-
-const APPROVAL_HISTORY_TEMPFILE_PREFIX: &str = ".approval-history.";
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,30 +186,17 @@ fn replace_history_file(path: &Path, content: &[u8]) -> Result<(), ApprovalHisto
             "path has no parent directory",
         )
     })?;
+    let parent_created = !parent.exists();
     std::fs::create_dir_all(parent)
         .map_err(|error| ApprovalHistoryError::new("create directory for", path, error))?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(APPROVAL_HISTORY_TEMPFILE_PREFIX);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    if parent_created {
+        astrcode_core::hostpaths::sync_directory(
+            parent.parent().filter(|p| !p.as_os_str().is_empty()),
+        )
+        .map_err(|error| ApprovalHistoryError::new("sync directory for", path, error))?;
     }
-
-    let mut temporary = builder
-        .tempfile_in(parent)
-        .map_err(|error| ApprovalHistoryError::new("create temporary file for", path, error))?;
-    temporary
-        .write_all(content)
-        .map_err(|error| ApprovalHistoryError::new("write", path, error))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| ApprovalHistoryError::new("sync", path, error))?;
-    temporary
-        .persist(path)
-        .map(|_| ())
-        .map_err(|error| ApprovalHistoryError::new("replace", path, error.error))
+    astrcode_core::hostpaths::write_file_atomic_bytes_with_mode(path, content, Some(0o600))
+        .map_err(|error| ApprovalHistoryError::new("replace", path, error))
 }
 
 fn display_optional_path(path: Option<&Path>) -> String {

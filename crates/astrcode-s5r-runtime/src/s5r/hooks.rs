@@ -251,11 +251,7 @@ impl From<&MessageAttachment> for MessageAttachmentDto {
 
 impl From<MessageAttachmentDto> for MessageAttachment {
     fn from(dto: MessageAttachmentDto) -> Self {
-        Self {
-            filename: dto.filename,
-            content: dto.content,
-            media_type: dto.media_type,
-        }
+        Self::inline(dto.filename, dto.content, dto.media_type)
     }
 }
 

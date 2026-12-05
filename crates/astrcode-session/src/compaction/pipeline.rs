@@ -215,6 +215,7 @@ impl CompactionPipeline<'_> {
                 keep_recent_turns,
                 |compact_request| {
                     request_compact_summary(
+                        Some(self.session.clone()),
                         Arc::clone(&self.llm),
                         compact_request,
                         self.tools.to_vec(),
@@ -257,10 +258,7 @@ impl CompactionPipeline<'_> {
         let reusable_pre_tokens = (source_snapshot.messages.len() == self.pre_hook_messages.len())
             .then_some(self.pre_tokens_hint)
             .flatten();
-        update_compaction_token_counts(
-            self.hook_call.model(),
-            &self.llm,
-            self.tools,
+        self.update_compaction_token_counts(
             &source_snapshot,
             &mut compaction,
             reusable_pre_tokens,
@@ -304,9 +302,59 @@ impl CompactionPipeline<'_> {
             llm_attempt: execution.llm_attempt,
         }
     }
+
+    async fn update_compaction_token_counts(
+        &self,
+        snapshot: &ContextSnapshot,
+        compaction: &mut CompactResult,
+        reusable_pre_tokens: Option<usize>,
+        cancellation: &CancellationToken,
+    ) {
+        let model_selection = self.hook_call.model();
+        let compacted_messages = compaction
+            .summary_messages
+            .iter()
+            .chain(&compaction.retained_messages)
+            .map(|message| Arc::new(message.clone()))
+            .collect();
+        let pre_fut = async {
+            match reusable_pre_tokens {
+                Some(tokens) => Some(tokens),
+                None => {
+                    try_provider_input_tokens(
+                        self.session,
+                        model_selection,
+                        &self.llm,
+                        snapshot.request_messages(snapshot.messages.clone()),
+                        self.tools,
+                        "compact_pre_tokens",
+                        cancellation,
+                    )
+                    .await
+                },
+            }
+        };
+        let post_fut = try_provider_input_tokens(
+            self.session,
+            model_selection,
+            &self.llm,
+            snapshot.request_messages(compacted_messages),
+            self.tools,
+            "compact_post_tokens",
+            cancellation,
+        );
+        let (pre_tokens, post_tokens) = tokio::join!(pre_fut, post_fut);
+        if let Some(tokens) = pre_tokens {
+            compaction.pre_tokens = tokens;
+        }
+        if let Some(tokens) = post_tokens {
+            compaction.post_tokens = tokens;
+        }
+    }
 }
 
 pub(crate) async fn try_provider_input_tokens(
+    session: &Session,
     model_selection: &ModelSelection,
     llm: &Arc<dyn LlmProvider>,
     messages: Vec<Arc<LlmMessage>>,
@@ -317,6 +365,19 @@ pub(crate) async fn try_provider_input_tokens(
     if cancellation.is_cancelled() {
         return None;
     }
+    let messages = match session.hydrate_messages_for_provider(messages).await {
+        Ok(messages) => messages,
+        Err(error) => {
+            tracing::warn!(
+                provider = %model_selection.provider_kind,
+                model = %model_selection.model,
+                stage,
+                error = %error,
+                "failed to hydrate session blobs before count_tokens; falling back to local estimate"
+            );
+            return None;
+        },
+    };
     tracing::debug!(
         target: "astrcode::perf",
         stage,
@@ -352,54 +413,6 @@ pub(crate) async fn try_provider_input_tokens(
             );
             None
         },
-    }
-}
-
-async fn update_compaction_token_counts(
-    model_selection: &ModelSelection,
-    llm: &Arc<dyn LlmProvider>,
-    tools: &[ToolDefinition],
-    snapshot: &ContextSnapshot,
-    compaction: &mut CompactResult,
-    reusable_pre_tokens: Option<usize>,
-    cancellation: &CancellationToken,
-) {
-    let compacted_messages = compaction
-        .summary_messages
-        .iter()
-        .chain(&compaction.retained_messages)
-        .map(|message| Arc::new(message.clone()))
-        .collect();
-    let pre_fut = async {
-        match reusable_pre_tokens {
-            Some(tokens) => Some(tokens),
-            None => {
-                try_provider_input_tokens(
-                    model_selection,
-                    llm,
-                    snapshot.request_messages(snapshot.messages.clone()),
-                    tools,
-                    "compact_pre_tokens",
-                    cancellation,
-                )
-                .await
-            },
-        }
-    };
-    let post_fut = try_provider_input_tokens(
-        model_selection,
-        llm,
-        snapshot.request_messages(compacted_messages),
-        tools,
-        "compact_post_tokens",
-        cancellation,
-    );
-    let (pre_tokens, post_tokens) = tokio::join!(pre_fut, post_fut);
-    if let Some(tokens) = pre_tokens {
-        compaction.pre_tokens = tokens;
-    }
-    if let Some(tokens) = post_tokens {
-        compaction.post_tokens = tokens;
     }
 }
 
@@ -458,6 +471,7 @@ async fn dispatch_post_compact(
 }
 
 async fn request_compact_summary(
+    session: Option<Session>,
     llm: Arc<dyn LlmProvider>,
     compact_request: CompactLlmRequest,
     tools: Vec<ToolDefinition>,
@@ -467,6 +481,13 @@ async fn request_compact_summary(
 ) -> Result<String, CompactError> {
     let messages: Vec<Arc<LlmMessage>> =
         compact_request.messages.into_iter().map(Arc::new).collect();
+    let messages = match session {
+        Some(session) => session
+            .hydrate_messages_for_provider(messages)
+            .await
+            .map_err(|error| CompactError::Llm(LlmError::transport(error.to_string())))?,
+        None => messages,
+    };
     let (tools, deferred_tools, cache_policy) = match compact_request.durable_prefix_len {
         Some(durable_prefix_len) => {
             let (eager, deferred) = if llm.supports_native_deferred_tools() {

@@ -2126,7 +2126,7 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
         }]
     })
     .to_string();
-    let response = post_json_owned(app, &prompt_uri, body).await;
+    let response = post_json_owned(app.clone(), &prompt_uri, body).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let events = runtime
@@ -2142,13 +2142,96 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
         })
         .expect("prompt must persist a user message");
     assert_eq!(attachments.len(), 1);
+    assert!(
+        attachments[0].content.is_empty(),
+        "persisted UserMessage must externalize image bytes instead of storing base64 inline"
+    );
+    let blob_ref = attachments[0]
+        .blob_ref
+        .as_ref()
+        .expect("image attachment must carry a session blob reference");
 
-    let stored = base64::engine::general_purpose::STANDARD
-        .decode(&attachments[0].content)
+    let stored_bytes = runtime
+        .event_store()
+        .read_session_blob(&SessionId::new(&session_id), &blob_ref.blob_id)
+        .await
         .unwrap();
-    let stored = image::load_from_memory(&stored).unwrap();
+    assert_eq!(stored_bytes.len() as u64, blob_ref.byte_len);
+    let stored = image::load_from_memory(&stored_bytes).unwrap();
     assert!(stored.width() <= 2_048);
     assert!(stored.height() <= 2_048);
+
+    // Direct blob route serves the exact content-addressed bytes.
+    let blob_uri = format!("/api/sessions/{session_id}/blobs/{}", blob_ref.blob_id);
+    let blob_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&blob_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blob_response.status(), StatusCode::OK);
+    assert_eq!(
+        blob_response
+            .headers()
+            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(body_bytes(blob_response).await, stored_bytes);
+
+    // Invalid blob IDs must be rejected with 400 Bad Request at the HTTP boundary.
+    let invalid_blob_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/blobs/not-a-valid-blob"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_blob_response.status(), StatusCode::BAD_REQUEST);
+
+    // Snapshot & timeline routes hydrate the attachment for Web UI rendering.
+    let snapshot_uri = format!("/api/sessions/{session_id}/conversation");
+    let snapshot_dto: ConversationSnapshotResponseDto = get_json(app.clone(), &snapshot_uri).await;
+    let user_block = snapshot_dto
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            ConversationBlockDto::User { attachments, .. } => Some(attachments),
+            _ => None,
+        })
+        .expect("snapshot must contain hydrated user block");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&user_block[0].content)
+            .unwrap(),
+        stored_bytes
+    );
+
+    let items_uri = format!("/api/sessions/{session_id}/conversation/items");
+    let items_dto: ConversationItemsPageResponseDto = get_json(app, &items_uri).await;
+    let timeline_attachments = items_dto
+        .items
+        .iter()
+        .find_map(|block| match block {
+            ConversationBlockDto::User { attachments, .. } => Some(attachments),
+            _ => None,
+        })
+        .expect("timeline page must contain hydrated user block");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&timeline_attachments[0].content)
+            .unwrap(),
+        stored_bytes
+    );
 }
 
 #[tokio::test]
@@ -2200,6 +2283,8 @@ async fn inject_route_writes_mid_turn_user_message() {
     assert_eq!(accepted.attachments.len(), 1);
     assert_eq!(accepted.attachments[0].filename, "steer.png");
     assert_eq!(accepted.attachments[0].media_type, "image/png");
+    assert!(accepted.attachments[0].content.is_empty());
+    assert!(accepted.attachments[0].blob_ref.is_some());
 }
 
 #[tokio::test]
@@ -4149,7 +4234,7 @@ async fn get_json<T: serde::de::DeserializeOwned>(app: Router, uri: &str) -> T {
 }
 
 async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
-    to_bytes(response.into_body(), 64 * 1024)
+    to_bytes(response.into_body(), 2 * 1024 * 1024)
         .await
         .unwrap()
         .to_vec()
@@ -4306,6 +4391,25 @@ impl SessionEventJournal for TestEventStore {
         events: Vec<DurableEvent>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         self.inner.append_events(events).await
+    }
+}
+
+#[async_trait::async_trait]
+impl astrcode_storage::SessionBlobStore for TestEventStore {
+    async fn write_session_blob(
+        &self,
+        session_id: &SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<astrcode_core::blob::SessionBlobRef, StorageError> {
+        self.inner.write_session_blob(session_id, bytes).await
+    }
+
+    async fn read_session_blob(
+        &self,
+        session_id: &SessionId,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.read_session_blob(session_id, blob_id).await
     }
 }
 

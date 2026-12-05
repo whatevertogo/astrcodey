@@ -1727,3 +1727,183 @@ async fn provider_request_error_retries_with_override_and_skips_context_window_e
         "unresolved fallback model must not retry the already-failed primary model"
     );
 }
+
+#[tokio::test]
+async fn externalizes_user_and_tool_images_into_session_blobs_and_hydrates_for_provider() {
+    use astrcode_core::{
+        llm::LlmContent, message_attachment::MessageAttachment,
+        tool::read_image::ReadToolInlinePayload,
+    };
+    use astrcode_storage::SessionBlobStore;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+    let user_raw = b"\x89PNG\r\n\x1a\nuser-image-payload".to_vec();
+    let user_b64 = BASE64_STANDARD.encode(&user_raw);
+    let tool_raw = b"\x89PNG\r\n\x1a\ntool-read-image-payload".to_vec();
+    let tool_b64 = BASE64_STANDARD.encode(&tool_raw);
+
+    struct CapturingImageLlm {
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CapturingImageLlm {
+        fn model_limits(&self) -> ModelLimits {
+            ModelLimits::testing(16_384)
+        }
+
+        async fn generate_request(
+            &self,
+            request: LlmRequest,
+        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+            let mut guard = self.requests.lock().unwrap();
+            let call_index = guard.len();
+            guard.push(request);
+            drop(guard);
+
+            let (tx, rx) = mpsc::unbounded_channel();
+            if call_index == 0 {
+                let _ = tx.send(LlmEvent::ToolCallStart {
+                    call_id: "call-img-1".into(),
+                    name: "read_image".into(),
+                    arguments: "{}".into(),
+                });
+                let _ = tx.send(LlmEvent::Done {
+                    finish_reason: "tool_calls".into(),
+                });
+            } else {
+                let _ = tx.send(LlmEvent::ContentDelta {
+                    delta: "both images verified".into(),
+                });
+                let _ = tx.send(LlmEvent::Done {
+                    finish_reason: "stop".into(),
+                });
+            }
+            Ok(rx)
+        }
+    }
+
+    let llm = Arc::new(CapturingImageLlm {
+        requests: Mutex::new(Vec::new()),
+    });
+    let tool_payload = ReadToolInlinePayload::image("image/png", tool_b64.clone())
+        .to_content_string()
+        .unwrap();
+    let tool = Arc::new(PlannedEchoTool {
+        name: "read_image",
+        mode: ExecutionMode::Parallel,
+        plan_resources: Vec::new(),
+        calls: Arc::new(AtomicUsize::new(0)),
+        payload: tool_payload,
+        panic_message: None,
+        gate: None,
+    });
+
+    let harness = TestSessionBuilder::new(llm.clone())
+        .tool_catalog(Arc::new(StaticCatalog(vec![tool])))
+        .build()
+        .await;
+
+    let turn = harness
+        .submit(
+            UserInput {
+                text: "inspect images".into(),
+                attachments: vec![MessageAttachment::image_png("prompt.png", user_b64.clone())],
+            },
+            new_turn_id(),
+            None,
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(turn.output.unwrap().text, "both images verified");
+
+    // 1. Durable events must contain compact blob refs, never raw base64 payloads.
+    let events = harness.store.replay_events(harness.id()).await.unwrap();
+    let user_blob_ref = events
+        .iter()
+        .find_map(|stored| match &stored.event.payload {
+            DurableEventPayload::UserMessage { attachments, .. } => {
+                assert_eq!(attachments.len(), 1);
+                assert!(
+                    attachments[0].content.is_empty(),
+                    "durable UserMessage must not inline image base64"
+                );
+                attachments[0].blob_ref.clone()
+            },
+            _ => None,
+        })
+        .expect("UserMessage must carry externalized blob_ref");
+    assert_eq!(
+        harness
+            .store
+            .read_session_blob(harness.id(), &user_blob_ref.blob_id)
+            .await
+            .unwrap(),
+        user_raw
+    );
+
+    let (tool_blob_id, tool_media_type, tool_byte_len) = events
+        .iter()
+        .find_map(|stored| match &stored.event.payload {
+            DurableEventPayload::ToolCallSettled { result, .. } => {
+                assert!(
+                    ReadToolInlinePayload::parse_image(&result.content).is_none(),
+                    "durable ToolCallSettled must not inline image base64"
+                );
+                ReadToolInlinePayload::parse_image_blob(&result.content)
+            },
+            _ => None,
+        })
+        .expect("ToolCallSettled must carry image_blob reference");
+    assert_eq!(tool_media_type, "image/png");
+    assert_eq!(tool_byte_len, tool_raw.len() as u64);
+    assert_eq!(
+        harness
+            .store
+            .read_session_blob(harness.id(), &tool_blob_id)
+            .await
+            .unwrap(),
+        tool_raw
+    );
+
+    // 2. SessionReadModel keeps compact BlobRef in memory instead of megabytes of base64.
+    let read_model = harness.read_model().await.unwrap();
+    assert!(read_model.model_context.messages.iter().any(|entry| {
+        entry.message.content.iter().any(|block| {
+            matches!(
+                block,
+                LlmContent::BlobRef { blob_id, .. } if blob_id == &user_blob_ref.blob_id
+            )
+        })
+    }));
+
+    // 3. Outbound LlmRequests sent to provider must hydrate BOTH user & tool images to base64.
+    let captured = llm.requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].messages.iter().any(|msg| {
+        msg.content.iter().any(|block| {
+            matches!(
+                block,
+                LlmContent::Image {
+                    base64,
+                    media_type,
+                    filename,
+                } if base64 == &user_b64
+                    && media_type == "image/png"
+                    && filename.as_deref() == Some("prompt.png")
+            )
+        })
+    }));
+    assert!(captured[1].messages.iter().any(|msg| {
+        msg.content.iter().any(|block| match block {
+            LlmContent::ToolResult { content, .. } => {
+                ReadToolInlinePayload::parse_image(content)
+                    == Some((tool_b64.clone(), "image/png".into()))
+            },
+            _ => false,
+        })
+    }));
+}
