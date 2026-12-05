@@ -33,6 +33,7 @@ import type {
   ProfileDto,
   ProfileModelInputDto,
   PromptAttachmentDto,
+  PromptCacheRetentionDto,
   PromptSubmitResponse as PromptSubmitResponseDto,
   ProviderAuthSchemeDto,
   ProviderCatalogResponseDto,
@@ -319,6 +320,7 @@ export type ProfileView = ProfileDto
 
 export type ProviderWireFormat = ProviderWireFormatDto
 export type ProviderAuthScheme = ProviderAuthSchemeDto
+export type PromptCacheRetention = PromptCacheRetentionDto
 
 export type ConfigView = ConfigViewResponseDto
 

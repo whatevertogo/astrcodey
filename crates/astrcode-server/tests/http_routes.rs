@@ -496,6 +496,12 @@ async fn provider_catalog_route_returns_endpoint_presets() {
             .find(|provider| provider.id == provider_id)
             .expect("strict provider preset exists");
         assert!(provider.capabilities.strict_tool_use);
+        let expected_retention = (provider_id == "anthropic")
+            .then_some(astrcode_protocol::wire::PromptCacheRetentionDto::OneHour);
+        assert_eq!(
+            provider.capabilities.prompt_cache_retention,
+            expected_retention
+        );
     }
 
     let ark = catalog
@@ -509,6 +515,81 @@ async fn provider_catalog_route_returns_endpoint_presets() {
             .iter()
             .any(|endpoint| endpoint.base_url.as_deref()
                 == Some("https://ark.cn-beijing.volces.com/api/v3"))
+    );
+
+    // Claude 官方 API 省略 promptCacheRetention 时默认返回 1h，显式传 5m 后持久化覆盖。
+    let claude_create = serde_json::json!({
+        "name": "claude-official",
+        "providerKind": "anthropic",
+        "wireFormat": "anthropic_messages",
+        "authScheme": "x_api_key",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "apiKey": "env:ANTHROPIC_API_KEY",
+        "capabilities": {
+            "promptCacheKey": false,
+            "streamUsage": false,
+            "strictToolUse": true
+        },
+        "models": [{ "id": "claude-sonnet-4-6" }]
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(
+            router(Arc::clone(&runtime)),
+            "/api/config/profiles/upsert",
+            claude_create,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let cfg_default =
+        get_json::<serde_json::Value>(router(Arc::clone(&runtime)), "/api/config").await;
+    let claude_default = cfg_default["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "claude-official")
+        .unwrap();
+    assert_eq!(claude_default["capabilities"]["promptCacheRetention"], "1h");
+
+    let claude_5m = serde_json::json!({
+        "originalName": "claude-official",
+        "name": "claude-official",
+        "providerKind": "anthropic",
+        "wireFormat": "anthropic_messages",
+        "authScheme": "x_api_key",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "capabilities": {
+            "promptCacheKey": false,
+            "promptCacheRetention": "5m",
+            "streamUsage": false,
+            "strictToolUse": true
+        },
+        "models": [{ "id": "claude-sonnet-4-6" }]
+    })
+    .to_string();
+    assert_eq!(
+        post_json_owned(
+            router(Arc::clone(&runtime)),
+            "/api/config/profiles/upsert",
+            claude_5m,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let cfg_override =
+        get_json::<serde_json::Value>(router(Arc::clone(&runtime)), "/api/config").await;
+    let claude_override = cfg_override["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "claude-official")
+        .unwrap();
+    assert_eq!(
+        claude_override["capabilities"]["promptCacheRetention"],
+        "5m"
     );
 }
 

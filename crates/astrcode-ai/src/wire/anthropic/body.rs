@@ -1051,6 +1051,22 @@ mod tests {
         assert_eq!(merged_user[0]["cache_control"], expected_cc);
         assert_eq!(merged_user[1]["type"], "text");
         assert!(merged_user[1].get("cache_control").is_none());
+
+        // 显式 `5m` 时回退到标准 `{"type": "ephemeral"}`（不带 ttl）。
+        let body_5m = build_request_body(
+            AnthropicRequestConfig {
+                prompt_cache_retention: Some(PromptCacheRetention::FiveMinutes),
+                ..config
+            },
+            &messages,
+            &tools,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            body_5m["tools"][1]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
     }
 
     #[test]

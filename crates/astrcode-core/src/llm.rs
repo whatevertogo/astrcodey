@@ -962,6 +962,9 @@ impl LlmError {
 pub enum PromptCacheRetention {
     /// OpenAI 短期内存缓存。
     InMemory,
+    /// Anthropic 标准 5 分钟缓存 TTL（可用于在官方 Claude API 上显式关闭 `1h` 默认值）。
+    #[serde(rename = "5m")]
+    FiveMinutes,
     /// Anthropic 1 小时扩展缓存 TTL（`ttl: "1h"`）。
     #[serde(rename = "1h")]
     OneHour,

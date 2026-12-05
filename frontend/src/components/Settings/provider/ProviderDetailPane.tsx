@@ -9,6 +9,7 @@ import type {
   ModelTestResult,
   ProfileCapabilitiesDto,
   ProfileModelInputDto,
+  PromptCacheRetention,
   ProviderAuthScheme,
   ProviderSpecView,
   ProviderWireFormat,
@@ -48,6 +49,32 @@ const AUTH_SCHEME_OPTIONS: readonly ProviderAuthScheme[] = [
   'x_api_key',
   'none',
 ]
+
+const ANTHROPIC_CACHE_RETENTION_OPTIONS: readonly {
+  value: '' | PromptCacheRetention
+  label: string
+}[] = [
+  { value: '', label: '自动（官方 API 默认 1h，其他端点默认 5m）' },
+  { value: '1h', label: '1h（1 小时扩展缓存）' },
+  { value: '5m', label: '5m（5 分钟标准缓存）' },
+]
+
+const OPENAI_CACHE_RETENTION_OPTIONS: readonly {
+  value: '' | PromptCacheRetention
+  label: string
+}[] = [
+  { value: '', label: '默认（由服务端决定）' },
+  { value: 'in_memory', label: 'in_memory（短期内存缓存）' },
+  { value: '24h', label: '24h（24 小时扩展缓存）' },
+]
+
+function promptCacheRetentionOptionsForWireFormat(
+  wireFormat: ProviderWireFormat
+) {
+  return wireFormat === 'anthropic_messages'
+    ? ANTHROPIC_CACHE_RETENTION_OPTIONS
+    : OPENAI_CACHE_RETENTION_OPTIONS
+}
 
 interface ProviderDetailPaneProps {
   draft: ProviderDraftForm | null
@@ -322,11 +349,28 @@ export function ProviderDetailPane({
                   className={fieldInput}
                   value={draft.wireFormat}
                   disabled={busy}
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    const nextWireFormat = event.target
+                      .value as ProviderWireFormat
+                    const validValues = new Set(
+                      promptCacheRetentionOptionsForWireFormat(
+                        nextWireFormat
+                      ).map((opt) => opt.value)
+                    )
+                    const currentRetention =
+                      draft.capabilities.promptCacheRetention ?? ''
                     onChange({
-                      wireFormat: event.target.value as ProviderWireFormat,
+                      wireFormat: nextWireFormat,
+                      ...(currentRetention && !validValues.has(currentRetention)
+                        ? {
+                            capabilities: {
+                              ...draft.capabilities,
+                              promptCacheRetention: null,
+                            },
+                          }
+                        : {}),
                     })
-                  }
+                  }}
                 >
                   {WIRE_FORMAT_OPTIONS.map((format) => (
                     <option key={format} value={format}>
@@ -419,6 +463,36 @@ export function ProviderDetailPane({
                   }
                 />
               </label>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-[12px] font-medium text-text-secondary">
+                Prompt Cache Retention
+              </label>
+              <select
+                className={fieldInput}
+                value={draft.capabilities.promptCacheRetention ?? ''}
+                disabled={busy}
+                onChange={(event) => {
+                  const value = event.target.value
+                  onChange({
+                    capabilities: {
+                      ...draft.capabilities,
+                      promptCacheRetention: value
+                        ? (value as PromptCacheRetention)
+                        : null,
+                    },
+                  })
+                }}
+              >
+                {promptCacheRetentionOptionsForWireFormat(draft.wireFormat).map(
+                  (option) => (
+                    <option key={option.value || 'auto'} value={option.value}>
+                      {option.label}
+                    </option>
+                  )
+                )}
+              </select>
             </div>
           </div>
         </details>

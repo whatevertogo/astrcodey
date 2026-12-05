@@ -3,7 +3,7 @@
 use astrcode_core::{
     config::{
         Config, ModelConfig, ModelOptionsConfig, Profile, ProviderAuthScheme, ProviderCapabilities,
-        ProviderSpec, ProviderWireFormat, builtin_provider_catalog,
+        ProviderSpec, ProviderWireFormat, builtin_provider_catalog, default_prompt_cache_retention,
         default_supports_prompt_cache_key, profile_has_resolvable_api_key,
         resolve_thinking_capability,
     },
@@ -57,6 +57,11 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
                 prompt_cache_key: p.capabilities.supports_prompt_cache_key.unwrap_or_else(|| {
                     default_supports_prompt_cache_key(&p.base_url, p.wire_format)
                 }),
+                prompt_cache_retention: p
+                    .capabilities
+                    .prompt_cache_retention
+                    .or_else(|| default_prompt_cache_retention(&p.base_url, p.wire_format))
+                    .map(Into::into),
                 stream_usage: p.capabilities.supports_stream_usage.unwrap_or(false),
                 strict_tool_use: p.capabilities.supports_strict_tool_use.unwrap_or(false),
             },
@@ -420,6 +425,7 @@ fn provider_spec_to_dto(spec: &ProviderSpec) -> ProviderSpecDto {
             .collect(),
         capabilities: ProviderSpecCapabilitiesDto {
             prompt_cache_key: spec.capabilities.prompt_cache_key,
+            prompt_cache_retention: spec.capabilities.prompt_cache_retention.map(Into::into),
             stream_usage: spec.capabilities.stream_usage,
             reasoning_effort: spec.capabilities.reasoning_effort,
             strict_tool_use: spec.capabilities.strict_tool_use,
@@ -559,11 +565,17 @@ pub(in crate::http) async fn upsert_profile_route(
         };
 
         let capabilities = if let Some(caps) = caps_dto {
+            let default_cache_key = default_supports_prompt_cache_key(&base_url, wire_format);
+            let supports_prompt_cache_key = if caps.prompt_cache_key {
+                Some(true)
+            } else if default_cache_key {
+                Some(false)
+            } else {
+                None
+            };
             ProviderCapabilities {
-                supports_prompt_cache_key: caps.prompt_cache_key.then_some(true),
-                prompt_cache_retention: existing_profile
-                    .as_ref()
-                    .and_then(|p| p.capabilities.prompt_cache_retention),
+                supports_prompt_cache_key,
+                prompt_cache_retention: caps.prompt_cache_retention.map(Into::into),
                 supports_stream_usage: caps.stream_usage.then_some(true),
                 supports_strict_tool_use: caps.strict_tool_use.then_some(true),
             }

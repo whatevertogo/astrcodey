@@ -7,7 +7,7 @@
 use astrcode_core::{
     config::{ProviderAuthScheme, ProviderWireFormat},
     event::{Phase, ToolOutputStream},
-    llm::LlmRole,
+    llm::{LlmRole, PromptCacheRetention},
     permission::{ApprovalDecision, ApprovalMode},
     tool::ToolOrigin,
 };
@@ -245,6 +245,26 @@ impl_bidirectional_wire_conversion!(ProviderAuthScheme => ProviderAuthSchemeDto 
     XApiKey,
 });
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheRetentionDto {
+    InMemory,
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "24h")]
+    TwentyFourHours,
+}
+
+impl_bidirectional_wire_conversion!(PromptCacheRetention => PromptCacheRetentionDto {
+    InMemory,
+    FiveMinutes,
+    OneHour,
+    TwentyFourHours,
+});
+
 /// User-facing thinking capability. Provider wire encoding remains an internal
 /// config/provider concern and is intentionally omitted from this DTO.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -418,6 +438,10 @@ mod tests {
         );
         assert_wire_values(ToolOutputStreamDto::ALL, &["stdout", "stderr"]);
         assert_wire_values(ProviderAuthSchemeDto::ALL, &["none", "bearer", "x_api_key"]);
+        assert_wire_values(
+            PromptCacheRetentionDto::ALL,
+            &["in_memory", "5m", "1h", "24h"],
+        );
         assert_wire_values(
             AgentSessionStatusDto::ALL,
             &["running", "completed", "failed"],

@@ -282,8 +282,8 @@ pub(crate) fn prompt_cache_retention_wire_value(
         (_, PromptCacheRetention::TwentyFourHours) => Some("24h"),
         (OpenAiApiMode::ChatCompletions, PromptCacheRetention::InMemory) => Some("in_memory"),
         (OpenAiApiMode::Responses, PromptCacheRetention::InMemory) => Some("in-memory"),
-        // `1h` 是 Anthropic 扩展缓存 TTL，OpenAI 线缆协议不接受该值。
-        (_, PromptCacheRetention::OneHour) => None,
+        // `5m` / `1h` 是 Anthropic 缓存 TTL，OpenAI 线缆协议不接受该值。
+        (_, PromptCacheRetention::FiveMinutes | PromptCacheRetention::OneHour) => None,
     }
 }
 
