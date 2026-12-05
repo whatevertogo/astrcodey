@@ -12,8 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 astrcode-server = { path = "../astrcode-server" }
+astrcode-runtime = { path = "../astrcode-runtime" }
+astrcode-context = { path = "../astrcode-context" }
+astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-core = { path = "../astrcode-core" }
-astrcode-protocol = { path = "../astrcode-protocol" }
 astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 serde_json = { workspace = true }

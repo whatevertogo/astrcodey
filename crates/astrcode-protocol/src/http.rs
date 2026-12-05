@@ -6,15 +6,14 @@
 use astrcode_core::{message_attachment::MessageAttachment, tool::SessionToolSelection};
 use serde::{Deserialize, Serialize};
 
+pub use crate::agent_session_link::{
+    AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto,
+};
 use crate::wire::{
     ApprovalDecisionDto, ApprovalModeDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
     ExtensionSourceDto, ExtensionStageStatusDto, PhaseDto, PromptCacheRetentionDto,
     ProviderAuthSchemeDto, ProviderWireFormatDto, ThinkingCapabilityDto, ToolOriginDto,
     ToolOutputStreamDto, impl_wire_values,
-};
-pub use crate::{
-    agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
-    events::KeybindingDto,
 };
 
 /// 本机运行中 server 的发现文件（`run.json`）。
@@ -254,6 +253,21 @@ pub struct SlashCommandListResponseDto {
     pub keybindings: Vec<KeybindingDto>,
     /// 插件注册的状态栏项（含初始值）。
     pub status_items: Vec<StatusItemDto>,
+}
+
+/// 插件注册的快捷键绑定。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeybindingDto {
+    /// 快捷键描述（如 "shift+tab"）。
+    pub key: String,
+    /// 触发的命令名（不含 `/`）。
+    pub command: String,
+    /// 命令参数。
+    pub arguments: String,
+    /// 人类可读描述。
+    pub description: String,
 }
 
 /// 状态栏项 DTO。

@@ -14,7 +14,7 @@ use super::{
     results::{
         ContinueAfterStopResult, HookResult, PostToolUseResult, PreCompactResult, PreToolUseResult,
         PreparedProviderContribution, ProviderRequestEffect, ProviderRequestErrorEffect,
-        ProviderResult, ToolInputTransformResult, UserMessageEnvelopeResult,
+        ToolInputTransformResult, UserMessageEnvelopeResult,
     },
     types::ExtensionError,
 };
@@ -46,16 +46,16 @@ pub trait PostToolUseHandler: Send + Sync {
     async fn handle(&self, ctx: PostToolUseContext) -> Result<PostToolUseResult, ExtensionError>;
 }
 
-/// Provider hook handler.
-#[async_trait::async_trait]
-pub trait ProviderHandler: Send + Sync {
-    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderResult, ExtensionError>;
-}
-
 /// Request-local rewrite handler invoked on `BeforeProviderRequest`.
 #[async_trait::async_trait]
 pub trait BeforeProviderRequestHandler: Send + Sync {
     async fn handle(&self, ctx: ProviderContext) -> Result<ProviderRequestEffect, ExtensionError>;
+}
+
+/// Advisory response observer invoked on `AfterProviderResponse`.
+#[async_trait::async_trait]
+pub trait AfterProviderResponseHandler: Send + Sync {
+    async fn handle(&self, ctx: ProviderContext) -> Result<(), ExtensionError>;
 }
 
 /// Recovery handler invoked when starting a provider stream fails pre-stream.

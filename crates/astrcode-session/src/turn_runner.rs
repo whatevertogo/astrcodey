@@ -20,7 +20,7 @@ use astrcode_core::{
         TurnEndReason,
     },
     hooks::{
-        ContinueAfterStopResult, LifecycleEvent, LlmErrorSummary, MessagesRewrite, ProviderEvent,
+        ContinueAfterStopResult, LifecycleEvent, LlmErrorSummary, MessagesRewrite,
         ProviderRequestChain, ProviderRequestErrorEffect, ProviderRequestId,
         RuntimeLifecycleContext, narrow_provider_tools, runtime_continue_after_stop_context,
         runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
@@ -1097,10 +1097,9 @@ impl TurnLoop {
             .map_payload(|payload| {
                 payload.with_response_meta(response_usage, response_finish_reason)
             });
-        // AfterProviderResponse 固定为 HookMode::Advisory，返回值不参与响应改写。
-        let _ = self
-            .extension_hooks
-            .emit_provider(ProviderEvent::AfterResponse, ctx)
+        // AfterProviderResponse 固定为 HookMode::Advisory，仅观测不改写。
+        self.extension_hooks
+            .notify_after_provider_response(ctx)
             .await?;
         Ok(())
     }

@@ -1760,128 +1760,46 @@ impl ExtensionView {
         entry.last_error = error;
     }
 
-    // ─── 类型化分发方法 ──────────────────────────────────────────────
-
-    /// 按确定顺序折叠所有工具参数变换。
-    pub(crate) async fn transform_tool_input(
+    async fn invoke_recorded<T, Fut>(
         &self,
-        mut ctx: RuntimePreToolUseContext,
-    ) -> Result<serde_json::Value, ExtensionError> {
-        for (extension_id, target, handler) in &self.index.tool_input_transform {
-            if !target.matches(ctx.tool_name()) {
-                continue;
-            }
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let handler = Arc::clone(handler);
-            match self
-                .run_recorded_hook(
-                    extension_id,
-                    "tool_input_transform",
-                    cancellation,
-                    handler.transform(handler_ctx),
-                )
-                .await?
-            {
-                ToolInputTransformResult::Unchanged => {},
-                ToolInputTransformResult::Replace { tool_input } => {
-                    replace_pre_tool_input(&mut ctx, tool_input);
-                },
-            }
-        }
-        Ok(ctx.tool_input().clone())
+        extension_id: &str,
+        hook_name: &'static str,
+        call_ctx: &RuntimeHookCallContext,
+        invoke: impl FnOnce(ExtensionCallContext) -> Fut,
+    ) -> Result<T, ExtensionError>
+    where
+        Fut: std::future::Future<Output = Result<T, ExtensionError>>,
+    {
+        let (call, cancellation) = self.make_hook_call_context(extension_id, call_ctx)?;
+        self.run_recorded_hook(extension_id, hook_name, cancellation, invoke(call))
+            .await
     }
 
-    /// 在同一份最终参数上组合所有 PreToolUse 准入决策。
-    pub(crate) async fn emit_pre_tool_use(
+    async fn invoke_by_mode<H, F, Fut, R>(
         &self,
-        ctx: RuntimePreToolUseContext,
-    ) -> Result<PreToolUseAdmission, ExtensionError> {
-        let mut requirements = Vec::new();
-        for (extension_id, target, handler) in &self.index.pre_tool_use {
-            if !target.matches(ctx.tool_name()) {
-                continue;
-            }
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let handler = Arc::clone(handler);
-            let result = self
-                .run_recorded_hook(
-                    extension_id,
-                    "pre_tool_use",
-                    cancellation,
-                    handler.handle(handler_ctx),
-                )
-                .await?;
-            match result {
-                PreToolUseResult::Block { reason } => {
-                    return Ok(PreToolUseAdmission::Block { reason });
-                },
-                PreToolUseResult::Ask { prompt, rule_key } => {
-                    requirements.push(PreToolUseRequirement {
-                        prompt,
-                        rule_key: rule_key
-                            .map(|rule_key| format!("extension:{extension_id}:{rule_key}")),
-                    });
-                },
-                PreToolUseResult::Allow => {},
-            }
-        }
-        if requirements.is_empty() {
-            Ok(PreToolUseAdmission::Allow)
-        } else {
-            Ok(PreToolUseAdmission::Ask { requirements })
-        }
-    }
-
-    /// PostToolUse 钩子分发。
-    pub(crate) async fn emit_post_tool_use(
-        &self,
-        ctx: RuntimePostToolUseContext,
-    ) -> Result<PostToolUseResult, ExtensionError> {
-        let index = &self.index;
-        let mut ctx = ctx;
-        let mut modified = false;
-
-        for (extension_id, mode, target, handler) in &index.post_tool_use {
-            if !target.matches(ctx.tool_name()) {
-                continue;
-            }
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let Some(result) = self
-                .dispatch_hook_by_mode(
-                    extension_id,
-                    ("post_tool_use", "post_tool_use"),
-                    *mode,
-                    handler,
-                    move |handler: Arc<dyn PostToolUseHandler>| async move {
-                        handler.handle(handler_ctx).await
-                    },
-                    cancellation,
-                )
-                .await?
-            else {
-                continue;
-            };
-            match result {
-                PostToolUseResult::Block { reason } => {
-                    return Ok(PostToolUseResult::Block { reason });
-                },
-                PostToolUseResult::ModifyResult { content } => {
-                    replace_post_tool_result(&mut ctx, content);
-                    modified = true;
-                },
-                PostToolUseResult::Allow => {},
-            }
-        }
-        if modified {
-            Ok(PostToolUseResult::ModifyResult {
-                content: ctx.tool_result().content.clone(),
-            })
-        } else {
-            Ok(PostToolUseResult::Allow)
-        }
+        extension_id: &str,
+        names: (&'static str, &'static str),
+        mode: HookMode,
+        handler: &Arc<H>,
+        call_ctx: &RuntimeHookCallContext,
+        invoke: impl FnOnce(ExtensionCallContext) -> F,
+    ) -> Result<Option<R>, ExtensionError>
+    where
+        H: ?Sized + Send + Sync + 'static,
+        F: FnOnce(Arc<H>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<R, ExtensionError>> + Send + 'static,
+        R: Send + 'static,
+    {
+        let (call, cancellation) = self.make_hook_call_context(extension_id, call_ctx)?;
+        self.dispatch_hook_by_mode(
+            extension_id,
+            names,
+            mode,
+            handler,
+            invoke(call),
+            cancellation,
+        )
+        .await
     }
 
     async fn run_before_provider_request_chain(
@@ -1890,18 +1808,19 @@ impl ExtensionView {
         chain: &mut ProviderRequestChain,
     ) -> Result<(), ExtensionError> {
         for (extension_id, mode, handler) in &self.index.before_provider_request {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, ctx);
             let Some(effect) = self
-                .dispatch_hook_by_mode(
+                .invoke_by_mode(
                     extension_id,
                     ("before_provider_request", "provider"),
                     *mode,
                     handler,
-                    move |handler: Arc<dyn BeforeProviderRequestHandler>| async move {
-                        handler.handle(handler_ctx).await
+                    ctx.call(),
+                    |call| {
+                        let handler_ctx = author_hook_context(call, ctx);
+                        move |handler: Arc<dyn BeforeProviderRequestHandler>| async move {
+                            handler.handle(handler_ctx).await
+                        }
                     },
-                    cancellation,
                 )
                 .await?
             else {
@@ -1913,133 +1832,6 @@ impl ExtensionView {
             }
         }
         Ok(())
-    }
-
-    /// Provider 钩子分发。
-    pub(crate) async fn emit_provider(
-        &self,
-        event: ProviderEvent,
-        ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, ExtensionError> {
-        match event {
-            ProviderEvent::BeforeRequest => {
-                let mut ctx = ctx;
-                let mut chain = ProviderRequestChain::default();
-                self.run_before_provider_request_chain(&mut ctx, &mut chain)
-                    .await?;
-                Ok(chain_into_provider_result(chain))
-            },
-            ProviderEvent::AfterResponse => {
-                // AfterResponse 固定为 HookMode::Advisory，仅观测并丢弃返回值。
-                for (extension_id, handler) in &self.index.after_provider_response {
-                    let (call, cancellation) =
-                        self.make_hook_call_context(extension_id, ctx.call())?;
-                    let handler_ctx = author_hook_context(call, &ctx);
-                    let _ = self
-                        .dispatch_hook_by_mode(
-                            extension_id,
-                            ("after_provider_response", "provider"),
-                            HookMode::Advisory,
-                            handler,
-                            move |handler: Arc<dyn ProviderHandler>| async move {
-                                handler.handle(handler_ctx).await
-                            },
-                            cancellation,
-                        )
-                        .await?;
-                }
-                Ok(ProviderResult::Allow)
-            },
-        }
-    }
-
-    /// Prepare request-local provider rewrites and contributions without consuming backing state.
-    pub(crate) async fn prepare_provider_request(
-        &self,
-        ctx: RuntimeProviderContext,
-    ) -> Result<ProviderRequestPreparation, ExtensionError> {
-        let mut ctx = ctx;
-        let mut chain = ProviderRequestChain::default();
-        self.run_before_provider_request_chain(&mut ctx, &mut chain)
-            .await?;
-        if chain.block_reason.is_some() {
-            return Ok(ProviderRequestPreparation::from_chain(
-                chain,
-                ProviderRequestAcknowledgements::default(),
-            ));
-        }
-
-        let mut acknowledgements = ProviderRequestAcknowledgements::default();
-        for (extension_id, handler) in &self.index.provider_contributions {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let Some(contribution) = self
-                .run_recorded_hook(
-                    extension_id,
-                    "provider_contribution_prepare",
-                    cancellation,
-                    handler.prepare(handler_ctx),
-                )
-                .await?
-            else {
-                continue;
-            };
-            let (contribution_id, effect) = contribution.into_parts();
-            let handler: Arc<dyn ProviderContributionHandler> = Arc::clone(handler);
-            acknowledgements.push_runtime(
-                extension_id.clone(),
-                Arc::new(handler) as Arc<dyn std::any::Any + Send + Sync>,
-                contribution_id,
-            );
-            let effect = match effect {
-                PreparedProviderEffect::Unchanged => continue,
-                PreparedProviderEffect::ReplaceMessages(messages) => {
-                    ProviderRequestEffect::ReplaceMessages { messages }
-                },
-                PreparedProviderEffect::AppendMessages(messages) => {
-                    ProviderRequestEffect::AppendMessages { messages }
-                },
-            };
-            apply_provider_effect_to_ctx_and_chain(&mut chain, &mut ctx, effect);
-        }
-        Ok(ProviderRequestPreparation::from_chain(
-            chain,
-            acknowledgements,
-        ))
-    }
-
-    pub(crate) async fn emit_provider_request_error(
-        &self,
-        ctx: RuntimeProviderRequestErrorContext,
-    ) -> Result<ProviderRequestErrorEffect, ExtensionError> {
-        for (extension_id, options, handler) in &self.index.provider_request_error {
-            let used = ctx.retries_for_hook(extension_id);
-            if used >= options.max_retries {
-                tracing::debug!(
-                    extension_id = %extension_id,
-                    attempt = ctx.attempt(),
-                    retries_for_hook = used,
-                    max_retries = options.max_retries,
-                    "ProviderRequestError: extension retry budget exhausted"
-                );
-                continue;
-            }
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let effect = self
-                .run_recorded_hook(
-                    extension_id,
-                    "provider_request_error",
-                    cancellation,
-                    handler.handle(handler_ctx),
-                )
-                .await?;
-            if !matches!(effect, ProviderRequestErrorEffect::Fail) {
-                ctx.record_hook_retry(extension_id);
-                return Ok(effect);
-            }
-        }
-        Ok(ProviderRequestErrorEffect::Fail)
     }
 }
 
@@ -2116,287 +1908,6 @@ fn apply_provider_effect_to_ctx_and_chain(
     }
 }
 
-fn chain_into_provider_result(chain: ProviderRequestChain) -> ProviderResult {
-    if let Some(reason) = chain.block_reason {
-        return ProviderResult::Block { reason };
-    }
-    match chain.messages_rewrite {
-        Some(MessagesRewrite::Replace(messages)) => ProviderResult::ReplaceMessages { messages },
-        Some(MessagesRewrite::Append(messages)) => ProviderResult::AppendMessages { messages },
-        None => ProviderResult::Allow,
-    }
-}
-
-impl ExtensionView {
-    /// Acknowledge every contribution prepared by this exact extension view.
-    pub(crate) async fn acknowledge_provider_request(
-        &self,
-        ctx: RuntimeProviderSettlementContext,
-        acknowledgements: ProviderRequestAcknowledgements,
-    ) -> Result<(), RuntimePortError> {
-        let mut first_error = None;
-        for (extension_id, handler, contribution_id) in acknowledgements.into_runtime_entries() {
-            let handler = handler
-                .downcast::<Arc<dyn ProviderContributionHandler>>()
-                .map_err(|_| {
-                    RuntimePortError::internal("invalid provider acknowledgement handler type")
-                })?;
-            let result = match self.make_hook_call_context(&extension_id, ctx.call()) {
-                Ok((call, cancellation)) => {
-                    let handler_ctx =
-                        author_provider_settlement_context(call, &ctx, contribution_id);
-                    self.run_recorded_hook(
-                        &extension_id,
-                        "provider_contribution_acknowledge",
-                        cancellation,
-                        handler.acknowledge(handler_ctx),
-                    )
-                    .await
-                },
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                tracing::warn!(
-                    extension_id,
-                    error = %error,
-                    "provider contribution acknowledgement failed"
-                );
-                if first_error.is_none() {
-                    first_error = Some(RuntimePortError::from(error));
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// PromptBuild 贡献收集。
-    pub(crate) async fn collect_prompt_contributions_typed(
-        &self,
-        ctx: RuntimePromptBuildContext,
-    ) -> Result<PromptContributions, ExtensionError> {
-        let index = &self.index;
-
-        let mut collected = PromptContributions::default();
-        for (extension_id, handler) in &index.prompt_build {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let contributions = self
-                .run_recorded_hook(
-                    extension_id,
-                    "prompt_build",
-                    cancellation,
-                    handler.handle(handler_ctx),
-                )
-                .await?;
-            collected.merge(contributions);
-        }
-        Ok(collected)
-    }
-
-    /// Collect ordered contributions before compacting.
-    pub(crate) async fn collect_pre_compact(
-        &self,
-        ctx: RuntimePreCompactContext,
-    ) -> Result<PreCompactResult, ExtensionError> {
-        let index = &self.index;
-        let mut collected = CompactContributions::default();
-        for (extension_id, handler) in &index.pre_compact {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let result = self
-                .run_recorded_hook(
-                    extension_id,
-                    "pre_compact",
-                    cancellation,
-                    handler.handle(handler_ctx),
-                )
-                .await?;
-            match result {
-                PreCompactResult::Block { reason } => {
-                    return Ok(PreCompactResult::Block { reason });
-                },
-                PreCompactResult::Contributions(c) => {
-                    collected.merge(c);
-                },
-                PreCompactResult::Allow => {},
-            }
-        }
-        if collected.instructions.is_empty() && collected.retained_context.is_empty() {
-            Ok(PreCompactResult::Allow)
-        } else {
-            Ok(PreCompactResult::Contributions(collected))
-        }
-    }
-
-    /// Notify extensions only after the compact rewrite is durable.
-    pub(crate) async fn notify_post_compact(
-        &self,
-        ctx: RuntimePostCompactContext,
-    ) -> Result<(), ExtensionError> {
-        let index = &self.index;
-        let mut first_error = None;
-        for (extension_id, handler) in &index.post_compact {
-            let result = match self.make_hook_call_context(extension_id, ctx.call()) {
-                Ok((call, cancellation)) => {
-                    let handler_ctx = author_hook_context(call, &ctx);
-                    self.run_recorded_hook(
-                        extension_id,
-                        "post_compact",
-                        cancellation,
-                        handler.handle(handler_ctx),
-                    )
-                    .await
-                },
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                tracing::warn!(
-                    extension_id,
-                    error = %error,
-                    "post_compact handler failed; continuing remaining handlers"
-                );
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// LLM 自然结束（无 tool call）后询问扩展是否再跑一个 step。
-    ///
-    /// 按优先级降序；首个返回 [`ContinueAfterStopResult::ContinueOneStep`] 的 blocking
-    /// handler 生效。每个 handler 的每轮预算独立计数，避免无限制扩展耗尽受限扩展的配额。
-    pub(crate) async fn emit_continue_after_stop(
-        &self,
-        ctx: RuntimeContinueAfterStopContext,
-    ) -> Result<ContinueAfterStopResult, ExtensionError> {
-        let index = &self.index;
-        for (extension_id, options, handler) in &index.continue_after_stop {
-            let used = ctx.continuations_for_hook(extension_id);
-            if !options.allows(used) {
-                tracing::debug!(
-                    extension_id = %extension_id,
-                    continuations_for_hook = used,
-                    "ContinueAfterStop: extension continuation limit exhausted"
-                );
-                continue;
-            }
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let result = self
-                .run_recorded_hook(
-                    extension_id,
-                    "continue_after_stop",
-                    cancellation,
-                    handler.handle(handler_ctx),
-                )
-                .await?;
-            if result == ContinueAfterStopResult::ContinueOneStep {
-                ctx.record_hook_continuation(extension_id);
-                tracing::debug!(
-                    extension_id = %extension_id,
-                    "ContinueAfterStop: extension requested one more step"
-                );
-                return Ok(ContinueAfterStopResult::ContinueOneStep);
-            }
-        }
-        Ok(ContinueAfterStopResult::EndTurn)
-    }
-
-    /// 用户消息写入 durable transcript 前的 envelope 变换。
-    pub(crate) async fn emit_user_message_envelope(
-        &self,
-        ctx: RuntimeUserMessageEnvelopeContext,
-    ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
-        let index = &self.index;
-        let mut ctx = ctx;
-        let mut modified = false;
-        for (extension_id, handler) in &index.user_message_envelope {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let result = self
-                .run_recorded_hook(
-                    extension_id,
-                    "user_message_envelope",
-                    cancellation,
-                    handler.handle(handler_ctx),
-                )
-                .await?;
-
-            match result {
-                UserMessageEnvelopeResult::Allow => {},
-                UserMessageEnvelopeResult::ReplaceText { text } => {
-                    replace_user_message_text(&mut ctx, text);
-                    modified = true;
-                },
-                UserMessageEnvelopeResult::AppendText { text } => {
-                    append_user_message_text(&mut ctx, &text);
-                    modified = true;
-                },
-                UserMessageEnvelopeResult::Block { reason } => {
-                    return Ok(UserMessageEnvelopeResult::Block { reason });
-                },
-            }
-        }
-
-        if modified {
-            Ok(UserMessageEnvelopeResult::ReplaceText {
-                text: ctx.text().to_owned(),
-            })
-        } else {
-            Ok(UserMessageEnvelopeResult::Allow)
-        }
-    }
-
-    /// 通用生命周期事件分发。
-    ///
-    /// `HookResult::Block` 转换成 `Err(ExtensionError::Blocked)` 返回，让调用方
-    /// 的 `?` 正常传播——历史上 callers 拿到 `Ok(Block)` 后没人 match，导致 Block
-    /// 形同虚设。这条转换让 lifecycle 的 Block 与 `PreToolUse::Block` 语义对齐：
-    /// 都是「显式拦截」，调用方拿到 ExtensionError 后决定中止/降级。
-    pub(crate) async fn emit_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        ctx: RuntimeLifecycleContext,
-    ) -> Result<(), ExtensionError> {
-        let index = &self.index;
-        let Some(handlers) = index.lifecycle.get(&event) else {
-            return Ok(());
-        };
-
-        for (extension_id, mode, handler) in handlers {
-            let (call, cancellation) = self.make_hook_call_context(extension_id, ctx.call())?;
-            let handler_ctx = author_hook_context(call, &ctx);
-            let Some(result) = self
-                .dispatch_hook_by_mode(
-                    extension_id,
-                    (event.as_str(), event.as_str()),
-                    *mode,
-                    handler,
-                    move |handler: Arc<dyn LifecycleHandler>| async move {
-                        handler.handle(handler_ctx).await
-                    },
-                    cancellation,
-                )
-                .await?
-            else {
-                continue;
-            };
-            if let HookResult::Block { reason } = result {
-                return Err(ExtensionError::Blocked { reason });
-            }
-        }
-        Ok(())
-    }
-}
-
 impl ExtensionRunner {
     /// Captures one stable handler index, waiting for an in-progress publication batch.
     pub(crate) async fn extension_view(&self) -> Arc<ExtensionView> {
@@ -2441,71 +1952,9 @@ impl ExtensionRunner {
             .map_err(|_| ExtensionError::Timeout(self.operation_timeout.as_millis() as u64))?
     }
 
-    #[cfg(test)]
-    async fn transform_tool_input(
-        &self,
-        ctx: RuntimePreToolUseContext,
-    ) -> Result<serde_json::Value, ExtensionError> {
-        self.extension_view().await.transform_tool_input(ctx).await
-    }
-
     #[cfg(any(test, feature = "testing"))]
-    pub async fn emit_pre_tool_use(
-        &self,
-        ctx: RuntimePreToolUseContext,
-    ) -> Result<PreToolUseAdmission, ExtensionError> {
-        self.extension_view().await.emit_pre_tool_use(ctx).await
-    }
-
-    #[cfg(test)]
-    async fn emit_provider(
-        &self,
-        event: ProviderEvent,
-        ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, ExtensionError> {
-        self.extension_view().await.emit_provider(event, ctx).await
-    }
-
-    #[cfg(test)]
-    async fn emit_continue_after_stop(
-        &self,
-        ctx: RuntimeContinueAfterStopContext,
-    ) -> Result<ContinueAfterStopResult, ExtensionError> {
-        self.extension_view()
-            .await
-            .emit_continue_after_stop(ctx)
-            .await
-    }
-
-    #[cfg(test)]
-    async fn emit_user_message_envelope(
-        &self,
-        ctx: RuntimeUserMessageEnvelopeContext,
-    ) -> Result<UserMessageEnvelopeResult, ExtensionError> {
-        self.extension_view()
-            .await
-            .emit_user_message_envelope(ctx)
-            .await
-    }
-
-    #[cfg(test)]
-    async fn emit_provider_request_error(
-        &self,
-        ctx: RuntimeProviderRequestErrorContext,
-    ) -> Result<ProviderRequestErrorEffect, ExtensionError> {
-        self.extension_view()
-            .await
-            .emit_provider_request_error(ctx)
-            .await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn emit_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        ctx: RuntimeLifecycleContext,
-    ) -> Result<(), ExtensionError> {
-        self.extension_view().await.emit_lifecycle(event, ctx).await
+    pub async fn turn_hooks(&self) -> Arc<dyn TurnHooks> {
+        self.extension_view().await
     }
 }
 
@@ -2526,125 +1975,467 @@ impl TurnExtensionViewProvider for ExtensionRunner {
 
 #[async_trait::async_trait]
 impl TurnHooks for ExtensionView {
+    /// 按确定顺序折叠所有工具参数变换。
     async fn transform_tool_input(
         &self,
-        ctx: RuntimePreToolUseContext,
+        mut ctx: RuntimePreToolUseContext,
     ) -> Result<serde_json::Value, RuntimePortError> {
-        ExtensionView::transform_tool_input(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        for (extension_id, target, handler) in &self.index.tool_input_transform {
+            if !target.matches(ctx.tool_name()) {
+                continue;
+            }
+            let handler = Arc::clone(handler);
+            match self
+                .invoke_recorded(extension_id, "tool_input_transform", ctx.call(), |call| {
+                    handler.transform(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?
+            {
+                ToolInputTransformResult::Unchanged => {},
+                ToolInputTransformResult::Replace { tool_input } => {
+                    replace_pre_tool_input(&mut ctx, tool_input);
+                },
+            }
+        }
+        Ok(ctx.tool_input().clone())
     }
 
+    /// 在同一份最终参数上组合所有 PreToolUse 准入决策。
     async fn emit_pre_tool_use(
         &self,
         ctx: RuntimePreToolUseContext,
     ) -> Result<PreToolUseAdmission, RuntimePortError> {
-        ExtensionView::emit_pre_tool_use(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let mut requirements = Vec::new();
+        for (extension_id, target, handler) in &self.index.pre_tool_use {
+            if !target.matches(ctx.tool_name()) {
+                continue;
+            }
+            let handler = Arc::clone(handler);
+            match self
+                .invoke_recorded(extension_id, "pre_tool_use", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?
+            {
+                PreToolUseResult::Block { reason } => {
+                    return Ok(PreToolUseAdmission::Block { reason });
+                },
+                PreToolUseResult::Ask { prompt, rule_key } => {
+                    requirements.push(PreToolUseRequirement {
+                        prompt,
+                        rule_key: rule_key
+                            .map(|rule_key| format!("extension:{extension_id}:{rule_key}")),
+                    });
+                },
+                PreToolUseResult::Allow => {},
+            }
+        }
+        if requirements.is_empty() {
+            Ok(PreToolUseAdmission::Allow)
+        } else {
+            Ok(PreToolUseAdmission::Ask { requirements })
+        }
     }
 
+    /// PostToolUse 钩子分发。
     async fn emit_post_tool_use(
         &self,
-        ctx: RuntimePostToolUseContext,
+        mut ctx: RuntimePostToolUseContext,
     ) -> Result<PostToolUseResult, RuntimePortError> {
-        ExtensionView::emit_post_tool_use(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let mut modified = false;
+        for (extension_id, mode, target, handler) in &self.index.post_tool_use {
+            if !target.matches(ctx.tool_name()) {
+                continue;
+            }
+            let Some(result) = self
+                .invoke_by_mode(
+                    extension_id,
+                    ("post_tool_use", "post_tool_use"),
+                    *mode,
+                    handler,
+                    ctx.call(),
+                    |call| {
+                        let handler_ctx = author_hook_context(call, &ctx);
+                        move |handler: Arc<dyn PostToolUseHandler>| async move {
+                            handler.handle(handler_ctx).await
+                        }
+                    },
+                )
+                .await
+                .map_err(RuntimePortError::from)?
+            else {
+                continue;
+            };
+            match result {
+                PostToolUseResult::Block { reason } => {
+                    return Ok(PostToolUseResult::Block { reason });
+                },
+                PostToolUseResult::ModifyResult { content } => {
+                    replace_post_tool_result(&mut ctx, content);
+                    modified = true;
+                },
+                PostToolUseResult::Allow => {},
+            }
+        }
+        if modified {
+            Ok(PostToolUseResult::ModifyResult {
+                content: ctx.tool_result().content.clone(),
+            })
+        } else {
+            Ok(PostToolUseResult::Allow)
+        }
     }
 
-    async fn emit_provider(
-        &self,
-        event: ProviderEvent,
-        ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, RuntimePortError> {
-        ExtensionView::emit_provider(self, event, ctx)
-            .await
-            .map_err(RuntimePortError::from)
-    }
-
+    /// Prepare request-local provider rewrites and contributions without consuming backing state.
     async fn prepare_provider_request(
         &self,
-        ctx: RuntimeProviderContext,
+        mut ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, RuntimePortError> {
-        ExtensionView::prepare_provider_request(self, ctx)
+        let mut chain = ProviderRequestChain::default();
+        self.run_before_provider_request_chain(&mut ctx, &mut chain)
             .await
-            .map_err(RuntimePortError::from)
+            .map_err(RuntimePortError::from)?;
+        if chain.block_reason.is_some() {
+            return Ok(ProviderRequestPreparation::from_chain(
+                chain,
+                ProviderRequestAcknowledgements::default(),
+            ));
+        }
+
+        let mut acknowledgements = ProviderRequestAcknowledgements::default();
+        for (extension_id, handler) in &self.index.provider_contributions {
+            let handler_ref = Arc::clone(handler);
+            let Some(contribution) = self
+                .invoke_recorded(
+                    extension_id,
+                    "provider_contribution_prepare",
+                    ctx.call(),
+                    |call| handler_ref.prepare(author_hook_context(call, &ctx)),
+                )
+                .await
+                .map_err(RuntimePortError::from)?
+            else {
+                continue;
+            };
+            let (contribution_id, effect) = contribution.into_parts();
+            let handler: Arc<dyn ProviderContributionHandler> = Arc::clone(handler);
+            acknowledgements.push_runtime(
+                extension_id.clone(),
+                Arc::new(handler) as Arc<dyn std::any::Any + Send + Sync>,
+                contribution_id,
+            );
+            let effect = match effect {
+                PreparedProviderEffect::Unchanged => continue,
+                PreparedProviderEffect::ReplaceMessages(messages) => {
+                    ProviderRequestEffect::ReplaceMessages { messages }
+                },
+                PreparedProviderEffect::AppendMessages(messages) => {
+                    ProviderRequestEffect::AppendMessages { messages }
+                },
+            };
+            apply_provider_effect_to_ctx_and_chain(&mut chain, &mut ctx, effect);
+        }
+        Ok(ProviderRequestPreparation::from_chain(
+            chain,
+            acknowledgements,
+        ))
+    }
+
+    /// Advisory response observation after a provider call completes.
+    async fn notify_after_provider_response(
+        &self,
+        ctx: RuntimeProviderContext,
+    ) -> Result<(), RuntimePortError> {
+        for (extension_id, handler) in &self.index.after_provider_response {
+            let _ = self
+                .invoke_by_mode(
+                    extension_id,
+                    ("after_provider_response", "provider"),
+                    HookMode::Advisory,
+                    handler,
+                    ctx.call(),
+                    |call| {
+                        let handler_ctx = author_hook_context(call, &ctx);
+                        move |handler: Arc<dyn AfterProviderResponseHandler>| async move {
+                            handler.handle(handler_ctx).await
+                        }
+                    },
+                )
+                .await
+                .map_err(RuntimePortError::from)?;
+        }
+        Ok(())
     }
 
     async fn emit_provider_request_error(
         &self,
         ctx: RuntimeProviderRequestErrorContext,
     ) -> Result<ProviderRequestErrorEffect, RuntimePortError> {
-        ExtensionView::emit_provider_request_error(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        for (extension_id, options, handler) in &self.index.provider_request_error {
+            let used = ctx.retries_for_hook(extension_id);
+            if used >= options.max_retries {
+                tracing::debug!(
+                    extension_id = %extension_id,
+                    attempt = ctx.attempt(),
+                    retries_for_hook = used,
+                    max_retries = options.max_retries,
+                    "ProviderRequestError: extension retry budget exhausted"
+                );
+                continue;
+            }
+            let handler = Arc::clone(handler);
+            let effect = self
+                .invoke_recorded(extension_id, "provider_request_error", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?;
+            if !matches!(effect, ProviderRequestErrorEffect::Fail) {
+                ctx.record_hook_retry(extension_id);
+                return Ok(effect);
+            }
+        }
+        Ok(ProviderRequestErrorEffect::Fail)
     }
 
+    /// Acknowledge every contribution prepared by this exact extension view.
     async fn acknowledge_provider_request(
         &self,
         ctx: RuntimeProviderSettlementContext,
         acknowledgements: ProviderRequestAcknowledgements,
     ) -> Result<(), RuntimePortError> {
-        ExtensionView::acknowledge_provider_request(self, ctx, acknowledgements).await
+        let mut first_error = None;
+        for (extension_id, handler, contribution_id) in acknowledgements.into_runtime_entries() {
+            let handler = handler
+                .downcast::<Arc<dyn ProviderContributionHandler>>()
+                .map_err(|_| {
+                    RuntimePortError::internal("invalid provider acknowledgement handler type")
+                })?;
+            let result = self
+                .invoke_recorded(
+                    &extension_id,
+                    "provider_contribution_acknowledge",
+                    ctx.call(),
+                    |call| {
+                        handler.acknowledge(author_provider_settlement_context(
+                            call,
+                            &ctx,
+                            contribution_id,
+                        ))
+                    },
+                )
+                .await;
+            if let Err(error) = result {
+                tracing::warn!(
+                    extension_id,
+                    error = %error,
+                    "provider contribution acknowledgement failed"
+                );
+                if first_error.is_none() {
+                    first_error = Some(RuntimePortError::from(error));
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
+    /// Collect ordered contributions before compacting.
     async fn collect_pre_compact(
         &self,
         ctx: RuntimePreCompactContext,
     ) -> Result<PreCompactResult, RuntimePortError> {
-        ExtensionView::collect_pre_compact(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let mut collected = CompactContributions::default();
+        for (extension_id, handler) in &self.index.pre_compact {
+            let handler = Arc::clone(handler);
+            match self
+                .invoke_recorded(extension_id, "pre_compact", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?
+            {
+                PreCompactResult::Block { reason } => {
+                    return Ok(PreCompactResult::Block { reason });
+                },
+                PreCompactResult::Contributions(c) => {
+                    collected.merge(c);
+                },
+                PreCompactResult::Allow => {},
+            }
+        }
+        if collected.instructions.is_empty() && collected.retained_context.is_empty() {
+            Ok(PreCompactResult::Allow)
+        } else {
+            Ok(PreCompactResult::Contributions(collected))
+        }
     }
 
+    /// Notify extensions only after the compact rewrite is durable.
     async fn notify_post_compact(
         &self,
         ctx: RuntimePostCompactContext,
     ) -> Result<(), RuntimePortError> {
-        ExtensionView::notify_post_compact(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let mut first_error = None;
+        for (extension_id, handler) in &self.index.post_compact {
+            let handler = Arc::clone(handler);
+            let result = self
+                .invoke_recorded(extension_id, "post_compact", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await;
+            if let Err(error) = result {
+                tracing::warn!(
+                    extension_id,
+                    error = %error,
+                    "post_compact handler failed; continuing remaining handlers"
+                );
+                if first_error.is_none() {
+                    first_error = Some(RuntimePortError::from(error));
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
+    /// LLM 自然结束（无 tool call）后询问扩展是否再跑一个 step。
+    ///
+    /// 按优先级降序；首个返回 [`ContinueAfterStopResult::ContinueOneStep`] 的 blocking
+    /// handler 生效。每个 handler 的每轮预算独立计数，避免无限制扩展耗尽受限扩展的配额。
     async fn emit_continue_after_stop(
         &self,
         ctx: RuntimeContinueAfterStopContext,
     ) -> Result<ContinueAfterStopResult, RuntimePortError> {
-        ExtensionView::emit_continue_after_stop(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        for (extension_id, options, handler) in &self.index.continue_after_stop {
+            let used = ctx.continuations_for_hook(extension_id);
+            if !options.allows(used) {
+                tracing::debug!(
+                    extension_id = %extension_id,
+                    continuations_for_hook = used,
+                    "ContinueAfterStop: extension continuation limit exhausted"
+                );
+                continue;
+            }
+            let handler = Arc::clone(handler);
+            let result = self
+                .invoke_recorded(extension_id, "continue_after_stop", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?;
+            if result == ContinueAfterStopResult::ContinueOneStep {
+                ctx.record_hook_continuation(extension_id);
+                tracing::debug!(
+                    extension_id = %extension_id,
+                    "ContinueAfterStop: extension requested one more step"
+                );
+                return Ok(ContinueAfterStopResult::ContinueOneStep);
+            }
+        }
+        Ok(ContinueAfterStopResult::EndTurn)
     }
 
+    /// 用户消息写入 durable transcript 前的 envelope 变换。
     async fn emit_user_message_envelope(
         &self,
-        ctx: RuntimeUserMessageEnvelopeContext,
+        mut ctx: RuntimeUserMessageEnvelopeContext,
     ) -> Result<UserMessageEnvelopeResult, RuntimePortError> {
-        ExtensionView::emit_user_message_envelope(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let mut modified = false;
+        for (extension_id, handler) in &self.index.user_message_envelope {
+            let handler = Arc::clone(handler);
+            match self
+                .invoke_recorded(extension_id, "user_message_envelope", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?
+            {
+                UserMessageEnvelopeResult::Allow => {},
+                UserMessageEnvelopeResult::ReplaceText { text } => {
+                    replace_user_message_text(&mut ctx, text);
+                    modified = true;
+                },
+                UserMessageEnvelopeResult::AppendText { text } => {
+                    append_user_message_text(&mut ctx, &text);
+                    modified = true;
+                },
+                UserMessageEnvelopeResult::Block { reason } => {
+                    return Ok(UserMessageEnvelopeResult::Block { reason });
+                },
+            }
+        }
+        if modified {
+            Ok(UserMessageEnvelopeResult::ReplaceText {
+                text: ctx.text().to_owned(),
+            })
+        } else {
+            Ok(UserMessageEnvelopeResult::Allow)
+        }
     }
 
+    /// 通用生命周期事件分发；`HookResult::Block` 转换成 `Err(RuntimePortError::Blocked)` 传播。
     async fn emit_lifecycle(
         &self,
         event: LifecycleEvent,
         ctx: RuntimeLifecycleContext,
     ) -> Result<(), RuntimePortError> {
-        ExtensionView::emit_lifecycle(self, event, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let Some(handlers) = self.index.lifecycle.get(&event) else {
+            return Ok(());
+        };
+        for (extension_id, mode, handler) in handlers {
+            let Some(result) = self
+                .invoke_by_mode(
+                    extension_id,
+                    (event.as_str(), event.as_str()),
+                    *mode,
+                    handler,
+                    ctx.call(),
+                    |call| {
+                        let handler_ctx = author_hook_context(call, &ctx);
+                        move |handler: Arc<dyn LifecycleHandler>| async move {
+                            handler.handle(handler_ctx).await
+                        }
+                    },
+                )
+                .await
+                .map_err(RuntimePortError::from)?
+            else {
+                continue;
+            };
+            if let HookResult::Block { reason } = result {
+                return Err(RuntimePortError::Blocked { reason });
+            }
+        }
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl PromptContributor for ExtensionView {
+    /// PromptBuild 贡献收集。
     async fn collect_prompt_contributions(
         &self,
         ctx: RuntimePromptBuildContext,
     ) -> Result<PromptContributions, RuntimePortError> {
-        ExtensionView::collect_prompt_contributions_typed(self, ctx)
-            .await
-            .map_err(RuntimePortError::from)
+        let mut collected = PromptContributions::default();
+        for (extension_id, handler) in &self.index.prompt_build {
+            let handler = Arc::clone(handler);
+            let contributions = self
+                .invoke_recorded(extension_id, "prompt_build", ctx.call(), |call| {
+                    handler.handle(author_hook_context(call, &ctx))
+                })
+                .await
+                .map_err(RuntimePortError::from)?;
+            collected.merge(contributions);
+        }
+        Ok(collected)
     }
 }
 

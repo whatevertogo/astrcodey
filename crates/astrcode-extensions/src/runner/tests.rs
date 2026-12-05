@@ -13,10 +13,11 @@ use astrcode_core::{
         CustomEventData, DurableEvent, DurableEventPayload, Event, EventSender, LiveEvent,
         LiveEventPayload, PersistedSystemPrompt, SessionStarted, SystemPromptSource,
     },
+    hooks::MessagesRewrite,
     runtime_ports::{
         ProviderRequestAcknowledgements, RuntimePortError, SessionOperationsProvider,
         ToolCatalogCompleteness, ToolCatalogMode, ToolCatalogProvider, ToolCatalogScope,
-        TurnExtensionViewProvider,
+        TurnExtensionViewProvider, TurnHooks,
     },
     tool::{
         SessionToolSelection, ToolCapabilities, ToolExecutionContext, ToolPlanningContext,
@@ -32,9 +33,9 @@ use astrcode_extension_sdk::{
     WireErrorCode,
     builder::{ExtensionToolDefinition, command, custom_event, manifest},
     extension::{
-        BeforeProviderRequestHandler, CommandAvailability, CommandCompletionContext,
-        CommandCompletionItem, CommandCompletions, CommandContext, CommandExecution,
-        CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
+        AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandAvailability,
+        CommandCompletionContext, CommandCompletionItem, CommandCompletions, CommandContext,
+        CommandExecution, CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
         ContinueAfterStopOptions, ContinueAfterStopResult, CustomEventContext, CustomEventDelivery,
         CustomEventDisposition, CustomEventHandler, CustomEventSubscription, Extension,
         ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
@@ -45,11 +46,11 @@ use astrcode_extension_sdk::{
         PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
         PreCompactHandler, PreCompactResult, PreToolUseAdmission, PreToolUseContext,
         PreToolUseHandler, PreToolUseResult, ProviderContext, ProviderContributionId,
-        ProviderEvent, ProviderHandler, ProviderRequestEffect, ProviderRequestErrorContext,
-        ProviderRequestErrorEffect, ProviderRequestErrorHandler, ProviderRequestErrorOptions,
-        ProviderRequestId, ProviderResult, Registrar, SessionCommandKind, SlashCommand, StopReason,
-        ToolContext, ToolDiscovery, ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler,
-        ToolHookTarget, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        ProviderRequestEffect, ProviderRequestErrorContext, ProviderRequestErrorEffect,
+        ProviderRequestErrorHandler, ProviderRequestErrorOptions, ProviderRequestId, Registrar,
+        SessionCommandKind, SlashCommand, StopReason, ToolContext, ToolDiscovery,
+        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookTarget,
+        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
             RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimePreToolUseContext,
@@ -997,11 +998,11 @@ impl Extension for BlockingProviderResponseExtension {
 }
 
 #[async_trait::async_trait]
-impl ProviderHandler for BlockingProviderHook {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
-        Ok(ProviderResult::Block {
-            reason: "response observers cannot block".into(),
-        })
+impl AfterProviderResponseHandler for BlockingProviderHook {
+    async fn handle(&self, _ctx: ProviderContext) -> Result<(), ExtensionError> {
+        Err(ExtensionError::Internal(
+            "response observers cannot block".into(),
+        ))
     }
 }
 
@@ -1021,8 +1022,8 @@ impl Extension for OperationTimeoutExtension {
 }
 
 #[async_trait::async_trait]
-impl ProviderHandler for PendingProviderHook {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
+impl AfterProviderResponseHandler for PendingProviderHook {
+    async fn handle(&self, _ctx: ProviderContext) -> Result<(), ExtensionError> {
         std::future::pending().await
     }
 }
@@ -1152,9 +1153,16 @@ impl UserMessageEnvelopeHandler for RegistrationProbeHandler {
 }
 
 #[async_trait::async_trait]
-impl ProviderHandler for RegistrationProbeHandler {
-    async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
-        Ok(ProviderResult::Allow)
+impl BeforeProviderRequestHandler for RegistrationProbeHandler {
+    async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderRequestEffect, ExtensionError> {
+        Ok(ProviderRequestEffect::Allow)
+    }
+}
+
+#[async_trait::async_trait]
+impl AfterProviderResponseHandler for RegistrationProbeHandler {
+    async fn handle(&self, _ctx: ProviderContext) -> Result<(), ExtensionError> {
+        Ok(())
     }
 }
 
@@ -2329,12 +2337,16 @@ async fn targeted_pre_tool_hook_only_runs_for_matching_tool() {
     let base_ctx = |tool_name: &str| pre_tool_use_ctx(tool_name, json!({}));
 
     runner
+        .turn_hooks()
+        .await
         .emit_pre_tool_use(base_ctx("otherTool"))
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let result = runner
+        .turn_hooks()
+        .await
         .emit_pre_tool_use(base_ctx("targetTool"))
         .await
         .unwrap();
@@ -2412,6 +2424,8 @@ async fn pre_tool_use_transforms_then_composes_admission_on_final_input() {
     }
 
     let final_input = runner
+        .turn_hooks()
+        .await
         .transform_tool_input(pre_tool_use_ctx("probe", json!({"raw": true})))
         .await
         .unwrap();
@@ -2429,6 +2443,8 @@ async fn pre_tool_use_transforms_then_composes_admission_on_final_input() {
 
     observed.lock().unwrap().clear();
     let blocked = runner
+        .turn_hooks()
+        .await
         .emit_pre_tool_use(pre_tool_use_ctx("probe", final_input.clone()))
         .await
         .unwrap();
@@ -2455,6 +2471,8 @@ async fn pre_tool_use_transforms_then_composes_admission_on_final_input() {
     );
     observed.lock().unwrap().clear();
     let admission = runner
+        .turn_hooks()
+        .await
         .emit_pre_tool_use(pre_tool_use_ctx("probe", final_input.clone()))
         .await
         .unwrap();
@@ -2557,18 +2575,16 @@ async fn operation_timeout_bounds_advisory_hooks_and_stop() {
         .await
         .unwrap();
 
-    let result = runner
-        .emit_provider(
-            ProviderEvent::AfterResponse,
-            runtime_provider_context(
-                runtime_hook_call(),
-                ProviderRequestId::new("operation-timeout"),
-                Vec::new(),
-            ),
-        )
+    runner
+        .turn_hooks()
+        .await
+        .notify_after_provider_response(runtime_provider_context(
+            runtime_hook_call(),
+            ProviderRequestId::new("operation-timeout"),
+            Vec::new(),
+        ))
         .await
         .unwrap();
-    assert!(matches!(result, ProviderResult::Allow));
 
     let diagnostics = runner.diagnostics_snapshot();
     let diagnostics = diagnostics.get("operation-timeout").unwrap();
@@ -2618,19 +2634,17 @@ async fn provider_response_hook_observes_without_blocking() {
         .await
         .unwrap();
 
-    let result = runner
-        .emit_provider(
-            ProviderEvent::AfterResponse,
-            runtime_provider_context(
-                runtime_hook_call(),
-                ProviderRequestId::new("provider-response"),
-                Vec::new(),
-            ),
-        )
+    runner
+        .turn_hooks()
+        .await
+        .notify_after_provider_response(runtime_provider_context(
+            runtime_hook_call(),
+            ProviderRequestId::new("provider-response"),
+            Vec::new(),
+        ))
         .await
         .unwrap();
 
-    assert!(matches!(result, ProviderResult::Allow));
     let diagnostics = runner.diagnostics_snapshot();
     let diagnostics = diagnostics.get("provider-response-observer").unwrap();
     assert_eq!(diagnostics.hook_calls, 1);
@@ -2654,6 +2668,8 @@ async fn continue_after_stop_default_options_do_not_limit_continuations() {
         .unwrap();
 
     let result = runner
+        .turn_hooks()
+        .await
         .emit_continue_after_stop(continue_after_stop_ctx(100))
         .await
         .unwrap();
@@ -2676,6 +2692,8 @@ async fn continue_after_stop_limited_options_stop_after_configured_continuations
         .unwrap();
 
     let allowed = runner
+        .turn_hooks()
+        .await
         .emit_continue_after_stop(continue_after_stop_ctx(2))
         .await
         .unwrap();
@@ -2683,6 +2701,8 @@ async fn continue_after_stop_limited_options_stop_after_configured_continuations
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let blocked = runner
+        .turn_hooks()
+        .await
         .emit_continue_after_stop(continue_after_stop_ctx(3))
         .await
         .unwrap();
@@ -2731,6 +2751,8 @@ async fn user_message_envelope_folds_text_by_priority() {
         .unwrap();
 
     let result = runner
+        .turn_hooks()
+        .await
         .emit_user_message_envelope(user_message_envelope_ctx("original"))
         .await
         .unwrap();
@@ -2775,6 +2797,8 @@ async fn user_message_envelope_block_short_circuits_later_handlers() {
         .unwrap();
 
     let result = runner
+        .turn_hooks()
+        .await
         .emit_user_message_envelope(user_message_envelope_ctx("original"))
         .await
         .unwrap();
@@ -4123,6 +4147,8 @@ async fn continue_after_stop_enforces_per_hook_limits_independently() {
     let per_hook = Arc::new(std::sync::Mutex::new(HashMap::<String, u32>::new()));
     // First call: a-limited-once handles it and increments only its own budget.
     let first = runner
+        .turn_hooks()
+        .await
         .emit_continue_after_stop(
             continue_after_stop_ctx(0)
                 .map_payload(|p| p.with_per_hook_continuations(Arc::clone(&per_hook))),
@@ -4135,6 +4161,8 @@ async fn continue_after_stop_enforces_per_hook_limits_independently() {
 
     // Second call: a-limited-once is exhausted (used=1 == max=1), so z-unlimited takes over.
     let second = runner
+        .turn_hooks()
+        .await
         .emit_continue_after_stop(
             continue_after_stop_ctx(1)
                 .map_payload(|p| p.with_per_hook_continuations(Arc::clone(&per_hook))),
@@ -4241,9 +4269,12 @@ async fn before_provider_request_returns_append_delta_without_copying_base_messa
     struct AppendOnlyProviderHandler;
 
     #[async_trait::async_trait]
-    impl ProviderHandler for AppendOnlyProviderHandler {
-        async fn handle(&self, _ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
-            Ok(ProviderResult::AppendMessages {
+    impl BeforeProviderRequestHandler for AppendOnlyProviderHandler {
+        async fn handle(
+            &self,
+            _ctx: ProviderContext,
+        ) -> Result<ProviderRequestEffect, ExtensionError> {
+            Ok(ProviderRequestEffect::AppendMessages {
                 messages: vec![astrcode_core::llm::LlmMessage::user("injected reminder")],
             })
         }
@@ -4277,20 +4308,20 @@ async fn before_provider_request_returns_append_delta_without_copying_base_messa
         Arc::new(astrcode_core::llm::LlmMessage::user("base 1")),
         Arc::new(astrcode_core::llm::LlmMessage::assistant("base 2")),
     ];
-    let result = runner
-        .emit_provider(
-            ProviderEvent::BeforeRequest,
-            runtime_provider_context(
-                runtime_hook_call(),
-                ProviderRequestId::new("req-append"),
-                base_messages,
-            ),
-        )
+    let (chain, _) = runner
+        .turn_hooks()
         .await
-        .unwrap();
+        .prepare_provider_request(runtime_provider_context(
+            runtime_hook_call(),
+            ProviderRequestId::new("req-append"),
+            base_messages,
+        ))
+        .await
+        .unwrap()
+        .into_chain_parts();
 
-    match result {
-        ProviderResult::AppendMessages { messages } => {
+    match chain.messages_rewrite {
+        Some(MessagesRewrite::Append(messages)) => {
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].joined_display_text("\n"), "injected reminder");
         },
@@ -4356,7 +4387,7 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         }
 
         fn register(&self, reg: &mut Registrar) {
-            reg.on_before_provider_request_rewrite(10, Arc::new(HighRewriteExt));
+            reg.on_before_provider_request(HookMode::Blocking, 10, Arc::new(HighRewriteExt));
         }
     }
 
@@ -4405,7 +4436,8 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         }
 
         fn register(&self, reg: &mut Registrar) {
-            reg.on_before_provider_request_rewrite(
+            reg.on_before_provider_request(
+                HookMode::Blocking,
                 0,
                 Arc::new(ObserveAndWidenLowExt(Arc::clone(&self.0))),
             );
@@ -4563,6 +4595,8 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
 
     assert!(matches!(
         runner
+            .turn_hooks()
+            .await
             .emit_provider_request_error(make_err_ctx(1))
             .await
             .unwrap(),
@@ -4573,6 +4607,8 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
     ));
     assert!(matches!(
         runner
+            .turn_hooks()
+            .await
             .emit_provider_request_error(make_err_ctx(2))
             .await
             .unwrap(),
@@ -4583,6 +4619,8 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
     ));
     assert!(matches!(
         runner
+            .turn_hooks()
+            .await
             .emit_provider_request_error(make_err_ctx(3))
             .await
             .unwrap(),

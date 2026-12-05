@@ -10,6 +10,43 @@ pub struct CommandList {
     pub status_items: Vec<astrcode_extension_sdk::extension::StatusItem>,
 }
 
+/// Transport- and SDK-independent summary of a slash command for direct runtime consumers (e.g.
+/// CLI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommandSummary {
+    pub name: String,
+    pub description: String,
+    pub needs_argument: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeybindingSummary {
+    pub key: String,
+    pub command: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusItemSummary {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractiveCommandSurface {
+    pub commands: Vec<SlashCommandSummary>,
+    pub keybindings: Vec<KeybindingSummary>,
+    pub status_items: Vec<StatusItemSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableModelsSnapshot {
+    pub active_profile: String,
+    pub active_model: String,
+    /// Configured `profile/model` entries with the active model ordered first when present.
+    pub models: Vec<String>,
+}
+
 /// 用户输入提交结果：被接受进入 Turn，或被斜杠命令处理。
 #[derive(Debug)]
 pub enum PromptSubmission {
@@ -93,9 +130,6 @@ pub enum HandlerError {
     Extension(astrcode_extension_sdk::extension::ExtensionError),
     #[error("Session close failed: {0}")]
     SessionClose(String),
-    /// Command actor 通道已关闭，服务不可用。
-    #[error("Command actor is unavailable")]
-    ActorUnavailable,
     #[error("Config publication failed: {0}")]
     ConfigPublication(String),
     /// 验证失败或状态不满足前置条件。

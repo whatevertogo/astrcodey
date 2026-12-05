@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub use astrcode_core::hooks::{
     CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
     ContinueAfterStopOptions, ExchangeSummary, HookMode, LlmErrorSummary, PromptContributions,
-    ProviderContributionId, ProviderEvent, ProviderRequestErrorOptions, ProviderRequestId,
+    ProviderContributionId, ProviderRequestErrorOptions, ProviderRequestId,
     StatusItemUpdatePayload, ToolHookTarget,
 };
 use astrcode_core::{event::EventSendError, runtime_ports::RuntimePortError};

@@ -16,8 +16,8 @@ AstrCode 当前 workspace 有 24 个成员：`crates/` 下 23 个 crate，加上
 4. **L4 Domain Engines, Wire Contracts & Concrete Extensions（领域引擎、线协议与具体扩展）**：`astrcode-protocol`、`astrcode-session`（与 `astrcode-extension-sdk` 解耦，仅面向 `astrcode-core::runtime_ports` 执行）、`astrcode-extensions`、`astrcode-extension-worker`、`astrcode-builtin-extensions`（合并 7 个轻量纯 SDK 内置扩展模块：`agent_tools`、`ask_user`、`goal`、`mode`、`session_commands`、`skill`、`todo_tool`），以及 `astrcode-extension-coding`、`astrcode-extension-mcp`、`astrcode-extension-memory`、`astrcode-extension-channels`、`astrcode-extension-web-tools`。
 5. **L5 Bundled Extensions（内置扩展组合根）**：`astrcode-bundled-extensions`。
 6. **L6 Runtime Kernel（无传输层应用内核）**：`astrcode-runtime`（`bootstrap`、`config_manager`、`session_manager`、`turn_scheduler`、`child_session`、`session_operations`、`session_command_service`、`runtime_event_bus`）。
-7. **L7 Server Gateway（协议网关）**：`astrcode-server`（Axum HTTP/SSE、stdio JSON-RPC、ACP 网关）。
-8. **L8 Entrypoints（可执行入口与独立评测器）**：`astrcode-cli`（进程内直连，不依赖 `astrcode-extension-sdk` 或 `astrcode-eval`）、`astrcode-desktop`（`src-tauri`）、`astrcode-eval`（独立 `astrcode-eval` 二进制）。
+7. **L7 Server Gateway（协议网关）**：`astrcode-server`（Axum HTTP/SSE、ACP 网关）。
+8. **L8 Entrypoints（可执行入口与独立评测器）**：`astrcode-cli`（进程内直连 `astrcode-runtime`，不依赖 `astrcode-extension-sdk` 或 `astrcode-eval`）、`astrcode-desktop`（`src-tauri`）、`astrcode-eval`（独立 `astrcode-eval` 二进制）。
 
 关键架构不变量（由 `scripts/check-deps.py` 跨生产、测试与构建依赖检查）：
 
@@ -38,7 +38,7 @@ AstrCode 当前 workspace 有 24 个成员：`crates/` 下 23 个 crate，加上
 | `astrcode-storage` | L3 | `crates/astrcode-storage` | lib | JSONL EventLog、session 仓库、配置与 artifact 存储 |
 | `astrcode-extension-sdk` | L3 | `crates/astrcode-extension-sdk` | lib | 纯扩展作者与宿主域 API、Host operation 契约 |
 | `astrcode-s5r-runtime` | L3 | `crates/astrcode-s5r-runtime` | lib + bin | S5R 3.0 子进程线缆帧、握手/协议消息、hook/plan DTO、Peer 状态机、多路复用 I/O driver 与 conformance |
-| `astrcode-protocol` | L4 | `crates/astrcode-protocol` | lib | JSON-RPC、HTTP DTO、事件通知、协议版本等 wire 类型 |
+| `astrcode-protocol` | L4 | `crates/astrcode-protocol` | lib | HTTP/SSE DTO、会话链接与共享 wire 类型 |
 | `astrcode-session` | L4 | `crates/astrcode-session` | lib | 面向 `astrcode-core::runtime_ports` 执行的 session/turn 运行时、工具管线、权限链、compact 持久化 |
 | `astrcode-extensions` | L4 | `crates/astrcode-extensions` | lib | 扩展加载、hook 分发、host router、s5r 子进程运行 |
 | `astrcode-extension-worker` | L4 | `crates/astrcode-extension-worker` | lib | s5r worker 运行时：`run_stdio`、handler dispatch、远程 `HostClient` |
@@ -50,7 +50,7 @@ AstrCode 当前 workspace 有 24 个成员：`crates/` 下 23 个 crate，加上
 | `astrcode-extension-web-tools` | L4 | `crates/astrcode-extension-web-tools` | lib | `web-search` 和 `fetch-url` 网络工具 |
 | `astrcode-bundled-extensions` | L5 | `crates/astrcode-bundled-extensions` | lib | 第一方内置扩展组合根 |
 | `astrcode-runtime` | L6 | `crates/astrcode-runtime` | lib | 无传输层应用内核：`bootstrap`、`config_manager`、`session_manager`、`turn_scheduler`、`runtime_event_bus` |
-| `astrcode-server` | L7 | `crates/astrcode-server` | lib + bins | Axum HTTP/SSE、stdio JSON-RPC 与 ACP 协议网关 |
+| `astrcode-server` | L7 | `crates/astrcode-server` | lib + bin | Axum HTTP/SSE 与 ACP 协议网关 |
 | `astrcode-cli` | L8 | `crates/astrcode-cli` | bin | `astrcode` CLI：进程内直连 TUI、exec、server、acp 子命令 |
 | `astrcode-desktop` | L8 | `src-tauri` | bin | Tauri v2 桌面壳、sidecar HTTP server 管理 |
 | `astrcode-eval` | L8 | `crates/astrcode-eval` | lib + bin | 独立 `astrcode-eval` 评测运行器、case、judge、metrics、report |
@@ -96,21 +96,17 @@ AstrCode 当前 workspace 有 24 个成员：`crates/` 下 23 个 crate，加上
 
 路径：`crates/astrcode-protocol`
 
-职责：定义 wire protocol。它只放跨进程/跨 HTTP/跨前端边界的数据类型和 JSON-RPC framing，不放业务逻辑。
+职责：定义 HTTP/SSE 与前端/外部客户端边界的 wire DTO 类型，不放业务逻辑。
 
 主要模块：
 
-- `commands`：客户端发给 server 的 JSON-RPC command，例如创建 session、提交 prompt、注入消息、审批工具等。
-- `events`：server 发给客户端的 notification、session snapshot、message DTO、extension command/status DTO。
-- `http`：HTTP API DTO，例如 session CRUD、prompt、compact、fork、conversation snapshot/delta、config、models、extensions。
-- `framing`：JSON-RPC message envelope、ack/error、JSONL 编解码、command/notification 与 JSON-RPC 的映射。
-- `transport`：transport 错误类型。
-- `version`：initialize request/response 和协议版本协商。
+- `http`：HTTP/SSE API DTO，例如 session CRUD、prompt、compact、fork、conversation snapshot/delta、config、models、extensions、keybindings。
+- `wire`：事件流与前端共享的线缆辅助类型。
 - `agent_session_link`：父子 agent session 关联 DTO。
 
 依赖边界：只依赖 `astrcode-core`。由于这里是 wire 类型，`serde(rename_all = "camelCase")` 等序列化规则应集中在这里。
 
-测试线索：`framing.rs`、`commands.rs`、`events.rs`、`http.rs`、`version.rs`、`agent_session_link.rs` 有协议转换和序列化相关单元测试。修改字段名或 enum variant 需要同步前端/API 兼容性检查。
+测试线索：`http.rs`、`agent_session_link.rs` 有协议序列化与 TypeScript 绑定生成检查。修改字段名或 enum variant 需要同步前端/API 兼容性检查。
 
 ## `astrcode-ai`
 
@@ -509,7 +505,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 - `presentation`、`session_resource_cleanup`：共享展示摘要与会话关闭时的扩展资源清理。
 - `test_support`：`testing` feature 下的内存存储与测试引导辅助。
 
-依赖边界：依赖 `astrcode-core`、`astrcode-ai`、`astrcode-storage`、`astrcode-session-projection`、`astrcode-session`、`astrcode-extensions`、`astrcode-extension-sdk` 和 `astrcode-bundled-extensions`。`scripts/check-deps.py` 强制禁止它依赖 `astrcode-protocol`、`astrcode-server` 或 `astrcode-cli`。
+依赖边界：依赖 `astrcode-core`、`astrcode-ai`、`astrcode-context`、`astrcode-storage`、`astrcode-session-projection`、`astrcode-session`、`astrcode-extensions`、`astrcode-extension-sdk` 和 `astrcode-bundled-extensions`。`scripts/check-deps.py` 强制禁止它依赖 `astrcode-protocol`、`astrcode-server` 或 `astrcode-cli`。
 
 测试线索：`tests/session_operations_test.rs`、`tests/turn_scheduler_behavior_test.rs` 覆盖扩展会话操作与 turn 调度/排队/取消语义；各子模块包含单元测试。
 
@@ -517,27 +513,24 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 
 路径：`crates/astrcode-server`
 
-职责：基于 `astrcode-runtime` 的协议网关（L7）。将无协议应用内核适配为 HTTP/SSE（Axum）、stdio JSON-RPC 2.0 与 ACP（Agent Client Protocol）三种传输面，以及供 `astrcode-cli` 进程内直连的 `ServerApp` / `CommandHandle`。
+职责：基于 `astrcode-runtime` 的协议网关（L7）。将无协议应用内核适配为 HTTP/SSE（Axum）与 ACP（Agent Client Protocol）两种外部传输面。
 
 目标：
 
 - lib：`astrcode_server`
-- bin：`astrcode-server`，stdio JSON-RPC server 入口。
 - bin：`astrcode-http-server`，HTTP/SSE server 入口（亦用作桌面端 sidecar）。
 
 主要模块：
 
-- `bootstrap`：桥接 `astrcode-runtime` 引导与网关级 `ServerApp`，管理 `ServerEventBus` 与按需启动的命令 actor 生命周期。
-- `handler`：JSON-RPC `CommandHandle` / `CommandHandler` 命令 actor，处理会话切换、prompt、compact、recap、model selection、slash 命令与快照查询。
-- `protocol_mapping`、`server_event_bus`：将内核 `RuntimeNotification` 同步映射为 wire 层 `ClientNotification` 并做广播分发。
-- `transport`：stdio JSON-RPC 帧读写与协议版本协商。
+- `bootstrap`：桥接 `astrcode-runtime` 引导与网关级 `ServerApp` 门面，暴露 `SessionCommandService` 与 `RuntimeEventBus`。
+- `protocol_mapping`：将内核模型/命令面映射为 HTTP DTO。
 - `acp`：Agent Client Protocol stdio 网关与通知流转换。
 - `http`：Axum HTTP server、认证、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、REST routes 与 conversation projection。
 - `test_support`：`testing` feature 下的测试辅助。
 
 依赖边界：依赖 `astrcode-runtime`、`astrcode-protocol`、`astrcode-infra`（启用 `log` feature），以及 `astrcode-core`、`astrcode-context`、`astrcode-session`、`astrcode-session-projection`、`astrcode-storage`、`astrcode-extensions`、`astrcode-extension-sdk`、`astrcode-bundled-extensions`。
 
-测试线索：`tests/http_routes.rs`、`tests/stdio_e2e.rs` 覆盖 HTTP 路由、SSE 与 stdio JSON-RPC 端到端契约；模块内测试覆盖协议映射、HTTP projection 与 ACP 转换。
+测试线索：`tests/http_routes.rs` 覆盖 HTTP 路由与 SSE 端到端契约；模块内测试覆盖协议映射、HTTP projection 与 ACP 转换。
 
 ## `astrcode-cli`
 
@@ -549,7 +542,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 
 - `main.rs`：CLI 参数解析和子命令入口。
 - `exec.rs`：非交互式单次执行模式（支持 `--jsonl`）。
-- `transport.rs`：进程内直连层（`InProcessClient` 与 `NotificationStream`），在后台引导 `ServerApp` 后直接通过内存通道调用 `command_handle()` 并订阅广播通知，无需子进程或跨进程序列化。
+- `transport.rs`：进程内直连层（`InProcessRuntime` 与 `RuntimeNotificationStream`），在后台引导 `RuntimeApp` 后直接调用 `SessionCommandService` 并订阅 `RuntimeEventBus` 广播通知，无需子进程或跨进程序列化。
 - `tui/mod.rs`、`tui/app.rs`、`tui/app/handle_event.rs`：TUI 主循环、状态管理与事件处理。
 - `tui/frame`：终端帧事件流。
 - `tui/composer.rs`：多行输入区与编辑快捷键。
@@ -558,7 +551,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 - `tui/render`、`tui/streaming`、`tui/store`、`tui/ext`：scrollback/render spec、流式分块控制器、transcript/session picker/child agent 状态与工具结果展示。
 - `tui/clipboard_image.rs`、`tui/theme.rs`、`viewport.rs`、`tool_vocab.rs`：剪贴板图片粘贴、主题、视口与工具文案。
 
-依赖边界：仅依赖 `astrcode-server`、`astrcode-core`、`astrcode-protocol` 与 `astrcode-infra`（启用 `log` feature），通过进程内直连取代独立 RPC 客户端 crate；`scripts/check-deps.py` 明确禁止它依赖 `astrcode-extension-sdk` 或 `astrcode-eval`。
+依赖边界：TUI 与 exec 直接依赖 `astrcode-runtime`、`astrcode-core`、`astrcode-context`、`astrcode-session-projection` 与 `astrcode-infra`（启用 `log` feature）；`server` / `acp` 子命令复用 `astrcode-server`；不依赖 `astrcode-protocol`，且 `scripts/check-deps.py` 明确禁止它依赖 `astrcode-extension-sdk` 或 `astrcode-eval`。
 
 测试线索：`transport.rs` 与 TUI 各子模块包含丰富的单元测试，覆盖进程内引导/通知流、viewport、render spec、streaming chunking、session picker 与 child agent store。
 

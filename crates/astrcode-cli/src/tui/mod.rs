@@ -27,45 +27,53 @@ pub(crate) mod theme;
 pub(crate) mod tool_vocab;
 pub(crate) mod viewport;
 
-use std::{io, sync::Arc};
+use std::{io, time::Duration};
 
-use astrcode_protocol::{
-    commands::{ClientCommand, UiResponseValue},
-    wire::ApprovalDecisionDto,
+use astrcode_core::{
+    config::{SessionModelOverride, SessionModelTarget},
+    permission::ApprovalDecision,
+    types::SessionId,
+    user_input::UserInput,
+};
+use astrcode_runtime::{
+    BootstrapOptions, SessionCommandService,
+    session_command_contract::{CommandOutcome, ParsedSlashCommand},
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use futures_util::StreamExt;
 
 use self::{
-    app::App,
+    app::{App, ModelPickerStep, ModelPickerTarget},
     command::slash::{self, SlashCommand},
     frame::event_stream::{EventBroker, EventStream, TuiEvent},
+    store::transcript::MessageRole,
     streaming::{chunking::AdaptiveChunkingPolicy, commit_tick::run_commit_tick},
     terminal::TerminalSession,
     theme::Theme,
 };
-use crate::transport::{InProcessClient, NotificationStream};
+use crate::transport::{InProcessRuntime, NotificationStream};
 
-type Client = InProcessClient;
+const IDLE_RECAP_DELAY: Duration = Duration::from_secs(300);
+const CURRENT_SESSION_OPTION: &str = "Current session";
+const GLOBAL_DEFAULT_OPTION: &str = "Global default";
+const FOLLOW_GLOBAL_DEFAULT_OPTION: &str = "Follow global default";
 
 /// TUI entry point — called from main.rs.
-pub(crate) async fn run(
-    bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions,
-) -> io::Result<()> {
-    let client = Arc::new(InProcessClient::start_with(bootstrap_opts));
-    let server_stream = client.subscribe_events();
+pub(crate) async fn run(bootstrap_opts: BootstrapOptions) -> io::Result<()> {
+    let runtime = InProcessRuntime::start_with(bootstrap_opts);
+    let server_stream = runtime.subscribe_events();
     let mut terminal = match TerminalSession::enter() {
         Ok(terminal) => terminal,
         Err(error) => {
-            client.shutdown().await;
+            runtime.shutdown().await;
             return Err(error);
         },
     };
 
-    let result = run_tui_loop(&client, server_stream, &mut terminal).await;
+    let result = run_tui_loop(&runtime, server_stream, &mut terminal).await;
 
     drop(terminal);
-    client.shutdown().await;
+    runtime.shutdown().await;
 
     if let Some(reason) = result? {
         eprintln!("[TUI] exited abnormally: {reason}");
@@ -75,7 +83,7 @@ pub(crate) async fn run(
 }
 
 async fn run_tui_loop(
-    client: &Arc<Client>,
+    runtime: &InProcessRuntime,
     mut server_stream: NotificationStream,
     terminal: &mut TerminalSession,
 ) -> io::Result<Option<String>> {
@@ -94,16 +102,21 @@ async fn run_tui_loop(
         render_panel(frame, &panel);
     })?;
 
-    // Query extension commands
-    client
-        .send_command(ClientCommand::ListExtensionCommands)
-        .await
-        .map_err(io_error)?;
+    let commands = runtime.session_commands().await.map_err(io_error)?;
+    refresh_extension_commands(&mut app, &commands).await;
 
     let mut exit_reason = None::<String>;
+    let mut recap_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         let dirty;
+        let was_streaming = app.is_streaming;
+        let recap_sleep = async {
+            match recap_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             // Input events (keyboard, paste, resize/draw)
             event = event_stream.next() => {
@@ -113,7 +126,9 @@ async fn run_tui_loop(
                 };
                 match event {
                     TuiEvent::Key(key) => {
-                        handle_key(key, &mut app, client, terminal).await?;
+                        if handle_key(key, &mut app, &commands, terminal).await? {
+                            recap_deadline = None;
+                        }
                     },
                     TuiEvent::Paste(text) => {
                         if let Some(attachment) = clipboard_image::read_image_attachment() {
@@ -131,11 +146,16 @@ async fn run_tui_loop(
                 }
                 dirty = true;
             },
-            // Server notifications
+            // Runtime notifications
             notification = server_stream.recv() => {
                 app.apply(&notification.map_err(io_error)?);
                 for pending in server_stream.drain_pending() {
                     app.apply(&pending);
+                }
+                if was_streaming && !app.is_streaming && app.active_session_id.is_some() {
+                    recap_deadline = Some(tokio::time::Instant::now() + IDLE_RECAP_DELAY);
+                } else if app.is_streaming {
+                    recap_deadline = None;
                 }
                 // Commit streaming lines
                 let now = std::time::Instant::now();
@@ -152,15 +172,26 @@ async fn run_tui_loop(
                 }
                 dirty = true;
             },
+            () = recap_sleep => {
+                recap_deadline = None;
+                if !app.is_streaming
+                    && let Some(sid) = app.active_session_id.clone()
+                {
+                    let commands = commands.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = commands.recap_session(&SessionId::from(sid), "idle").await {
+                            tracing::debug!(%error, "auto-recap skipped");
+                        }
+                    });
+                }
+                dirty = false;
+            },
         }
 
         if app.needs_extension_refresh {
             app.needs_extension_refresh = false;
             if app.active_session_id.is_some() {
-                client
-                    .send_command(ClientCommand::ListExtensionCommands)
-                    .await
-                    .map_err(io_error)?;
+                refresh_extension_commands(&mut app, &commands).await;
             }
         }
 
@@ -188,35 +219,77 @@ async fn run_tui_loop(
     Ok(exit_reason)
 }
 
+async fn refresh_extension_commands(app: &mut App, commands: &SessionCommandService) {
+    let working_dir = current_working_dir(app);
+    let surface = commands.interactive_command_surface(&working_dir).await;
+    app.apply_command_surface(surface);
+}
+
+fn current_working_dir(app: &App) -> String {
+    if !app.working_dir.is_empty() {
+        return app.working_dir.clone();
+    }
+    std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".into())
+}
+
+async fn ensure_session(app: &mut App, commands: &SessionCommandService) -> Option<SessionId> {
+    if let Some(sid) = app.active_session_id.as_deref() {
+        return Some(SessionId::from(sid.to_string()));
+    }
+    let wd = current_working_dir(app);
+    match commands.create_session(wd, None).await {
+        Ok(sid) => {
+            app.active_session_id = Some(sid.to_string());
+            Some(sid)
+        },
+        Err(error) => {
+            app.show_error(&error.to_string());
+            None
+        },
+    }
+}
+
 // ─── Key handling ─────────────────────────────────────────────────────────────
 
+/// 返回 true 表示本次按键提交/切换了会话，需要重置空闲 recap 定时器。
 async fn handle_key(
     key: crossterm::event::KeyEvent,
     app: &mut App,
-    client: &Arc<Client>,
+    commands: &SessionCommandService,
     terminal: &mut TerminalSession,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if let Some(pending) = app.pending_tool_approval.clone() {
         let decision = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecisionDto::AllowOnce),
-            KeyCode::Char('n') | KeyCode::Char('N') => Some(ApprovalDecisionDto::DenyOnce),
+            KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
+            KeyCode::Char('n') | KeyCode::Char('N') => Some(ApprovalDecision::DenyOnce),
             _ => None,
         };
         if let Some(decision) = decision {
-            client
-                .send_command(ClientCommand::ResolveToolApproval {
-                    call_id: pending.call_id.clone(),
-                    decision,
-                })
-                .await
-                .map_err(io_error)?;
+            if let Some(sid) = ensure_session(app, commands).await {
+                match commands
+                    .resolve_tool_approval(&sid, &pending.call_id, decision)
+                    .await
+                {
+                    Ok(true) => {
+                        app.status_text = format!("● Approval sent for {}", pending.tool_name);
+                    },
+                    Ok(false) => {
+                        app.show_error(&format!(
+                            "no pending approval for call_id {}",
+                            pending.call_id
+                        ));
+                    },
+                    Err(error) => app.show_error(&error.to_string()),
+                }
+            }
             app.pending_tool_approval = None;
-            app.status_text = format!("● Approval sent for {}", pending.tool_name);
-            return Ok(());
+            return Ok(false);
         }
     }
 
-    // 服务端 UI picker 模式：拦截 Up/Down/Enter/Esc
+    // 本地 /model 选择器模式：拦截 Up/Down/Enter/Esc
     if app.ui_picker.is_some() {
         match key.code {
             KeyCode::Esc => {
@@ -230,20 +303,13 @@ async fn handle_key(
                 app.ui_picker_down();
             },
             KeyCode::Enter => {
-                if let Some((request_id, selected)) = app.ui_picker_accept() {
-                    client
-                        .send_command(ClientCommand::UiResponse {
-                            request_id,
-                            value: UiResponseValue::Select { selected },
-                        })
-                        .await
-                        .map_err(io_error)?;
-                    app.status_text = "Selection submitted".into();
+                if let Some((step, selected)) = app.ui_picker_accept() {
+                    advance_model_picker(app, commands, step, selected).await;
                 }
             },
             _ => {},
         }
-        return Ok(());
+        return Ok(false);
     }
 
     // Session picker 模式：拦截 Up/Down/Enter/Esc
@@ -260,16 +326,17 @@ async fn handle_key(
             },
             KeyCode::Enter => {
                 if let Some(sid) = app.session_picker_accept() {
-                    client
-                        .send_command(ClientCommand::ResumeSession { session_id: sid })
-                        .await
-                        .map_err(io_error)?;
-                    app.status_text = "Resuming session".into();
+                    if let Err(error) = commands.resume_session(&SessionId::from(sid)).await {
+                        app.show_error(&error.to_string());
+                    } else {
+                        app.status_text = "Resuming session".into();
+                    }
+                    return Ok(true);
                 }
             },
             _ => {},
         }
-        return Ok(());
+        return Ok(false);
     }
 
     // 任何非 Ctrl+C 的按键重置退出等待
@@ -277,11 +344,17 @@ async fn handle_key(
         app.reset_quit_pending();
     }
 
+    let mut reset_recap = false;
     match key.code {
         KeyCode::Esc => {
             if app.is_streaming {
-                client.abort().await.map_err(io_error)?;
-                app.status_text = "Stopping turn".into();
+                if let Some(sid) = app.active_session_id.as_deref() {
+                    if let Err(error) = commands.abort_session(&SessionId::from(sid)).await {
+                        app.show_error(&error.to_string());
+                    } else {
+                        app.status_text = "Stopping turn".into();
+                    }
+                }
             } else if app.show_slash_palette {
                 app.close_slash();
             }
@@ -292,20 +365,22 @@ async fn handle_key(
             {
                 app.composer.insert_char('\n');
             } else if app.show_slash_palette {
-                accept_slash_selection(app, client).await?;
+                accept_slash_selection(app, commands).await?;
+                reset_recap = true;
             } else {
-                submit_current_input(app, client).await?;
+                submit_current_input(app, commands).await?;
+                reset_recap = true;
             }
         },
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) && !app.show_slash_palette => {
-            dispatch_keybinding("shift+tab", app, client).await?;
+            dispatch_keybinding("shift+tab", app, commands).await?;
         },
         KeyCode::Tab if app.show_slash_palette => {
             complete_slash_selection(app);
         },
         // Shift+Tab（部分终端上报为 BackTab）
         KeyCode::BackTab => {
-            dispatch_keybinding("shift+tab", app, client).await?;
+            dispatch_keybinding("shift+tab", app, commands).await?;
         },
         KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
             app.composer.delete_previous_word();
@@ -381,20 +456,20 @@ async fn handle_key(
         },
         KeyCode::Char(ch) => {
             if key.modifiers.contains(KeyModifiers::ALT) {
-                return Ok(());
+                return Ok(false);
             }
             app.composer.insert_char(ch);
             app.sync_slash_filter();
         },
         _ => {},
     }
-    Ok(())
+    Ok(reset_recap)
 }
 
-async fn accept_slash_selection(app: &mut App, client: &Arc<Client>) -> io::Result<()> {
-    let commands = slash::filtered(&app.slash_filter, &app.extension_commands);
-    let Some(spec) = commands
-        .get(app.slash_selected.min(commands.len().saturating_sub(1)))
+async fn accept_slash_selection(app: &mut App, commands: &SessionCommandService) -> io::Result<()> {
+    let available = slash::filtered(&app.slash_filter, &app.extension_commands);
+    let Some(spec) = available
+        .get(app.slash_selected.min(available.len().saturating_sub(1)))
         .cloned()
     else {
         app.close_slash();
@@ -419,7 +494,7 @@ async fn accept_slash_selection(app: &mut App, client: &Arc<Client>) -> io::Resu
         format!("{cmd_name} {argument}")
     };
     app.set_input(full_input);
-    submit_current_input(app, client).await
+    submit_current_input(app, commands).await
 }
 
 fn complete_slash_selection(app: &mut App) {
@@ -433,7 +508,7 @@ fn complete_slash_selection(app: &mut App) {
     app.set_input(slash::command_line_for(&spec));
 }
 
-async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result<()> {
+async fn submit_current_input(app: &mut App, commands: &SessionCommandService) -> io::Result<()> {
     if !app.composer.can_submit() {
         return Ok(());
     }
@@ -442,7 +517,7 @@ async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result
     if let Some(command) = slash::parse(&input, &app.extension_command_names) {
         let input = app.take_input();
         app.remember_input(&input);
-        execute_slash_command(command, app, client).await?;
+        execute_slash_command(command, app, commands).await?;
         return Ok(());
     }
 
@@ -458,10 +533,13 @@ async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result
         }
         app.remember_input(&input);
         app.push_user(&input);
-        client
-            .send_command(ClientCommand::InjectMessage { text: input })
-            .await
-            .map_err(io_error)?;
+        if let Some(sid) = ensure_session(app, commands).await
+            && let Err(error) = commands
+                .inject_input(sid, UserInput::text_only(input))
+                .await
+        {
+            app.show_error(&error.to_string());
+        }
         return Ok(());
     }
 
@@ -470,13 +548,22 @@ async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result
     app.remember_input(&input);
     app.push_user(&input);
 
-    client
-        .send_command(ClientCommand::SubmitPrompt {
-            text: input,
-            attachments,
-        })
-        .await
-        .map_err(io_error)?;
+    if let Some(sid) = ensure_session(app, commands).await {
+        match commands
+            .submit_interactive_input(
+                sid,
+                UserInput {
+                    text: input,
+                    attachments,
+                },
+            )
+            .await
+        {
+            Ok(CommandOutcome::ModelSelection) => start_model_picker(app),
+            Ok(CommandOutcome::Invocation(_)) => {},
+            Err(error) => app.show_error(&error.to_string()),
+        }
+    }
 
     Ok(())
 }
@@ -484,42 +571,46 @@ async fn submit_current_input(app: &mut App, client: &Arc<Client>) -> io::Result
 async fn execute_slash_command(
     command: SlashCommand,
     app: &mut App,
-    client: &Arc<Client>,
+    commands: &SessionCommandService,
 ) -> io::Result<()> {
     match command {
         SlashCommand::New => {
             let working_dir = std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| ".".into());
-            client
-                .send_command(ClientCommand::CreateSession { working_dir })
-                .await
-                .map_err(io_error)?;
-            app.status_text = "Creating session".into();
+            match commands.create_session(working_dir, None).await {
+                Ok(sid) => {
+                    app.active_session_id = Some(sid.to_string());
+                    app.status_text = "Creating session".into();
+                },
+                Err(error) => app.show_error(&error.to_string()),
+            }
         },
         SlashCommand::Resume(session_id) => {
             if session_id.trim().is_empty() {
-                // 无参数：打开 session picker
-                client
-                    .send_command(ClientCommand::ListSessions)
-                    .await
-                    .map_err(io_error)?;
-                app.open_session_picker();
+                match commands.list_sessions().await {
+                    Ok(sessions) => {
+                        app.apply_session_list(&sessions);
+                        app.open_session_picker();
+                    },
+                    Err(error) => app.show_error(&error.to_string()),
+                }
             } else {
                 let sid = app.resolve_session_id(&session_id);
-                client
-                    .send_command(ClientCommand::ResumeSession { session_id: sid })
-                    .await
-                    .map_err(io_error)?;
-                app.status_text = "Resuming session".into();
+                if let Err(error) = commands.resume_session(&SessionId::from(sid)).await {
+                    app.show_error(&error.to_string());
+                } else {
+                    app.status_text = "Resuming session".into();
+                }
             }
         },
         SlashCommand::Recap => {
-            client
-                .send_command(ClientCommand::Recap)
-                .await
-                .map_err(io_error)?;
-            app.status_text = "Generating recap...".into();
+            if let Some(sid) = ensure_session(app, commands).await {
+                app.status_text = "Generating recap...".into();
+                if let Err(error) = commands.recap_session(&sid, "manual").await {
+                    app.show_error(&error.to_string());
+                }
+            }
         },
         SlashCommand::Quit => {
             app.should_quit = true;
@@ -536,38 +627,174 @@ async fn execute_slash_command(
                 let padding = if cmd.needs_argument { " <args>" } else { "" };
                 lines.push(format!("/{}{}", cmd.name, padding));
             }
-            app.push_message(
-                store::transcript::MessageRole::System,
-                "Help".into(),
-                lines.join("\n"),
-            );
+            app.push_message(MessageRole::System, "Help".into(), lines.join("\n"));
         },
         SlashCommand::Extension { name, arguments } => {
-            client
-                .send_command(ClientCommand::ExecuteExtensionCommand {
-                    command_name: name,
-                    arguments,
-                })
-                .await
-                .map_err(io_error)?;
-            app.status_text = "Executing command".into();
+            if let Some(sid) = ensure_session(app, commands).await {
+                app.status_text = "Executing command".into();
+                match commands
+                    .invoke_interactive_command(sid, ParsedSlashCommand { name, arguments })
+                    .await
+                {
+                    Ok(CommandOutcome::ModelSelection) => start_model_picker(app),
+                    Ok(CommandOutcome::Invocation(_)) => {},
+                    Err(error) => app.show_error(&error.to_string()),
+                }
+            }
         },
     }
     Ok(())
 }
 
 /// 通过插件注册的 keybinding 表分发快捷键 → 执行对应的扩展命令。
-async fn dispatch_keybinding(key_id: &str, app: &mut App, client: &Arc<Client>) -> io::Result<()> {
-    if let Some((command, arguments)) = keybinding::find_command_for_key(&app.keybindings, key_id) {
-        client
-            .send_command(ClientCommand::ExecuteExtensionCommand {
-                command_name: command.to_string(),
-                arguments: arguments.to_string(),
-            })
+async fn dispatch_keybinding(
+    key_id: &str,
+    app: &mut App,
+    commands: &SessionCommandService,
+) -> io::Result<()> {
+    let found = keybinding::find_command_for_key(&app.keybindings, key_id)
+        .map(|(command, arguments)| (command.to_string(), arguments.to_string()));
+    if let Some((name, arguments)) = found
+        && let Some(sid) = ensure_session(app, commands).await
+    {
+        match commands
+            .invoke_interactive_command(sid, ParsedSlashCommand { name, arguments })
             .await
-            .map_err(io_error)?;
+        {
+            Ok(CommandOutcome::ModelSelection) => start_model_picker(app),
+            Ok(CommandOutcome::Invocation(_)) => {},
+            Err(error) => app.show_error(&error.to_string()),
+        }
     }
     Ok(())
+}
+
+fn start_model_picker(app: &mut App) {
+    app.open_ui_picker(
+        ModelPickerStep::Target,
+        "Select which scope to configure:".into(),
+        vec![CURRENT_SESSION_OPTION.into(), GLOBAL_DEFAULT_OPTION.into()],
+    );
+}
+
+async fn advance_model_picker(
+    app: &mut App,
+    commands: &SessionCommandService,
+    step: ModelPickerStep,
+    selected: String,
+) {
+    match step {
+        ModelPickerStep::Target => {
+            let target = match selected.as_str() {
+                CURRENT_SESSION_OPTION => ModelPickerTarget::CurrentSession,
+                GLOBAL_DEFAULT_OPTION => ModelPickerTarget::GlobalDefault,
+                other => {
+                    app.show_error(&format!("Invalid model target selection: {other}"));
+                    return;
+                },
+            };
+            if target == ModelPickerTarget::CurrentSession && app.active_session_id.is_none() {
+                app.show_error("No active session for session-scoped model selection");
+                return;
+            }
+            let snapshot = match commands.available_models() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    app.show_error(&error.to_string());
+                    return;
+                },
+            };
+            let mut options = snapshot.models;
+            if target == ModelPickerTarget::CurrentSession {
+                options.insert(0, FOLLOW_GLOBAL_DEFAULT_OPTION.into());
+            }
+            let prompt = match target {
+                ModelPickerTarget::CurrentSession => "Select a model for the current session:",
+                ModelPickerTarget::GlobalDefault => "Select a model for the global default:",
+            };
+            app.open_ui_picker(ModelPickerStep::Model { target }, prompt.into(), options);
+        },
+        ModelPickerStep::Model { target } => {
+            let result = match target {
+                ModelPickerTarget::CurrentSession => {
+                    let Some(sid) = app.active_session_id.as_deref() else {
+                        app.show_error("No active session for session-scoped model selection");
+                        return;
+                    };
+                    let sid = SessionId::from(sid.to_string());
+                    if selected == FOLLOW_GLOBAL_DEFAULT_OPTION {
+                        commands
+                            .configure_session_model(&sid, SessionModelTarget::InheritDefault)
+                            .await
+                            .map(|info| {
+                                app.model_name = info.model_id.clone();
+                                format!(
+                                    "Current session model set to follow global default ({}/{}). \
+                                     It will work for next turn.",
+                                    info.profile_name, info.model_id
+                                )
+                            })
+                    } else {
+                        match parse_model_option(&selected) {
+                            Ok((profile, model)) => commands
+                                .configure_session_model(
+                                    &sid,
+                                    SessionModelTarget::Explicit(SessionModelOverride {
+                                        profile_name: profile,
+                                        model_id: model,
+                                    }),
+                                )
+                                .await
+                                .map(|info| {
+                                    app.model_name = info.model_id.clone();
+                                    format!(
+                                        "Current session model set to {}/{}. It will work for \
+                                         next turn.",
+                                        info.profile_name, info.model_id
+                                    )
+                                }),
+                            Err(msg) => {
+                                app.show_error(&msg);
+                                return;
+                            },
+                        }
+                    }
+                },
+                ModelPickerTarget::GlobalDefault => match parse_model_option(&selected) {
+                    Ok((profile, model)) => commands
+                        .set_global_default_model(&profile, &model)
+                        .await
+                        .map(|()| {
+                            format!(
+                                "Global default model set to {}/{}. It will work for next turn.",
+                                profile, model
+                            )
+                        }),
+                    Err(msg) => {
+                        app.show_error(&msg);
+                        return;
+                    },
+                },
+            };
+            match result {
+                Ok(content) => {
+                    app.push_message(MessageRole::System, "model".into(), content);
+                    app.status_text = "Ready".into();
+                },
+                Err(error) => app.show_error(&error.to_string()),
+            }
+        },
+    }
+}
+
+fn parse_model_option(selected: &str) -> Result<(String, String), String> {
+    let Some((profile, model)) = selected.split_once('/') else {
+        return Err(format!("Invalid model selection: {selected}"));
+    };
+    if profile.is_empty() || model.is_empty() {
+        return Err(format!("Invalid model selection: {selected}"));
+    }
+    Ok((profile.to_string(), model.to_string()))
 }
 
 // ─── Rendering ────────────────────────────────────────────────────────────────

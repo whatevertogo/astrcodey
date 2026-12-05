@@ -250,10 +250,12 @@ name = "astrcode-cli"
 version = "0.3.21"
 dependencies = [
  "arboard",
+ "astrcode-context",
  "astrcode-core",
  "astrcode-infra",
- "astrcode-protocol",
+ "astrcode-runtime",
  "astrcode-server",
+ "astrcode-session-projection",
  "base64 0.22.1",
  "clap",
  "crossterm",
@@ -517,7 +519,6 @@ dependencies = [
  "astrcode-core",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
  "ts-rs",
 ]
 
@@ -527,6 +528,7 @@ version = "0.3.21"
 dependencies = [
  "astrcode-ai",
  "astrcode-bundled-extensions",
+ "astrcode-context",
  "astrcode-core",
  "astrcode-extension-sdk",
  "astrcode-extensions",

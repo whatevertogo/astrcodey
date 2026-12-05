@@ -1,15 +1,19 @@
-//! 无头执行模式 —— 单次提示执行（进程内）。
+//! 无头执行模式 —— 单次提示执行（进程内直连 `SessionCommandService` + `RuntimeEventBus`）。
 //!
 //! 该模块实现了 CLI 的 `exec` 子命令，用于在不需要交互式 TUI 的情况下
 //! 一次性提交提示并输出结果。支持纯文本和 JSONL 两种输出格式。
 
 use std::io::Write;
 
-use astrcode_core::event::{DurableEventPayload, EventPayload, LiveEventPayload};
-use astrcode_protocol::{commands::ClientCommand, events::ClientNotification};
+use astrcode_core::{
+    event::{DurableEventPayload, Event, EventPayload, LiveEventPayload},
+    types::SessionId,
+    user_input::UserInput,
+};
+use astrcode_runtime::{BootstrapOptions, RuntimeNotification};
 use thiserror::Error;
 
-use crate::transport::{ClientError, InProcessClient, StreamError};
+use crate::transport::{ClientError, InProcessRuntime, RuntimeStreamEvent, StreamError};
 
 #[derive(Debug, Error)]
 pub(crate) enum ExecError {
@@ -38,35 +42,54 @@ enum NotificationKind<'a> {
     Ignore,
 }
 
+fn write_jsonl_event(event: &Event, out: &mut impl Write) -> Result<(), ExecError> {
+    serde_json::to_writer(
+        &mut *out,
+        &serde_json::json!({ "event": "event", "data": event }),
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn write_jsonl_error(message: &str, out: &mut impl Write) -> Result<(), ExecError> {
+    serde_json::to_writer(
+        &mut *out,
+        &serde_json::json!({ "event": "error", "data": { "message": message } }),
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
 /// 执行单次提示并等待响应完成。
 pub(crate) async fn run(
     prompt: &str,
     jsonl: bool,
     timeout_secs: u64,
-    bootstrap_opts: astrcode_server::bootstrap::BootstrapOptions,
+    bootstrap_opts: BootstrapOptions,
 ) -> Result<(), ExecError> {
-    let client = InProcessClient::start_with(bootstrap_opts);
-    let result = run_prompt(&client, prompt, jsonl, timeout_secs).await;
-    client.shutdown().await;
+    let runtime = InProcessRuntime::start_with(bootstrap_opts);
+    let result = run_prompt(&runtime, prompt, jsonl, timeout_secs).await;
+    runtime.shutdown().await;
     result
 }
 
 async fn run_prompt(
-    client: &InProcessClient,
+    runtime: &InProcessRuntime,
     prompt: &str,
     jsonl: bool,
     timeout_secs: u64,
 ) -> Result<(), ExecError> {
-    let _sid = client.create_session(".").await?;
+    let mut stream = runtime.subscribe_events();
+    let commands = runtime.session_commands().await?;
+    let session_id = commands
+        .create_session(".".into(), None)
+        .await
+        .map_err(ClientError::from)?;
 
-    let mut stream = client.subscribe_events();
-
-    client
-        .send_command(ClientCommand::SubmitPrompt {
-            text: prompt.into(),
-            attachments: vec![],
-        })
-        .await?;
+    commands
+        .submit_input(session_id.clone(), UserInput::text_only(prompt))
+        .await
+        .map_err(ClientError::from)?;
 
     let deadline = (timeout_secs > 0)
         .then(|| tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs));
@@ -79,9 +102,10 @@ async fn run_prompt(
         } else {
             stream.recv().await
         };
-        let notification = recv_result?;
-        let action = render_notification(
-            &notification,
+        let item = recv_result?;
+        let action = render_stream_item(
+            &item,
+            &session_id,
             jsonl,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
@@ -93,61 +117,68 @@ async fn run_prompt(
     Ok(())
 }
 
-fn render_notification(
-    notification: &ClientNotification,
+fn render_stream_item(
+    item: &RuntimeStreamEvent,
+    session_id: &SessionId,
     jsonl: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<NotificationAction, ExecError> {
-    let kind = classify_notification(notification);
-    if jsonl {
-        write_jsonl(notification, out)?;
-    } else {
-        match kind {
-            NotificationKind::AssistantTextDelta(delta) => write!(out, "{delta}")?,
-            NotificationKind::TurnEnded => writeln!(out)?,
-            NotificationKind::Error(message) => writeln!(err, "Error: {message}")?,
-            NotificationKind::Ignore => {},
-        }
+    match item {
+        RuntimeStreamEvent::BootstrapError(message) => {
+            if jsonl {
+                write_jsonl_error(message, out)?;
+            } else {
+                writeln!(err, "Error: {message}")?;
+            }
+            Ok(NotificationAction::Finish)
+        },
+        RuntimeStreamEvent::Notification(RuntimeNotification::Event(event))
+            if event.session_id == *session_id =>
+        {
+            let kind = classify_event(event);
+            if jsonl {
+                write_jsonl_event(event, out)?;
+            } else {
+                match kind {
+                    NotificationKind::AssistantTextDelta(delta) => write!(out, "{delta}")?,
+                    NotificationKind::TurnEnded => writeln!(out)?,
+                    NotificationKind::Error(message) => writeln!(err, "Error: {message}")?,
+                    NotificationKind::Ignore => {},
+                }
+            }
+            Ok(match kind {
+                NotificationKind::TurnEnded | NotificationKind::Error(_) => {
+                    NotificationAction::Finish
+                },
+                NotificationKind::AssistantTextDelta(_) | NotificationKind::Ignore => {
+                    NotificationAction::Continue
+                },
+            })
+        },
+        RuntimeStreamEvent::Notification(_) => Ok(NotificationAction::Continue),
     }
-
-    Ok(match kind {
-        NotificationKind::TurnEnded | NotificationKind::Error(_) => NotificationAction::Finish,
-        NotificationKind::AssistantTextDelta(_) | NotificationKind::Ignore => {
-            NotificationAction::Continue
-        },
-    })
 }
 
-fn write_jsonl(notification: &ClientNotification, out: &mut impl Write) -> Result<(), ExecError> {
-    serde_json::to_writer(&mut *out, notification)?;
-    writeln!(out)?;
-    Ok(())
-}
-
-fn classify_notification(notification: &ClientNotification) -> NotificationKind<'_> {
-    match notification {
-        ClientNotification::Event(core_event) => match &core_event.payload {
-            EventPayload::Live(LiveEventPayload::AssistantMessageDelta {
-                delta: astrcode_core::event::AssistantDelta::Text(delta),
-                ..
-            }) => NotificationKind::AssistantTextDelta(delta),
-            EventPayload::Durable(DurableEventPayload::TurnEnded { .. }) => {
-                NotificationKind::TurnEnded
-            },
-            EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
-            | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
-                NotificationKind::Error(message)
-            },
-            _ => NotificationKind::Ignore,
+fn classify_event(event: &Event) -> NotificationKind<'_> {
+    match &event.payload {
+        EventPayload::Live(LiveEventPayload::AssistantMessageDelta {
+            delta: astrcode_core::event::AssistantDelta::Text(delta),
+            ..
+        }) => NotificationKind::AssistantTextDelta(delta),
+        EventPayload::Durable(DurableEventPayload::TurnEnded { .. }) => NotificationKind::TurnEnded,
+        EventPayload::Durable(DurableEventPayload::ErrorOccurred { message, .. })
+        | EventPayload::Live(LiveEventPayload::ErrorOccurred { message, .. }) => {
+            NotificationKind::Error(message)
         },
-        ClientNotification::Error { message, .. } => NotificationKind::Error(message),
         _ => NotificationKind::Ignore,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use astrcode_core::{
         event::{
             DurableEvent, DurableEventPayload, EventPayload, LiveEvent, LiveEventPayload,
@@ -158,7 +189,7 @@ mod tests {
 
     use super::*;
 
-    fn notification(payload: EventPayload) -> ClientNotification {
+    fn stream_event(payload: EventPayload) -> RuntimeStreamEvent {
         let event = match payload {
             EventPayload::Durable(payload) => StoredEvent::new(
                 1,
@@ -169,12 +200,13 @@ mod tests {
                 LiveEvent::session(SessionId::from("session-1"), payload).into()
             },
         };
-        ClientNotification::Event(event)
+        RuntimeStreamEvent::Notification(RuntimeNotification::Event(Arc::new(event)))
     }
 
     #[test]
     fn jsonl_output_includes_streaming_delta() {
-        let notification = notification(EventPayload::Live(
+        let sid = SessionId::from("session-1");
+        let item = stream_event(EventPayload::Live(
             LiveEventPayload::AssistantMessageDelta {
                 message_id: "message-1".into(),
                 delta: astrcode_core::event::AssistantDelta::Text("hello".into()),
@@ -183,7 +215,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        let action = render_notification(&notification, true, &mut out, &mut err).unwrap();
+        let action = render_stream_item(&item, &sid, true, &mut out, &mut err).unwrap();
 
         let line: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(line["event"], "event");
@@ -195,7 +227,8 @@ mod tests {
 
     #[test]
     fn jsonl_output_includes_turn_completion_before_finishing() {
-        let notification = notification(EventPayload::Durable(DurableEventPayload::TurnEnded {
+        let sid = SessionId::from("session-1");
+        let item = stream_event(EventPayload::Durable(DurableEventPayload::TurnEnded {
             reason: astrcode_core::event::TurnEndReason::Completed {
                 finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
             },
@@ -203,7 +236,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        let action = render_notification(&notification, true, &mut out, &mut err).unwrap();
+        let action = render_stream_item(&item, &sid, true, &mut out, &mut err).unwrap();
 
         let line: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(line["data"]["payload"]["type"], "turn_ended");
@@ -213,7 +246,8 @@ mod tests {
 
     #[test]
     fn text_output_keeps_plain_transcript_behavior() {
-        let notification = notification(EventPayload::Live(
+        let sid = SessionId::from("session-1");
+        let item = stream_event(EventPayload::Live(
             LiveEventPayload::AssistantMessageDelta {
                 message_id: "message-1".into(),
                 delta: astrcode_core::event::AssistantDelta::Text("hello".into()),
@@ -222,7 +256,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        let action = render_notification(&notification, false, &mut out, &mut err).unwrap();
+        let action = render_stream_item(&item, &sid, false, &mut out, &mut err).unwrap();
 
         assert_eq!(String::from_utf8(out).unwrap(), "hello");
         assert!(err.is_empty());

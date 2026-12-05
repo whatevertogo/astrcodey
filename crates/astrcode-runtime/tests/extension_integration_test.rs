@@ -370,7 +370,12 @@ async fn blocking_extension_returns_block_outcome() {
     .unwrap();
 
     let ctx = pre_tool_use_context("pwd");
-    let result = runner.emit_pre_tool_use(ctx).await.unwrap();
+    let result = runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(ctx)
+        .await
+        .unwrap();
     match result {
         PreToolUseAdmission::Block { reason } => {
             assert_eq!(reason, "blocked by AlwaysBlockExtension");
@@ -390,7 +395,12 @@ async fn allow_extension_returns_allow_outcome() {
     .unwrap();
 
     let ctx = pre_tool_use_context("pwd");
-    let result = runner.emit_pre_tool_use(ctx).await.unwrap();
+    let result = runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(ctx)
+        .await
+        .unwrap();
     assert!(matches!(result, PreToolUseAdmission::Allow));
 }
 
@@ -405,7 +415,12 @@ async fn pre_tool_use_extension_can_inspect_tool_payload() {
     .unwrap();
 
     let ctx = pre_tool_use_context("rm -rf /");
-    let result = runner.emit_pre_tool_use(ctx).await.unwrap();
+    let result = runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(ctx)
+        .await
+        .unwrap();
     match result {
         PreToolUseAdmission::Block { reason } => {
             assert_eq!(reason, "dangerous shell command");
@@ -432,10 +447,11 @@ async fn extension_context_snapshot_works_for_nonblocking() {
     .unwrap();
 
     let ctx = lifecycle_context("test-session", "test-model");
+    let hooks = runner.turn_hooks().await;
 
     tokio::time::timeout(
         Duration::from_secs(1),
-        runner.emit_lifecycle(
+        hooks.emit_lifecycle(
             astrcode_extension_sdk::extension::LifecycleEvent::TurnEnd,
             ctx,
         ),
@@ -459,6 +475,8 @@ async fn dispatch_with_no_registered_extensions_is_noop() {
 
     let ctx = lifecycle_context("empty", "noop");
     runner
+        .turn_hooks()
+        .await
         .emit_lifecycle(
             astrcode_extension_sdk::extension::LifecycleEvent::SessionStart,
             ctx,
@@ -467,7 +485,12 @@ async fn dispatch_with_no_registered_extensions_is_noop() {
         .unwrap();
 
     let pre_ctx = pre_tool_use_context("pwd");
-    let result = runner.emit_pre_tool_use(pre_ctx).await.unwrap();
+    let result = runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(pre_ctx)
+        .await
+        .unwrap();
     assert!(matches!(result, PreToolUseAdmission::Allow));
 }
 
@@ -484,6 +507,8 @@ async fn extension_subscribes_only_to_matching_events() {
     let lifecycle_ctx = lifecycle_context("test-session", "test-model");
     // SessionStart should pass through without blocking.
     runner
+        .turn_hooks()
+        .await
         .emit_lifecycle(
             astrcode_extension_sdk::extension::LifecycleEvent::SessionStart,
             lifecycle_ctx,
@@ -493,7 +518,12 @@ async fn extension_subscribes_only_to_matching_events() {
 
     // PreToolUse should be blocked.
     let pre_ctx = pre_tool_use_context("pwd");
-    let result = runner.emit_pre_tool_use(pre_ctx).await.unwrap();
+    let result = runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(pre_ctx)
+        .await
+        .unwrap();
     match result {
         PreToolUseAdmission::Block { reason } => {
             assert_eq!(reason, "blocked by AlwaysBlockExtension");

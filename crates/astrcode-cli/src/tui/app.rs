@@ -6,13 +6,17 @@ pub(crate) mod handle_event;
 
 use std::collections::BTreeMap;
 
-use astrcode_protocol::events::ClientNotification;
+use astrcode_runtime::session_command_contract::InteractiveCommandSurface;
+use astrcode_session_projection::SessionSummary;
 
-use crate::tui::{
-    command::slash::{self, SlashCommandSpec},
-    composer::ComposerState,
-    render::RenderSpec,
-    store::transcript::{Message, MessageBody, MessageRole, ScrollbackEntry},
+use crate::{
+    transport::RuntimeStreamEvent,
+    tui::{
+        command::slash::{self, SlashCommandSpec},
+        composer::ComposerState,
+        render::RenderSpec,
+        store::transcript::{Message, MessageBody, MessageRole, ScrollbackEntry},
+    },
 };
 
 pub(crate) struct App {
@@ -88,10 +92,24 @@ pub(crate) struct SessionPicker {
     pub(crate) cwd: String,
 }
 
-/// 服务端发起的通用选择器。
+/// 本地交互式模型选择器目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelPickerTarget {
+    CurrentSession,
+    GlobalDefault,
+}
+
+/// 本地交互式模型选择器步骤。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelPickerStep {
+    Target,
+    Model { target: ModelPickerTarget },
+}
+
+/// 交互式选择器（`/model` 使用）。
 #[derive(Debug, Clone)]
 pub(crate) struct UiPicker {
-    pub(crate) request_id: String,
+    pub(crate) step: ModelPickerStep,
     pub(crate) message: String,
     pub(crate) items: Vec<String>,
     pub(crate) selected: usize,
@@ -130,8 +148,16 @@ impl App {
         }
     }
 
-    pub(crate) fn apply(&mut self, notification: &ClientNotification) {
-        handle_event::apply(self, notification);
+    pub(crate) fn apply(&mut self, event: &RuntimeStreamEvent) {
+        handle_event::apply(self, event);
+    }
+
+    pub(crate) fn apply_session_list(&mut self, sessions: &[SessionSummary]) {
+        handle_event::apply_session_list(self, sessions);
+    }
+
+    pub(crate) fn apply_command_surface(&mut self, surface: InteractiveCommandSurface) {
+        handle_event::apply_command_surface(self, surface);
     }
 
     // ─── Composer helpers ─────────────────────────────────────────────────────
@@ -343,13 +369,13 @@ impl App {
 
     pub(crate) fn open_ui_picker(
         &mut self,
-        request_id: String,
+        step: ModelPickerStep,
         message: String,
         items: Vec<String>,
     ) {
         self.status_text = message.clone();
         self.ui_picker = Some(UiPicker {
-            request_id,
+            step,
             message,
             items,
             selected: 0,
@@ -376,11 +402,11 @@ impl App {
         }
     }
 
-    pub(crate) fn ui_picker_accept(&mut self) -> Option<(String, String)> {
+    pub(crate) fn ui_picker_accept(&mut self) -> Option<(ModelPickerStep, String)> {
         let picker = self.ui_picker.take()?;
         picker
             .items
             .get(picker.selected)
-            .map(|selected| (picker.request_id, selected.clone()))
+            .map(|selected| (picker.step, selected.clone()))
     }
 }

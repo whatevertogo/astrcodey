@@ -10,7 +10,7 @@ use std::{
 use astrcode_core::{
     event::DurableEventPayload,
     hooks::{
-        ProviderContributionId, ProviderResult, RuntimeProviderContext,
+        ProviderContributionId, ProviderRequestChain, RuntimeProviderContext,
         RuntimeProviderSettlementContext,
     },
     llm::{
@@ -76,8 +76,8 @@ impl TurnHooks for RecordingHooks {
             Arc::new(Arc::clone(&ack_handler)) as Arc<dyn Any + Send + Sync>,
             ProviderContributionId::new("pending-1"),
         );
-        Ok(ProviderRequestPreparation::from_runtime(
-            ProviderResult::Allow,
+        Ok(ProviderRequestPreparation::from_chain(
+            ProviderRequestChain::default(),
             acknowledgements,
         ))
     }

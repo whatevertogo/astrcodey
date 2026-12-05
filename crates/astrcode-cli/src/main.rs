@@ -17,8 +17,8 @@ use astrcode_core::{
     permission::ApprovalMode,
     transport::{TransportFeature, TransportProfile},
 };
-use astrcode_protocol::framing::PROTOCOL_VERSION;
-use astrcode_server::bootstrap::{BootstrapOptions, ServerApp};
+use astrcode_runtime::{BootstrapOptions, bootstrap_with};
+use astrcode_server::bootstrap::ServerApp;
 use clap::{Parser, Subcommand};
 
 fn cli_approval_bootstrap_opts(yolo: bool, manual: bool) -> BootstrapOptions {
@@ -85,7 +85,7 @@ enum Commands {
 }
 
 async fn bootstrap_server_app(transport_profile: TransportProfile) -> Arc<ServerApp> {
-    match astrcode_server::bootstrap::bootstrap_with(BootstrapOptions {
+    match bootstrap_with(BootstrapOptions {
         transport_profile,
         ..BootstrapOptions::default()
     })
@@ -171,7 +171,6 @@ async fn main() -> ExitCode {
         },
         Commands::Version => {
             println!("astrcode v{}", env!("CARGO_PKG_VERSION"));
-            println!("protocol version: {PROTOCOL_VERSION}");
         },
     }
 

@@ -56,7 +56,7 @@ LAYERS: dict[str, int] = {
     "astrcode-bundled-extensions": 5,
     # L6 – Transport-agnostic application kernel
     "astrcode-runtime": 6,
-    # L7 – Protocol gateway (HTTP/SSE, stdio JSON-RPC, ACP)
+    # L7 – Protocol gateway (HTTP/SSE, ACP)
     "astrcode-server": 7,
     # L8 – Binary entrypoints & standalone evaluation harness
     "astrcode-cli": 8,

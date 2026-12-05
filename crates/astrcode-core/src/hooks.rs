@@ -274,14 +274,6 @@ impl CompactContributions {
     }
 }
 
-/// Provider hook trigger timing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderEvent {
-    BeforeRequest,
-    AfterResponse,
-}
-
 /// Host identity for one concrete provider request attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -427,15 +419,6 @@ pub enum ContinueAfterStopResult {
     ContinueOneStep,
 }
 
-/// Provider hook result.
-#[derive(Debug, Clone)]
-pub enum ProviderResult {
-    Allow,
-    Block { reason: String },
-    ReplaceMessages { messages: Vec<LlmMessage> },
-    AppendMessages { messages: Vec<LlmMessage> },
-}
-
 /// Folded message mutation produced by the `BeforeProviderRequest` / `ProviderContribution` chain.
 #[derive(Debug, Clone)]
 pub enum MessagesRewrite {
@@ -467,17 +450,6 @@ pub enum ProviderRequestEffect {
         max_output_tokens: usize,
     },
     Composite(Vec<ProviderRequestEffect>),
-}
-
-impl From<ProviderResult> for ProviderRequestEffect {
-    fn from(result: ProviderResult) -> Self {
-        match result {
-            ProviderResult::Allow => Self::Allow,
-            ProviderResult::Block { reason } => Self::Block { reason },
-            ProviderResult::ReplaceMessages { messages } => Self::ReplaceMessages { messages },
-            ProviderResult::AppendMessages { messages } => Self::AppendMessages { messages },
-        }
-    }
 }
 
 /// Accumulated request-local overrides produced by `BeforeProviderRequest` +

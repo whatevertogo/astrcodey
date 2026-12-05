@@ -609,7 +609,12 @@ async fn s5r_pre_tool_use_blocks_and_emits_event() {
         astrcode_core::permission::ApprovalMode::Manual,
         Vec::new(),
     );
-    let result = runner.emit_pre_tool_use(ctx).await.unwrap();
+    let result = runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(ctx)
+        .await
+        .unwrap();
     assert!(matches!(result, PreToolUseAdmission::Allow));
 
     let payload = tokio::time::timeout(Duration::from_secs(3), rx.recv())
@@ -634,7 +639,13 @@ async fn s5r_pre_tool_use_blocks_and_emits_event() {
         "bash",
         serde_json::json!({ "command": "rm -rf /important/data" }),
     );
-    match runner.emit_pre_tool_use(block_ctx).await.unwrap() {
+    match runner
+        .turn_hooks()
+        .await
+        .emit_pre_tool_use(block_ctx)
+        .await
+        .unwrap()
+    {
         PreToolUseAdmission::Block { reason } => assert!(reason.contains("rm -rf")),
         other => panic!("expected Block, got {other:?}"),
     }

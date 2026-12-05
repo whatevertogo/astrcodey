@@ -5,8 +5,12 @@
 
 use std::sync::Arc;
 
+use astrcode_context::ContextSnapshot;
 use astrcode_core::{
     config::ModelSelection,
+    event::DurableEventPayload,
+    hooks::LifecycleEvent,
+    llm,
     permission::ApprovalDecision,
     tool::SessionToolSelection,
     types::{SessionId, ToolCallId, TurnId},
@@ -20,18 +24,26 @@ use astrcode_session::{
     ToolApprovalResolveError,
     compaction::{ManualCompactionOutcome, compact_manual_session},
 };
+use astrcode_session_projection::{SessionReadModel, SessionSummary};
 
 use crate::{
     attachment_preparation::normalize_image_attachments,
     bootstrap::ServerRuntime,
+    config_manager::ConfigUpdateError,
     delivery_gates::SessionOperationGuard,
     runtime_event_bus::RuntimeEventBus,
     session_command_contract::{
-        CommandInvocation, CommandList, CommandOutcome, HandlerError, ParsedSlashCommand,
-        PromptSubmission, parse_slash_command,
+        AvailableModelsSnapshot, CommandInvocation, CommandList, CommandOutcome, HandlerError,
+        InteractiveCommandSurface, KeybindingSummary, ParsedSlashCommand, PromptSubmission,
+        SlashCommandSummary, StatusItemSummary, parse_slash_command,
     },
     turn_scheduler::{DeliveryOutcome, InputDelivery, TurnCompletion, TurnScheduler},
 };
+
+const RECAP_PROMPT: &str = "The user stepped away and is coming back. Write exactly 1-3 short \
+                            summary. Start by stating the high-level task — what they are \
+                            building or debugging, not implementation details. Next: the concrete \
+                            next step. \nSkip status reports and commit recaps.";
 
 #[derive(Clone)]
 pub struct SessionCommandService {
@@ -116,6 +128,232 @@ impl SessionCommandService {
             .await
             .map(delivery_to_submission)
             .map_err(HandlerError::from)
+    }
+
+    /// Interactive transport input submission (e.g. TUI): admits interactive-only
+    /// slash commands (such as `/model`) and injects into a running turn when active.
+    pub async fn submit_interactive_input(
+        &self,
+        session_id: SessionId,
+        input: UserInput,
+    ) -> Result<CommandOutcome, HandlerError> {
+        let input = prepare_input(input).await?;
+
+        let operation = self
+            .scheduler()
+            .begin_session_operation(&session_id)
+            .await?;
+        if let Some(command) = parse_slash_command(&input.text).filter(ParsedSlashCommand::has_name)
+        {
+            match self
+                .dispatch_command_in_operation(&operation, command, CommandTransport::Interactive)
+                .await
+            {
+                Ok(dispatch) => {
+                    return self.finish_command_dispatch(operation, dispatch).await;
+                },
+                Err(HandlerError::UnknownCommand(_)) => {},
+                Err(error) => return Err(error),
+            }
+        }
+
+        let outcome = self
+            .scheduler()
+            .deliver_input_in_operation(operation, input, InputDelivery::InjectIfRunningElseStart)
+            .await?;
+        Ok(CommandOutcome::Invocation(delivery_to_invocation(outcome)))
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, HandlerError> {
+        self.runtime
+            .session_manager()
+            .list_summaries()
+            .await
+            .map_err(HandlerError::from)
+    }
+
+    pub async fn resume_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<SessionReadModel>, HandlerError> {
+        let _ = self
+            .runtime
+            .session_manager()
+            .open(session_id.clone())
+            .await?;
+        self.scheduler().repair_stale(session_id).await?;
+        let state = self
+            .runtime
+            .session_manager()
+            .read_model(session_id)
+            .await?;
+        self.event_bus().send_session_resumed(&state);
+        Ok(state)
+    }
+
+    /// Generate a short 1-3 sentence recap for an idle session without creating a turn.
+    pub async fn recap_session(
+        &self,
+        session_id: &SessionId,
+        source: &str,
+    ) -> Result<String, HandlerError> {
+        if self.scheduler().has_active_turn(session_id) {
+            return Err(HandlerError::TurnAlreadyRunning);
+        }
+
+        let session = self
+            .runtime
+            .session_manager()
+            .open(session_id.clone())
+            .await?;
+        let state = session.read_model().await.map_err(HandlerError::Session)?;
+
+        if state.model_context.messages.is_empty() {
+            return Err(HandlerError::InvalidRequest("Nothing to recap yet".into()));
+        }
+
+        let snapshot = ContextSnapshot::from_shared_transcript(
+            state.stats.last_seq,
+            state.system_prompt.text.clone(),
+            state
+                .model_context
+                .messages
+                .iter()
+                .map(|message| astrcode_core::llm::SharedTranscriptMessage {
+                    message: Arc::clone(&message.message),
+                    origin: message.origin,
+                })
+                .collect(),
+        );
+        let mut transcript = snapshot.messages.clone();
+        transcript.push(Arc::new(astrcode_core::llm::LlmMessage::user(RECAP_PROMPT)));
+        let messages = snapshot.request_messages(transcript);
+
+        let llm = self.runtime.runtime_services().llm();
+        let rx = llm
+            .generate_request(astrcode_core::llm::LlmRequest::new(messages, vec![]))
+            .await
+            .map_err(HandlerError::Llm)?;
+        let text = llm::collect_stream_text(rx)
+            .await
+            .map_err(|error| HandlerError::InvalidRequest(error.to_string()))?;
+        let text = strip_dsml_tags(&text);
+
+        session
+            .emit_durable(
+                None,
+                DurableEventPayload::RecapGenerated {
+                    text: text.clone(),
+                    source: source.into(),
+                },
+            )
+            .await
+            .map_err(HandlerError::Session)?;
+
+        if let Err(error) = session.emit_lifecycle(LifecycleEvent::PostRecap).await {
+            tracing::warn!(%error, "PostRecap hook failed");
+        }
+
+        Ok(text)
+    }
+
+    pub fn available_models(&self) -> Result<AvailableModelsSnapshot, HandlerError> {
+        let config = self.runtime.config_manager().raw_config_snapshot();
+        let mut models: Vec<String> = config
+            .profiles
+            .iter()
+            .flat_map(|profile| {
+                profile
+                    .models
+                    .iter()
+                    .map(|model| format!("{}/{}", profile.name, model.id))
+            })
+            .collect();
+        if models.is_empty() {
+            return Err(HandlerError::InvalidRequest("No models configured".into()));
+        }
+        let active = format!("{}/{}", config.active_profile, config.active_model);
+        if let Some(position) = models.iter().position(|model| model == &active) {
+            models.remove(position);
+            models.insert(0, active);
+        }
+        Ok(AvailableModelsSnapshot {
+            active_profile: config.active_profile,
+            active_model: config.active_model,
+            models,
+        })
+    }
+
+    pub async fn set_global_default_model(
+        &self,
+        profile: &str,
+        model: &str,
+    ) -> Result<(), HandlerError> {
+        self.runtime
+            .config_manager()
+            .update_and_save(|candidate| {
+                validate_profile_model(candidate, profile, model)?;
+                candidate.active_profile = profile.to_string();
+                candidate.active_model = model.to_string();
+                Ok(())
+            })
+            .await
+            .map_err(|error| match error {
+                ConfigUpdateError::Mutation(error) => error,
+                ConfigUpdateError::Resolve(error) => {
+                    HandlerError::InvalidRequest(format!("Invalid model selection: {error}"))
+                },
+                ConfigUpdateError::Provider(error) => {
+                    HandlerError::InvalidRequest(format!("Failed to build model provider: {error}"))
+                },
+                ConfigUpdateError::ExtensionValidation(error) => HandlerError::InvalidRequest(
+                    format!("Invalid extension configuration: {error}"),
+                ),
+                ConfigUpdateError::ExtensionCandidate(error) => HandlerError::InvalidRequest(
+                    format!("Failed to prepare extension generation: {error}"),
+                ),
+                ConfigUpdateError::Store(error) => {
+                    HandlerError::InvalidRequest(format!("Failed to write config: {error}"))
+                },
+                ConfigUpdateError::Transaction(error) => {
+                    HandlerError::ConfigPublication(error.to_string())
+                },
+            })
+    }
+
+    pub async fn interactive_command_surface(
+        &self,
+        working_dir: &str,
+    ) -> InteractiveCommandSurface {
+        let list = self.command_list_for_working_dir(working_dir, true).await;
+        InteractiveCommandSurface {
+            commands: list
+                .commands
+                .into_iter()
+                .map(|resolved| SlashCommandSummary {
+                    name: resolved.command.name,
+                    description: resolved.command.description,
+                    needs_argument: resolved.command.args_schema.is_some(),
+                })
+                .collect(),
+            keybindings: list
+                .keybindings
+                .into_iter()
+                .map(|binding| KeybindingSummary {
+                    key: binding.key,
+                    command: binding.command,
+                    arguments: binding.arguments,
+                })
+                .collect(),
+            status_items: list
+                .status_items
+                .into_iter()
+                .map(|item| StatusItemSummary {
+                    id: item.id,
+                    text: item.text,
+                })
+                .collect(),
+        }
     }
 
     pub async fn deliver_plain_input(
@@ -655,6 +893,72 @@ fn delivery_to_submission(outcome: DeliveryOutcome) -> PromptSubmission {
         DeliveryOutcome::Injected { .. } => PromptSubmission::Handled {
             message: "injected into active turn".into(),
         },
+    }
+}
+
+fn delivery_to_invocation(outcome: DeliveryOutcome) -> CommandInvocation {
+    match outcome {
+        DeliveryOutcome::Queued { .. } => CommandInvocation::Handled {
+            message: "queued for next turn".into(),
+        },
+        DeliveryOutcome::Started { turn_id } => CommandInvocation::Started { turn_id },
+        DeliveryOutcome::Injected { .. } => CommandInvocation::Handled {
+            message: "injected into active turn".into(),
+        },
+    }
+}
+
+fn validate_profile_model(
+    config: &astrcode_core::config::Config,
+    profile: &str,
+    model: &str,
+) -> Result<(), HandlerError> {
+    let profile_config = config
+        .profiles
+        .iter()
+        .find(|candidate| candidate.name == profile)
+        .ok_or_else(|| HandlerError::InvalidRequest(format!("Profile not found: {profile}")))?;
+    if profile_config
+        .models
+        .iter()
+        .any(|candidate| candidate.id == model)
+    {
+        Ok(())
+    } else {
+        Err(HandlerError::InvalidRequest(format!(
+            "Model not found in profile {profile}: {model}"
+        )))
+    }
+}
+
+/// 剥离模型内部 tool call 格式标签（如 DeepSeek 的 `<｜｜DSML｜｜...>`）。
+fn strip_dsml_tags(text: &str) -> String {
+    const DSML_OPEN: &str = "<｜｜DSML｜｜";
+    if !text.contains(DSML_OPEN) {
+        return text.to_string();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut remaining: &str = text;
+    while let Some(start) = remaining.find(DSML_OPEN) {
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        let end_tag = "</｜｜DSML｜｜";
+        if let Some(end) = remaining.find(end_tag) {
+            let after_close = &remaining[end..];
+            remaining = after_close
+                .find('>')
+                .map(|i| &after_close[i + 1..])
+                .unwrap_or("");
+        } else {
+            remaining = remaining.find('\n').map(|i| &remaining[i..]).unwrap_or("");
+        }
+    }
+    result.push_str(remaining);
+    let cleaned = result.trim().to_string();
+    if cleaned.is_empty() {
+        text.to_string()
+    } else {
+        cleaned
     }
 }
 

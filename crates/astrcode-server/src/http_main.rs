@@ -1,7 +1,4 @@
-//! HTTP/SSE server binary.
-//!
-//! stdio JSON-RPC remains the default `astrcode-server` binary; this entry
-//! starts the additive HTTP surface.
+//! HTTP/SSE server binary (used by desktop sidecar and standalone HTTP hosting).
 
 #![windows_subsystem = "windows"]
 

@@ -455,8 +455,9 @@ async fn run_turn(session: &Session, text: &str) {
 #[tokio::test]
 async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefix() {
     use astrcode_core::{
-        hooks::{ProviderEvent, ProviderResult, RuntimeProviderContext},
+        hooks::{ProviderRequestEffect, RuntimeProviderContext},
         llm::{LlmCachePolicy, LlmMessage, LlmRole},
+        runtime_ports::ProviderRequestPreparation,
         tool::{ToolExecutionResult, ToolPromptMetadata, ToolResult},
     };
 
@@ -563,17 +564,15 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
 
     #[async_trait::async_trait]
     impl TurnHooks for EphemeralAppendHook {
-        async fn emit_provider(
+        async fn prepare_provider_request(
             &self,
-            event: ProviderEvent,
             _ctx: RuntimeProviderContext,
-        ) -> Result<ProviderResult, RuntimePortError> {
-            if event == ProviderEvent::BeforeRequest {
-                return Ok(ProviderResult::AppendMessages {
+        ) -> Result<ProviderRequestPreparation, RuntimePortError> {
+            Ok(ProviderRequestPreparation::from_effect(
+                ProviderRequestEffect::AppendMessages {
                     messages: vec![LlmMessage::user("<memory_recall>ephemeral</memory_recall>")],
-                });
-            }
-            Ok(ProviderResult::Allow)
+                },
+            ))
         }
     }
 

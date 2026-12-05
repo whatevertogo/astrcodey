@@ -5,15 +5,14 @@ use astrcode_extension_sdk::{
         CommandCompletions, ContinueAfterStopResult, ExtensionCommandResult, ExtensionError,
         ExtensionHttpResponse, HookResult, PostToolUseResult, PreCompactResult, PreToolUseResult,
         PreparedProviderContribution, PromptContributions, ProviderRequestEffect,
-        ProviderRequestErrorEffect, ProviderResult, ToolInputTransformResult,
-        UserMessageEnvelopeResult,
+        ProviderRequestErrorEffect, ToolInputTransformResult, UserMessageEnvelopeResult,
     },
     tool::ToolResult,
 };
 use astrcode_s5r_runtime::{
     s5r::hooks::{
-        decode_post_compact_result, provider_contribution_from_wire,
-        provider_request_effect_requires_rewrite_feature,
+        decode_after_provider_response_result, decode_post_compact_result,
+        provider_contribution_from_wire, provider_request_effect_requires_rewrite_feature,
     },
     wire::{HandlerEffect, HandlerId, HandlerKind, HandlerResult, ToolOutcome},
 };
@@ -99,10 +98,10 @@ pub(crate) fn parse_post_tool_use_result(
     PostToolUseResult::try_from(resp)
 }
 
-pub(crate) fn parse_provider_result(
+pub(crate) fn parse_after_provider_response_result(
     resp: &HandlerResult,
-) -> Result<ProviderResult, ExtensionError> {
-    ProviderResult::try_from(resp)
+) -> Result<(), ExtensionError> {
+    decode_after_provider_response_result(resp)
 }
 
 pub(crate) fn parse_before_provider_request_effect(
@@ -220,7 +219,9 @@ mod tests {
 
         assert!(parse_pre_tool_use_result(&missing_reason).is_err());
         assert!(parse_lifecycle_result(&invalid_reason).is_err());
-        assert!(parse_provider_result(&missing_messages).is_err());
+        assert!(parse_before_provider_request_effect(&missing_messages, true).is_err());
+        assert!(parse_after_provider_response_result(&HandlerResult::ok()).is_ok());
+        assert!(parse_after_provider_response_result(&ask).is_err());
         assert!(parse_tool_result(&HandlerResult::ok()).is_err());
         assert!(matches!(
             parse_pre_tool_use_result(&ask),

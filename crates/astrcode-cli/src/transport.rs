@@ -1,50 +1,53 @@
-//! 进程内客户端与通知流 —— 服务器在同一进程内运行，无需子进程或跨进程序列化。
+//! 进程内运行时宿主句柄 —— CLI 直连 `astrcode-runtime` 的 `SessionCommandService` 与
+//! `RuntimeEventBus`。
 //!
 //! 引导阶段在后台任务中异步执行，使 TUI 能在引导完成前立即进入原始终端模式并绘制首帧；
-//! 引导就绪后直接调用 `ServerApp::command_handle()` 分发命令，并通过广播通道订阅通知流。
+//! 引导就绪后直接通过 `SessionCommandService` 执行会话命令，并订阅 `RuntimeEventBus` 全量通知流。
 
 use std::sync::Arc;
 
-use astrcode_core::event::{DurableEventPayload, EventPayload};
-use astrcode_protocol::{
-    commands::ClientCommand, events::ClientNotification, transport::TransportError,
+use astrcode_runtime::{
+    BootstrapOptions, HandlerError, RuntimeApp, RuntimeNotification, SessionCommandService,
+    bootstrap_with,
 };
-use astrcode_server::{HandlerError, bootstrap};
 use tokio::sync::{broadcast, watch};
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
-/// 进程内客户端操作可能产生的错误。
+/// 进程内运行时通知流中的元素。
+#[derive(Debug, Clone)]
+pub(crate) enum RuntimeStreamEvent {
+    Notification(RuntimeNotification),
+    BootstrapError(String),
+}
+
+/// 进程内运行时客户端操作可能产生的错误。
 #[derive(Debug, thiserror::Error)]
-pub enum ClientError {
-    #[error("Transport error: {0}")]
-    Transport(#[from] TransportError),
-    #[error("Server error: {0}")]
-    Server(String),
-    #[error("Stream disconnected")]
-    StreamDisconnected,
-    #[error("Stream lagged and skipped {skipped} notifications")]
-    StreamLagged { skipped: u64 },
+pub(crate) enum ClientError {
+    #[error("Runtime bootstrap failed: {0}")]
+    Bootstrap(String),
+    #[error(transparent)]
+    Command(#[from] HandlerError),
 }
 
 /// 事件流错误类型。
 #[derive(Debug, thiserror::Error)]
-pub enum StreamError {
+pub(crate) enum StreamError {
     #[error("Stream disconnected")]
     Disconnected,
     #[error("Stream lagged and skipped {skipped} notifications")]
     Lagged { skipped: u64 },
 }
 
-/// 服务端通知流的订阅接收器。
-pub struct NotificationStream {
-    rx: broadcast::Receiver<ClientNotification>,
+/// 运行时通知流的订阅接收器。
+pub(crate) struct NotificationStream {
+    rx: broadcast::Receiver<RuntimeStreamEvent>,
     disconnected: bool,
     lagged: Option<u64>,
 }
 
 impl NotificationStream {
-    fn new(rx: broadcast::Receiver<ClientNotification>) -> Self {
+    fn new(rx: broadcast::Receiver<RuntimeStreamEvent>) -> Self {
         Self {
             rx,
             disconnected: false,
@@ -53,7 +56,7 @@ impl NotificationStream {
     }
 
     /// 异步接收下一条通知。
-    pub async fn recv(&mut self) -> Result<ClientNotification, StreamError> {
+    pub(crate) async fn recv(&mut self) -> Result<RuntimeStreamEvent, StreamError> {
         if let Some(skipped) = self.lagged.take() {
             return Err(StreamError::Lagged { skipped });
         }
@@ -73,7 +76,7 @@ impl NotificationStream {
     }
 
     /// 非阻塞地批量取出通道中已累积的所有通知。
-    pub fn drain_pending(&mut self) -> Vec<ClientNotification> {
+    pub(crate) fn drain_pending(&mut self) -> Vec<RuntimeStreamEvent> {
         let mut items = Vec::new();
         if self.disconnected {
             return items;
@@ -103,48 +106,45 @@ enum BootstrapState<T> {
     Failed(String),
 }
 
-struct RunningServer {
-    server_app: Arc<bootstrap::ServerApp>,
+struct RunningRuntime {
+    runtime_app: Arc<RuntimeApp>,
     event_forwarder: tokio::task::JoinHandle<()>,
-    _ready_tx: watch::Sender<BootstrapState<Arc<bootstrap::ServerApp>>>,
+    _ready_tx: watch::Sender<BootstrapState<Arc<RuntimeApp>>>,
 }
 
-/// 进程内服务端宿主句柄，直接调用 `ServerApp` 处理命令并广播服务端通知。
-pub struct InProcessClient {
-    event_tx: broadcast::Sender<ClientNotification>,
-    ready_rx: watch::Receiver<BootstrapState<Arc<bootstrap::ServerApp>>>,
-    bootstrap_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Option<RunningServer>>>>,
+/// 进程内运行时宿主句柄，直接持有 `RuntimeApp` 并向 CLI 暴露 `SessionCommandService` 与通知流。
+pub(crate) struct InProcessRuntime {
+    event_tx: broadcast::Sender<RuntimeStreamEvent>,
+    ready_rx: watch::Receiver<BootstrapState<Arc<RuntimeApp>>>,
+    bootstrap_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Option<RunningRuntime>>>>,
 }
 
-impl InProcessClient {
-    /// 启动后台引导任务并返回进程内客户端句柄。
-    pub fn start_with(bootstrap_opts: bootstrap::BootstrapOptions) -> Self {
+impl InProcessRuntime {
+    /// 启动后台引导任务并返回进程内运行时句柄。
+    pub(crate) fn start_with(bootstrap_opts: BootstrapOptions) -> Self {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = watch::channel(BootstrapState::Starting);
         let tx = event_tx.clone();
 
         let bootstrap_task = tokio::spawn(async move {
-            let runtime = match bootstrap::bootstrap_with(bootstrap_opts).await {
+            let runtime = match bootstrap_with(bootstrap_opts).await {
                 Ok(rt) => Arc::new(rt),
                 Err(error) => {
                     let message = error.to_string();
                     let _ = ready_tx.send(BootstrapState::Failed(message.clone()));
-                    let _ = tx.send(ClientNotification::Error {
-                        code: -32603,
-                        message,
-                    });
+                    let _ = tx.send(RuntimeStreamEvent::BootstrapError(message));
                     return None;
                 },
             };
 
-            let server_app = bootstrap::ServerApp::new(runtime);
-            server_app.initialize().await;
-            let mut notifications = server_app.event_bus().subscribe_all_notifications();
+            let runtime_app = RuntimeApp::new(runtime);
+            runtime_app.initialize().await;
+            let mut notifications = runtime_app.event_bus().subscribe_all_notifications();
             let event_forwarder = tokio::spawn(async move {
                 loop {
                     match notifications.recv().await {
                         Ok(notification) => {
-                            let _ = tx.send(notification);
+                            let _ = tx.send(RuntimeStreamEvent::Notification(notification));
                         },
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(
@@ -156,9 +156,9 @@ impl InProcessClient {
                     }
                 }
             });
-            let _ = ready_tx.send(BootstrapState::Ready(Arc::clone(&server_app)));
-            Some(RunningServer {
-                server_app,
+            let _ = ready_tx.send(BootstrapState::Ready(Arc::clone(&runtime_app)));
+            Some(RunningRuntime {
+                runtime_app,
                 event_forwarder,
                 _ready_tx: ready_tx,
             })
@@ -171,71 +171,26 @@ impl InProcessClient {
         }
     }
 
-    /// 订阅服务端通知流；可在引导完成前调用以确保不丢失引导错误或早期通知。
-    pub fn subscribe_events(&self) -> NotificationStream {
+    /// 订阅运行时通知流；可在引导完成前调用以确保不丢失引导错误或早期通知。
+    pub(crate) fn subscribe_events(&self) -> NotificationStream {
         NotificationStream::new(self.event_tx.subscribe())
     }
 
-    /// 等待服务端就绪后直接通过 `CommandHandle` 分发命令。
-    pub async fn send_command(&self, command: ClientCommand) -> Result<(), ClientError> {
-        let server_app = self.wait_for_server_app().await?;
-        if let Err(e) = server_app.command_handle().handle(command).await {
-            if matches!(e, HandlerError::ActorUnavailable) {
-                let err = TransportError::Connection("command actor closed".into());
-                return Err(ClientError::Transport(err));
-            }
-            // CommandHandler 内部已将错误通知广播给客户端，此处只做日志记录。
-            tracing::error!("Command handler error: {e}");
-        }
-        Ok(())
+    /// 等待运行时就绪后返回无协议 `SessionCommandService`。
+    pub(crate) async fn session_commands(&self) -> Result<SessionCommandService, ClientError> {
+        let app = wait_for_bootstrap_ready(self.ready_rx.clone()).await?;
+        Ok(app.session_commands().clone())
     }
 
-    /// 创建新的根会话并返回会话 ID。
-    pub async fn create_session(&self, working_dir: &str) -> Result<String, ClientError> {
-        let mut rx = self.event_tx.subscribe();
-        self.send_command(ClientCommand::CreateSession {
-            working_dir: working_dir.into(),
-        })
-        .await?;
-        loop {
-            match rx.recv().await {
-                Ok(ClientNotification::Event(event)) => {
-                    if matches!(
-                        &event.payload,
-                        EventPayload::Durable(DurableEventPayload::SessionStarted(started))
-                            if started.parent.is_none()
-                    ) {
-                        return Ok(event.session_id.into_string());
-                    }
-                },
-                Ok(ClientNotification::Error { message, .. }) => {
-                    return Err(ClientError::Server(message));
-                },
-                Ok(_) => {},
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Err(ClientError::StreamLagged { skipped });
-                },
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(ClientError::StreamDisconnected);
-                },
-            }
-        }
-    }
-
-    /// 中止当前活跃轮次。
-    pub async fn abort(&self) -> Result<(), ClientError> {
-        self.send_command(ClientCommand::Abort).await
-    }
-
-    /// 等待后台服务器完成优雅停机（含扩展关闭与事件刷盘）。
-    pub async fn shutdown(&self) {
+    /// 等待后台运行时完成优雅停机（含扩展关闭与事件刷盘）。
+    pub(crate) async fn shutdown(&self) {
         let bootstrap_task = self.bootstrap_task.lock().await.take();
         let Some(bootstrap_task) = bootstrap_task else {
             return;
         };
         match bootstrap_task.await {
             Ok(Some(running)) => {
-                running.server_app.shutdown().await;
+                running.runtime_app.shutdown().await;
                 running.event_forwarder.abort();
                 let _ = running.event_forwarder.await;
             },
@@ -245,29 +200,23 @@ impl InProcessClient {
             },
         }
     }
-
-    async fn wait_for_server_app(&self) -> Result<Arc<bootstrap::ServerApp>, TransportError> {
-        wait_for_bootstrap_ready(self.ready_rx.clone()).await
-    }
 }
 
 async fn wait_for_bootstrap_ready<T: Clone>(
     mut ready_rx: watch::Receiver<BootstrapState<T>>,
-) -> Result<T, TransportError> {
+) -> Result<T, ClientError> {
     loop {
         match &*ready_rx.borrow_and_update() {
             BootstrapState::Ready(value) => return Ok(value.clone()),
             BootstrapState::Failed(message) => {
-                return Err(TransportError::Connection(format!(
-                    "server bootstrap failed: {message}"
-                )));
+                return Err(ClientError::Bootstrap(message.clone()));
             },
             BootstrapState::Starting => {},
         }
 
         if ready_rx.changed().await.is_err() {
-            return Err(TransportError::Connection(
-                "server task ended before bootstrap completed".into(),
+            return Err(ClientError::Bootstrap(
+                "runtime task ended before bootstrap completed".into(),
             ));
         }
     }
@@ -275,6 +224,8 @@ async fn wait_for_bootstrap_ready<T: Clone>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use astrcode_core::{
         event::{DurableEvent, DurableEventPayload, Event, StoredEvent},
         types::SessionId,
@@ -291,7 +242,7 @@ mod tests {
 
         let error = wait_for_bootstrap_ready(ready_rx).await.unwrap_err();
 
-        assert!(error.to_string().contains("server bootstrap failed"));
+        assert!(error.to_string().contains("Runtime bootstrap failed"));
         assert!(error.to_string().contains("bad config"));
     }
 
@@ -312,31 +263,36 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("server task ended before bootstrap completed")
+                .contains("runtime task ended before bootstrap completed")
         );
     }
 
     #[tokio::test]
     async fn notification_stream_recv_returns_events() {
-        let (tx, rx) = broadcast::channel::<ClientNotification>(1);
+        let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(1);
         let mut stream = NotificationStream::new(rx);
 
         let session_id = SessionId::new("s1");
         let payload = DurableEventPayload::TurnStarted;
         let durable = DurableEvent::session(session_id.clone(), payload);
-        let event = Event::from(StoredEvent::new(1, durable));
-        tx.send(ClientNotification::Event(event)).unwrap();
+        let event = Arc::new(Event::from(StoredEvent::new(1, durable)));
+        tx.send(RuntimeStreamEvent::Notification(
+            RuntimeNotification::Event(event),
+        ))
+        .unwrap();
 
         let received = stream.recv().await.unwrap();
         match received {
-            ClientNotification::Event(e) => assert_eq!(e.session_id, session_id),
+            RuntimeStreamEvent::Notification(RuntimeNotification::Event(e)) => {
+                assert_eq!(e.session_id, session_id);
+            },
             _ => panic!("expected Event notification"),
         }
     }
 
     #[tokio::test]
     async fn notification_stream_recv_returns_disconnected() {
-        let (tx, rx) = broadcast::channel::<ClientNotification>(1);
+        let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(1);
         drop(tx);
         let mut stream = NotificationStream::new(rx);
 
@@ -346,10 +302,11 @@ mod tests {
 
     #[tokio::test]
     async fn notification_stream_drain_pending_collects_buffered() {
-        let (tx, rx) = broadcast::channel::<ClientNotification>(2);
+        let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(2);
         let mut stream = NotificationStream::new(rx);
 
-        let notification = ClientNotification::ExtensionRegistryChanged;
+        let notification =
+            RuntimeStreamEvent::Notification(RuntimeNotification::ExtensionRegistryChanged);
         tx.send(notification.clone()).unwrap();
         tx.send(notification).unwrap();
         drop(tx);
@@ -364,13 +321,13 @@ mod tests {
 
     #[tokio::test]
     async fn notification_stream_reports_lag_after_drain() {
-        let (tx, rx) = broadcast::channel::<ClientNotification>(1);
+        let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(1);
         let mut stream = NotificationStream::new(rx);
 
-        tx.send(ClientNotification::ExtensionRegistryChanged)
-            .unwrap();
-        tx.send(ClientNotification::ExtensionRegistryChanged)
-            .unwrap();
+        let notification =
+            RuntimeStreamEvent::Notification(RuntimeNotification::ExtensionRegistryChanged);
+        tx.send(notification.clone()).unwrap();
+        tx.send(notification).unwrap();
 
         assert!(stream.drain_pending().is_empty());
         assert!(matches!(
@@ -381,13 +338,13 @@ mod tests {
 
     #[tokio::test]
     async fn notification_stream_recv_reports_lag() {
-        let (tx, rx) = broadcast::channel::<ClientNotification>(1);
+        let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(1);
         let mut stream = NotificationStream::new(rx);
 
-        tx.send(ClientNotification::ExtensionRegistryChanged)
-            .unwrap();
-        tx.send(ClientNotification::ExtensionRegistryChanged)
-            .unwrap();
+        let notification =
+            RuntimeStreamEvent::Notification(RuntimeNotification::ExtensionRegistryChanged);
+        tx.send(notification.clone()).unwrap();
+        tx.send(notification).unwrap();
 
         assert!(matches!(
             stream.recv().await,

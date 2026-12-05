@@ -217,6 +217,8 @@ async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
     live_provider.publish(Arc::clone(&new_provider));
 
     runner
+        .turn_hooks()
+        .await
         .emit_lifecycle(LifecycleEvent::TurnStart, old_hook)
         .await
         .unwrap();
@@ -226,6 +228,8 @@ async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
         .unwrap();
 
     runner
+        .turn_hooks()
+        .await
         .emit_lifecycle(
             LifecycleEvent::TurnStart,
             runtime_lifecycle_context(runtime_hook_call(Arc::clone(&new_provider)), None, 0),

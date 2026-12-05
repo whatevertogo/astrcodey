@@ -1,16 +1,16 @@
-//! Apply ClientNotification to App state.
+//! Apply RuntimeNotification to App state.
 
+use astrcode_context::is_compact_summary_message;
 use astrcode_core::{
     event::{
         AgentSessionOutcome, AssistantDelta, CompactionOutcome, CustomEventData,
         DurableEventPayload, Event, EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,
     },
+    llm::{LlmContent, LlmMessage, LlmRole},
     types::inline_preview,
 };
-use astrcode_protocol::events::{
-    ClientNotification, KeybindingDto, SessionListItemDto, SessionSnapshot, SlashCommandInfoDto,
-    StatusItemDto, UiRequestKind,
-};
+use astrcode_runtime::{RuntimeNotification, session_command_contract::InteractiveCommandSurface};
+use astrcode_session_projection::{SessionReadModel, SessionSummary};
 
 mod child_events;
 mod tool_summary;
@@ -21,74 +21,61 @@ use tool_summary::{
 };
 
 use super::App;
-use crate::tui::{
-    command::slash::SlashCommandSpec,
-    store::transcript::{MessageRole, ScrollbackEntry},
-    streaming::controller::StreamController,
-    tool_vocab::tool_display_name,
+use crate::{
+    transport::RuntimeStreamEvent,
+    tui::{
+        command::slash::SlashCommandSpec,
+        store::transcript::{MessageRole, ScrollbackEntry},
+        streaming::controller::StreamController,
+        tool_vocab::tool_display_name,
+    },
 };
 
-pub(crate) fn apply(app: &mut App, notification: &ClientNotification) {
-    match notification {
-        ClientNotification::Event(event) => apply_event(app, event),
-        ClientNotification::SessionResumed {
-            session_id,
-            snapshot,
-        } => {
-            apply_session_resumed(app, session_id, snapshot);
-        },
-        ClientNotification::SessionList { sessions } => apply_session_list(app, sessions),
-        ClientNotification::UiRequest {
-            request_id,
-            kind,
-            message,
-            options,
-            ..
-        } => apply_ui_request(app, request_id, kind, message, options.as_deref()),
-        ClientNotification::Error { message, .. } => {
+pub(crate) fn apply(app: &mut App, event: &RuntimeStreamEvent) {
+    match event {
+        RuntimeStreamEvent::BootstrapError(message) => {
             app.show_error(message);
         },
-        ClientNotification::ExtensionCommandList {
-            commands,
-            keybindings,
-            status_items,
-        } => {
-            apply_extension_command_list(app, commands, keybindings, status_items);
+        RuntimeStreamEvent::Notification(notification) => match notification {
+            RuntimeNotification::Event(event) => apply_event(app, event),
+            RuntimeNotification::SessionResumed { session_id, state } => {
+                apply_session_resumed(app, session_id.as_str(), state);
+            },
+            RuntimeNotification::ExtensionCommandResult {
+                command_name,
+                content,
+                is_error,
+            } => {
+                let role = if *is_error {
+                    MessageRole::Error
+                } else {
+                    MessageRole::System
+                };
+                let label = if *is_error {
+                    "Error"
+                } else {
+                    command_name.as_str()
+                };
+                app.push_message(role, label.into(), content.clone());
+            },
+            RuntimeNotification::StatusItemUpdate { id, text } => {
+                if text.is_empty() {
+                    app.status_items.remove(id);
+                } else {
+                    app.status_items.insert(id.clone(), text.clone());
+                }
+            },
+            RuntimeNotification::ExtensionRegistryChanged => {
+                app.extension_commands.clear();
+                app.extension_command_names.clear();
+                app.keybindings.clear();
+                app.status_items.clear();
+                app.needs_extension_refresh = true;
+                app.status_text = "Extension registry changed".into();
+            },
+            // TUI 已从 all_notifications 收到原始扩展事件，无需处理全局副本。
+            RuntimeNotification::GlobalCustomEvent { .. } => {},
         },
-        ClientNotification::ExtensionCommandResult {
-            command_name,
-            content,
-            is_error,
-        } => {
-            let role = if *is_error {
-                MessageRole::Error
-            } else {
-                MessageRole::System
-            };
-            let label = if *is_error {
-                "Error"
-            } else {
-                command_name.as_str()
-            };
-            app.push_message(role, label.into(), content.clone());
-        },
-        ClientNotification::StatusItemUpdate { id, text } => {
-            if text.is_empty() {
-                app.status_items.remove(id);
-            } else {
-                app.status_items.insert(id.clone(), text.clone());
-            }
-        },
-        ClientNotification::ExtensionRegistryChanged => {
-            app.extension_commands.clear();
-            app.extension_command_names.clear();
-            app.keybindings.clear();
-            app.status_items.clear();
-            app.needs_extension_refresh = true;
-            app.status_text = "Extension registry changed".into();
-        },
-        // TUI 已从 all_notifications 收到原始扩展事件，无需处理桌面端全局副本。
-        ClientNotification::GlobalCustomEvent { .. } => {},
     }
 }
 
@@ -523,58 +510,90 @@ fn apply_custom_event(app: &mut App, custom_event: &CustomEventData) {
     app.push_message(MessageRole::System, name.clone(), fallback);
 }
 
-fn apply_session_resumed(app: &mut App, session_id: &str, snapshot: &SessionSnapshot) {
+fn apply_session_resumed(app: &mut App, session_id: &str, state: &SessionReadModel) {
     app.active_session_id = Some(session_id.to_string());
-    app.working_dir = snapshot.working_dir.clone();
+    app.working_dir = state.identity.working_dir.clone();
+    app.model_name = state.identity.model_id.clone();
     app.needs_terminal_reset = true;
     app.stream_states.clear();
     app.tool_names.clear();
     app.child_agents.clear();
     app.child_session_map.clear();
 
-    for message in &snapshot.messages {
-        let role = match message.role {
-            astrcode_protocol::wire::MessageRoleDto::System => MessageRole::System,
-            astrcode_protocol::wire::MessageRoleDto::User => MessageRole::User,
-            astrcode_protocol::wire::MessageRoleDto::Assistant => MessageRole::Assistant,
-            astrcode_protocol::wire::MessageRoleDto::Tool => MessageRole::Tool,
-        };
-
-        let label = if message.is_compact_summary {
-            "Compacted"
-        } else {
-            match &role {
-                MessageRole::User => "You",
-                MessageRole::Assistant => "Astrcode",
-                MessageRole::System => "System",
-                MessageRole::Tool => "Tool",
-                MessageRole::Error => "Error",
-            }
-        };
-
-        app.push_message(role, label.into(), message.content.clone());
+    for entry in &state.model_context.messages {
+        let (role, label, content) = render_resumed_message(&entry.message);
+        app.push_message(role, label.into(), content);
     }
     app.status_text = format!("Resumed {}", short_id(session_id));
-    tracing::debug!(session_id = %session_id, messages = snapshot.messages.len(), "resume_snapshot");
+    tracing::debug!(
+        session_id = %session_id,
+        messages = state.model_context.messages.len(),
+        "resume_snapshot"
+    );
 }
 
-fn apply_session_list(app: &mut App, sessions: &[SessionListItemDto]) {
+fn render_resumed_message(message: &LlmMessage) -> (MessageRole, &'static str, String) {
+    let content = message
+        .content
+        .iter()
+        .map(content_display_text)
+        .collect::<String>();
+    let is_compact = is_compact_summary_message(message);
+    let role = if is_compact {
+        MessageRole::System
+    } else {
+        match message.role {
+            LlmRole::System => MessageRole::System,
+            LlmRole::User => MessageRole::User,
+            LlmRole::Assistant => MessageRole::Assistant,
+            LlmRole::Tool => MessageRole::Tool,
+        }
+    };
+    let label = if is_compact {
+        "Compacted"
+    } else {
+        match role {
+            MessageRole::User => "You",
+            MessageRole::Assistant => "Astrcode",
+            MessageRole::System => "System",
+            MessageRole::Tool => "Tool",
+            MessageRole::Error => "Error",
+        }
+    };
+    (role, label, content)
+}
+
+fn content_display_text(content: &LlmContent) -> String {
+    match content {
+        LlmContent::ToolCall {
+            name, arguments, ..
+        } if name == "upsertSessionPlan" => arguments
+            .get("content")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        other => other.to_display_text(),
+    }
+}
+
+pub(crate) fn apply_session_list(app: &mut App, sessions: &[SessionSummary]) {
     use crate::tui::app::SessionEntry;
     app.available_sessions = sessions
         .iter()
         .map(|s| {
+            let sid = s.session_id.as_str();
             let title = s
-                .title
+                .first_user_message
                 .as_deref()
                 .filter(|t| !t.trim().is_empty())
                 .map(|text| inline_preview(text, 60))
-                .unwrap_or_else(|| short_id(&s.session_id).to_string());
+                .unwrap_or_else(|| short_id(sid).to_string());
             SessionEntry {
-                session_id: s.session_id.clone(),
+                session_id: sid.to_string(),
                 title,
                 working_dir: s.working_dir.clone(),
                 is_child: s.parent_session_id.is_some(),
-                last_active_at: s.last_active_at.clone(),
+                last_active_at: s.updated_at.clone(),
             }
         })
         .collect();
@@ -586,39 +605,15 @@ fn apply_session_list(app: &mut App, sessions: &[SessionListItemDto]) {
     }
 }
 
-fn apply_ui_request(
-    app: &mut App,
-    request_id: &str,
-    kind: &UiRequestKind,
-    message: &str,
-    options: Option<&[String]>,
-) {
-    match (kind, options) {
-        (UiRequestKind::Select, Some(options)) if !options.is_empty() => {
-            app.open_ui_picker(
-                request_id.to_string(),
-                message.to_string(),
-                options.to_vec(),
-            );
-        },
-        _ => {
-            app.status_text = message.to_string();
-        },
-    }
-}
-
-fn apply_extension_command_list(
-    app: &mut App,
-    commands: &[SlashCommandInfoDto],
-    keybindings: &[KeybindingDto],
-    status_items: &[StatusItemDto],
-) {
-    app.extension_commands = commands
-        .iter()
+pub(crate) fn apply_command_surface(app: &mut App, surface: InteractiveCommandSurface) {
+    let command_count = surface.commands.len();
+    app.extension_commands = surface
+        .commands
+        .into_iter()
         .map(|info| SlashCommandSpec {
-            name: info.name.clone(),
             usage: format!("/{}", info.name),
-            description: info.description.clone(),
+            name: info.name,
+            description: info.description,
             needs_argument: info.needs_argument,
         })
         .collect();
@@ -627,20 +622,19 @@ fn apply_extension_command_list(
         .iter()
         .map(|cmd| cmd.name.clone())
         .collect();
-    // 注册插件快捷键
-    app.keybindings = keybindings
-        .iter()
+    app.keybindings = surface
+        .keybindings
+        .into_iter()
         .map(|kb| crate::tui::keybinding::RegisteredKeybinding {
-            key: kb.key.clone(),
-            command: kb.command.clone(),
-            arguments: kb.arguments.clone(),
+            key: kb.key,
+            command: kb.command,
+            arguments: kb.arguments,
         })
         .collect();
-    // 初始化状态栏项
-    for item in status_items {
-        app.status_items.insert(item.id.clone(), item.text.clone());
+    for item in surface.status_items {
+        app.status_items.insert(item.id, item.text);
     }
-    app.status_text = format!("{} extension command(s) loaded", commands.len());
+    app.status_text = format!("{command_count} extension command(s) loaded");
 }
 
 fn short_id(id: &str) -> &str {
@@ -673,7 +667,6 @@ mod tests {
         },
         tool::ToolResult,
     };
-    use astrcode_protocol::{events::MessageDto, wire::MessageRoleDto};
 
     use super::*;
     use crate::tui::store::transcript::{Message, MessageRole, ScrollbackEntry};
@@ -845,33 +838,29 @@ mod tests {
 
     #[test]
     fn resumed_snapshot_uses_explicit_compact_summary_semantics() {
-        let mut app = make_app();
-        let snapshot = SessionSnapshot {
-            session_id: "session".into(),
-            cursor: "1".into(),
-            messages: vec![
-                MessageDto {
-                    role: MessageRoleDto::System,
-                    content: "<compact_summary>legacy-looking text</compact_summary>".into(),
-                    is_compact_summary: false,
-                },
-                MessageDto {
-                    role: MessageRoleDto::System,
-                    content: "summary without a marker".into(),
-                    is_compact_summary: true,
-                },
-            ],
-            model_id: "model".into(),
-            working_dir: "/workspace".into(),
-            agent_sessions: Vec::new(),
+        let regular = LlmMessage {
+            role: LlmRole::User,
+            content: vec![LlmContent::Text {
+                text: "regular user text".into(),
+            }],
+            name: None,
+            reasoning_content: None,
+        };
+        let compact = LlmMessage {
+            role: LlmRole::User,
+            content: vec![LlmContent::Text {
+                text: "<compact_summary>\nSummary:\nTest summary\n</compact_summary>".into(),
+            }],
+            name: None,
+            reasoning_content: None,
         };
 
-        apply_session_resumed(&mut app, "session", &snapshot);
-
-        let messages = scrollback_messages(&app);
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].label, "System");
-        assert_eq!(messages[1].label, "Compacted");
+        let (reg_role, reg_label, _) = render_resumed_message(&regular);
+        let (cmp_role, cmp_label, _) = render_resumed_message(&compact);
+        assert_eq!(reg_role, MessageRole::User);
+        assert_eq!(reg_label, "You");
+        assert_eq!(cmp_role, MessageRole::System);
+        assert_eq!(cmp_label, "Compacted");
     }
 
     #[test]

@@ -21,11 +21,13 @@ use agent_client_protocol::{
     },
 };
 use astrcode_core::{event::Event, types::SessionId};
-use astrcode_runtime::{HandlerError, SessionCommandService, turn_scheduler::TurnCompletion};
+use astrcode_runtime::{
+    HandlerError, RuntimeEventBus, SessionCommandService, turn_scheduler::TurnCompletion,
+};
 use tokio::sync::broadcast;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::{bootstrap::ServerApp, server_event_bus::ServerEventBus};
+use crate::bootstrap::ServerApp;
 
 /// Run the ACP server, reading from stdin and writing to stdout.
 ///
@@ -125,7 +127,7 @@ pub async fn run_acp_server(server_app: Arc<ServerApp>) -> agent_client_protocol
 async fn handle_prompt(
     req: PromptRequest,
     session_commands: &SessionCommandService,
-    event_bus: &Arc<ServerEventBus>,
+    event_bus: &Arc<RuntimeEventBus>,
     cx: &ConnectionTo<Client>,
 ) -> Result<StopReason, Error> {
     let session_id = SessionId::from(req.session_id.to_string());
@@ -316,7 +318,6 @@ fn handler_error_to_acp(error: HandlerError) -> Error {
         | HandlerError::Turn(_)
         | HandlerError::Llm(_)
         | HandlerError::Extension(_)
-        | HandlerError::ActorUnavailable
         | HandlerError::ConfigPublication(_)
         | HandlerError::InvalidRequest(_)
         | HandlerError::ApprovalUnavailable(_)

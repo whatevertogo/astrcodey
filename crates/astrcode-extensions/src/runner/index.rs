@@ -65,7 +65,8 @@ pub(super) struct HandlerIndex {
     pub(super) pre_tool_use: Vec<ToolUseExtensionHandler<dyn PreToolUseHandler>>,
     pub(super) post_tool_use: Vec<ToolExtensionHandler<dyn PostToolUseHandler>>,
     pub(super) before_provider_request: Vec<ExtensionHandler<dyn BeforeProviderRequestHandler>>,
-    pub(super) after_provider_response: Vec<SimpleExtensionHandler<dyn ProviderHandler>>,
+    pub(super) after_provider_response:
+        Vec<SimpleExtensionHandler<dyn AfterProviderResponseHandler>>,
     pub(super) provider_contributions: Vec<SimpleExtensionHandler<dyn ProviderContributionHandler>>,
     pub(super) provider_request_error:
         Vec<ProviderRequestErrorExtensionHandler<dyn ProviderRequestErrorHandler>>,

@@ -2,14 +2,13 @@
 
 use std::sync::Arc;
 
+use astrcode_runtime::RuntimeEventBus;
 pub use astrcode_runtime::test_support::*;
 use axum::Router;
 
-use crate::ServerEventBus;
-
 pub fn router_with_event_bus(
     server_app: Arc<crate::bootstrap::ServerApp>,
-) -> (Router, Arc<ServerEventBus>) {
+) -> (Router, Arc<RuntimeEventBus>) {
     let event_bus = Arc::clone(server_app.event_bus());
     let router = crate::http::router(server_app);
     (router, event_bus)

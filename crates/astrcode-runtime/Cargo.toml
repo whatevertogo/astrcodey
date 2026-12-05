@@ -13,6 +13,7 @@ testing = ["astrcode-storage/testing"]
 [dependencies]
 astrcode-core = { path = "../astrcode-core" }
 astrcode-ai = { path = "../astrcode-ai" }
+astrcode-context = { path = "../astrcode-context" }
 astrcode-storage = { path = "../astrcode-storage" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-session = { path = "../astrcode-session" }

@@ -13,11 +13,11 @@ use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, ToolCallOutcome},
     hooks::{
         ContinueAfterStopResult, LifecycleEvent, PreCompactResult, PreToolUseAdmission,
-        PreToolUseRequirement, ProviderEvent, ProviderRequestChain, ProviderRequestEffect,
-        ProviderRequestErrorEffect, ProviderResult, RuntimeContinueAfterStopContext,
-        RuntimeLifecycleContext, RuntimePreCompactContext, RuntimePreToolUseContext,
-        RuntimeProviderContext, RuntimeProviderRequestErrorContext,
-        RuntimeUserMessageEnvelopeContext, UserMessageEnvelopeResult,
+        PreToolUseRequirement, ProviderRequestChain, ProviderRequestEffect,
+        ProviderRequestErrorEffect, RuntimeContinueAfterStopContext, RuntimeLifecycleContext,
+        RuntimePreCompactContext, RuntimePreToolUseContext, RuntimeProviderContext,
+        RuntimeProviderRequestErrorContext, RuntimeUserMessageEnvelopeContext,
+        UserMessageEnvelopeResult,
     },
     llm::{
         ConfiguredModelInfo, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, ModelLimits,
@@ -648,22 +648,19 @@ impl TurnHooks for LifecycleTimelineHooks {
         Ok(())
     }
 
-    async fn emit_provider(
+    async fn notify_after_provider_response(
         &self,
-        event: ProviderEvent,
         ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, RuntimePortError> {
-        if event == ProviderEvent::AfterResponse {
-            self.provider_responses
-                .lock()
-                .unwrap()
-                .push((ctx.response_usage().cloned(), ctx.response_finish_reason()));
-            self.timeline.lock().unwrap().push((
-                "AfterProviderResponse",
-                ctx.call().cancellation().is_cancelled(),
-            ));
-        }
-        Ok(ProviderResult::Allow)
+    ) -> Result<(), RuntimePortError> {
+        self.provider_responses
+            .lock()
+            .unwrap()
+            .push((ctx.response_usage().cloned(), ctx.response_finish_reason()));
+        self.timeline.lock().unwrap().push((
+            "AfterProviderResponse",
+            ctx.call().cancellation().is_cancelled(),
+        ));
+        Ok(())
     }
 
     async fn emit_continue_after_stop(
@@ -1349,18 +1346,15 @@ async fn before_provider_request_rewrites_model_tools_max_output_tokens_and_mess
 
     #[async_trait::async_trait]
     impl TurnHooks for RewriteHooks {
-        async fn emit_provider(
+        async fn notify_after_provider_response(
             &self,
-            event: ProviderEvent,
             ctx: RuntimeProviderContext,
-        ) -> Result<ProviderResult, RuntimePortError> {
-            if event == ProviderEvent::AfterResponse {
-                self.after_response_models
-                    .lock()
-                    .unwrap()
-                    .push(ctx.call().model().model.clone());
-            }
-            Ok(ProviderResult::Allow)
+        ) -> Result<(), RuntimePortError> {
+            self.after_response_models
+                .lock()
+                .unwrap()
+                .push(ctx.call().model().model.clone());
+            Ok(())
         }
 
         async fn prepare_provider_request(

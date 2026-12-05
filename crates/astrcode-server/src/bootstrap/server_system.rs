@@ -1,66 +1,37 @@
 //! Complete server gateway ownership.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use astrcode_runtime::{RuntimeApp, ServerRuntime, SessionCommandService, TurnScheduler};
-use tokio::sync::OnceCell;
+use astrcode_runtime::{RuntimeApp, RuntimeEventBus, ServerRuntime, SessionCommandService};
 
-use crate::{
-    handler::{CommandHandle, CommandHandler},
-    server_event_bus::ServerEventBus,
-};
-
-/// Fully initialized server application shared by all transports.
+/// Fully initialized server application shared by HTTP/SSE and ACP gateways.
 ///
-/// Wraps [`RuntimeApp`] with a protocol-facing [`ServerEventBus`] and a lazily
-/// spawned interactive [`CommandHandle`] actor so pure HTTP/ACP servers never
-/// spawn an idle command actor or recap ticker.
+/// Thin gateway facade over [`RuntimeApp`].
 pub struct ServerApp {
     runtime_app: Arc<RuntimeApp>,
-    event_bus: Arc<ServerEventBus>,
-    command_handle: OnceLock<CommandHandle>,
-    shutdown: OnceCell<()>,
 }
 
 impl ServerApp {
     pub fn new(runtime: Arc<ServerRuntime>) -> Arc<Self> {
-        let runtime_app = RuntimeApp::new(runtime);
-        let event_bus = Arc::new(ServerEventBus::from_runtime(Arc::clone(
-            runtime_app.event_bus(),
-        )));
         Arc::new(Self {
-            runtime_app,
-            event_bus,
-            command_handle: OnceLock::new(),
-            shutdown: OnceCell::new(),
+            runtime_app: RuntimeApp::new(runtime),
         })
+    }
+
+    pub fn from_runtime_app(runtime_app: Arc<RuntimeApp>) -> Arc<Self> {
+        Arc::new(Self { runtime_app })
     }
 
     pub fn runtime(&self) -> &Arc<ServerRuntime> {
         self.runtime_app.runtime()
     }
 
-    pub fn event_bus(&self) -> &Arc<ServerEventBus> {
-        &self.event_bus
-    }
-
-    pub fn command_handle(&self) -> &CommandHandle {
-        self.command_handle.get_or_init(|| {
-            CommandHandler::spawn_actor(
-                Arc::clone(self.runtime()),
-                Arc::clone(self.scheduler()),
-                Arc::clone(&self.event_bus),
-                self.session_commands().clone(),
-            )
-        })
+    pub fn event_bus(&self) -> &Arc<RuntimeEventBus> {
+        self.runtime_app.event_bus()
     }
 
     pub(crate) fn session_commands(&self) -> &SessionCommandService {
         self.runtime_app.session_commands()
-    }
-
-    pub(crate) fn scheduler(&self) -> &Arc<TurnScheduler> {
-        self.runtime_app.scheduler()
     }
 
     pub(crate) fn request_shutdown(&self) {
@@ -76,14 +47,6 @@ impl ServerApp {
     /// Stop the application exactly once; concurrent callers wait for the same
     /// shutdown sequence.
     pub async fn shutdown(&self) {
-        self.shutdown
-            .get_or_init(|| async {
-                self.request_shutdown();
-                if let Some(command_handle) = self.command_handle.get() {
-                    command_handle.shutdown().await;
-                }
-                self.runtime_app.shutdown().await;
-            })
-            .await;
+        self.runtime_app.shutdown().await;
     }
 }

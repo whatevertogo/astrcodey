@@ -17,21 +17,21 @@ use std::{path::Path, sync::Arc, time::Duration};
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
-        BeforeProviderRequestHandler, CommandCompletionContext, CommandCompletions, CommandContext,
-        CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
-        ContinueAfterStopResult, CustomEventContext, CustomEventDisposition, CustomEventHandler,
-        Extension, ExtensionCall, ExtensionCallContext, ExtensionCommandResult,
-        ExtensionConfigUpdate, ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse,
-        ExtensionPackageManifest, ExtensionStartContext, ExtensionStopContext, HookMode,
-        HookResult, HttpContext, LifecycleContext, LifecycleEvent, LifecycleHandler,
-        PostCompactContext, PostCompactHandler, PostToolUseContext, PostToolUseHandler,
-        PostToolUseResult, PreCompactContext, PreCompactHandler, PreCompactResult,
-        PreToolUseContext, PreToolUseHandler, PreToolUseResult, PreparedProviderContribution,
-        PromptBuildContext, PromptBuildHandler, PromptContributions, ProviderContext,
-        ProviderContributionHandler, ProviderHandler, ProviderRequestEffect,
+        AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandCompletionContext,
+        CommandCompletions, CommandContext, CommandHandler, ContinueAfterStopContext,
+        ContinueAfterStopHandler, ContinueAfterStopResult, CustomEventContext,
+        CustomEventDisposition, CustomEventHandler, Extension, ExtensionCall, ExtensionCallContext,
+        ExtensionCommandResult, ExtensionConfigUpdate, ExtensionError, ExtensionHttpHandler,
+        ExtensionHttpResponse, ExtensionPackageManifest, ExtensionStartContext,
+        ExtensionStopContext, HookResult, HttpContext, LifecycleContext, LifecycleEvent,
+        LifecycleHandler, PostCompactContext, PostCompactHandler, PostToolUseContext,
+        PostToolUseHandler, PostToolUseResult, PreCompactContext, PreCompactHandler,
+        PreCompactResult, PreToolUseContext, PreToolUseHandler, PreToolUseResult,
+        PreparedProviderContribution, PromptBuildContext, PromptBuildHandler, PromptContributions,
+        ProviderContext, ProviderContributionHandler, ProviderRequestEffect,
         ProviderRequestErrorContext, ProviderRequestErrorEffect, ProviderRequestErrorHandler,
-        ProviderResult, ProviderSettlementContext, Registrar, SlashCommand, ToolContext,
-        ToolHandler, ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
+        ProviderSettlementContext, Registrar, SlashCommand, ToolContext, ToolHandler,
+        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
         UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::extension_config_value,
     },
@@ -57,12 +57,13 @@ use crate::{
     host_router::{HostRouter, InvokeContext},
     s5r_ext::v3_session::S5rV3Session as S5rSession,
     s5r_handler::{
-        handler_id, parse_before_provider_request_effect, parse_command_completions,
-        parse_command_result, parse_continue_after_stop_result, parse_http_response,
-        parse_lifecycle_result, parse_post_compact_result, parse_post_tool_use_result,
-        parse_pre_compact_result, parse_pre_tool_use_result, parse_prompt_build_result,
-        parse_provider_contribution, parse_provider_request_error_effect, parse_provider_result,
-        parse_tool_input_transform_result, parse_tool_result, parse_user_message_envelope_result,
+        handler_id, parse_after_provider_response_result, parse_before_provider_request_effect,
+        parse_command_completions, parse_command_result, parse_continue_after_stop_result,
+        parse_http_response, parse_lifecycle_result, parse_post_compact_result,
+        parse_post_tool_use_result, parse_pre_compact_result, parse_pre_tool_use_result,
+        parse_prompt_build_result, parse_provider_contribution,
+        parse_provider_request_error_effect, parse_tool_input_transform_result, parse_tool_result,
+        parse_user_message_envelope_result,
     },
 };
 
@@ -309,27 +310,15 @@ impl Extension for S5rExtension {
                 },
                 HookSubscriptionKind::Lifecycle { event, mode } => match event {
                     LifecycleEvent::BeforeProviderRequest => {
-                        if *mode == HookMode::Blocking {
-                            reg.on_before_provider_request_rewrite(
-                                priority,
-                                Arc::new(S5rBeforeProviderRequestHandler {
-                                    session,
-                                    ext_id,
-                                    on: event_name.into(),
-                                }),
-                            );
-                        } else {
-                            reg.on_before_provider_request(
-                                *mode,
-                                priority,
-                                Arc::new(S5rProviderHandler {
-                                    session,
-                                    ext_id,
-                                    on: event_name.into(),
-                                    phase: ProviderHookPhase::BeforeRequestObserver,
-                                }),
-                            );
-                        }
+                        reg.on_before_provider_request(
+                            *mode,
+                            priority,
+                            Arc::new(S5rBeforeProviderRequestHandler {
+                                session,
+                                ext_id,
+                                on: event_name.into(),
+                            }),
+                        );
                     },
                     LifecycleEvent::ProviderContribution => {
                         reg.on_provider_contribution(
@@ -344,11 +333,10 @@ impl Extension for S5rExtension {
                     LifecycleEvent::AfterProviderResponse => {
                         reg.on_after_provider_response(
                             priority,
-                            Arc::new(S5rProviderHandler {
+                            Arc::new(S5rAfterProviderResponseHandler {
                                 session,
                                 ext_id,
                                 on: event_name.into(),
-                                phase: ProviderHookPhase::AfterResponse,
                             }),
                         );
                     },
@@ -831,36 +819,21 @@ impl BeforeProviderRequestHandler for S5rBeforeProviderRequestHandler {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ProviderHookPhase {
-    BeforeRequestObserver,
-    AfterResponse,
-}
-
-struct S5rProviderHandler {
+struct S5rAfterProviderResponseHandler {
     session: Arc<S5rSession>,
     ext_id: String,
     on: String,
-    phase: ProviderHookPhase,
 }
 
 #[async_trait::async_trait]
-impl ProviderHandler for S5rProviderHandler {
-    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderResult, ExtensionError> {
+impl AfterProviderResponseHandler for S5rAfterProviderResponseHandler {
+    async fn handle(&self, ctx: ProviderContext) -> Result<(), ExtensionError> {
         let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
         let supports_rewrite = self.session.supports_provider_rewrite();
-        let (include_rewrite_fields, include_response_meta) = match self.phase {
-            ProviderHookPhase::BeforeRequestObserver => (supports_rewrite, false),
-            ProviderHookPhase::AfterResponse => (false, supports_rewrite),
-        };
-        let input = serialize_hook_input(build_provider_hook_input(
-            &ctx,
-            include_rewrite_fields,
-            include_response_meta,
-        ))?;
+        let input = serialize_hook_input(build_provider_hook_input(&ctx, false, supports_rewrite))?;
         let response =
             invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
-        parse_provider_result(&response)
+        parse_after_provider_response_result(&response)
     }
 }
 

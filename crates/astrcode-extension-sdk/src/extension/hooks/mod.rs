@@ -20,24 +20,23 @@ pub use contexts::{
     ToolDiscoveryContext, UserMessageEnvelopeContext, UserMessageEnvelopePayload,
 };
 pub use handlers::{
-    BeforeProviderRequestHandler, CommandDiscovery, CommandDiscoveryHandler, CommandHandler,
-    ContinueAfterStopHandler, DiscoveredCommand, DiscoveredTool, LifecycleHandler,
-    PostCompactHandler, PostToolUseHandler, PreCompactHandler, PreToolUseHandler,
-    PromptBuildHandler, ProviderContributionHandler, ProviderHandler, ProviderRequestErrorHandler,
-    ToolDiscovery, ToolDiscoveryHandler, ToolHandler, ToolInputTransformHandler,
-    UserMessageEnvelopeHandler,
+    AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandDiscovery,
+    CommandDiscoveryHandler, CommandHandler, ContinueAfterStopHandler, DiscoveredCommand,
+    DiscoveredTool, LifecycleHandler, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
+    PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
+    ProviderRequestErrorHandler, ToolDiscovery, ToolDiscoveryHandler, ToolHandler,
+    ToolInputTransformHandler, UserMessageEnvelopeHandler,
 };
 pub use results::{
     ContinueAfterStopResult, HookResult, MessagesRewrite, PostToolUseResult, PreCompactResult,
     PreToolUseAdmission, PreToolUseRequirement, PreToolUseResult, PreparedProviderContribution,
     PreparedProviderEffect, ProviderRequestChain, ProviderRequestEffect,
-    ProviderRequestErrorEffect, ProviderResult, ToolInputTransformResult,
-    UserMessageEnvelopeResult,
+    ProviderRequestErrorEffect, ToolInputTransformResult, UserMessageEnvelopeResult,
 };
 pub use types::{
     CompactContributions, CompactEvent, CompactRetainedContext, ContinueAfterStopLimit,
     ContinueAfterStopOptions, ContinueAfterStopRegistration, ExchangeSummary, ExtensionError,
-    HookMode, LlmErrorSummary, PromptContributions, ProviderContributionId, ProviderEvent,
+    HookMode, LlmErrorSummary, PromptContributions, ProviderContributionId,
     ProviderRequestErrorOptions, ProviderRequestErrorRegistration, ProviderRequestId,
     StatusItemUpdatePayload, ToolHookRegistration, ToolHookTarget, ToolUseRegistration,
     UserMessageEnvelopeRegistration,

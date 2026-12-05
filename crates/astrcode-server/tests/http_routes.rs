@@ -25,7 +25,6 @@ use astrcode_extension_sdk::{
 };
 use astrcode_extensions::{Extension, testing::extension_runner_with_extensions};
 use astrcode_protocol::{
-    events::ClientNotification,
     http::{
         CommandCompletionResponse, CommandInvokeResponse, CompactSessionResponse,
         ConfigureSessionToolsResponse, ConversationBlockDto, ConversationErrorEnvelopeDto,
@@ -2794,7 +2793,7 @@ async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
             },
         ),
     ] {
-        events.send_notification(ClientNotification::Event(
+        events.publish_event(Arc::new(
             LiveEvent::new(sid.clone(), Some(turn.into()), payload).into(),
         ));
     }
@@ -2828,7 +2827,7 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
             .unwrap()
     };
     let response = app.clone().oneshot(request(0)).await.unwrap();
-    events.send_notification(ClientNotification::Event(
+    events.publish_event(Arc::new(
         LiveEvent::turn(
             sid.clone(),
             "active-turn".into(),
@@ -2849,7 +2848,7 @@ async fn stream_live_frame_keeps_replay_cursor_until_pending_durable_event_is_se
         ))
         .await
         .unwrap();
-    events.send_notification(ClientNotification::Event(discarded.clone().into()));
+    events.publish_event(Arc::new(discarded.clone().into()));
 
     let live = read_sse_until(response.into_body(), "live preview").await;
     assert!(
@@ -2990,7 +2989,7 @@ async fn stream_preserves_ask_user_events_during_replay_drain() {
 
     // 其他会话的 ask-user 问题在 replay 期间降临：跨会话广播经全局通知通道送达，
     // drain 必须保留而不是丢弃。
-    events.send_notification(ClientNotification::Event(
+    events.publish_event(Arc::new(
         LiveEvent::new(
             SessionId::from("other-session"),
             None,
@@ -3036,7 +3035,7 @@ async fn stream_suppresses_current_session_ask_user_global_copy() {
         .expect("SSE body should stay open")
         .unwrap();
 
-    events.send_notification(ClientNotification::Event(
+    events.publish_event(Arc::new(
         LiveEvent::new(
             SessionId::from(session_id),
             None,
@@ -3461,7 +3460,7 @@ async fn stream_live_lag_requests_rehydrate_and_closes() {
         .unwrap();
 
     for _ in 0..1_025 {
-        events.send_notification(ClientNotification::Event(
+        events.publish_event(Arc::new(
             LiveEvent::session(sid.clone(), LiveEventPayload::AgentRunStarted).into(),
         ));
     }
@@ -3553,7 +3552,7 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
         .await
         .unwrap();
 
-    events.send_notification(ClientNotification::Event(
+    events.publish_event(Arc::new(
         LiveEvent::new(
             child_sid.clone(),
             None,
@@ -3563,7 +3562,7 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
         )
         .into(),
     ));
-    events.send_notification(ClientNotification::Event(
+    events.publish_event(Arc::new(
         LiveEvent::new(
             child_sid,
             None,

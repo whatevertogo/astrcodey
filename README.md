@@ -303,8 +303,8 @@ For detailed configuration documentation, see [Configuration Guide](docs/configu
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
-                   │astrcode-   │  HTTP/SSE (Axum), stdio JSON-RPC,
-                   │server      │  ACP gateway, ServerEventBus
+                   │astrcode-   │  HTTP/SSE (Axum), ACP gateway
+                   │server      │  over RuntimeEventBus
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
@@ -372,7 +372,7 @@ The Cargo workspace under [`crates/`](crates/) contains **23 crates**, plus [`sr
 
 | Crate | Description |
 |---|---|
-| [`astrcode-protocol`](crates/astrcode-protocol) | JSON-RPC 2.0 wire types, commands, events, and HTTP/UI DTOs |
+| [`astrcode-protocol`](crates/astrcode-protocol) | HTTP/SSE API DTOs, session links, and shared frontend wire types |
 | [`astrcode-session`](crates/astrcode-session) | Agent loop executing against `astrcode-core::runtime_ports`: turn runner, tool pipeline, LLM stream, compact orchestration |
 | [`astrcode-extensions`](crates/astrcode-extensions) | Host-side extension lifecycle, hook dispatch, capability gating, and disk IPC loader |
 | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime hosting `astrcode-extension-sdk` `Extension` implementations over stdio |
@@ -399,7 +399,7 @@ The Cargo workspace under [`crates/`](crates/) contains **23 crates**, plus [`sr
 
 | Crate | Description |
 |---|---|
-| [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE, stdio JSON-RPC, and ACP protocol gateway over `astrcode-runtime` |
+| [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE and ACP protocol gateway over `astrcode-runtime` |
 
 ### L8: Entrypoints
 

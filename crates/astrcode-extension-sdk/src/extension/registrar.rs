@@ -3,18 +3,18 @@ use std::{collections::HashSet, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BeforeProviderRequestHandler, CommandDiscoveryHandler, CommandExecution, CommandHandler,
-    ContinueAfterStopHandler, ContinueAfterStopOptions, ContinueAfterStopRegistration,
-    CustomEventDeclaration, CustomEventHandler, CustomEventSubscription, ExtensionCapability,
-    ExtensionError, ExtensionHttpAccess, ExtensionHttpHandler, ExtensionHttpRoute,
-    ExtensionHttpRouteRegistration, ExtensionManifest, HookMode, LifecycleEvent, LifecycleHandler,
-    MAX_CUSTOM_EVENT_PAYLOAD_BYTES, PostCompactHandler, PostToolUseHandler, PreCompactHandler,
-    PreToolUseHandler, PromptBuildHandler, ProviderContext, ProviderContributionHandler,
-    ProviderHandler, ProviderRequestEffect, ProviderRequestErrorHandler,
-    ProviderRequestErrorOptions, ProviderRequestErrorRegistration, SlashCommand,
-    ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
-    ToolInputTransformHandler, ToolUseRegistration, UserMessageEnvelopeHandler,
-    UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
+    AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandDiscoveryHandler,
+    CommandExecution, CommandHandler, ContinueAfterStopHandler, ContinueAfterStopOptions,
+    ContinueAfterStopRegistration, CustomEventDeclaration, CustomEventHandler,
+    CustomEventSubscription, ExtensionCapability, ExtensionHttpAccess, ExtensionHttpHandler,
+    ExtensionHttpRoute, ExtensionHttpRouteRegistration, ExtensionManifest, HookMode,
+    LifecycleEvent, LifecycleHandler, MAX_CUSTOM_EVENT_PAYLOAD_BYTES, PostCompactHandler,
+    PostToolUseHandler, PreCompactHandler, PreToolUseHandler, PromptBuildHandler,
+    ProviderContributionHandler, ProviderRequestErrorHandler, ProviderRequestErrorOptions,
+    ProviderRequestErrorRegistration, SlashCommand, ToolDiscoveryHandler, ToolHandler,
+    ToolHookRegistration, ToolHookTarget, ToolInputTransformHandler, ToolUseRegistration,
+    UserMessageEnvelopeHandler, UserMessageEnvelopeRegistration, WorkbenchAsset, WorkbenchView,
+    WorkbenchViewSurface,
     registration_validation::{
         canonical_registration_name, canonicalize_command_name,
         extension_http_route_patterns_conflict, has_duplicate_registration_name,
@@ -69,7 +69,7 @@ pub struct ExtensionRegistrations {
     pre_tool_use: Vec<ToolUseRegistration<dyn PreToolUseHandler>>,
     post_tool_use: Vec<ToolHookRegistration<dyn PostToolUseHandler>>,
     before_provider_request: Vec<(HookMode, i32, Arc<dyn BeforeProviderRequestHandler>)>,
-    after_provider_response: Vec<(i32, Arc<dyn ProviderHandler>)>,
+    after_provider_response: Vec<(i32, Arc<dyn AfterProviderResponseHandler>)>,
     provider_contributions: Vec<(i32, Arc<dyn ProviderContributionHandler>)>,
     provider_request_error: Vec<ProviderRequestErrorRegistration<dyn ProviderRequestErrorHandler>>,
     prompt_build: Vec<(i32, Arc<dyn PromptBuildHandler>)>,
@@ -296,43 +296,20 @@ impl Registrar {
         });
     }
 
-    /// Register a provider request hook.
+    /// Register a provider request hook returning [`ProviderRequestEffect`].
     ///
-    /// The request phase allows `Blocking` handlers to block the request or rewrite messages.
+    /// `Blocking` handlers fold into `ProviderRequestChain` (replace/append messages, override
+    /// model, narrow visible tools, clamp `max_output_tokens`, or block this provider call).
+    /// `Advisory` and `NonBlocking` handlers observe the request without mutating it.
     pub fn on_before_provider_request(
         &mut self,
         mode: HookMode,
-        priority: i32,
-        handler: Arc<dyn ProviderHandler>,
-    ) {
-        struct ProviderHandlerAdapter(Arc<dyn ProviderHandler>);
-
-        #[async_trait::async_trait]
-        impl BeforeProviderRequestHandler for ProviderHandlerAdapter {
-            async fn handle(
-                &self,
-                ctx: ProviderContext,
-            ) -> Result<ProviderRequestEffect, ExtensionError> {
-                self.0.handle(ctx).await.map(ProviderRequestEffect::from)
-            }
-        }
-
-        self.registrations.before_provider_request.push((
-            mode,
-            priority,
-            Arc::new(ProviderHandlerAdapter(handler)),
-        ));
-    }
-
-    /// Register a blocking provider request rewrite hook returning [`ProviderRequestEffect`].
-    pub fn on_before_provider_request_rewrite(
-        &mut self,
         priority: i32,
         handler: Arc<dyn BeforeProviderRequestHandler>,
     ) {
         self.registrations
             .before_provider_request
-            .push((HookMode::Blocking, priority, handler));
+            .push((mode, priority, handler));
     }
 
     /// Register a pre-stream provider error recovery hook.
@@ -351,11 +328,12 @@ impl Registrar {
             });
     }
 
-    /// Register a provider response observer.
-    ///
-    /// The response phase only observes the result; blocking or rewriting the subsequent flow
-    /// is not allowed.
-    pub fn on_after_provider_response(&mut self, priority: i32, handler: Arc<dyn ProviderHandler>) {
+    /// Register a provider response observer (always Advisory).
+    pub fn on_after_provider_response(
+        &mut self,
+        priority: i32,
+        handler: Arc<dyn AfterProviderResponseHandler>,
+    ) {
         self.registrations
             .after_provider_response
             .push((priority, handler));
@@ -494,7 +472,7 @@ impl ExtensionRegistrations {
         &self.before_provider_request
     }
 
-    pub fn after_provider_response(&self) -> &[(i32, Arc<dyn ProviderHandler>)] {
+    pub fn after_provider_response(&self) -> &[(i32, Arc<dyn AfterProviderResponseHandler>)] {
         &self.after_provider_response
     }
 

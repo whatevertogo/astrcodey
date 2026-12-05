@@ -575,11 +575,11 @@ impl<E: Extension + 'static> V3WorkerInvokeHandler<E> {
                 .map_payload(|payload| {
                     payload.with_response_meta(input.response_usage, input.response_finish_reason)
                 });
-                let out = handler
+                handler
                     .handle(author_hook_context(call, &rt))
                     .await
                     .map_err(extension_error_to_payload)?;
-                Ok(HandlerResult::from(out))
+                Ok(HandlerResult::ok())
             },
             CompiledHook::ProviderRequestError(handler) => {
                 let input: ProviderRequestErrorHookInput = parse_json("hook input", raw_input)?;

@@ -168,7 +168,7 @@ registrar.tool(
 
 Host 不信任 planner 的声明：session 用 plan 做权限决策并签发不可由扩展构造的 lease；真正的 workspace/process/network/session/model/event operation 在 HostRouter 再按 lease 校验具体访问。声明不足会在执行边界失败，声明过宽则会触发更宽权限，因此 planner 应精确、确定且无副作用。
 
-各 hook（`PreToolUseHandler`、`PostToolUseHandler`、`ToolInputTransformHandler`、`ProviderHandler`、`ProviderContributionHandler`、`ContinueAfterStopHandler`、`PromptBuildHandler`、`PreCompactHandler`、`PostCompactHandler`、`LifecycleHandler`）通过各自强类型 context 与 result 枚举注册到 `Registrar`，在 worker 边界自动编解码为 S5R 线缆协议（注意 `PreCompactResult::Block` 在 S5R 上不受支持，worker dispatch 会返回 `Unsupported`）。
+各 hook（`PreToolUseHandler`、`PostToolUseHandler`、`ToolInputTransformHandler`、`BeforeProviderRequestHandler`、`AfterProviderResponseHandler`、`ProviderRequestErrorHandler`、`ProviderContributionHandler`、`ContinueAfterStopHandler`、`PromptBuildHandler`、`PreCompactHandler`、`PostCompactHandler`、`LifecycleHandler`）通过各自强类型 context 与 result 枚举注册到 `Registrar`，在 worker 边界自动编解码为 S5R 线缆协议（注意 `PreCompactResult::Block` 在 S5R 上不受支持，worker dispatch 会返回 `Unsupported`）。
 
 ## 调用宿主能力
 

@@ -17,43 +17,33 @@ mod tests {
 
     #[tokio::test]
     async fn server_app_shutdown_releases_extension_runner_and_event_bus_cycles() {
-        for init_command_actor in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let workspace = root.path().join("workspace");
-            let config_path = root.path().join("config.toml");
-            std::fs::create_dir_all(&workspace).unwrap();
-            std::fs::write(&config_path, "version = \"1\"\n").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let config_path = root.path().join("config.toml");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(&config_path, "version = \"1\"\n").unwrap();
 
-            let runtime = bootstrap_with(BootstrapOptions {
-                config_path: Some(config_path),
-                working_dir: Some(workspace),
-                ..BootstrapOptions::default()
-            })
-            .await
-            .expect("bootstrap should succeed");
-            let runner_weak = Arc::downgrade(runtime.extension_runner());
-            let runtime_bus_weak = Arc::downgrade(runtime.session_manager().event_bus());
+        let runtime = bootstrap_with(BootstrapOptions {
+            config_path: Some(config_path),
+            working_dir: Some(workspace),
+            ..BootstrapOptions::default()
+        })
+        .await
+        .expect("bootstrap should succeed");
+        let runner_weak = Arc::downgrade(runtime.extension_runner());
+        let runtime_bus_weak = Arc::downgrade(runtime.session_manager().event_bus());
 
-            let app = ServerApp::new(Arc::new(runtime));
-            let server_bus_weak = Arc::downgrade(app.event_bus());
-            if init_command_actor {
-                let _ = app.command_handle();
-            }
-            app.shutdown().await;
-            drop(app);
+        let app = ServerApp::new(Arc::new(runtime));
+        app.shutdown().await;
+        drop(app);
 
-            assert!(
-                runner_weak.upgrade().is_none(),
-                "ExtensionRunner must be released after ServerApp shutdown and drop"
-            );
-            assert!(
-                runtime_bus_weak.upgrade().is_none(),
-                "RuntimeEventBus must be released after ServerApp shutdown and drop"
-            );
-            assert!(
-                server_bus_weak.upgrade().is_none(),
-                "ServerEventBus must be released after ServerApp shutdown and drop"
-            );
-        }
+        assert!(
+            runner_weak.upgrade().is_none(),
+            "ExtensionRunner must be released after ServerApp shutdown and drop"
+        );
+        assert!(
+            runtime_bus_weak.upgrade().is_none(),
+            "RuntimeEventBus must be released after ServerApp shutdown and drop"
+        );
     }
 }

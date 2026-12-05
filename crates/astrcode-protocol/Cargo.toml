@@ -3,7 +3,7 @@ name = "astrcode-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Wire protocol: JSON-RPC 2.0 types, commands, events, UI sub-protocol"
+description = "Wire protocol: HTTP/SSE DTOs and TypeScript binding definitions"
 
 [features]
 typescript = ["dep:ts-rs"]
@@ -12,7 +12,6 @@ typescript = ["dep:ts-rs"]
 astrcode-core = { path = "../astrcode-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 ts-rs = { workspace = true, optional = true }
 
 [[example]]

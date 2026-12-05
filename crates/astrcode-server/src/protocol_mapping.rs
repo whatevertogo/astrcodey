@@ -1,10 +1,6 @@
 //! Internal domain and extension types mapped at the server protocol boundary.
 
-use astrcode_context::is_compact_summary_message;
-use astrcode_core::{
-    llm::{LlmContent, LlmMessage},
-    types::SessionId,
-};
+use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
     CommandAvailability, CommandExecution, CustomEventDeclaration, CustomEventSourceFilter,
     CustomEventSubscription, ExtensionCapability, ExtensionHttpMethod, Keybinding,
@@ -13,19 +9,18 @@ use astrcode_extension_sdk::extension::{
 };
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
-    events::{ClientNotification, KeybindingDto, MessageDto, SessionSnapshot, SlashCommandInfoDto},
     http::{
         CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
-        CustomEventSubscriptionDto, StatusItemDto, TransportFeatureDto, WorkbenchViewDto,
-        WorkbenchViewSurfaceDto,
+        CustomEventSubscriptionDto, KeybindingDto, SlashCommandInfoDto, StatusItemDto,
+        TransportFeatureDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
     },
     wire::{
         CommandAvailabilityDto, CommandExecutionDto, ExtensionCapabilityDto,
-        ExtensionHttpMethodDto, MessageRoleDto, SessionCommandKindDto,
+        ExtensionHttpMethodDto, SessionCommandKindDto,
     },
 };
-use astrcode_runtime::{RuntimeNotification, runtime_event_bus::AgentSessionProgressView};
-use astrcode_session_projection::{AgentSessionLinkView, AgentSessionStatus, SessionReadModel};
+use astrcode_runtime::runtime_event_bus::AgentSessionProgressView;
+use astrcode_session_projection::{AgentSessionLinkView, AgentSessionStatus};
 
 pub(crate) fn agent_session_progress_to_dto(
     child_session_id: &SessionId,
@@ -35,51 +30,6 @@ pub(crate) fn agent_session_progress_to_dto(
         child_session_id: child_session_id.to_string(),
         phase: progress.phase.into(),
         current_tool: progress.current_tool,
-    }
-}
-
-pub(crate) fn runtime_notification_to_client_notification(
-    notification: &RuntimeNotification,
-) -> ClientNotification {
-    match notification {
-        RuntimeNotification::Event(event) => ClientNotification::Event((**event).clone()),
-        RuntimeNotification::SessionResumed { session_id, state } => {
-            ClientNotification::SessionResumed {
-                session_id: session_id.to_string(),
-                snapshot: session_snapshot(state),
-            }
-        },
-        RuntimeNotification::ExtensionCommandResult {
-            command_name,
-            content,
-            is_error,
-        } => ClientNotification::ExtensionCommandResult {
-            command_name: command_name.clone(),
-            content: content.clone(),
-            is_error: *is_error,
-        },
-        RuntimeNotification::StatusItemUpdate { id, text } => {
-            ClientNotification::StatusItemUpdate {
-                id: id.clone(),
-                text: text.clone(),
-            }
-        },
-        RuntimeNotification::GlobalCustomEvent {
-            session_id,
-            extension_id,
-            event_type,
-            schema_version,
-            payload,
-        } => ClientNotification::GlobalCustomEvent {
-            session_id: session_id.to_string(),
-            extension_id: extension_id.clone(),
-            event_type: event_type.clone(),
-            schema_version: *schema_version,
-            payload: payload.clone(),
-        },
-        RuntimeNotification::ExtensionRegistryChanged => {
-            ClientNotification::ExtensionRegistryChanged
-        },
     }
 }
 
@@ -93,61 +43,6 @@ pub(crate) fn agent_session_link_to_dto(link: &AgentSessionLinkView) -> AgentSes
         final_session_id: link.final_session_id.as_ref().map(ToString::to_string),
         summary: link.summary.clone(),
         error: link.error.clone(),
-    }
-}
-
-fn session_snapshot(state: &SessionReadModel) -> SessionSnapshot {
-    SessionSnapshot {
-        session_id: state.identity.session_id.to_string(),
-        cursor: state.cursor(),
-        messages: state
-            .model_context
-            .messages
-            .iter()
-            .map(|message| message_to_dto(&message.message))
-            .collect(),
-        model_id: state.identity.model_id.clone(),
-        working_dir: state.identity.working_dir.clone(),
-        agent_sessions: state
-            .agent_sessions
-            .iter()
-            .map(agent_session_link_to_dto)
-            .collect(),
-    }
-}
-
-/// Compact summaries are synthetic user messages internally, but system
-/// messages on the client-facing protocol.
-pub(crate) fn message_to_dto(message: &LlmMessage) -> MessageDto {
-    let content = message
-        .content
-        .iter()
-        .map(content_display_text)
-        .collect::<String>();
-    let is_compact_summary = is_compact_summary_message(message);
-    let role = if is_compact_summary {
-        MessageRoleDto::System
-    } else {
-        message.role.into()
-    };
-
-    MessageDto {
-        role,
-        content,
-        is_compact_summary,
-    }
-}
-
-fn content_display_text(content: &LlmContent) -> String {
-    match content {
-        LlmContent::ToolCall {
-            name, arguments, ..
-        } if name == "upsertSessionPlan" => arguments
-            .get("content")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        other => other.to_display_text(),
     }
 }
 
@@ -314,10 +209,7 @@ pub(crate) fn custom_event_subscription_to_dto(
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::{
-        llm::{LlmContent, LlmMessage, LlmRole},
-        types::{SessionId, ToolCallId},
-    };
+    use astrcode_core::types::{SessionId, ToolCallId};
 
     use super::*;
 
@@ -344,38 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn message_mapping_preserves_wire_shape_and_compact_summary_semantics() {
-        let regular = simple_text_message("Hello, how are you?");
-        let regular = message_to_dto(&regular);
-        assert_eq!(regular.role, MessageRoleDto::User);
-        assert_eq!(regular.content, "Hello, how are you?");
-        assert!(!regular.is_compact_summary);
-        assert_eq!(
-            serde_json::to_value(&regular).unwrap(),
-            serde_json::json!({
-                "role": "user",
-                "content": "Hello, how are you?",
-                "is_compact_summary": false
-            })
-        );
-
-        let compact =
-            simple_text_message("<compact_summary>\nSummary:\nTest summary\n</compact_summary>");
-        let compact = message_to_dto(&compact);
-        assert_eq!(compact.role, MessageRoleDto::System);
-        assert!(compact.content.contains("<compact_summary>"));
-        assert!(compact.is_compact_summary);
-        assert_eq!(
-            serde_json::to_value(&compact).unwrap(),
-            serde_json::json!({
-                "role": "system",
-                "content": "<compact_summary>\nSummary:\nTest summary\n</compact_summary>",
-                "is_compact_summary": true
-            })
-        );
-    }
-
-    #[test]
     fn command_mapping_preserves_full_fidelity() {
         let command = SlashCommand {
             name: "review".into(),
@@ -399,14 +259,5 @@ mod tests {
         assert_eq!(dto.priority, command.priority);
         assert_eq!(dto.availability, CommandAvailabilityDto::AllTransports);
         assert_eq!(dto.execution, CommandExecutionDto::Extension);
-    }
-
-    fn simple_text_message(text: &str) -> LlmMessage {
-        LlmMessage {
-            role: LlmRole::User,
-            content: vec![LlmContent::Text { text: text.into() }],
-            name: None,
-            reasoning_content: None,
-        }
     }
 }

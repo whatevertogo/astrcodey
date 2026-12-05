@@ -14,13 +14,11 @@ use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, Phase},
     types::SessionId,
 };
-use astrcode_protocol::{
-    events::ClientNotification,
-    http::{
-        ConversationBlockDto, ConversationCursorDto, ConversationDeltaDto,
-        ConversationStreamEnvelopeDto,
-    },
+use astrcode_protocol::http::{
+    ConversationBlockDto, ConversationCursorDto, ConversationDeltaDto,
+    ConversationStreamEnvelopeDto,
 };
+use astrcode_runtime::{RuntimeEventBus, RuntimeNotification};
 use astrcode_session_projection::AgentSessionStatus;
 use axum::{
     extract::{Path, Query, State},
@@ -41,7 +39,6 @@ use super::{
     projection::{live::event_to_deltas, replay::event_to_replay_deltas},
     session_read_error_response,
 };
-use crate::server_event_bus::ServerEventBus;
 
 type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
 
@@ -50,9 +47,9 @@ type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
 /// 从 `stream::unfold` 的匿名元组中抽出，提高可读性并方便未来扩展。
 struct LiveStreamState {
     /// 保活网关广播发送端，确保活跃 SSE 连接生命周期内全局通知流不被提前关闭。
-    _event_bus: Arc<ServerEventBus>,
+    _event_bus: Arc<RuntimeEventBus>,
     event_rx: broadcast::Receiver<Arc<Event>>,
-    notification_rx: broadcast::Receiver<ClientNotification>,
+    notification_rx: broadcast::Receiver<RuntimeNotification>,
     session_id: SessionId,
     /// 已有快照或 replay 覆盖的位置，live 阶段跳过 <= 该值的持久事件。
     replay_max_seq: Option<u64>,
@@ -72,7 +69,7 @@ struct LiveStreamState {
 
 enum LiveInput {
     Event(Arc<Event>),
-    Notification(Box<ClientNotification>),
+    Notification(Box<RuntimeNotification>),
     Lagged,
 }
 
@@ -311,10 +308,10 @@ fn drain_stale_live_events(state: &mut LiveStreamState) {
     loop {
         match state.notification_rx.try_recv() {
             Ok(notification) => match notification {
-                ClientNotification::StatusItemUpdate { .. }
-                | ClientNotification::ExtensionRegistryChanged
-                | ClientNotification::ExtensionCommandResult { .. }
-                | ClientNotification::GlobalCustomEvent { .. } => {
+                RuntimeNotification::StatusItemUpdate { .. }
+                | RuntimeNotification::ExtensionRegistryChanged
+                | RuntimeNotification::ExtensionCommandResult { .. }
+                | RuntimeNotification::GlobalCustomEvent { .. } => {
                     buffered.push(LiveInput::Notification(Box::new(notification)));
                 },
                 _ => {},
@@ -403,17 +400,19 @@ fn event_to_sse_items(state: &mut LiveStreamState, event: Arc<Event>) -> Vec<Sse
 
 fn notification_to_sse_items(
     state: &LiveStreamState,
-    notification: ClientNotification,
+    notification: RuntimeNotification,
 ) -> Vec<SseItem> {
     let delta = match notification {
-        ClientNotification::Event(_) => return Vec::new(),
-        ClientNotification::StatusItemUpdate { id, text } => {
+        RuntimeNotification::Event(_) | RuntimeNotification::SessionResumed { .. } => {
+            return Vec::new();
+        },
+        RuntimeNotification::StatusItemUpdate { id, text } => {
             ConversationDeltaDto::StatusItemUpdate { id, text }
         },
-        ClientNotification::ExtensionRegistryChanged => {
+        RuntimeNotification::ExtensionRegistryChanged => {
             ConversationDeltaDto::ExtensionRegistryChanged
         },
-        ClientNotification::ExtensionCommandResult {
+        RuntimeNotification::ExtensionCommandResult {
             command_name,
             content,
             is_error,
@@ -436,14 +435,14 @@ fn notification_to_sse_items(
             };
             ConversationDeltaDto::AppendBlock { block }
         },
-        ClientNotification::GlobalCustomEvent {
+        RuntimeNotification::GlobalCustomEvent {
             session_id,
             extension_id,
             event_type,
             schema_version,
             payload,
         } => {
-            if session_id == state.session_id.as_str() {
+            if session_id == state.session_id {
                 return Vec::new();
             }
             ConversationDeltaDto::CustomEvent {
@@ -453,7 +452,6 @@ fn notification_to_sse_items(
                 payload,
             }
         },
-        _ => return Vec::new(),
     };
 
     vec![conversation_sse_item(
@@ -542,11 +540,11 @@ mod tests {
     fn test_live_state(
         session_id: SessionId,
         event_rx: broadcast::Receiver<Arc<Event>>,
-        notification_rx: broadcast::Receiver<ClientNotification>,
+        notification_rx: broadcast::Receiver<RuntimeNotification>,
         replay_max_seq: Option<u64>,
     ) -> LiveStreamState {
         LiveStreamState {
-            _event_bus: Arc::new(ServerEventBus::new()),
+            _event_bus: Arc::new(RuntimeEventBus::new()),
             event_rx,
             notification_rx,
             session_id,

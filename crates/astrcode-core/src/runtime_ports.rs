@@ -8,11 +8,11 @@ use std::{any::Any, sync::Arc};
 use crate::{
     hooks::{
         ContinueAfterStopResult, LifecycleEvent, PostToolUseResult, PreCompactResult,
-        PreToolUseAdmission, PromptContributions, ProviderContributionId, ProviderEvent,
-        ProviderRequestChain, ProviderRequestEffect, ProviderRequestErrorEffect, ProviderResult,
-        RuntimeContinueAfterStopContext, RuntimeLifecycleContext, RuntimePostCompactContext,
-        RuntimePostToolUseContext, RuntimePreCompactContext, RuntimePreToolUseContext,
-        RuntimePromptBuildContext, RuntimeProviderContext, RuntimeProviderRequestErrorContext,
+        PreToolUseAdmission, PromptContributions, ProviderContributionId, ProviderRequestChain,
+        ProviderRequestEffect, ProviderRequestErrorEffect, RuntimeContinueAfterStopContext,
+        RuntimeLifecycleContext, RuntimePostCompactContext, RuntimePostToolUseContext,
+        RuntimePreCompactContext, RuntimePreToolUseContext, RuntimePromptBuildContext,
+        RuntimeProviderContext, RuntimeProviderRequestErrorContext,
         RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
         UserMessageEnvelopeResult,
     },
@@ -87,25 +87,13 @@ impl ProviderRequestAcknowledgements {
 
 /// Aggregated request-local message effect and its opaque success acknowledgements.
 #[doc(hidden)]
+#[derive(Default)]
 pub struct ProviderRequestPreparation {
     chain: ProviderRequestChain,
     acknowledgements: ProviderRequestAcknowledgements,
 }
 
 impl ProviderRequestPreparation {
-    #[doc(hidden)]
-    pub fn from_runtime(
-        result: ProviderResult,
-        acknowledgements: ProviderRequestAcknowledgements,
-    ) -> Self {
-        let mut chain = ProviderRequestChain::default();
-        chain.fold_effect(ProviderRequestEffect::from(result));
-        Self {
-            chain,
-            acknowledgements,
-        }
-    }
-
     #[doc(hidden)]
     pub fn from_chain(
         chain: ProviderRequestChain,
@@ -117,8 +105,10 @@ impl ProviderRequestPreparation {
         }
     }
 
-    pub fn without_acknowledgements(result: ProviderResult) -> Self {
-        Self::from_runtime(result, ProviderRequestAcknowledgements::default())
+    pub fn from_effect(effect: ProviderRequestEffect) -> Self {
+        let mut chain = ProviderRequestChain::default();
+        chain.fold_effect(effect);
+        Self::from_chain(chain, ProviderRequestAcknowledgements::default())
     }
 
     pub fn into_chain_parts(self) -> (ProviderRequestChain, ProviderRequestAcknowledgements) {
@@ -234,21 +224,18 @@ pub trait TurnHooks: Send + Sync {
         Ok(PostToolUseResult::Allow)
     }
 
-    async fn emit_provider(
-        &self,
-        _event: ProviderEvent,
-        _ctx: RuntimeProviderContext,
-    ) -> Result<ProviderResult, RuntimePortError> {
-        Ok(ProviderResult::Allow)
-    }
-
     async fn prepare_provider_request(
         &self,
-        ctx: RuntimeProviderContext,
+        _ctx: RuntimeProviderContext,
     ) -> Result<ProviderRequestPreparation, RuntimePortError> {
-        self.emit_provider(ProviderEvent::BeforeRequest, ctx)
-            .await
-            .map(ProviderRequestPreparation::without_acknowledgements)
+        Ok(ProviderRequestPreparation::default())
+    }
+
+    async fn notify_after_provider_response(
+        &self,
+        _ctx: RuntimeProviderContext,
+    ) -> Result<(), RuntimePortError> {
+        Ok(())
     }
 
     async fn emit_provider_request_error(

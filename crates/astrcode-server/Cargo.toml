@@ -3,11 +3,7 @@ name = "astrcode-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Protocol gateway: HTTP/SSE, stdio JSON-RPC, and ACP server adapters"
-
-[[bin]]
-name = "astrcode-server"
-path = "src/main.rs"
+description = "Protocol gateway: HTTP/SSE and ACP server adapters"
 
 [[bin]]
 name = "astrcode-http-server"

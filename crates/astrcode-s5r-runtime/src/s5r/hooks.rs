@@ -14,8 +14,7 @@ use astrcode_extension_sdk::{
         ExtensionError, HookResult, LlmErrorSummary, PostToolUseResult, PreCompactResult,
         PreToolUseResult, PreparedProviderContribution, PreparedProviderEffect,
         PromptContributions, ProviderContributionId, ProviderRequestEffect,
-        ProviderRequestErrorEffect, ProviderResult, ToolInputTransformResult,
-        UserMessageEnvelopeResult,
+        ProviderRequestErrorEffect, ToolInputTransformResult, UserMessageEnvelopeResult,
     },
     llm::{ConfiguredModelInfo, LlmMessage, LlmTokenUsage},
     message_attachment::MessageAttachment,
@@ -505,42 +504,17 @@ impl TryFrom<&HandlerResult> for PostToolUseResult {
     }
 }
 
-impl From<ProviderResult> for HandlerResult {
-    fn from(result: ProviderResult) -> Self {
-        match result {
-            ProviderResult::Allow => Self::ok(),
-            ProviderResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
-            },
-            ProviderResult::ReplaceMessages { messages } => Self::effect(
-                HandlerEffect::ReplaceMessages,
-                json!(ProviderMessagesData { messages }),
-            ),
-            ProviderResult::AppendMessages { messages } => Self::effect(
-                HandlerEffect::AppendMessages,
-                json!(ProviderMessagesData { messages }),
-            ),
-        }
-    }
-}
-
-impl TryFrom<&HandlerResult> for ProviderResult {
-    type Error = ExtensionError;
-
-    fn try_from(result: &HandlerResult) -> Result<Self, Self::Error> {
-        match result.effect {
-            HandlerEffect::Ok => Ok(Self::Allow),
-            HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
-            }),
-            HandlerEffect::ReplaceMessages => Ok(Self::ReplaceMessages {
-                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
-            }),
-            HandlerEffect::AppendMessages => Ok(Self::AppendMessages {
-                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
-            }),
-            effect => Err(unexpected_effect("provider", effect)),
-        }
+/// Validates the wire result from an advisory `after_provider_response` worker hook.
+///
+/// Accepts `Ok` as well as legacy `ProviderResult` effects (`Block`, `ReplaceMessages`,
+/// `AppendMessages`) so older workers remain wire-compatible.
+pub fn decode_after_provider_response_result(result: &HandlerResult) -> Result<(), ExtensionError> {
+    match result.effect {
+        HandlerEffect::Ok
+        | HandlerEffect::Block
+        | HandlerEffect::ReplaceMessages
+        | HandlerEffect::AppendMessages => Ok(()),
+        effect => Err(unexpected_effect("after_provider_response", effect)),
     }
 }
 
@@ -1082,7 +1056,7 @@ mod tests {
         assert_eq!(modify.data["content"], "redacted");
         assert!(modify.data.get("is_error").is_none());
 
-        let append = HandlerResult::from(ProviderResult::AppendMessages {
+        let append = HandlerResult::from(ProviderRequestEffect::AppendMessages {
             messages: vec![LlmMessage::user("extra")],
         });
         assert_eq!(append.effect, HandlerEffect::AppendMessages);
