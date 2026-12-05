@@ -1,8 +1,11 @@
-//! Generation-owned workers for memory persistence and background extraction.
+//! Generation-owned background workers:
+//! - Coalescing consolidation queue (bounded concurrency via semaphore)
+//! - Asynchronous vector backfill worker (for newly saved memories or model switches)
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, OnceLock},
+    path::PathBuf,
+    sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 use astrcode_extension_sdk::{
@@ -10,538 +13,347 @@ use astrcode_extension_sdk::{
     host::ExtensionHost,
 };
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore};
 
-use crate::{
-    config::MemoryConfig,
-    pipeline,
-    scope::ScopedMemoryStores,
-    store::{AppendResult, MemoryStorePool},
-    turn_recall::SessionPrefsCache,
-};
+use crate::{config::MemoryConfig, consolidation, engine::MemoryEngine};
 
-const STORE_QUEUE_CAPACITY: usize = 32;
+const MAX_CONCURRENT_CONSOLIDATIONS: usize = 2;
 
-type StoreReply<T> = oneshot::Sender<Result<T, ExtensionError>>;
-
-enum StoreCommand {
-    Upsert {
-        working_dir: String,
-        category: String,
-        content: String,
-        replaces: String,
-        reply: StoreReply<bool>,
-    },
-    Append {
-        working_dir: String,
-        category: String,
-        content: String,
-        reply: StoreReply<AppendResult>,
-    },
-    Delete {
-        working_dir: String,
-        pattern: String,
-        reply: StoreReply<Vec<String>>,
-    },
-    PreloadPreferences {
-        working_dir: String,
+#[derive(Debug, Clone)]
+pub(crate) enum ConsolidationJob {
+    Session {
         session_id: String,
-        reply: StoreReply<()>,
+        working_dir: String,
+        explicit_namespace: Option<String>,
+    },
+    SweepWorkspace {
+        working_dir: String,
     },
 }
 
-struct PipelineRequest {
-    session_id: String,
-    working_dir: String,
+impl ConsolidationJob {
+    fn coalesce_key(&self) -> String {
+        match self {
+            Self::Session { session_id, .. } => format!("session:{session_id}"),
+            Self::SweepWorkspace { working_dir } => format!("sweep:{working_dir}"),
+        }
+    }
 }
 
 #[derive(Default)]
-struct PipelineQueueState {
-    ready: VecDeque<PipelineRequest>,
-}
-
-#[derive(Default)]
-struct PipelineQueue {
-    state: Mutex<PipelineQueueState>,
+struct JobQueue {
+    ready: Mutex<VecDeque<ConsolidationJob>>,
     changed: Notify,
 }
 
-struct PipelineWork<'a> {
-    request: PipelineRequest,
-    queue: &'a PipelineQueue,
-}
-
-impl Drop for PipelineWork<'_> {
-    fn drop(&mut self) {
-        self.queue.complete();
-    }
-}
-
-impl PipelineQueue {
-    fn submit(&self, request: PipelineRequest) {
-        let mut state = self.state.lock();
-        if let Some(queued) = state
-            .ready
-            .iter_mut()
-            .find(|queued| queued.working_dir == request.working_dir)
-        {
-            *queued = request;
+impl JobQueue {
+    fn submit(&self, job: ConsolidationJob) {
+        let key = job.coalesce_key();
+        let mut q = self.ready.lock();
+        if let Some(existing) = q.iter_mut().find(|j| j.coalesce_key() == key) {
+            *existing = job;
             return;
         }
-        state.ready.push_back(request);
+        q.push_back(job);
         self.changed.notify_one();
     }
 
-    async fn next(&self) -> PipelineWork<'_> {
+    async fn next(&self) -> ConsolidationJob {
         loop {
-            let changed = self.changed.notified();
-            let request = {
-                let mut state = self.state.lock();
-                state.ready.pop_front()
-            };
-            if let Some(request) = request {
-                return PipelineWork {
-                    request,
-                    queue: self,
-                };
+            let notified = self.changed.notified();
+            if let Some(job) = self.ready.lock().pop_front() {
+                return job;
             }
-            changed.await;
-        }
-    }
-
-    fn complete(&self) {
-        let state = self.state.lock();
-        if !state.ready.is_empty() {
-            self.changed.notify_one();
+            notified.await;
         }
     }
 }
 
-/// Author-side handle for the workers owned by one immutable extension generation.
 #[derive(Default)]
 pub(crate) struct MemoryWorkers {
-    store: OnceLock<mpsc::Sender<StoreCommand>>,
-    pipeline: Arc<PipelineQueue>,
+    consolidation_queue: Arc<JobQueue>,
+    backfill_notify: Arc<Notify>,
+    tasks: OnceLock<ExtensionTasks>,
 }
 
 impl MemoryWorkers {
     pub(crate) fn start(
         &self,
         tasks: &ExtensionTasks,
-        store_pool: Arc<MemoryStorePool>,
+        engine: Arc<MemoryEngine>,
         host: ExtensionHost,
         config: Arc<RwLock<MemoryConfig>>,
-        session_prefs: Arc<SessionPrefsCache>,
     ) -> Result<(), ExtensionError> {
-        let (store_tx, store_rx) = mpsc::channel(STORE_QUEUE_CAPACITY);
-        self.store.set(store_tx).map_err(|_| {
-            ExtensionError::Internal("memory workers were already started".to_string())
-        })?;
-
-        let store_tasks = tasks.clone();
-        let store_pool_for_worker = Arc::clone(&store_pool);
-        tasks.spawn("memory-store-worker", async move {
-            run_store_worker(store_tasks, store_pool_for_worker, session_prefs, store_rx).await;
-        });
-
-        let pipeline_tasks = tasks.clone();
-        let pipeline_queue = Arc::clone(&self.pipeline);
-        tasks.spawn("memory-pipeline-worker", async move {
-            run_pipeline_worker(pipeline_tasks, pipeline_queue, store_pool, host, config).await;
-        });
-        Ok(())
-    }
-
-    pub(crate) async fn upsert(
-        &self,
-        working_dir: String,
-        category: String,
-        content: String,
-        replaces: String,
-    ) -> Result<bool, ExtensionError> {
-        let (reply, result) = oneshot::channel();
-        self.send(
-            StoreCommand::Upsert {
-                working_dir,
-                category,
-                content,
-                replaces,
-                reply,
-            },
-            result,
-        )
-        .await
-    }
-
-    pub(crate) async fn append(
-        &self,
-        working_dir: String,
-        category: String,
-        content: String,
-    ) -> Result<AppendResult, ExtensionError> {
-        let (reply, result) = oneshot::channel();
-        self.send(
-            StoreCommand::Append {
-                working_dir,
-                category,
-                content,
-                reply,
-            },
-            result,
-        )
-        .await
-    }
-
-    pub(crate) async fn delete(
-        &self,
-        working_dir: String,
-        pattern: String,
-    ) -> Result<Vec<String>, ExtensionError> {
-        let (reply, result) = oneshot::channel();
-        self.send(
-            StoreCommand::Delete {
-                working_dir,
-                pattern,
-                reply,
-            },
-            result,
-        )
-        .await
-    }
-
-    pub(crate) async fn preload_preferences(
-        &self,
-        working_dir: String,
-        session_id: String,
-    ) -> Result<(), ExtensionError> {
-        let (reply, result) = oneshot::channel();
-        self.send(
-            StoreCommand::PreloadPreferences {
-                working_dir,
-                session_id,
-                reply,
-            },
-            result,
-        )
-        .await
-    }
-
-    pub(crate) fn request_pipeline(&self, session_id: String, working_dir: String) {
-        self.pipeline.submit(PipelineRequest {
-            session_id,
-            working_dir,
-        });
-    }
-
-    async fn send<T>(
-        &self,
-        command: StoreCommand,
-        result: oneshot::Receiver<Result<T, ExtensionError>>,
-    ) -> Result<T, ExtensionError> {
-        let sender = self.store.get().ok_or_else(worker_unavailable)?;
-        sender
-            .send(command)
-            .await
-            .map_err(|_| worker_unavailable())?;
-        result.await.map_err(|_| worker_unavailable())?
-    }
-}
-
-fn worker_unavailable() -> ExtensionError {
-    ExtensionError::Internal("memory generation worker is unavailable".to_string())
-}
-
-async fn run_store_worker(
-    tasks: ExtensionTasks,
-    store_pool: Arc<MemoryStorePool>,
-    session_prefs: Arc<SessionPrefsCache>,
-    mut commands: mpsc::Receiver<StoreCommand>,
-) {
-    let cancellation = tasks.cancellation();
-    loop {
-        let command = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            command = commands.recv() => match command {
-                Some(command) => command,
-                None => break,
-            },
-        };
-        command.execute(&tasks, &store_pool, &session_prefs).await;
-    }
-}
-
-impl StoreCommand {
-    async fn execute(
-        self,
-        tasks: &ExtensionTasks,
-        store_pool: &Arc<MemoryStorePool>,
-        session_prefs: &Arc<SessionPrefsCache>,
-    ) {
-        match self {
-            Self::Upsert {
-                working_dir,
-                category,
-                content,
-                replaces,
-                reply,
-            } => {
-                let result = run_store_operation(
-                    tasks,
-                    "memory-save-upsert",
-                    Arc::clone(store_pool),
-                    working_dir,
-                    move |stores| stores.upsert(&category, &content, Some(&replaces)),
-                )
-                .await;
-                let _ = reply.send(result);
-            },
-            Self::Append {
-                working_dir,
-                category,
-                content,
-                reply,
-            } => {
-                let result = run_store_operation(
-                    tasks,
-                    "memory-save-append",
-                    Arc::clone(store_pool),
-                    working_dir,
-                    move |stores| stores.append(&category, &content),
-                )
-                .await;
-                let _ = reply.send(result);
-            },
-            Self::Delete {
-                working_dir,
-                pattern,
-                reply,
-            } => {
-                let result = run_store_operation(
-                    tasks,
-                    "memory-delete",
-                    Arc::clone(store_pool),
-                    working_dir,
-                    move |stores| stores.delete_by_content(&pattern),
-                )
-                .await;
-                let _ = reply.send(result);
-            },
-            Self::PreloadPreferences {
-                working_dir,
-                session_id,
-                reply,
-            } => {
-                let session_prefs = Arc::clone(session_prefs);
-                let result = run_store_operation(
-                    tasks,
-                    "memory-preload-preferences",
-                    Arc::clone(store_pool),
-                    working_dir,
-                    move |stores| {
-                        session_prefs
-                            .preload_for_session(&session_id, || stores.all_user_preference_lines())
-                    },
-                )
-                .await;
-                let _ = reply.send(result);
-            },
-        }
-    }
-}
-
-async fn run_store_operation<T: Send + 'static>(
-    tasks: &ExtensionTasks,
-    task_name: &'static str,
-    store_pool: Arc<MemoryStorePool>,
-    working_dir: String,
-    operation: impl FnOnce(ScopedMemoryStores) -> std::io::Result<T> + Send + 'static,
-) -> Result<T, ExtensionError> {
-    tasks
-        .run_to_completion(
-            task_name,
-            tokio::task::spawn_blocking(move || {
-                let stores = store_pool.get_scoped(&working_dir)?;
-                operation(stores)
-            }),
-        )
-        .await
-        .map_err(|error| ExtensionError::Internal(error.to_string()))?
-        .map_err(|error| ExtensionError::Internal(error.to_string()))?
-        .map_err(|error| ExtensionError::Internal(error.to_string()))
-}
-
-async fn run_pipeline_worker(
-    tasks: ExtensionTasks,
-    queue: Arc<PipelineQueue>,
-    store_pool: Arc<MemoryStorePool>,
-    host: ExtensionHost,
-    config: Arc<RwLock<MemoryConfig>>,
-) {
-    let cancellation = tasks.cancellation();
-    let session_inspect = match host.session_inspect() {
-        Ok(inspect) => inspect,
-        Err(error) => {
-            tracing::warn!(%error, "memory pipeline: session inspection unavailable");
-            return;
-        },
-    };
-    let models = match host.models() {
-        Ok(models) => models,
-        Err(error) => {
-            tracing::warn!(%error, "memory pipeline: models unavailable");
-            return;
-        },
-    };
-
-    loop {
-        let work = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            request = queue.next() => request,
-        };
-        let request = &work.request;
-        let scoped = match store_pool.get_scoped(&request.working_dir) {
-            Ok(scoped) => scoped,
-            Err(error) => {
-                tracing::warn!(%error, "memory pipeline: scoped store failed");
-                continue;
-            },
-        };
-        let current_config = config.read().clone();
-        let run = pipeline::run(
-            &scoped,
-            session_inspect.clone(),
-            &models,
-            &request.session_id,
-            &request.working_dir,
-            &current_config,
-        );
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            result = run => {
-                if let Err(error) = result {
-                    tracing::warn!(
-                        %error,
-                        session_id = %request.session_id,
-                        "memory pipeline failed"
-                    );
-                }
-            },
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use astrcode_extension_sdk::extension::internal::{
-        cancel_extension_tasks, extension_tasks, wait_extension_tasks,
-    };
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn generation_workers_finish_accepted_writes_revoke_on_shutdown_and_coalesce_pipeline() {
-        let queue = PipelineQueue::default();
-
-        queue.submit(PipelineRequest {
-            session_id: "s1".into(),
-            working_dir: "/a".into(),
-        });
-        queue.submit(PipelineRequest {
-            session_id: "s2".into(),
-            working_dir: "/b".into(),
-        });
-        queue.submit(PipelineRequest {
-            session_id: "s3".into(),
-            working_dir: "/a".into(),
-        });
-
-        let active = queue.next().await;
-        assert_eq!(active.request.session_id, "s3");
-        assert_eq!(active.request.working_dir, "/a");
-
-        drop(active);
-        let pending = queue.next().await;
-        assert_eq!(pending.request.session_id, "s2");
-        assert_eq!(pending.request.working_dir, "/b");
-        drop(pending);
-
-        queue.submit(PipelineRequest {
-            session_id: "s4".into(),
-            working_dir: "/d".into(),
-        });
-        let after_early_exit = queue.next().await;
-        assert_eq!(after_early_exit.request.session_id, "s4");
-        drop(after_early_exit);
-
-        let temp = TempDir::new().unwrap();
-        let store_pool = Arc::new(MemoryStorePool::new());
-        store_pool.set_root(temp.path().join("memory")).unwrap();
-        let working_dir = temp.path().join("workspace").to_string_lossy().into_owned();
-        let tasks = extension_tasks("memory-worker-test");
-        let (commands, receiver) = mpsc::channel(STORE_QUEUE_CAPACITY);
-        let worker_tasks = tasks.clone();
-        let worker_store_pool = Arc::clone(&store_pool);
-        tasks.spawn("memory-store-worker-test", async move {
-            run_store_worker(
-                worker_tasks,
-                worker_store_pool,
-                Arc::new(SessionPrefsCache::default()),
-                receiver,
+        let _ = self.tasks.set(tasks.clone());
+        let cons_tasks = tasks.clone();
+        let cons_queue = Arc::clone(&self.consolidation_queue);
+        let cons_engine = Arc::clone(&engine);
+        let cons_config = Arc::clone(&config);
+        let cons_backfill = Arc::clone(&self.backfill_notify);
+        tasks.spawn("memory-consolidation-worker", async move {
+            run_consolidation_worker(
+                cons_tasks,
+                cons_queue,
+                cons_engine,
+                host,
+                cons_config,
+                cons_backfill,
             )
             .await;
         });
 
-        let (first_reply, abandoned_result) = oneshot::channel();
-        commands
-            .send(StoreCommand::Append {
-                working_dir: working_dir.clone(),
-                category: "general".into(),
-                content: "first value".into(),
-                reply: first_reply,
-            })
-            .await
-            .unwrap();
-        drop(abandoned_result);
+        let bf_tasks = tasks.clone();
+        let bf_notify = Arc::clone(&self.backfill_notify);
+        tasks.spawn("memory-vector-backfill-worker", async move {
+            run_vector_backfill_worker(bf_tasks, bf_notify, engine).await;
+        });
 
-        let (second_reply, second_result) = oneshot::channel();
-        commands
-            .send(StoreCommand::Upsert {
-                working_dir: working_dir.clone(),
-                category: "general".into(),
-                content: "updated value".into(),
-                replaces: "first value".into(),
-                reply: second_reply,
-            })
-            .await
-            .unwrap();
-        assert!(second_result.await.unwrap().unwrap());
-        let memory = store_pool
-            .get_scoped(&working_dir)
-            .unwrap()
-            .project
-            .read_memory()
-            .unwrap();
-        assert!(memory.contains("updated value"));
-        assert!(!memory.contains("first value"));
+        Ok(())
+    }
 
-        cancel_extension_tasks(&tasks);
-        assert!(wait_extension_tasks(&tasks, Duration::from_secs(1)).await);
-        let (late_reply, _late_result) = oneshot::channel();
-        assert!(
-            commands
-                .send(StoreCommand::Delete {
+    pub(crate) fn request_session_consolidation(
+        &self,
+        session_id: String,
+        working_dir: String,
+        explicit_namespace: Option<String>,
+    ) {
+        self.consolidation_queue.submit(ConsolidationJob::Session {
+            session_id,
+            working_dir,
+            explicit_namespace,
+        });
+    }
+
+    pub(crate) fn request_workspace_sweep(&self, working_dir: String) {
+        self.consolidation_queue
+            .submit(ConsolidationJob::SweepWorkspace { working_dir });
+    }
+
+    pub(crate) fn request_vector_backfill(&self) {
+        self.backfill_notify.notify_one();
+    }
+
+    /// Spawns a lifecycle-owned background task to download and build local
+    /// `potion-multilingual-128M` quantized weights and CSR Radix Trie tokenizer caches without
+    /// hitting the 30s UI bridge timeout.
+    pub(crate) fn spawn_local_potion_download(
+        &self,
+        engine: Arc<MemoryEngine>,
+        base_url: String,
+        target_dir: PathBuf,
+    ) -> Result<bool, ExtensionError> {
+        let hub = engine.embeddings()?;
+        let Some(control) = hub.try_start_download() else {
+            return Ok(false);
+        };
+        let Some(tasks) = self.tasks.get().cloned() else {
+            hub.finish_download_slot();
+            return Err(ExtensionError::Internal(
+                "memory extension workers are not started".into(),
+            ));
+        };
+        let backfill = Arc::clone(&self.backfill_notify);
+        let generation_cancel = tasks.cancellation();
+
+        tasks.spawn("memory-potion-download", async move {
+            let result = tokio::select! {
+                biased;
+                () = generation_cancel.cancelled() => {
+                    control.cancel();
+                    Err(crate::embedding::EmbeddingError::Unavailable("download cancelled on shutdown".into()))
+                }
+                () = control.cancelled() => {
+                    Err(crate::embedding::EmbeddingError::Unavailable("download cancelled".into()))
+                }
+                res = crate::embedding::download_and_build_potion_assets_with_progress(
+                    &base_url,
+                    &target_dir,
+                    &hub,
+                    &control,
+                ) => res,
+            };
+
+            match result {
+                Ok((weights, tok)) => {
+                    engine.reconfigure_embeddings();
+                    hub.set_download_state(crate::embedding::LocalModelDownloadState {
+                        status: "completed".to_owned(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: Some(100),
+                        message: format!(
+                            "本地模型就绪：{} + {}",
+                            weights.file_name().and_then(|n| n.to_str()).unwrap_or("potion-i8.cache"),
+                            tok.file_name().and_then(|n| n.to_str()).unwrap_or("potion-tok.cache"),
+                        ),
+                    });
+                    backfill.notify_one();
+                    tracing::info!(dir = %target_dir.display(), "local potion-multilingual-128M caches ready");
+                },
+                Err(error) => {
+                    let cancelled = control.is_cancelled();
+                    hub.set_download_state(crate::embedding::LocalModelDownloadState {
+                        status: if cancelled { "cancelled" } else { "failed" }.to_owned(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: if cancelled {
+                            "下载已取消".to_owned()
+                        } else {
+                            format!("下载或编译失败：{error}")
+                        },
+                    });
+                    tracing::warn!(%error, "local potion-multilingual-128M download failed");
+                },
+            }
+            hub.finish_download_slot();
+        });
+        Ok(true)
+    }
+}
+
+async fn run_consolidation_worker(
+    tasks: ExtensionTasks,
+    queue: Arc<JobQueue>,
+    engine: Arc<MemoryEngine>,
+    host: ExtensionHost,
+    config: Arc<RwLock<MemoryConfig>>,
+    backfill_notify: Arc<Notify>,
+) {
+    let cancellation = tasks.cancellation();
+    let Ok(session_inspect) = host.session_inspect() else {
+        tracing::warn!("memory worker: session inspection unavailable");
+        return;
+    };
+    let Ok(models) = host.models() else {
+        tracing::warn!("memory worker: model client unavailable");
+        return;
+    };
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONSOLIDATIONS));
+
+    loop {
+        let job = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break,
+            job = queue.next() => job,
+        };
+
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let cfg = config.read().clone();
+        let eng = Arc::clone(&engine);
+        let inspect = session_inspect.clone();
+        let mdl = models.clone();
+        let bf = Arc::clone(&backfill_notify);
+
+        tasks.spawn("memory-consolidation-job", async move {
+            let _permit = permit;
+            let result = match job {
+                ConsolidationJob::Session {
+                    session_id,
                     working_dir,
-                    pattern: "updated value".into(),
-                    reply: late_reply,
-                })
+                    explicit_namespace,
+                } => consolidation::consolidate_session(
+                    &eng,
+                    &inspect,
+                    &mdl,
+                    &session_id,
+                    explicit_namespace.as_deref(),
+                    Some(&working_dir),
+                    &cfg,
+                )
                 .await
-                .is_err()
-        );
+                .map(|s| s.added + s.updated + s.promoted > 0),
+                ConsolidationJob::SweepWorkspace { working_dir } => {
+                    consolidation::sweep_changed_sessions(&eng, &inspect, &mdl, &working_dir, &cfg)
+                        .await
+                        .map(|n| n > 0)
+                },
+            };
+            match result {
+                Ok(true) => bf.notify_one(),
+                Ok(false) => {},
+                Err(error) => {
+                    tracing::warn!(%error, "memory background consolidation job failed");
+                },
+            }
+        });
+    }
+}
+
+async fn run_vector_backfill_worker(
+    tasks: ExtensionTasks,
+    notify: Arc<Notify>,
+    engine: Arc<MemoryEngine>,
+) {
+    let cancellation = tasks.cancellation();
+    // Kick off an initial pass on startup so newly imported/migrated records get embedded.
+    notify.notify_one();
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break,
+            () = notify.notified() => {},
+        }
+
+        let Ok(hub) = engine.embeddings() else {
+            continue;
+        };
+        let Some(backend) = hub.active_backend() else {
+            continue;
+        };
+        let Ok(db) = engine.db() else {
+            continue;
+        };
+        let model_id = backend.model_id().to_owned();
+        engine.backfill_flag().store(true, Ordering::Relaxed);
+
+        loop {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let db_clone = Arc::clone(&db);
+            let mid = model_id.clone();
+            let batch =
+                tokio::task::spawn_blocking(move || db_clone.records_missing_vectors(&mid, 24))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+            if batch.is_empty() {
+                break;
+            }
+            let texts: Vec<String> = batch.iter().map(|(_, _, c)| c.clone()).collect();
+            let vectors = match backend.embed_passages(&texts).await {
+                Ok(v) if v.len() == batch.len() => v,
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, model_id = %model_id, "memory vector backfill batch failed");
+                    break;
+                },
+            };
+            let db_write = Arc::clone(&db);
+            let mid_write = model_id.clone();
+            let namespaces: std::collections::HashSet<String> =
+                batch.iter().map(|(_, ns, _)| ns.clone()).collect();
+            let pairs: Vec<(String, Vec<f32>)> = batch
+                .into_iter()
+                .zip(vectors)
+                .map(|((id, _, _), vec)| (id, vec))
+                .collect();
+            let _ = tokio::task::spawn_blocking(move || {
+                for (id, vec) in pairs {
+                    let _ = db_write.upsert_vector(&id, &mid_write, &vec);
+                }
+            })
+            .await;
+            for ns in namespaces {
+                engine.index_cache().invalidate(&ns);
+            }
+        }
+
+        engine.backfill_flag().store(false, Ordering::Relaxed);
     }
 }
