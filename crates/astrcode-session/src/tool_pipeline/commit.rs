@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use astrcode_core::hooks::{PostToolUseResult, runtime_post_tool_use_context};
+use astrcode_core::{
+    event::DurableEventPayload,
+    hooks::{PostToolUseResult, runtime_post_tool_use_context},
+    types::ToolCallId,
+};
 
 use super::{
     ToolCalls,
@@ -33,25 +37,16 @@ impl ToolCalls {
         uncommitted_calls: &mut HashSet<String>,
         state: &mut TurnState,
         publisher: &TurnEvents,
-    ) -> Result<Vec<String>, TurnError> {
-        let mut discovered_tools = Vec::new();
+    ) -> Result<(), TurnError> {
         for call in prepared {
             let outcome = match outcomes.remove(&call.index) {
                 Some(outcome) => outcome,
                 None => missing_tool_outcome(call),
             };
-            discovered_tools.extend(
-                self.commit_single_prepared_call(
-                    call,
-                    outcome,
-                    uncommitted_calls,
-                    state,
-                    publisher,
-                )
-                .await?,
-            );
+            self.commit_single_prepared_call(call, outcome, uncommitted_calls, state, publisher)
+                .await?;
         }
-        Ok(discovered_tools)
+        Ok(())
     }
 
     pub(super) async fn commit_single_prepared_call(
@@ -61,7 +56,7 @@ impl ToolCalls {
         uncommitted_calls: &mut HashSet<String>,
         state: &mut TurnState,
         publisher: &TurnEvents,
-    ) -> Result<Vec<String>, TurnError> {
+    ) -> Result<(), TurnError> {
         self.validate_discovered_tools(call, &mut outcome);
         self.apply_post_tool_use(call, &mut outcome).await?;
 
@@ -88,6 +83,15 @@ impl ToolCalls {
         };
         finish_tool_call(publisher, &call.call_id, &outcome).await?;
         uncommitted_calls.remove(&call.call_id);
+        let newly_activated = state.activate_deferred_tools(discovered_tools);
+        if !newly_activated.is_empty() {
+            publisher
+                .durable(DurableEventPayload::DeferredToolsActivated {
+                    call_id: Some(ToolCallId::from(call.call_id.as_str())),
+                    tool_names: newly_activated,
+                })
+                .await?;
+        }
 
         if !matches!(call.disposition, PreparedToolDisposition::ReuseSameStep) {
             match &outcome {
@@ -125,7 +129,7 @@ impl ToolCalls {
             }
         }
 
-        Ok(discovered_tools)
+        Ok(())
     }
 
     async fn apply_post_tool_use(

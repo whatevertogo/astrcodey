@@ -15,13 +15,12 @@ use astrcode_extension_sdk::{
     extension::{
         DiscoveredTool, Extension, ExtensionCapability, ExtensionError, ExtensionManifest,
         ExtensionStartContext, ExtensionStopContext, HookMode, HookResult, LifecycleContext,
-        LifecycleEvent, LifecycleHandler, PromptBuildContext, PromptBuildHandler,
-        PromptContributions, Registrar, ToolContext, ToolDiscovery, ToolDiscoveryContext,
-        ToolDiscoveryHandler, ToolHandler, ToolPlanContext,
+        LifecycleEvent, LifecycleHandler, Registrar, ToolContext, ToolDiscovery,
+        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolPlanContext,
     },
     tool::{
         ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin, ToolPlan,
-        ToolPromptMetadata, ToolPromptTag, ToolResult, tool_metadata,
+        ToolPromptMetadata, ToolResult, tool_metadata,
     },
 };
 use serde_json::json;
@@ -121,7 +120,6 @@ impl Extension for McpExtension {
         reg.tool_discovery(Arc::new(McpToolDiscovery {
             shared: self.shared.clone(),
         }));
-        reg.on_prompt_build(0, Arc::new(McpPromptBuildHandler));
     }
 }
 
@@ -386,41 +384,10 @@ impl McpToolHandler {
     }
 }
 
-// ─── PromptBuild ────────────────────────────────────────────────────────
-
-struct McpPromptBuildHandler;
-
-#[async_trait::async_trait]
-impl PromptBuildHandler for McpPromptBuildHandler {
-    async fn handle(&self, ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
-        let has_tool_search = ctx
-            .tools()
-            .iter()
-            .any(|tool| tool.name == TOOL_SEARCH_TOOL_NAME);
-        if has_tool_search {
-            Ok(PromptContributions {
-                additional_instructions: vec![mcp_discovery_instructions().into()],
-                ..Default::default()
-            })
-        } else {
-            Ok(PromptContributions::default())
-        }
-    }
-}
-
 fn tool_search_metadata() -> ToolPromptMetadata {
-    ToolPromptMetadata::new(String::new())
-        .caveat(
-            "After `tool_search_tool` loads matching `mcp__...` tools into the active tool list, \
-             call the concrete tool directly using its schema from the provider tool list. Do not \
-             call `tool_search_tool` again with the same query.",
-        )
-        .caveat(
-            "If the result reports zero matches, broaden the query or accept that no MCP tool \
-             fits — do not retry the same query.",
-        )
-        .prompt_tag(ToolPromptTag::Discovery)
-        .deferred_discovery_gate(MCP_DEFERRED_GROUP)
+    // 发现指引已收敛在 `tool_search_tool` 工具定义与 `[Tool Summary]` 目录中，
+    // 不再向 system prompt 重复追加 `Caveats` 或 `AdditionalInstructions`。
+    ToolPromptMetadata::default().deferred_discovery_gate(MCP_DEFERRED_GROUP)
 }
 
 fn mcp_concrete_tool_metadata() -> ToolPromptMetadata {
@@ -514,17 +481,11 @@ fn tool_definition(server_name: &str, tool: &McpTool) -> Option<ToolDefinition> 
 fn tool_search_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_SEARCH_TOOL_NAME.into(),
-        description: "Find and load external MCP tool(s) by name or keyword into the active tool \
-                      list (does not execute them).\n\nWhen NOT to use:\n- First-party coding \
-                      tools suffice: `read`/`grep`/`glob`/`edit`/`patch`/`write`/`shell`\n- \
-                      Guessing `mcp__...` argument names without loading the tool \
-                      first\n\nTips:\n- Task needs an external MCP capability\n- Prefer \
-                      `select:mcp__...` or specific keywords so only needed tools are \
-                      loaded\n\nWorkflow:\n1. Call `tool_search_tool` with tool name or task \
-                      keywords (e.g. `\"webReader\"`, `\"github repo structure\"`; \
-                      `select:mcp__server__tool` for exact pick).\n2. Read the loaded tool's full \
-                      input schema from the provider tool list.\n3. Call the matching `mcp__...` \
-                      tool directly — do not guess argument names."
+        description: "Search and load deferred external MCP tools into the active tool list (does \
+                      not execute them).\n- Use `select:mcp__server__tool` (comma-separated) for \
+                      exact picks from [External MCP Tools], or keywords / `+required` terms.\n- \
+                      Call loaded `mcp__...` tools directly using their schema; do not repeat \
+                      identical queries or use for local coding tools."
             .into(),
         parameters: json!({
             "type": "object",
@@ -532,14 +493,14 @@ fn tool_search_tool_definition() -> ToolDefinition {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keyword(s), partial tool name, or `select:mcp__server__tool` for exact pick. Prefix `+term` to require a term."
+                    "description": "Exact `select:name1,name2`, partial tool name, or keywords (`+term` required)."
                 },
                 "max_results": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": search::MAX_RESULTS_LIMIT,
                     "default": search::DEFAULT_MAX_RESULTS,
-                    "description": "Max matches to load into the active tool list."
+                    "description": "Max tools to load."
                 }
             },
             "required": ["query"]
@@ -547,12 +508,6 @@ fn tool_search_tool_definition() -> ToolDefinition {
         strict: false,
         origin: ToolOrigin::Bundled,
     }
-}
-
-fn mcp_discovery_instructions() -> &'static str {
-    "MCP discovery workflow: covered by `tool_search_tool` — load matching `mcp__...` tools into \
-     the active tool list first, then call them using their schema from the provider tool list \
-     (never guess names)."
 }
 
 fn call_result(server: &str, tool: &str, result: crate::protocol::CallToolResult) -> ToolResult {
@@ -623,15 +578,18 @@ mod tests {
     }
 
     #[test]
-    fn discovery_tool_and_prompt_keep_the_two_step_mcp_contract() {
+    fn discovery_tool_definition_and_metadata_avoid_system_prompt_duplication() {
         let definition = tool_search_tool_definition();
         assert_eq!(definition.name, TOOL_SEARCH_TOOL_NAME);
         assert_eq!(definition.origin, ToolOrigin::Bundled);
+        assert!(definition.description.contains("select:mcp__server__tool"));
 
-        let instruction = mcp_discovery_instructions();
-        assert!(instruction.starts_with("MCP discovery workflow:"));
-        assert!(instruction.contains("`tool_search_tool`"));
-        assert!(!instruction.contains("[Example Workflow]"));
+        let metadata = tool_search_metadata();
+        assert!(!metadata.should_render_detailed_guide());
+        assert_eq!(
+            metadata.deferred_discovery_gate.as_deref(),
+            Some(MCP_DEFERRED_GROUP)
+        );
     }
 
     #[test]

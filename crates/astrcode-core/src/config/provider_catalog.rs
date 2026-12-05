@@ -200,22 +200,22 @@ pub fn builtin_provider_catalog() -> &'static [ProviderSpec] {
     BUILTIN_PROVIDER_CATALOG
 }
 
+/// 提取 `http(s)://host[:port]/...` 的主机名（不含端口与路径）。
+pub fn url_host(base_url: &str) -> Option<&str> {
+    let trimmed = base_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
 /// 未显式声明 `supports_prompt_cache_key` 时，仅对已知支持该字段的官方 OpenAI 端点默认开启，
 /// 避免向拒绝未知字段的第三方 OpenAI 兼容网关误发 `prompt_cache_key`。
 pub fn default_supports_prompt_cache_key(base_url: &str, wire_format: ProviderWireFormat) -> bool {
-    if !wire_format.is_openai_compatible() {
-        return false;
-    }
-    let trimmed = base_url.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("");
-    host.eq_ignore_ascii_case("api.openai.com")
+    wire_format.is_openai_compatible()
+        && url_host(base_url).is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
 }
 
 /// Derive fallback API key environment variable names for a profile from

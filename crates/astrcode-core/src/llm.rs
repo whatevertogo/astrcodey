@@ -100,6 +100,9 @@ pub enum LlmContent {
     Thinking { thinking: String, signature: String },
     /// 加密的 redacted thinking 内容块（必须原样回放以保持签名链与 KV cache）。
     RedactedThinking { data: String },
+    /// 原生延迟工具加载引用块（附着在 `LlmRole::Tool` 结果消息中，供支持 `defer_loading` 的
+    /// provider 在消息尾部按需展开工具 schema，避免改写顶层 `tools[]` 破坏缓存）。
+    ToolReference { tool_name: String },
 }
 
 impl From<ThinkingBlock> for LlmContent {
@@ -151,7 +154,9 @@ impl LlmContent {
             LlmContent::Image { .. } => "[image]".into(),
             LlmContent::ToolCall { name, .. } => format!("tool call: {name}"),
             LlmContent::ToolResult { content, .. } => content.clone(),
-            LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => String::new(),
+            LlmContent::Thinking { .. }
+            | LlmContent::RedactedThinking { .. }
+            | LlmContent::ToolReference { .. } => String::new(),
         }
     }
 }
@@ -313,7 +318,9 @@ impl LlmMessage {
         self.content
             .iter()
             .filter_map(|content| match content {
-                LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => None,
+                LlmContent::Thinking { .. }
+                | LlmContent::RedactedThinking { .. }
+                | LlmContent::ToolReference { .. } => None,
                 other => Some(other.to_display_text()),
             })
             .collect::<Vec<_>>()
@@ -337,6 +344,7 @@ impl LlmMessage {
                 signature,
             } => !thinking.trim().is_empty() || !signature.is_empty(),
             LlmContent::RedactedThinking { data } => !data.is_empty(),
+            LlmContent::ToolReference { .. } => false,
         }) {
             return true;
         }
@@ -749,6 +757,9 @@ pub enum LlmCachePolicy {
 pub struct LlmRequest {
     pub messages: Vec<Arc<LlmMessage>>,
     pub tools: Vec<ToolDefinition>,
+    /// 供支持原生 `defer_loading` 的 provider 静态附在顶层 `tools[]` 末尾的延迟工具定义；
+    /// 非原生 provider 忽略本字段。
+    pub deferred_tools: Vec<ToolDefinition>,
     pub max_output_tokens: Option<usize>,
     pub cache_policy: LlmCachePolicy,
 }
@@ -798,9 +809,15 @@ impl LlmRequest {
         Self {
             messages,
             tools,
+            deferred_tools: Vec::new(),
             max_output_tokens: None,
             cache_policy: LlmCachePolicy::FullConversation,
         }
+    }
+
+    pub fn with_deferred_tools(mut self, deferred_tools: Vec<ToolDefinition>) -> Self {
+        self.deferred_tools = deferred_tools;
+        self
     }
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: usize) -> Self {
@@ -1150,6 +1167,11 @@ pub trait LlmProvider: Send + Sync {
     /// Provider 能接受的最小输出上限。
     fn minimum_output_tokens(&self) -> usize {
         1
+    }
+
+    /// 是否原生支持 `defer_loading: true` + `tool_reference` 延迟工具展开。
+    fn supports_native_deferred_tools(&self) -> bool {
+        false
     }
 
     /// 返回模型的上下文窗口限制。

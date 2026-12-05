@@ -124,8 +124,10 @@ fn llm_content_to_wire(content: LlmContent) -> Option<HostLlmContent> {
             content,
             is_error,
         }),
-        // 带签名/密文的思维块只用于 provider 回放，不跨越 S5R 扩展边界。
-        LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => None,
+        // 带签名/密文的思维块与延迟工具引用块只用于 provider 回放，不跨越 S5R 扩展边界。
+        LlmContent::Thinking { .. }
+        | LlmContent::RedactedThinking { .. }
+        | LlmContent::ToolReference { .. } => None,
     }
 }
 

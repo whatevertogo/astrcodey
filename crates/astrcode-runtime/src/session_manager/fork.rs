@@ -220,6 +220,7 @@ impl SessionManager {
                 .emit_durable(
                     None,
                     DurableEventPayload::DeferredToolsActivated {
+                        call_id: None,
                         tool_names: activated_deferred_tools,
                     },
                 )

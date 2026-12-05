@@ -447,7 +447,8 @@ fn visible_ui_text(message: &LlmMessage) -> String {
             LlmContent::ToolCall { .. }
             | LlmContent::Image { .. }
             | LlmContent::Thinking { .. }
-            | LlmContent::RedactedThinking { .. } => None,
+            | LlmContent::RedactedThinking { .. }
+            | LlmContent::ToolReference { .. } => None,
             other => Some(other.to_display_text()),
         })
         .collect()

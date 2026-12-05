@@ -186,6 +186,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
             hook_call,
             pre_hook_messages,
             tools: &[],
+            deferred_catalog: &[],
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
@@ -358,6 +359,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             hook_call,
             pre_hook_messages,
             tools: &[],
+            deferred_catalog: &[],
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
@@ -515,6 +517,7 @@ async fn pipeline_forwards_tools_and_prefix_cache_policy_then_drops_them_on_ptl_
         ),
         pre_hook_messages: crate::projection_context::context_snapshot(&model).messages,
         tools: &tools,
+        deferred_catalog: &[],
         strategy: CompactStrategy::Manual {
             keep_recent_turns: Some(1),
         },

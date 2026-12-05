@@ -102,6 +102,7 @@ impl LlmProvider for StandardProvider {
         let LlmRequest {
             messages,
             mut tools,
+            deferred_tools: _,
             max_output_tokens,
             cache_policy: _,
         } = request;

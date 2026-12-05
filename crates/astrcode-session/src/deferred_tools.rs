@@ -1,8 +1,14 @@
 //! Deferred tool visibility for provider requests.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata};
+use astrcode_core::{
+    llm::{LlmContent, LlmMessage},
+    tool::{ToolDefinition, ToolPromptMetadata},
+};
 
 #[derive(Clone)]
 pub(crate) struct ToolSnapshot {
@@ -37,6 +43,59 @@ pub(crate) fn provider_visible_tools(
         }
     }
     visible
+}
+
+/// 提取全部可延迟加载的工具定义（按注册表/发现顺序保持静态稳定），供支持原生
+/// `defer_loading: true` 的 provider 放在顶层 `tools[]` 尾部而不随激活改写前缀。
+pub(crate) fn deferred_tool_definitions(tools: &[ToolSnapshot]) -> Vec<ToolDefinition> {
+    tools
+        .iter()
+        .filter(|tool| is_deferred_tool(tool) && !is_deferred_gate(tool))
+        .map(|tool| tool.definition.clone())
+        .collect()
+}
+
+/// 为支持原生 `defer_loading` + `tool_reference` 的 provider 拆分 `(eager_tools, deferred_tools)`：
+///
+/// - 已通过 `messages` 中的 `LlmContent::ToolReference` 展开的延迟工具继续留在 `deferred_tools`
+///   （保持顶层 `tools[]` 与首轮完全一致，零缓存击穿）；
+/// - 已激活但在 compact 后失去历史 `ToolReference` 的工具提升进 `eager_tools`（`defer_loading:
+///   false`）， 避免压缩后模型丢失已激活工具 schema。
+pub(crate) fn split_native_deferred_tools(
+    visible_tools: &[ToolDefinition],
+    deferred_catalog: &[ToolDefinition],
+    messages: &[Arc<LlmMessage>],
+) -> (Vec<ToolDefinition>, Vec<ToolDefinition>) {
+    if deferred_catalog.is_empty() {
+        return (visible_tools.to_vec(), Vec::new());
+    }
+    let referenced: HashSet<&str> = messages
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|content| match content {
+            LlmContent::ToolReference { tool_name } => Some(tool_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let catalog_names: HashSet<&str> = deferred_catalog
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+
+    let eager: Vec<ToolDefinition> = visible_tools
+        .iter()
+        .filter(|tool| {
+            !(catalog_names.contains(tool.name.as_str()) && referenced.contains(tool.name.as_str()))
+        })
+        .cloned()
+        .collect();
+    let eager_names: HashSet<&str> = eager.iter().map(|tool| tool.name.as_str()).collect();
+    let deferred: Vec<ToolDefinition> = deferred_catalog
+        .iter()
+        .filter(|tool| !eager_names.contains(tool.name.as_str()))
+        .cloned()
+        .collect();
+    (eager, deferred)
 }
 
 /// 激活新发现的 deferred 工具，按发现顺序返回本次新增的工具名（用于持久化）。
@@ -279,5 +338,65 @@ mod tests {
         let unknown = unavailable_tool_guidance("missing_tool", &visible, false);
         assert!(unknown.contains("Available tools"));
         assert!(unknown.contains("glob"));
+    }
+
+    #[test]
+    fn split_native_deferred_tools_keeps_wire_tools_static_until_compacted() {
+        let catalog = vec![def("mcp__a"), def("mcp__b")];
+        let base_visible = vec![def("read"), def("tool_search_tool")];
+        let active_visible = vec![def("read"), def("tool_search_tool"), def("mcp__b")];
+
+        // 1. 首轮未激活：常驻工具进 eager，全部延迟工具进 deferred。
+        let (e1, d1) = split_native_deferred_tools(&base_visible, &catalog, &[]);
+        assert_eq!(
+            e1.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["read", "tool_search_tool"]
+        );
+        assert_eq!(
+            d1.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["mcp__a", "mcp__b"]
+        );
+
+        // 2. 激活 mcp__b 且消息含 ToolReference：顶层 eager 与 deferred
+        //    与首轮完全一致（零破缓存）。
+        let msg_with_ref = Arc::new(LlmMessage {
+            role: astrcode_core::llm::LlmRole::Tool,
+            content: vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "c1".into(),
+                    content: "loaded".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__b".into(),
+                },
+            ],
+            name: None,
+            reasoning_content: None,
+        });
+        let (e2, d2) = split_native_deferred_tools(&active_visible, &catalog, &[msg_with_ref]);
+        assert_eq!(
+            e2.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["read", "tool_search_tool"]
+        );
+        assert_eq!(
+            d2.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["mcp__a", "mcp__b"]
+        );
+
+        // 3. compact 清掉历史 ToolReference 后：已激活的 mcp__b 提升到 eager，避免丢失 schema。
+        let (e3, d3) = split_native_deferred_tools(
+            &active_visible,
+            &catalog,
+            &[Arc::new(LlmMessage::user("summary"))],
+        );
+        assert_eq!(
+            e3.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["read", "tool_search_tool", "mcp__b"]
+        );
+        assert_eq!(
+            d3.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["mcp__a"]
+        );
     }
 }

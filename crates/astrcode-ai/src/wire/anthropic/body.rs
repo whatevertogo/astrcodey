@@ -2,7 +2,7 @@
 //! cache breakpoints, and count-token body shape. SSE event handling lives in [`super::parser`]
 //! and byte-stream transport in [`super::transport`].
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
     llm::{
@@ -17,6 +17,8 @@ use crate::{common::ends_with_version_segment, tool_result_wire::anthropic_tool_
 
 /// Anthropic Messages API 版本请求头。流式与 count_tokens 两条路径都需要。
 pub(crate) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+/// Anthropic 原生延迟工具加载（`defer_loading` + `tool_reference`）所需的 beta 头。
+pub(crate) const ANTHROPIC_ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
 /// Anthropic Messages API 单次请求允许的最大 `cache_control` 断点数。
 const ANTHROPIC_MAX_CACHE_BREAKPOINTS: usize = 4;
 
@@ -55,9 +57,10 @@ pub(crate) fn build_request_body(
     config: AnthropicRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
+    deferred_tools: &[ToolDefinition],
     stream: bool,
 ) -> Result<serde_json::Value, astrcode_core::llm::LlmError> {
-    let mut request_body = build_request_without_thinking(config, messages, tools);
+    let mut request_body = build_request_without_thinking(config, messages, tools, deferred_tools);
     request_body["max_tokens"] = serde_json::json!(config.max_output_tokens);
     if stream {
         request_body["stream"] = serde_json::json!(true);
@@ -118,7 +121,7 @@ pub(crate) fn build_count_tokens_body(
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
 ) -> serde_json::Value {
-    build_request_without_thinking(config, messages, tools)
+    build_request_without_thinking(config, messages, tools, &[])
 }
 
 /// Build request body without any thinking fields (used for count-tokens).
@@ -126,10 +129,39 @@ fn build_request_without_thinking(
     config: AnthropicRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
+    deferred_tools: &[ToolDefinition],
 ) -> serde_json::Value {
-    let mut converted = convert_messages(messages, config.cache_policy);
-    let mut converted_tools =
-        (!tools.is_empty()).then(|| convert_tools(tools, config.supports_strict_tool_use));
+    // Anthropic/DeepSeek 约束：不能所有工具都带 `defer_loading: true`；
+    // 仅当至少存在 1 个常驻非延迟工具时才启用原生 `defer_loading`，否则降级为普通工具列表。
+    let use_defer_loading = !tools.is_empty() && !deferred_tools.is_empty();
+    let deferred_names: HashSet<&str> = if use_defer_loading {
+        deferred_tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut converted = convert_messages(messages, config.cache_policy, &deferred_names);
+    let mut converted_tools = if use_defer_loading {
+        let mut all = convert_tools(tools, config.supports_strict_tool_use, false);
+        all.extend(convert_tools(
+            deferred_tools,
+            config.supports_strict_tool_use,
+            true,
+        ));
+        Some(all)
+    } else if !tools.is_empty() {
+        Some(convert_tools(tools, config.supports_strict_tool_use, false))
+    } else if !deferred_tools.is_empty() {
+        Some(convert_tools(
+            deferred_tools,
+            config.supports_strict_tool_use,
+            false,
+        ))
+    } else {
+        None
+    };
     let cache_control = cache_control_value(config.prompt_cache_retention);
     apply_cache_breakpoints(
         converted_tools.as_mut(),
@@ -162,6 +194,7 @@ struct ConvertedMessages {
 fn convert_messages(
     messages: &[Arc<LlmMessage>],
     cache_policy: LlmCachePolicy,
+    deferred_tool_names: &HashSet<&str>,
 ) -> ConvertedMessages {
     let durable_limit = match cache_policy {
         LlmCachePolicy::FullConversation => messages.len(),
@@ -201,7 +234,7 @@ fn convert_messages(
                 }
             },
             LlmRole::Tool => {
-                let block = convert_tool_result_block(msg, &call_ids);
+                let block = convert_tool_result_block(msg, &call_ids, deferred_tool_names);
                 push_user_blocks(&mut api_messages, vec![block]);
                 if is_durable {
                     durable_anchor = last_block_coord(&api_messages);
@@ -266,6 +299,7 @@ impl AnthropicMapper {
                     call_ids.resolve_tool_result(tool_call_id),
                     content,
                     *is_error,
+                    &[],
                 )),
                 _ => None,
             })
@@ -365,11 +399,32 @@ impl AnthropicMapper {
         })
     }
 
-    fn tool_result(id: &str, content: &str, is_error: bool) -> serde_json::Value {
+    fn tool_result(
+        id: &str,
+        content: &str,
+        is_error: bool,
+        tool_references: &[&str],
+    ) -> serde_json::Value {
+        let wire_content = if tool_references.is_empty() {
+            anthropic_tool_result_content(content)
+        } else {
+            let mut blocks = match anthropic_tool_result_content(content) {
+                serde_json::Value::Array(blocks) => blocks,
+                serde_json::Value::String(text) if !text.is_empty() => vec![Self::text(&text)],
+                _ => Vec::new(),
+            };
+            for tool_name in tool_references {
+                blocks.push(serde_json::json!({
+                    "type": "tool_reference",
+                    "tool_name": tool_name,
+                }));
+            }
+            serde_json::Value::Array(blocks)
+        };
         serde_json::json!({
             "type": "tool_result",
             "tool_use_id": id,
-            "content": anthropic_tool_result_content(content),
+            "content": wire_content,
             "is_error": is_error,
         })
     }
@@ -382,7 +437,23 @@ impl AnthropicMapper {
 fn convert_tool_result_block<'a>(
     msg: &'a LlmMessage,
     call_ids: &ProviderCallIdResolver<'a>,
+    deferred_tool_names: &HashSet<&str>,
 ) -> serde_json::Value {
+    let tool_references: Vec<&str> = if deferred_tool_names.is_empty() {
+        Vec::new()
+    } else {
+        msg.content
+            .iter()
+            .filter_map(|content| match content {
+                LlmContent::ToolReference { tool_name }
+                    if deferred_tool_names.contains(tool_name.as_str()) =>
+                {
+                    Some(tool_name.as_str())
+                },
+                _ => None,
+            })
+            .collect()
+    };
     for content in &msg.content {
         if let LlmContent::ToolResult {
             tool_call_id,
@@ -394,15 +465,17 @@ fn convert_tool_result_block<'a>(
                 call_ids.resolve_tool_result(tool_call_id),
                 content,
                 *is_error,
+                &tool_references,
             );
         }
     }
-    AnthropicMapper::tool_result("", "", false)
+    AnthropicMapper::tool_result("", "", false, &tool_references)
 }
 
 fn convert_tools(
     tools: &[ToolDefinition],
     supports_strict_tool_use: bool,
+    defer_loading: bool,
 ) -> Vec<serde_json::Value> {
     tools
         .iter()
@@ -414,6 +487,9 @@ fn convert_tools(
             });
             if supports_strict_tool_use && t.strict {
                 converted["strict"] = serde_json::json!(true);
+            }
+            if defer_loading {
+                converted["defer_loading"] = serde_json::json!(true);
             }
             converted
         })
@@ -452,7 +528,12 @@ fn apply_cache_breakpoints(
     }
 
     if remaining > 0
-        && let Some(last_tool) = tools.and_then(|list| list.last_mut())
+        // 断点必须落在最后一个非延迟工具上；`defer_loading: true` 工具不参与初始前缀缓存。
+        && let Some(last_tool) = tools.and_then(|list| {
+            list.iter_mut()
+                .rev()
+                .find(|tool| tool.get("defer_loading") != Some(&serde_json::json!(true)))
+        })
     {
         last_tool["cache_control"] = cache_control.clone();
         remaining -= 1;
@@ -661,7 +742,7 @@ mod tests {
             thinking_capability: None,
         };
 
-        let request_body = build_request_body(config, &messages, &[], false).unwrap();
+        let request_body = build_request_body(config, &messages, &[], &[], false).unwrap();
         let count_body = build_count_tokens_body(config, &messages, &[]);
 
         for body in [&request_body, &count_body] {
@@ -684,7 +765,8 @@ mod tests {
             Arc::new(LlmMessage::tool("read", "call_1", "file content", false)),
             Arc::new(LlmMessage::tool("grep", "call_2", "match found", false)),
         ];
-        let converted = convert_messages(&messages, LlmCachePolicy::FullConversation);
+        let converted =
+            convert_messages(&messages, LlmCachePolicy::FullConversation, &HashSet::new());
         let api_messages = converted.api_messages;
 
         assert_eq!(api_messages.len(), 2);
@@ -773,6 +855,7 @@ mod tests {
                     origin: ToolOrigin::Bundled,
                 }],
                 supported,
+                false,
             ));
 
             assert_eq!(
@@ -798,7 +881,8 @@ mod tests {
             Arc::new(LlmMessage::system("You are helpful")),
             Arc::new(LlmMessage::user("hello")),
         ];
-        let converted = convert_messages(&messages, LlmCachePolicy::FullConversation);
+        let converted =
+            convert_messages(&messages, LlmCachePolicy::FullConversation, &HashSet::new());
         let sys = converted.system_blocks;
         let api_messages = converted.api_messages;
         assert_eq!(sys.len(), 1);
@@ -832,7 +916,7 @@ mod tests {
             },
             thinking_capability: Some(&thinking_capability),
         };
-        let body = build_request_body(config, &[], &[], false).unwrap();
+        let body = build_request_body(config, &[], &[], &[], false).unwrap();
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
     }
@@ -860,7 +944,7 @@ mod tests {
             },
             thinking_capability: Some(&thinking_capability),
         };
-        let body = build_request_body(config, &[], &[], false).unwrap();
+        let body = build_request_body(config, &[], &[], &[], false).unwrap();
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], 4096);
     }
@@ -888,7 +972,7 @@ mod tests {
             },
             thinking_capability: Some(&thinking_capability),
         };
-        let result = build_request_body(config, &[], &[], false);
+        let result = build_request_body(config, &[], &[], &[], false);
         assert!(
             result.is_err(),
             "budget >= max_output_tokens should be rejected"
@@ -918,7 +1002,7 @@ mod tests {
             },
             thinking_capability: Some(&thinking_capability),
         };
-        let body = build_request_body(config, &[], &[], false).unwrap();
+        let body = build_request_body(config, &[], &[], &[], false).unwrap();
         assert!(
             body.get("thinking").is_none(),
             "thinking should be omitted when disabled"
@@ -1046,6 +1130,7 @@ mod tests {
             ),
             &messages,
             &[tool("read"), tool("write")],
+            &[],
             true,
         )
         .unwrap();
@@ -1084,6 +1169,7 @@ mod tests {
             cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
             &thinking_tail,
             &[],
+            &[],
             false,
         )
         .unwrap();
@@ -1096,5 +1182,94 @@ mod tests {
             body_tail["messages"][2]["content"][0]["cache_control"],
             serde_json::json!({"type": "ephemeral"})
         );
+    }
+
+    #[test]
+    fn deferred_tools_emit_defer_loading_tool_references_and_protect_all_deferred_invariant() {
+        let thinking = ThinkingConfig::default();
+        let tool = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: format!("tool {name}"),
+            parameters: serde_json::json!({"type": "object"}),
+            strict: false,
+            origin: astrcode_core::tool::ToolOrigin::Bundled,
+        };
+        let messages = vec![
+            Arc::new(LlmMessage::user("search github")),
+            Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    call_id: "call_search".into(),
+                    provider_call_id: None,
+                    name: "tool_search_tool".into(),
+                    arguments: serde_json::json!({"query": "github"}),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            Arc::new(LlmMessage {
+                role: LlmRole::Tool,
+                content: vec![
+                    LlmContent::ToolResult {
+                        tool_call_id: "call_search".into(),
+                        content: "Loaded 1 MCP tool(s)".into(),
+                        is_error: false,
+                    },
+                    LlmContent::ToolReference {
+                        tool_name: "mcp__github__issue".into(),
+                    },
+                    // 已下线工具的陈旧引用必须被过滤，避免触发 HTTP 400。
+                    LlmContent::ToolReference {
+                        tool_name: "mcp__removed__tool".into(),
+                    },
+                ],
+                name: None,
+                reasoning_content: None,
+            }),
+        ];
+
+        let body = build_request_body(
+            cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
+            &messages,
+            &[tool("read"), tool("tool_search_tool")],
+            &[tool("mcp__github__issue"), tool("mcp__slack__post")],
+            true,
+        )
+        .unwrap();
+
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        assert!(tools[0].get("defer_loading").is_none());
+        // 断点落在最后一个非延迟工具（tool_search_tool）而非 defer_loading 工具上。
+        assert_eq!(
+            tools[1]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+        assert_eq!(tools[2]["defer_loading"], serde_json::json!(true));
+        assert!(tools[2].get("cache_control").is_none());
+        assert_eq!(tools[3]["defer_loading"], serde_json::json!(true));
+
+        let result_blocks = body["messages"][2]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(result_blocks.len(), 2);
+        assert_eq!(result_blocks[0]["type"], "text");
+        assert_eq!(
+            result_blocks[1],
+            serde_json::json!({"type": "tool_reference", "tool_name": "mcp__github__issue"})
+        );
+
+        // 安全不变式：常驻工具为空时降级为非延迟列表，绝不发送全量 defer_loading: true（防 400）。
+        let fallback = build_request_body(
+            cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
+            &messages,
+            &[],
+            &[tool("mcp__github__issue")],
+            false,
+        )
+        .unwrap();
+        assert!(fallback["tools"][0].get("defer_loading").is_none());
+        assert!(fallback["messages"][2]["content"][0]["content"].is_string());
     }
 }

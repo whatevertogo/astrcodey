@@ -42,6 +42,7 @@ use crate::{
         CompactionHost, PreparedProviderHistory, plan_auto_compaction, prepare_provider_history,
         run_reactive_compaction,
     },
+    deferred_tools::split_native_deferred_tools,
     llm_stream::{
         StreamFailure, StreamOutcome, StreamResponse, consume_llm_stream,
         non_empty_reasoning_content,
@@ -503,8 +504,14 @@ impl TurnLoop {
         let compaction_plan =
             plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;
 
-        let PreparedProviderHistory { snapshot, messages } =
-            prepare_provider_history(&host, snapshot, compaction_plan, visible_tools).await?;
+        let PreparedProviderHistory { snapshot, messages } = prepare_provider_history(
+            &host,
+            snapshot,
+            compaction_plan,
+            visible_tools,
+            state.deferred_catalog(),
+        )
+        .await?;
 
         let mut messages = snapshot.request_messages(messages);
         let durable_prefix_len = messages.len();
@@ -538,6 +545,7 @@ impl TurnLoop {
             messages,
             cache_policy: initial_cache_policy,
             tools: visible_tools.to_vec(),
+            deferred_catalog: state.deferred_catalog().to_vec(),
             tools_token_estimate: tools_tokens,
             llm: Arc::clone(&self.llm),
             model: self.shared().model_selection.clone(),
@@ -572,6 +580,7 @@ impl TurnLoop {
                     &prepared.llm,
                     prepared.messages.clone(),
                     &prepared.tools,
+                    &prepared.deferred_catalog,
                     prepared.max_output_tokens,
                     prepared.cache_policy,
                 )
@@ -899,18 +908,9 @@ impl TurnLoop {
         self.acknowledge_provider_request(publisher, &request_id, &model, &acknowledgements)
             .await?;
 
-        let discovered_tools = self
-            .tools
+        self.tools
             .execute_and_commit(plan, visible_tools, state, publisher)
             .await?;
-        let newly_activated = state.activate_deferred_tools(discovered_tools);
-        if !newly_activated.is_empty() {
-            publisher
-                .durable(DurableEventPayload::DeferredToolsActivated {
-                    tool_names: newly_activated,
-                })
-                .await?;
-        }
         Ok(())
     }
 
@@ -1025,7 +1025,10 @@ impl TurnLoop {
                      ignoring"
                 );
             }
+            let (narrowed_deferred, _) =
+                narrow_provider_tools(&prepared.deferred_catalog, &requested_tools);
             prepared.tools = narrowed;
+            prepared.deferred_catalog = narrowed_deferred;
             prepared.tools_token_estimate =
                 token_estimate::estimate_tool_definition_tokens(&prepared.tools);
         }
@@ -1058,14 +1061,21 @@ impl TurnLoop {
         llm: &Arc<dyn LlmProvider>,
         send_messages: Vec<Arc<LlmMessage>>,
         tools: &[ToolDefinition],
+        deferred_catalog: &[ToolDefinition],
         max_output_tokens: usize,
         cache_policy: LlmCachePolicy,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, TurnError> {
+        let (eager_tools, deferred_tools) = if llm.supports_native_deferred_tools() {
+            split_native_deferred_tools(tools, deferred_catalog, &send_messages)
+        } else {
+            (tools.to_vec(), Vec::new())
+        };
         let result = tokio::select! {
             biased;
             _ = self.cancellation_token.cancelled() => return Err(TurnError::Aborted),
             result = llm.generate_request(
-                LlmRequest::new(send_messages, tools.to_vec())
+                LlmRequest::new(send_messages, eager_tools)
+                    .with_deferred_tools(deferred_tools)
                     .with_max_output_tokens(max_output_tokens)
                     .with_cache_policy(cache_policy)
             ) => result,

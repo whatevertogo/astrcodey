@@ -218,7 +218,7 @@ fn durable_payload_details(payload: &DurableEventPayload) -> String {
             "source_seq={source_seq} pre_tokens={} post_tokens={}",
             details.pre_tokens, details.post_tokens
         ),
-        DurableEventPayload::DeferredToolsActivated { tool_names } => {
+        DurableEventPayload::DeferredToolsActivated { tool_names, .. } => {
             format!("count={}", tool_names.len())
         },
         DurableEventPayload::SessionForked {

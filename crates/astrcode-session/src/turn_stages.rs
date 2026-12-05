@@ -17,7 +17,9 @@ use astrcode_core::{
 use astrcode_session_projection::ActiveStepView;
 
 use crate::{
-    deferred_tools::{ToolSnapshot, activate_deferred_tools, provider_visible_tools},
+    deferred_tools::{
+        ToolSnapshot, activate_deferred_tools, deferred_tool_definitions, provider_visible_tools,
+    },
     tool_deduplicator::ToolCallDeduplicator,
     tool_types::StreamedToolCall,
 };
@@ -136,6 +138,7 @@ pub(crate) struct TurnState {
     same_input_tokens_streak: u32,
     active_deferred_tools: Vec<String>,
     all_tools: Vec<ToolSnapshot>,
+    deferred_catalog: Arc<[ToolDefinition]>,
     visible_tool_defs: Arc<[ToolDefinition]>,
     /// `visible_tool_defs` 定义序列化估算;可见集变更时重算。
     tools_token_estimate: usize,
@@ -156,6 +159,8 @@ impl TurnState {
             &all_tools,
             initial_active_deferred_tools.to_vec(),
         );
+        let deferred_catalog: Arc<[ToolDefinition]> =
+            Arc::from(deferred_tool_definitions(&all_tools));
         let (visible_tool_defs, tools_token_estimate) =
             build_visible_tool_defs(&all_tools, &active_deferred_tools);
 
@@ -168,6 +173,7 @@ impl TurnState {
             same_input_tokens_streak: 0,
             active_deferred_tools,
             all_tools,
+            deferred_catalog,
             visible_tool_defs,
             tools_token_estimate,
             tool_deduplicator: ToolCallDeduplicator::new(),
@@ -233,6 +239,10 @@ impl TurnState {
         Arc::clone(&self.visible_tool_defs)
     }
 
+    pub(crate) fn deferred_catalog(&self) -> &[ToolDefinition] {
+        &self.deferred_catalog
+    }
+
     /// 当前可见工具集的定义 token 估算,随可见集变更重算。
     ///
     /// 逐工具 schema 序列化是估算里最贵的部分;可见集在一个 step 内不变。
@@ -273,6 +283,7 @@ pub(crate) struct PreparedProviderRequest {
     pub(crate) messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
     pub(crate) cache_policy: LlmCachePolicy,
     pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) deferred_catalog: Vec<ToolDefinition>,
     pub(crate) tools_token_estimate: usize,
     pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
     pub(crate) model: astrcode_core::config::ModelSelection,

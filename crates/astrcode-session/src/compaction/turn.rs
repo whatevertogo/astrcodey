@@ -106,11 +106,18 @@ pub(crate) async fn prepare_provider_history(
     initial_snapshot: ContextSnapshot,
     plan: Option<CompactionPlan>,
     tools: &[ToolDefinition],
+    deferred_catalog: &[ToolDefinition],
 ) -> Result<PreparedProviderHistory, TurnError> {
     let snapshot = match plan {
         Some(plan) => {
-            let (snapshot, _) =
-                run_compaction(host, initial_snapshot.messages.clone(), plan, tools).await?;
+            let (snapshot, _) = run_compaction(
+                host,
+                initial_snapshot.messages.clone(),
+                plan,
+                tools,
+                deferred_catalog,
+            )
+            .await?;
             snapshot
         },
         None => initial_snapshot,
@@ -139,6 +146,7 @@ pub(crate) async fn run_reactive_compaction(
             pre_tokens_hint: None,
         },
         tools,
+        state.deferred_catalog(),
     )
     .await?;
     if let CompactionOutcome::NotCommitted { reason } = &outcome {
@@ -152,6 +160,7 @@ async fn run_compaction(
     probe_messages: Vec<Arc<LlmMessage>>,
     plan: CompactionPlan,
     tools: &[ToolDefinition],
+    deferred_catalog: &[ToolDefinition],
 ) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
     let CompactionPlan {
         strategy,
@@ -171,6 +180,7 @@ async fn run_compaction(
         hook_call: host.hook_call.clone(),
         pre_hook_messages: probe_messages,
         tools,
+        deferred_catalog,
         strategy,
         use_llm,
         pre_tokens_hint,

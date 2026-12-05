@@ -104,7 +104,13 @@ pub enum DurableEventPayload {
         selection: SessionToolSelection,
     },
     /// 会话内已激活的 deferred 工具名（按激活顺序单调追加，供跨 turn/重启/fork 复用）。
+    ///
+    /// 当由具体 `tool_search_tool` 调用触发时携带 `call_id`，投影层会将对应的
+    /// `LlmContent::ToolReference` 挂到该 `tool_result` 消息上，供原生 `defer_loading`
+    /// provider 在消息尾部展开工具 schema 而不改写顶层 `tools[]`。
     DeferredToolsActivated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
         tool_names: Vec<String>,
     },
     SystemPromptConfigured(PersistedSystemPrompt),

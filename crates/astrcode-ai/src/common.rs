@@ -77,6 +77,27 @@ pub(crate) fn ensure_header(
     headers.push((key.to_string(), value.into()));
 }
 
+/// 向逗号分隔的 HTTP 头（如 `anthropic-beta`）幂等追加 token，不覆盖调用方既有配置。
+pub(crate) fn append_comma_header(headers: &mut Vec<(String, String)>, key: &str, token: &str) {
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(existing_key, _)| existing_key.eq_ignore_ascii_case(key))
+    {
+        if existing
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+        {
+            return;
+        }
+        if !existing.trim().is_empty() {
+            existing.push(',');
+        }
+        existing.push_str(token);
+        return;
+    }
+    headers.push((key.to_string(), token.to_string()));
+}
+
 /// 根据 provider 的鉴权方案补齐 API key 请求头。
 fn apply_auth_header(
     headers: &mut Vec<(String, String)>,

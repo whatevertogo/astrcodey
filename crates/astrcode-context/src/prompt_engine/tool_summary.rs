@@ -2,9 +2,11 @@ use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata, ToolPromptTag};
 
 use super::SystemPromptInput;
 
-const TOOL_GUIDANCE: &str = "Read before you write; search before you ask.\nMatching workflow → \
-                             `Skill` | External MCP only → `tool_search_tool` (not for local \
-                             tools like `glob`) | Substantial independent subtask → `agent`";
+const TOOL_GUIDANCE_BASE: &str = "Read before you write; search before you ask.\nMatching \
+                                  workflow → `Skill` | Substantial independent subtask → `agent`";
+const TOOL_GUIDANCE_WITH_DEFERRED_MCP: &str =
+    "Read before you write; search before you ask.\nMatching workflow → `Skill` | Deferred MCP → \
+     `tool_search_tool` (not for local tools) | Substantial independent subtask → `agent`";
 const TOOL_SECTION_AGENT_COLLABORATION: &str = "Agent Collaboration Tools";
 const TOOL_SECTION_EXTERNAL_MCP: &str = "External MCP Tools";
 const TOOL_SECTION_EXTENSION: &str = "Extension Tools";
@@ -50,6 +52,7 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
         push_tool_list_entries(&mut lines, &collab);
     }
 
+    let mut has_deferred_mcp = false;
     if !mcp_tools.is_empty() {
         let is_deferred = |tool: &&ToolDefinition| {
             input
@@ -58,7 +61,7 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
                 .and_then(|metadata| metadata.deferred_discovery_group.as_deref())
                 .is_some()
         };
-        let has_deferred_mcp = mcp_tools.iter().any(is_deferred);
+        has_deferred_mcp = mcp_tools.iter().any(is_deferred);
         push_tool_section(
             &mut lines,
             TOOL_SECTION_EXTERNAL_MCP,
@@ -100,7 +103,12 @@ pub(super) fn tool_summary(input: &SystemPromptInput<'_>) -> Option<String> {
         }
     }
 
-    let body = format!("{TOOL_GUIDANCE}\n\n{}", lines.join("\n"));
+    let guidance = if has_deferred_mcp {
+        TOOL_GUIDANCE_WITH_DEFERRED_MCP
+    } else {
+        TOOL_GUIDANCE_BASE
+    };
+    let body = format!("{guidance}\n\n{}", lines.join("\n"));
     Some(body.trim().to_string())
 }
 

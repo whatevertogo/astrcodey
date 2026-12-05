@@ -383,13 +383,15 @@ async fn inherited_initial_prompt_survives_initialization_and_reopen() {
 struct RecordingLlm {
     requests: Mutex<Vec<astrcode_core::llm::LlmRequest>>,
     first_call_tool: Option<&'static str>,
+    native_deferred: bool,
 }
 
 impl RecordingLlm {
-    fn new(first_call_tool: Option<&'static str>) -> Arc<Self> {
+    fn new(first_call_tool: Option<&'static str>, native_deferred: bool) -> Arc<Self> {
         Arc::new(Self {
             requests: Mutex::new(Vec::new()),
             first_call_tool,
+            native_deferred,
         })
     }
 }
@@ -427,6 +429,10 @@ impl LlmProvider for RecordingLlm {
             });
         }
         Ok(rx)
+    }
+
+    fn supports_native_deferred_tools(&self) -> bool {
+        self.native_deferred
     }
 
     fn model_limits(&self) -> ModelLimits {
@@ -571,7 +577,7 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
         }
     }
 
-    let llm = RecordingLlm::new(Some("tool_search_tool"));
+    let llm = RecordingLlm::new(Some("tool_search_tool"), false);
     let session = TestSessionBuilder::new(llm.clone())
         .working_dir(".")
         .tool_catalog(Arc::new(DeferredCatalog))
@@ -599,46 +605,85 @@ async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefi
         .unwrap();
     run_turn(&reopened, "after reconfig").await;
 
-    let requests = llm.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
+    {
+        let requests = llm.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
 
-    let names =
-        |i: usize| -> Vec<&str> { requests[i].tools.iter().map(|t| t.name.as_str()).collect() };
-    let sys = |i: usize| -> String {
-        requests[i]
-            .messages
-            .iter()
-            .filter(|m| m.role == LlmRole::System)
-            .map(|m| m.joined_display_text("\n"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+        let names =
+            |i: usize| -> Vec<&str> { requests[i].tools.iter().map(|t| t.name.as_str()).collect() };
+        let sys = |i: usize| -> String {
+            requests[i]
+                .messages
+                .iter()
+                .filter(|m| m.role == LlmRole::System)
+                .map(|m| m.joined_display_text("\n"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
 
-    assert_eq!(names(0), vec!["read", "tool_search_tool"]);
-    assert_eq!(
-        names(1),
-        vec![
-            "read",
-            "tool_search_tool",
-            "mcp__demo__zeta",
-            "mcp__demo__alpha"
-        ]
-    );
-    assert_eq!(names(2), names(1));
-    assert_eq!(sys(0), sys(2));
-    assert_ne!(sys(2), sys(3));
-    assert!(sys(0).contains("Listed as name + summary until loaded"));
-
-    for req in requests.iter() {
-        assert!(req.messages.iter().all(|m| {
-            !m.joined_display_text("\n")
-                .contains("<available-deferred-tools>")
-        }));
+        assert_eq!(names(0), vec!["read", "tool_search_tool"]);
         assert_eq!(
-            req.cache_policy,
-            LlmCachePolicy::ConversationPrefix {
-                durable_prefix_len: req.messages.len() - 1,
-            }
+            names(1),
+            vec![
+                "read",
+                "tool_search_tool",
+                "mcp__demo__zeta",
+                "mcp__demo__alpha"
+            ]
         );
+        assert_eq!(names(2), names(1));
+        assert_eq!(sys(0), sys(2));
+        assert_ne!(sys(2), sys(3));
+        assert!(sys(0).contains("Listed as name + summary until loaded"));
+
+        for req in requests.iter() {
+            assert!(req.messages.iter().all(|m| {
+                !m.joined_display_text("\n")
+                    .contains("<available-deferred-tools>")
+            }));
+            assert_eq!(
+                req.cache_policy,
+                LlmCachePolicy::ConversationPrefix {
+                    durable_prefix_len: req.messages.len() - 1,
+                }
+            );
+        }
     }
+
+    // 原生 defer_loading provider：发现工具与重启后顶层 tools[]/deferred_tools[] 均保持静态不变，
+    // 新工具通过 tool_result 消息中的 ToolReference 块在尾部展开。
+    let native_llm = RecordingLlm::new(Some("tool_search_tool"), true);
+    let native_session = TestSessionBuilder::new(native_llm.clone())
+        .working_dir(".")
+        .tool_catalog(Arc::new(DeferredCatalog))
+        .build()
+        .await;
+    run_turn(&native_session, "discover native").await;
+    let sid = native_session.id().clone();
+    let (store, services) = (
+        Arc::clone(&native_session.store),
+        Arc::clone(&native_session.services),
+    );
+    drop(native_session);
+    let reopened = Session::open(runtime(sid, store), services).await.unwrap();
+    run_turn(&reopened, "after reopen").await;
+
+    let native_reqs = native_llm.requests.lock().unwrap();
+    assert_eq!(native_reqs.len(), 3);
+    for req in native_reqs.iter() {
+        let eager: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        let deferred: Vec<&str> = req.deferred_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(eager, vec!["read", "tool_search_tool"]);
+        assert_eq!(deferred, vec!["mcp__demo__alpha", "mcp__demo__zeta"]);
+    }
+    let refs: Vec<&str> = native_reqs[1]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            astrcode_core::llm::LlmContent::ToolReference { tool_name } => Some(tool_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refs, vec!["mcp__demo__zeta", "mcp__demo__alpha"]);
 }

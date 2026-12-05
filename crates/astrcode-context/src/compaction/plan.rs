@@ -44,7 +44,9 @@ pub(crate) fn has_compressible_messages(messages: &[LlmMessage]) -> bool {
                 LlmContent::Text { text } => !text.trim().is_empty(),
                 LlmContent::Image { .. } | LlmContent::ToolCall { .. } => true,
                 LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
-                LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => false,
+                LlmContent::Thinking { .. }
+                | LlmContent::RedactedThinking { .. }
+                | LlmContent::ToolReference { .. } => false,
             })
         },
     })
@@ -98,7 +100,9 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
                     content.clone()
                 })
             },
-            LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => None,
+            LlmContent::Thinking { .. }
+            | LlmContent::RedactedThinking { .. }
+            | LlmContent::ToolReference { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

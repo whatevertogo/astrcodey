@@ -164,7 +164,7 @@ pub(crate) fn apply_event(
             context.usage_deferred_tool_count = 0;
             context.prompt_locked = false;
         },
-        DurableEventPayload::DeferredToolsActivated { tool_names } => {
+        DurableEventPayload::DeferredToolsActivated { tool_names, .. } => {
             for name in tool_names {
                 if !context
                     .activated_deferred_tools
@@ -349,6 +349,34 @@ fn apply_provider_event(
             },
             event_seq,
         ),
+        DurableEventPayload::DeferredToolsActivated {
+            call_id: Some(call_id),
+            tool_names,
+        } => {
+            if let Some(entry) = messages.iter_mut().rev().find(|entry| {
+                entry.message.role == LlmRole::Tool
+                    && entry.message.content.iter().any(|content| {
+                        matches!(
+                            content,
+                            LlmContent::ToolResult { tool_call_id, .. }
+                                if tool_call_id == call_id.as_str()
+                        )
+                    })
+            }) {
+                let message = Arc::make_mut(&mut entry.message);
+                for name in tool_names {
+                    let already_present = message.content.iter().any(|content| {
+                        matches!(content, LlmContent::ToolReference { tool_name } if tool_name == name)
+                    });
+                    if !already_present {
+                        message.content.push(LlmContent::ToolReference {
+                            tool_name: name.clone(),
+                        });
+                    }
+                }
+                entry.updated_seq = event_seq;
+            }
+        },
         DurableEventPayload::TranscriptRewritten {
             source_seq,
             messages: rewritten,
@@ -688,7 +716,18 @@ mod tests {
             &mut seq,
             &mut system_prompt,
             &mut context,
+            DurableEventPayload::ToolCallSettled {
+                call_id: astrcode_core::types::ToolCallId::from("call_search"),
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                result: astrcode_core::tool::ToolResult::success("Loaded tools"),
+            },
+        );
+        apply(
+            &mut seq,
+            &mut system_prompt,
+            &mut context,
             DurableEventPayload::DeferredToolsActivated {
+                call_id: Some(astrcode_core::types::ToolCallId::from("call_search")),
                 tool_names: vec!["mcp__b".into(), "mcp__a".into(), "mcp__b".into()],
             },
         );
@@ -697,12 +736,29 @@ mod tests {
             &mut system_prompt,
             &mut context,
             DurableEventPayload::DeferredToolsActivated {
+                call_id: None,
                 tool_names: vec!["mcp__a".into(), "mcp__c".into()],
             },
         );
         assert_eq!(
             context.activated_deferred_tools,
             vec!["mcp__b", "mcp__a", "mcp__c"]
+        );
+        assert_eq!(
+            context.messages[1].message.content,
+            vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "call_search".into(),
+                    content: "Loaded tools".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__b".into(),
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__a".into(),
+                },
+            ]
         );
 
         apply(
@@ -736,6 +792,7 @@ mod tests {
             &mut system_prompt,
             &mut context,
             DurableEventPayload::DeferredToolsActivated {
+                call_id: None,
                 tool_names: vec!["mcp__d".into()],
             },
         );

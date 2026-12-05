@@ -167,6 +167,10 @@ impl LlmProvider for LiveLlmProvider {
         self.current().minimum_output_tokens()
     }
 
+    fn supports_native_deferred_tools(&self) -> bool {
+        self.current().supports_native_deferred_tools()
+    }
+
     fn model_limits(&self) -> ModelLimits {
         self.current().model_limits()
     }
