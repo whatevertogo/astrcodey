@@ -165,6 +165,22 @@ class WorkspaceImpactGraphTests(unittest.TestCase):
         self.assertFalse(plan.run_python_sdk)
         self.assertFalse(plan.run_audit)
 
+    def test_agents_skills_and_pr_template_skip_heavy_jobs(self) -> None:
+        plan = compute_impact(
+            self.root,
+            [
+                ".agents/skills/pr-generator/SKILL.md",
+                ".agents/skills/pr-generator/evals/evals.json",
+                ".github/PULL_REQUEST_TEMPLATE.md",
+                ".gitignore",
+            ],
+        )
+        self.assertFalse(plan.run_rust)
+        self.assertFalse(plan.run_rust_fmt)
+        self.assertFalse(plan.run_frontend)
+        self.assertFalse(plan.run_python_sdk)
+        self.assertFalse(plan.run_audit)
+
     def test_frontend_only_skips_rust_and_python(self) -> None:
         plan = compute_impact(self.root, ["frontend/src/store/index.ts"])
         self.assertTrue(plan.run_frontend)
