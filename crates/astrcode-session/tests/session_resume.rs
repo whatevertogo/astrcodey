@@ -379,3 +379,311 @@ async fn inherited_initial_prompt_survives_initialization_and_reopen() {
         SystemPromptSource::Inherited
     );
 }
+
+struct RecordingLlm {
+    requests: Mutex<Vec<astrcode_core::llm::LlmRequest>>,
+    first_call_tool: Option<&'static str>,
+    native_deferred: bool,
+}
+
+impl RecordingLlm {
+    fn new(first_call_tool: Option<&'static str>, native_deferred: bool) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            first_call_tool,
+            native_deferred,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for RecordingLlm {
+    async fn generate_request(
+        &self,
+        request: astrcode_core::llm::LlmRequest,
+    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+        let call_index = {
+            let mut guard = self.requests.lock().unwrap();
+            guard.push(request);
+            guard.len()
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        if call_index == 1
+            && let Some(tool_name) = self.first_call_tool
+        {
+            let _ = tx.send(LlmEvent::ToolCallStart {
+                call_id: "call-1".into(),
+                name: tool_name.into(),
+                arguments: "{}".into(),
+            });
+            let _ = tx.send(LlmEvent::ToolCallArgumentsCompleted {
+                call_id: "call-1".into(),
+            });
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "tool_use".into(),
+            });
+        } else {
+            let _ = tx.send(LlmEvent::ContentDelta { delta: "ok".into() });
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "stop".into(),
+            });
+        }
+        Ok(rx)
+    }
+
+    fn supports_native_deferred_tools(&self) -> bool {
+        self.native_deferred
+    }
+
+    fn model_limits(&self) -> ModelLimits {
+        ModelLimits::testing(8192)
+    }
+}
+
+async fn run_turn(session: &Session, text: &str) {
+    session
+        .submit(text.into(), new_turn_id(), None)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+}
+
+#[tokio::test]
+async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefix() {
+    use astrcode_core::{
+        hooks::{ProviderEvent, ProviderResult, RuntimeProviderContext},
+        llm::{LlmCachePolicy, LlmMessage, LlmRole},
+        tool::{ToolExecutionResult, ToolPromptMetadata, ToolResult},
+    };
+
+    struct DeferredTool {
+        name: &'static str,
+        discover: &'static [&'static str],
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for DeferredTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name.into(),
+                description: self.name.into(),
+                parameters: serde_json::json!({"type": "object"}),
+                strict: false,
+                origin: ToolOrigin::Extension,
+            }
+        }
+
+        fn prompt_metadata(&self) -> Option<ToolPromptMetadata> {
+            let meta = ToolPromptMetadata::default();
+            Some(if self.discover.is_empty() {
+                meta.deferred_discovery_group("mcp")
+            } else {
+                meta.deferred_discovery_gate("mcp")
+            })
+        }
+
+        async fn plan(
+            &self,
+            _arguments: &serde_json::Value,
+            _ctx: &astrcode_core::tool::ToolPlanningContext,
+        ) -> Result<astrcode_core::tool::access::ToolPlan, ToolError> {
+            Ok(astrcode_core::tool::access::ToolPlan::default())
+        }
+
+        async fn execute(
+            &self,
+            _arguments: serde_json::Value,
+            _ctx: &ToolExecutionContext,
+        ) -> Result<ToolExecutionResult, ToolError> {
+            Ok(if self.discover.is_empty() {
+                ToolExecutionResult::completed(ToolResult::success("ok"))
+            } else {
+                ToolExecutionResult::completed_with_discovered_tools(
+                    ToolResult::success("loaded"),
+                    self.discover.iter().map(|&n| n.to_string()).collect(),
+                )
+            })
+        }
+    }
+
+    struct DeferredCatalog;
+
+    #[async_trait::async_trait]
+    impl ToolCatalogProvider for DeferredCatalog {
+        fn revision(&self) -> u64 {
+            1
+        }
+
+        async fn tool_catalog(
+            &self,
+            _scope: &ToolCatalogScope,
+        ) -> Result<ToolCatalogSnapshot, RuntimePortError> {
+            Ok(ToolCatalogSnapshot::complete(
+                1,
+                vec![
+                    Arc::new(DeferredTool {
+                        name: "mcp__demo__alpha",
+                        discover: &[],
+                    }),
+                    Arc::new(NamedTool("read")),
+                    Arc::new(DeferredTool {
+                        name: "mcp__demo__zeta",
+                        discover: &[],
+                    }),
+                    Arc::new(DeferredTool {
+                        name: "tool_search_tool",
+                        discover: &["mcp__demo__zeta", "mcp__demo__alpha"],
+                    }),
+                ],
+            ))
+        }
+    }
+
+    struct ChangingPrompt(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl PromptContributor for ChangingPrompt {
+        async fn collect_prompt_contributions(
+            &self,
+            _ctx: RuntimePromptBuildContext,
+        ) -> Result<PromptContributions, RuntimePortError> {
+            let v = self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(PromptContributions {
+                additional_instructions: vec![format!("note-v{v}")],
+                ..PromptContributions::default()
+            })
+        }
+    }
+
+    struct EphemeralAppendHook;
+
+    #[async_trait::async_trait]
+    impl TurnHooks for EphemeralAppendHook {
+        async fn emit_provider(
+            &self,
+            event: ProviderEvent,
+            _ctx: RuntimeProviderContext,
+        ) -> Result<ProviderResult, RuntimePortError> {
+            if event == ProviderEvent::BeforeRequest {
+                return Ok(ProviderResult::AppendMessages {
+                    messages: vec![LlmMessage::user("<memory_recall>ephemeral</memory_recall>")],
+                });
+            }
+            Ok(ProviderResult::Allow)
+        }
+    }
+
+    let llm = RecordingLlm::new(Some("tool_search_tool"), false);
+    let session = TestSessionBuilder::new(llm.clone())
+        .working_dir(".")
+        .tool_catalog(Arc::new(DeferredCatalog))
+        .prompt_contributor(Arc::new(ChangingPrompt(AtomicUsize::new(0))))
+        .turn_hooks(Arc::new(EphemeralAppendHook))
+        .build()
+        .await;
+
+    // Turn 1: 激活 zeta -> alpha 并锁定 system_prompt。
+    run_turn(&session, "discover mcp").await;
+
+    // 重启后 Turn 2: 激活顺序与冻结 system_prompt 保持不变，瞬态尾巴位于 durable_prefix_len 之外。
+    let sid = session.id().clone();
+    let (store, services) = (Arc::clone(&session.store), Arc::clone(&session.services));
+    drop(session);
+    let reopened = Session::open(runtime(sid, store), services).await.unwrap();
+    run_turn(&reopened, "use mcp").await;
+
+    // 重新配置工具边界解锁 system_prompt，Turn 3 刷新。
+    reopened
+        .configure_tools(SessionToolSelection::Only {
+            names: vec!["read".into()],
+        })
+        .await
+        .unwrap();
+    run_turn(&reopened, "after reconfig").await;
+
+    {
+        let requests = llm.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+
+        let names =
+            |i: usize| -> Vec<&str> { requests[i].tools.iter().map(|t| t.name.as_str()).collect() };
+        let sys = |i: usize| -> String {
+            requests[i]
+                .messages
+                .iter()
+                .filter(|m| m.role == LlmRole::System)
+                .map(|m| m.joined_display_text("\n"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert_eq!(names(0), vec!["read", "tool_search_tool"]);
+        assert_eq!(
+            names(1),
+            vec![
+                "read",
+                "tool_search_tool",
+                "mcp__demo__zeta",
+                "mcp__demo__alpha"
+            ]
+        );
+        assert_eq!(names(2), names(1));
+        assert_eq!(sys(0), sys(2));
+        assert_ne!(sys(2), sys(3));
+        assert!(sys(0).contains("Listed as name + summary until loaded"));
+
+        for req in requests.iter() {
+            assert!(req.messages.iter().all(|m| {
+                !m.joined_display_text("\n")
+                    .contains("<available-deferred-tools>")
+            }));
+            assert_eq!(
+                req.cache_policy,
+                LlmCachePolicy::ConversationPrefix {
+                    durable_prefix_len: req.messages.len() - 1,
+                }
+            );
+        }
+    }
+
+    // 原生 defer_loading provider：发现工具与重启后顶层 tools[]/deferred_tools[] 均保持静态不变，
+    // 新工具通过 tool_result 消息中的 ToolReference 块在尾部展开。
+    let native_llm = RecordingLlm::new(Some("tool_search_tool"), true);
+    let native_session = TestSessionBuilder::new(native_llm.clone())
+        .working_dir(".")
+        .tool_catalog(Arc::new(DeferredCatalog))
+        .build()
+        .await;
+    run_turn(&native_session, "discover native").await;
+    let sid = native_session.id().clone();
+    let (store, services) = (
+        Arc::clone(&native_session.store),
+        Arc::clone(&native_session.services),
+    );
+    drop(native_session);
+    let reopened = Session::open(runtime(sid, store), services).await.unwrap();
+    run_turn(&reopened, "after reopen").await;
+
+    let native_reqs = native_llm.requests.lock().unwrap();
+    assert_eq!(native_reqs.len(), 3);
+    for req in native_reqs.iter() {
+        let eager: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        let deferred: Vec<&str> = req.deferred_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(eager, vec!["read", "tool_search_tool"]);
+        assert_eq!(deferred, vec!["mcp__demo__alpha", "mcp__demo__zeta"]);
+    }
+    let refs: Vec<&str> = native_reqs[1]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            astrcode_core::llm::LlmContent::ToolReference { tool_name } => Some(tool_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refs, vec!["mcp__demo__zeta", "mcp__demo__alpha"]);
+}

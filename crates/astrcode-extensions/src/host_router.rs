@@ -1092,6 +1092,7 @@ mod tests {
                 message_id: MessageId::new("assistant-1"),
                 text: "world".into(),
                 reasoning_content: Some("reasoning".into()),
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
             DurableEventPayload::TurnEnded {

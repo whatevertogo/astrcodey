@@ -38,10 +38,13 @@ pub(crate) fn estimate_provider_message_tokens<'a>(
 }
 
 /// 估算 provider 请求中的工具定义 token。
-pub fn estimate_tool_definition_tokens(tools: &[ToolDefinition]) -> usize {
+pub fn estimate_tool_definition_tokens<T: std::borrow::Borrow<ToolDefinition>>(
+    tools: &[T],
+) -> usize {
     let raw_total = tools
         .iter()
         .map(|tool| {
+            let tool = tool.borrow();
             TOOL_CALL_BASE_TOKENS
                 + estimate_text_tokens(&tool.name)
                 + estimate_text_tokens(&tool.description)
@@ -115,6 +118,14 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
                 estimate_text_tokens(content)
             };
             estimate_text_tokens(tool_call_id) + content_tokens
+        },
+        LlmContent::Thinking {
+            thinking,
+            signature,
+        } => estimate_text_tokens(thinking) + estimate_text_tokens(signature),
+        LlmContent::RedactedThinking { data } => estimate_char_tokens(data.len()).max(1),
+        LlmContent::ToolReference { tool_name } => {
+            TOOL_CALL_BASE_TOKENS + estimate_text_tokens(tool_name)
         },
     }
 }

@@ -15,13 +15,12 @@ use astrcode_extension_sdk::{
     extension::{
         DiscoveredTool, Extension, ExtensionCapability, ExtensionError, ExtensionManifest,
         ExtensionStartContext, ExtensionStopContext, HookMode, HookResult, LifecycleContext,
-        LifecycleEvent, LifecycleHandler, PromptBuildContext, PromptBuildHandler,
-        PromptContributions, Registrar, ToolContext, ToolDiscovery, ToolDiscoveryContext,
-        ToolDiscoveryHandler, ToolHandler, ToolPlanContext,
+        LifecycleEvent, LifecycleHandler, Registrar, ToolContext, ToolDiscovery,
+        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolPlanContext,
     },
     tool::{
         ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin, ToolPlan,
-        ToolPromptMetadata, ToolPromptTag, ToolResult, tool_metadata,
+        ToolPromptMetadata, ToolResult, tool_metadata,
     },
 };
 use serde_json::json;
@@ -45,6 +44,9 @@ mod search;
 const EXTENSION_ID: &str = "astrcode-mcp";
 const TOOL_SEARCH_TOOL_NAME: &str = "tool_search_tool";
 const MCP_DEFERRED_GROUP: &str = "mcp";
+/// 少工具阈值惰性：MCP 工具总数不超过该值时直接常驻 `tools[]`，免去 `tool_search_tool`
+/// 额外一轮往返与首次激活时的前缀缓存击穿。
+const DEFERRED_MCP_THRESHOLD: usize = 5;
 const POOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 // ─── Extension entry point ────────────────────────────────────────────────
@@ -118,7 +120,6 @@ impl Extension for McpExtension {
         reg.tool_discovery(Arc::new(McpToolDiscovery {
             shared: self.shared.clone(),
         }));
-        reg.on_prompt_build(0, Arc::new(McpPromptBuildHandler));
     }
 }
 
@@ -281,6 +282,15 @@ impl McpToolDiscovery {
         let handler = Arc::new(McpToolHandler {
             shared: self.shared.clone(),
         });
+        if entry.candidates.len() <= DEFERRED_MCP_THRESHOLD {
+            return entry
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    DiscoveredTool::new(candidate.clone(), handler.clone() as Arc<dyn ToolHandler>)
+                })
+                .collect();
+        }
         let mut result = vec![
             DiscoveredTool::new(
                 tool_search_tool_definition(),
@@ -374,40 +384,10 @@ impl McpToolHandler {
     }
 }
 
-// ─── PromptBuild ────────────────────────────────────────────────────────
-
-struct McpPromptBuildHandler;
-
-#[async_trait::async_trait]
-impl PromptBuildHandler for McpPromptBuildHandler {
-    async fn handle(&self, ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
-        let has_tool_search = ctx
-            .tools()
-            .iter()
-            .any(|tool| tool.name == TOOL_SEARCH_TOOL_NAME);
-        if has_tool_search {
-            Ok(PromptContributions {
-                additional_instructions: vec![mcp_discovery_instructions().into()],
-                ..Default::default()
-            })
-        } else {
-            Ok(PromptContributions::default())
-        }
-    }
-}
-
 fn tool_search_metadata() -> ToolPromptMetadata {
-    ToolPromptMetadata::new(String::new())
-        .caveat(
-            "After `tool_search_tool` returns, call the concrete `mcp__...` tool directly with \
-             the shown schema. Do not call `tool_search_tool` again with the same query.",
-        )
-        .caveat(
-            "If the result reports zero matches, broaden the query or accept that no MCP tool \
-             fits — do not retry the same query.",
-        )
-        .prompt_tag(ToolPromptTag::Discovery)
-        .deferred_discovery_gate(MCP_DEFERRED_GROUP)
+    // 发现指引已收敛在 `tool_search_tool` 工具定义与 `[Tool Summary]` 目录中，
+    // 不再向 system prompt 重复追加 `Caveats` 或 `AdditionalInstructions`。
+    ToolPromptMetadata::default().deferred_discovery_gate(MCP_DEFERRED_GROUP)
 }
 
 fn mcp_concrete_tool_metadata() -> ToolPromptMetadata {
@@ -465,6 +445,9 @@ async fn discover_from_pool(pool: &McpProcessPool, config: &McpConfig) -> McpCac
         }
     }
 
+    // 固定按工具名排序，消除不同 MCP server 返回顺序漂移对 prompt cache 前缀的扰动。
+    candidates.sort_by(|left, right| left.name.cmp(&right.name));
+
     McpCacheEntry {
         candidates,
         servers: config.servers.clone(),
@@ -498,16 +481,11 @@ fn tool_definition(server_name: &str, tool: &McpTool) -> Option<ToolDefinition> 
 fn tool_search_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_SEARCH_TOOL_NAME.into(),
-        description: "Find an external MCP tool by name or keyword and return its input schema \
-                      (not execute it).\n\nWhen NOT to use:\n- First-party coding tools suffice: \
-                      `read`/`grep`/`glob`/`edit`/`patch`/`write`/`shell`\n- Guessing `mcp__...` \
-                      argument names without a schema\n\nTips:\n- Task needs an external MCP \
-                      capability\n- A visible `mcp__...` tool has unclear \
-                      parameters\n\nWorkflow:\n1. Call `tool_search_tool` with tool name or task \
-                      keywords (e.g. `\"webReader\"`, `\"github repo structure\"`; \
-                      `select:mcp__server__tool` for exact pick).\n2. Read the returned input \
-                      schema.\n3. Call the matching `mcp__...` tool directly — do not guess \
-                      argument names."
+        description: "Search and load deferred external MCP tools into the active tool list (does \
+                      not execute them).\n- Use `select:mcp__server__tool` (comma-separated) for \
+                      exact picks from [External MCP Tools], or keywords / `+required` terms.\n- \
+                      Call loaded `mcp__...` tools directly using their schema; do not repeat \
+                      identical queries or use for local coding tools."
             .into(),
         parameters: json!({
             "type": "object",
@@ -515,14 +493,14 @@ fn tool_search_tool_definition() -> ToolDefinition {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keyword(s), partial tool name, or `select:mcp__server__tool` for exact pick. Prefix `+term` to require a term."
+                    "description": "Exact `select:name1,name2`, partial tool name, or keywords (`+term` required)."
                 },
                 "max_results": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 50,
-                    "default": 5,
-                    "description": "Max matches to return."
+                    "maximum": search::MAX_RESULTS_LIMIT,
+                    "default": search::DEFAULT_MAX_RESULTS,
+                    "description": "Max tools to load."
                 }
             },
             "required": ["query"]
@@ -530,11 +508,6 @@ fn tool_search_tool_definition() -> ToolDefinition {
         strict: false,
         origin: ToolOrigin::Bundled,
     }
-}
-
-fn mcp_discovery_instructions() -> &'static str {
-    "MCP discovery workflow: covered by `tool_search_tool` — discover schema first, then call the \
-     concrete `mcp__...` tool with returned arguments (never guess names)."
 }
 
 fn call_result(server: &str, tool: &str, result: crate::protocol::CallToolResult) -> ToolResult {
@@ -605,14 +578,62 @@ mod tests {
     }
 
     #[test]
-    fn discovery_tool_and_prompt_keep_the_two_step_mcp_contract() {
+    fn discovery_tool_definition_and_metadata_avoid_system_prompt_duplication() {
         let definition = tool_search_tool_definition();
         assert_eq!(definition.name, TOOL_SEARCH_TOOL_NAME);
         assert_eq!(definition.origin, ToolOrigin::Bundled);
+        assert!(definition.description.contains("select:mcp__server__tool"));
 
-        let instruction = mcp_discovery_instructions();
-        assert!(instruction.starts_with("MCP discovery workflow:"));
-        assert!(instruction.contains("`tool_search_tool`"));
-        assert!(!instruction.contains("[Example Workflow]"));
+        let metadata = tool_search_metadata();
+        assert!(!metadata.should_render_detailed_guide());
+        assert_eq!(
+            metadata.deferred_discovery_gate.as_deref(),
+            Some(MCP_DEFERRED_GROUP)
+        );
+    }
+
+    #[test]
+    fn small_mcp_catalog_stays_resident_and_large_catalog_defers_behind_search_gate() {
+        let discovery = McpToolDiscovery {
+            shared: Arc::new(McpShared::new(McpProcessPool::new(Duration::from_secs(1)))),
+        };
+        let make_entry = |count: usize| McpCacheEntry {
+            config_fingerprint: 1,
+            discovery_failed: false,
+            servers: Vec::new(),
+            tool_lookup: HashMap::new(),
+            candidates: (0..count)
+                .map(|idx| {
+                    tool_definition(
+                        "demo",
+                        &McpTool {
+                            name: format!("tool_{idx}"),
+                            description: Some(format!("Action {idx}")),
+                            input_schema: None,
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        };
+
+        let resident = discovery.build_discovered_tools(&make_entry(DEFERRED_MCP_THRESHOLD));
+        assert_eq!(resident.len(), DEFERRED_MCP_THRESHOLD);
+        assert!(
+            resident
+                .iter()
+                .all(|tool| tool.definition().name != TOOL_SEARCH_TOOL_NAME
+                    && tool.prompt().is_none())
+        );
+
+        let deferred = discovery.build_discovered_tools(&make_entry(DEFERRED_MCP_THRESHOLD + 1));
+        assert_eq!(deferred.len(), DEFERRED_MCP_THRESHOLD + 2);
+        assert_eq!(deferred[0].definition().name, TOOL_SEARCH_TOOL_NAME);
+        assert!(deferred[1..].iter().all(|tool| {
+            tool.prompt()
+                .and_then(|meta| meta.deferred_discovery_group.as_deref())
+                == Some(MCP_DEFERRED_GROUP)
+        }));
     }
 }

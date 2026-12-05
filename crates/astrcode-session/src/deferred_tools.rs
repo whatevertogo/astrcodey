@@ -1,9 +1,12 @@
 //! Deferred tool visibility for provider requests.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use astrcode_core::{
-    llm::LlmMessage,
+    llm::{LlmContent, LlmMessage},
     tool::{ToolDefinition, ToolPromptMetadata},
 };
 
@@ -19,81 +22,104 @@ impl ToolSnapshot {
     }
 }
 
+/// 构造发送给 provider 的工具列表：常驻工具与 discovery gate 维持注册表顺序在前，
+/// 已激活的 deferred 工具按激活顺序追加在末尾，保证已有前缀不因中途激活而移位。
 pub(crate) fn provider_visible_tools(
     tools: &[ToolSnapshot],
-    active_deferred_tools: &HashSet<String>,
+    active_deferred_tools: &[String],
 ) -> Vec<ToolSnapshot> {
+    let mut visible = Vec::with_capacity(tools.len());
+    let mut deferred_by_name: HashMap<&str, &ToolSnapshot> = HashMap::new();
+    for tool in tools {
+        if !is_deferred_tool(tool) || is_deferred_gate(tool) {
+            visible.push(tool.clone());
+        } else {
+            deferred_by_name.insert(tool.definition.name.as_str(), tool);
+        }
+    }
+    for active_name in active_deferred_tools {
+        if let Some(tool) = deferred_by_name.get(active_name.as_str()) {
+            visible.push((*tool).clone());
+        }
+    }
+    visible
+}
+
+/// 提取全部可延迟加载的工具定义（按注册表/发现顺序保持静态稳定），供支持原生
+/// `defer_loading: true` 的 provider 放在顶层 `tools[]` 尾部而不随激活改写前缀。
+pub(crate) fn deferred_tool_definitions(tools: &[ToolSnapshot]) -> Vec<ToolDefinition> {
     tools
         .iter()
-        .filter(|tool| {
-            !is_deferred_tool(tool)
-                || active_deferred_tools.contains(&tool.definition.name)
-                || is_deferred_gate(tool)
-        })
-        .cloned()
+        .filter(|tool| is_deferred_tool(tool) && !is_deferred_gate(tool))
+        .map(|tool| tool.definition.clone())
         .collect()
 }
 
-pub(crate) fn append_deferred_tools_reminder(
-    messages: &mut Vec<Arc<LlmMessage>>,
-    tools: &[ToolSnapshot],
-    active_deferred_tools: &HashSet<String>,
-) {
-    let available_gates: HashSet<&str> = tools
+/// 为支持原生 `defer_loading` + `tool_reference` 的 provider 拆分 `(eager_tools, deferred_tools)`：
+///
+/// - 已通过 `messages` 中的 `LlmContent::ToolReference` 展开的延迟工具继续留在 `deferred_tools`
+///   （保持顶层 `tools[]` 与首轮完全一致，零缓存击穿）；
+/// - 已激活但在 compact 后失去历史 `ToolReference` 的工具提升进 `eager_tools`（`defer_loading:
+///   false`）， 避免压缩后模型丢失已激活工具 schema。
+pub(crate) fn split_native_deferred_tools(
+    visible_tools: &[ToolDefinition],
+    deferred_catalog: &[ToolDefinition],
+    messages: &[Arc<LlmMessage>],
+) -> (Vec<ToolDefinition>, Vec<ToolDefinition>) {
+    if deferred_catalog.is_empty() {
+        return (visible_tools.to_vec(), Vec::new());
+    }
+    let referenced: HashSet<&str> = messages
         .iter()
-        .filter_map(|tool| {
-            tool.prompt_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.deferred_discovery_gate.as_deref())
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|content| match content {
+            LlmContent::ToolReference { tool_name } => Some(tool_name.as_str()),
+            _ => None,
         })
         .collect();
-    if available_gates.is_empty() {
-        return;
-    }
-    let deferred = tools
+    let catalog_names: HashSet<&str> = deferred_catalog
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+
+    let eager: Vec<ToolDefinition> = visible_tools
         .iter()
         .filter(|tool| {
-            tool.prompt_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.deferred_discovery_group.as_deref())
-                .is_some_and(|group| available_gates.contains(group))
+            !(catalog_names.contains(tool.name.as_str()) && referenced.contains(tool.name.as_str()))
         })
-        .filter(|tool| !active_deferred_tools.contains(&tool.definition.name))
-        .map(|tool| tool.definition.name.as_str())
-        .collect::<Vec<_>>();
-    if deferred.is_empty() {
-        return;
-    }
-
-    let mut text = String::from(
-        "<available-deferred-tools>\nDeferred tools are listed by name only. Use the matching \
-         discovery tool to fetch full schemas before calling one of these tools.\n",
-    );
-    for name in deferred {
-        text.push_str(name);
-        text.push('\n');
-    }
-    text.push_str("</available-deferred-tools>");
-    messages.push(Arc::new(LlmMessage::system(text)));
+        .cloned()
+        .collect();
+    let eager_names: HashSet<&str> = eager.iter().map(|tool| tool.name.as_str()).collect();
+    let deferred: Vec<ToolDefinition> = deferred_catalog
+        .iter()
+        .filter(|tool| !eager_names.contains(tool.name.as_str()))
+        .cloned()
+        .collect();
+    (eager, deferred)
 }
 
+/// 激活新发现的 deferred 工具，按发现顺序返回本次新增的工具名（用于持久化）。
 pub(crate) fn activate_deferred_tools(
-    active_deferred_tools: &mut HashSet<String>,
+    active_deferred_tools: &mut Vec<String>,
     tools: &[ToolSnapshot],
     discovered: Vec<String>,
-) -> bool {
-    let available = tools
+) -> Vec<String> {
+    let mut available: HashSet<&str> = tools
         .iter()
-        .filter(|tool| is_deferred_tool(tool))
+        .filter(|tool| is_deferred_tool(tool) && !is_deferred_gate(tool))
         .map(|tool| tool.definition.name.as_str())
-        .collect::<HashSet<_>>();
-    let mut changed = false;
+        .collect();
+    for existing in active_deferred_tools.iter() {
+        available.remove(existing.as_str());
+    }
+    let mut newly_activated = Vec::new();
     for name in discovered {
-        if available.contains(name.as_str()) {
-            changed |= active_deferred_tools.insert(name);
+        if available.remove(name.as_str()) {
+            active_deferred_tools.push(name.clone());
+            newly_activated.push(name);
         }
     }
-    changed
+    newly_activated
 }
 
 pub(crate) fn tool_is_visible(tools: &[ToolDefinition], name: &str) -> bool {
@@ -149,7 +175,7 @@ pub(crate) fn unavailable_tool_guidance(
         return format!(
             "Tool `{requested}` is registered but not loaded for this turn yet. For external MCP \
              tools, call `tool_search_tool` with a keyword from the tool name, then call the \
-             matching `mcp__...` tool using the returned schema."
+             matching `mcp__...` tool using its schema from the provider tool list."
         );
     }
 
@@ -184,8 +210,6 @@ fn is_deferred_gate(tool: &ToolSnapshot) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use astrcode_core::tool::{ToolDefinition, ToolOrigin, ToolPromptMetadata};
 
     use super::*;
@@ -222,11 +246,11 @@ mod tests {
     }
 
     #[test]
-    fn provider_visible_tools_follow_visibility_rules() {
+    fn provider_visible_tools_follow_visibility_and_append_order_rules() {
         let cases = [
             (
                 vec![plain_snapshot("read"), plain_snapshot("write")],
-                HashSet::new(),
+                Vec::new(),
                 vec!["read", "write"],
             ),
             (
@@ -234,23 +258,26 @@ mod tests {
                     plain_snapshot("read"),
                     deferred_snapshot("mcp_tool", "group-a"),
                 ],
-                HashSet::new(),
+                Vec::new(),
                 vec!["read"],
             ),
             (
                 vec![
+                    deferred_snapshot("mcp_alpha", "group-a"),
                     plain_snapshot("read"),
-                    deferred_snapshot("mcp_tool", "group-a"),
+                    deferred_snapshot("mcp_zeta", "group-a"),
+                    plain_snapshot("write"),
                 ],
-                HashSet::from(["mcp_tool".to_string()]),
-                vec!["read", "mcp_tool"],
+                vec!["mcp_zeta".to_string(), "mcp_alpha".to_string()],
+                // 常驻工具保持原位，已激活的 deferred 工具按激活顺序追加在末尾。
+                vec!["read", "write", "mcp_zeta", "mcp_alpha"],
             ),
             (
                 vec![
                     deferred_snapshot("mcp_tool", "group-a"),
                     gate_snapshot("discover", "group-a"),
                 ],
-                HashSet::new(),
+                Vec::new(),
                 vec!["discover"],
             ),
         ];
@@ -266,22 +293,19 @@ mod tests {
     }
 
     #[test]
-    fn activate_only_inserts_available_tools() {
+    fn activate_inserts_available_tools_in_order_and_skips_duplicates() {
         let tools = vec![deferred_snapshot("a", "g"), deferred_snapshot("b", "g")];
-        let mut active = HashSet::new();
-        let changed = activate_deferred_tools(&mut active, &tools, vec!["a".into(), "c".into()]);
-        assert!(changed);
-        assert!(active.contains("a"));
-        assert!(!active.contains("c"));
-    }
+        let mut active = Vec::new();
+        let added = activate_deferred_tools(
+            &mut active,
+            &tools,
+            vec!["b".into(), "c".into(), "a".into(), "b".into()],
+        );
+        assert_eq!(added, vec!["b", "a"]);
+        assert_eq!(active, vec!["b", "a"]);
 
-    #[test]
-    fn activate_returns_false_when_no_new_tools() {
-        let tools = vec![deferred_snapshot("a", "g")];
-        let mut active = HashSet::new();
-        active.insert("a".into());
-        let changed = activate_deferred_tools(&mut active, &tools, vec!["a".into()]);
-        assert!(!changed);
+        let repeated = activate_deferred_tools(&mut active, &tools, vec!["a".into(), "b".into()]);
+        assert!(repeated.is_empty());
     }
 
     #[test]
@@ -314,5 +338,45 @@ mod tests {
         let unknown = unavailable_tool_guidance("missing_tool", &visible, false);
         assert!(unknown.contains("Available tools"));
         assert!(unknown.contains("glob"));
+    }
+
+    #[test]
+    fn split_native_deferred_tools_keeps_wire_tools_static_until_compacted() {
+        let catalog = [def("mcp__a"), def("mcp__b")];
+        let base = [def("read"), def("tool_search_tool")];
+        let active = [def("read"), def("tool_search_tool"), def("mcp__b")];
+        let names = |list: Vec<ToolDefinition>| -> Vec<String> {
+            list.into_iter().map(|t| t.name).collect()
+        };
+        let ref_msg = Arc::new(LlmMessage {
+            role: astrcode_core::llm::LlmRole::Tool,
+            content: vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "c1".into(),
+                    content: "loaded".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__b".into(),
+                },
+            ],
+            name: None,
+            reasoning_content: None,
+        });
+
+        let (e1, d1) = split_native_deferred_tools(&base, &catalog, &[]);
+        let (e2, d2) = split_native_deferred_tools(&active, &catalog, &[ref_msg]);
+        let (e3, d3) = split_native_deferred_tools(
+            &active,
+            &catalog,
+            &[Arc::new(LlmMessage::user("summary"))],
+        );
+
+        assert_eq!(names(e1), vec!["read", "tool_search_tool"]);
+        assert_eq!(names(d1), vec!["mcp__a", "mcp__b"]);
+        assert_eq!(names(e2), vec!["read", "tool_search_tool"]);
+        assert_eq!(names(d2), vec!["mcp__a", "mcp__b"]);
+        assert_eq!(names(e3), vec!["read", "tool_search_tool", "mcp__b"]);
+        assert_eq!(names(d3), vec!["mcp__a"]);
     }
 }

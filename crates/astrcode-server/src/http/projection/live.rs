@@ -484,6 +484,7 @@ mod tests {
                 message_id: "assistant-1".into(),
                 text: "complete answer".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             }),
             None,

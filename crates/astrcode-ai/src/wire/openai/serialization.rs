@@ -277,11 +277,13 @@ pub(crate) fn system_text(messages: &[Arc<LlmMessage>]) -> String {
 pub(crate) fn prompt_cache_retention_wire_value(
     api_mode: OpenAiApiMode,
     retention: PromptCacheRetention,
-) -> &'static str {
+) -> Option<&'static str> {
     match (api_mode, retention) {
-        (_, PromptCacheRetention::TwentyFourHours) => "24h",
-        (OpenAiApiMode::ChatCompletions, PromptCacheRetention::InMemory) => "in_memory",
-        (OpenAiApiMode::Responses, PromptCacheRetention::InMemory) => "in-memory",
+        (_, PromptCacheRetention::TwentyFourHours) => Some("24h"),
+        (OpenAiApiMode::ChatCompletions, PromptCacheRetention::InMemory) => Some("in_memory"),
+        (OpenAiApiMode::Responses, PromptCacheRetention::InMemory) => Some("in-memory"),
+        // `1h` 是 Anthropic 扩展缓存 TTL，OpenAI 线缆协议不接受该值。
+        (_, PromptCacheRetention::OneHour) => None,
     }
 }
 

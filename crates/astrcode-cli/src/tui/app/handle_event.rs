@@ -751,6 +751,7 @@ mod tests {
                 message_id: "msg-1".into(),
                 text: "first line\nsecond".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             }),
         );

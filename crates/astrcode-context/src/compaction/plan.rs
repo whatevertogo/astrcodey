@@ -20,7 +20,9 @@ use super::{
 pub(crate) enum CompactPromptMode {
     /// 首次压缩，没有可合并的旧 summary。
     Fresh,
-    /// 已有旧 summary，本次要求模型输出合并后的完整 summary。
+    /// 原始前缀已原样保留上一轮 `<compact_summary>`（cache-sharing 路径），指令提示就地合并。
+    IncrementalInTranscript,
+    /// 降级路径（已剥离旧 `<compact_summary>` 并归一化消息），把旧 summary 内嵌到尾部指令。
     Incremental { previous_summary: String },
 }
 
@@ -30,6 +32,36 @@ pub(crate) struct PreparedCompactInput {
     pub messages: Vec<LlmMessage>,
     /// 决定使用 fresh 还是 incremental prompt。
     pub prompt_mode: CompactPromptMode,
+}
+
+/// 零分配判断前缀中是否存在可压缩的可见消息（与 `prepare_compact_input` 过滤条件等价）。
+pub(crate) fn has_compressible_messages(messages: &[LlmMessage]) -> bool {
+    messages.iter().any(|message| match message.role {
+        LlmRole::System => false,
+        LlmRole::User if is_synthetic_context_message(message) => false,
+        LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
+            message.content.iter().any(|content| match content {
+                LlmContent::Text { text } => !text.trim().is_empty(),
+                LlmContent::Image { .. } | LlmContent::ToolCall { .. } => true,
+                LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
+                LlmContent::Thinking { .. }
+                | LlmContent::RedactedThinking { .. }
+                | LlmContent::ToolReference { .. } => false,
+            })
+        },
+    })
+}
+
+/// 零分配判断前缀中是否已包含上一轮 `<compact_summary>`。
+pub(crate) fn has_previous_summary(messages: &[LlmMessage]) -> bool {
+    messages.iter().rev().any(|message| {
+        message.role == LlmRole::User
+            && message
+                .content
+                .iter()
+                .filter_map(LlmContent::as_text)
+                .any(|text| parse_compact_summary_message(text).is_some())
+    })
 }
 
 /// 准备摘要模型要读取的消息前缀。
@@ -55,19 +87,22 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
     message
         .content
         .iter()
-        .map(|content| match content {
-            LlmContent::Text { text } => text.clone(),
-            LlmContent::Image { .. } => "[image]".to_string(),
+        .filter_map(|content| match content {
+            LlmContent::Text { text } => Some(text.clone()),
+            LlmContent::Image { .. } => Some("[image]".to_string()),
             LlmContent::ToolCall {
                 name, arguments, ..
-            } => format!("requested tool {name} with {arguments}"),
+            } => Some(format!("requested tool {name} with {arguments}")),
             LlmContent::ToolResult { content, .. } => {
-                if ReadToolInlinePayload::is_inline_image_json(content) {
+                Some(if ReadToolInlinePayload::is_inline_image_json(content) {
                     "[image]".to_string()
                 } else {
                     content.clone()
-                }
+                })
             },
+            LlmContent::Thinking { .. }
+            | LlmContent::RedactedThinking { .. }
+            | LlmContent::ToolReference { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

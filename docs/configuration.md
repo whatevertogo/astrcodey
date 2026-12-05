@@ -154,7 +154,7 @@ allow = [{ tool = "read" }]
 | `baseUrl` | API 根 URL；Anthropic 若 URL 无 `/v1` 段会自动补全 |
 | `apiKey` | 见 §6.3；可省略，则按 profile 名回退已知环境变量 |
 | `models` | 模型列表 |
-| `capabilities` | 可选：`supportsPromptCacheKey`、`promptCacheRetention`（`inMemory` / `24h`）、`supportsStreamUsage`、`supportsStrictToolUse` |
+| `capabilities` | 可选：`supportsPromptCacheKey`（官方 `api.openai.com` 默认 `true`）、`promptCacheRetention`（Anthropic 默认 5m，可选 `1h`；OpenAI 可选 `in_memory` / `24h`）、`supportsStreamUsage`、`supportsStrictToolUse` |
 
 `supportsStrictToolUse` 控制是否把工具自身的 `strict` 声明发送给 provider。旧配置缺少该字段时按
 `false` 处理；OpenAI-compatible 网关需确认兼容后显式开启。第一方 bundled Extension 工具默认

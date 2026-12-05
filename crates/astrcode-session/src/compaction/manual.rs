@@ -1,13 +1,13 @@
 //! Idle session 的 manual compact 入口。
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use astrcode_core::compaction::CompactStrategy;
 
 use super::pipeline::{CompactionPipeline, CompactionPipelineOutcome};
 use crate::{
     SessionError,
-    deferred_tools::{ToolSnapshot, provider_visible_tools},
+    deferred_tools::{ToolSnapshot, deferred_tool_definitions, provider_visible_tools},
     projection_context::context_snapshot,
     session::Session,
 };
@@ -42,8 +42,9 @@ pub async fn compact_manual_session(
         .tool_registry_snapshot_for_model(&runtime_view, &state)
         .await?;
     let snapshots = tool_registry.list_tool_snapshots();
-    let visible = provider_visible_tools(&snapshots, &HashSet::new());
+    let visible = provider_visible_tools(&snapshots, &state.model_context.activated_deferred_tools);
     let tools = ToolSnapshot::definitions(&visible);
+    let deferred_catalog = deferred_tool_definitions(&snapshots);
 
     let outcome = CompactionPipeline {
         session,
@@ -53,6 +54,7 @@ pub async fn compact_manual_session(
         hook_call,
         pre_hook_messages,
         tools: &tools,
+        deferred_catalog: &deferred_catalog,
         strategy: CompactStrategy::Manual { keep_recent_turns },
         use_llm: true,
         pre_tokens_hint: None,

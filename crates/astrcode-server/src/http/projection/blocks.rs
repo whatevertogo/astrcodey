@@ -444,7 +444,11 @@ fn visible_ui_text(message: &LlmMessage) -> String {
         .content
         .iter()
         .filter_map(|content| match content {
-            LlmContent::ToolCall { .. } | LlmContent::Image { .. } => None,
+            LlmContent::ToolCall { .. }
+            | LlmContent::Image { .. }
+            | LlmContent::Thinking { .. }
+            | LlmContent::RedactedThinking { .. }
+            | LlmContent::ToolReference { .. } => None,
             other => Some(other.to_display_text()),
         })
         .collect()

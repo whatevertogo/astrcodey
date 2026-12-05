@@ -5,8 +5,8 @@ use std::sync::Arc;
 use astrcode_context::{
     CompactError, CompactResult, CompactSummaryRenderOptions, ContextSettings, ContextSnapshot,
     compaction::{
-        LlmCompactAttempt, append_compact_retained_context, compact_messages_deterministic,
-        compact_messages_with_fallback,
+        CompactLlmRequest, LlmCompactAttempt, append_compact_retained_context,
+        compact_messages_deterministic, compact_messages_with_fallback,
     },
 };
 use astrcode_core::{
@@ -25,7 +25,10 @@ use astrcode_storage::CompactSnapshotInput;
 use tokio_util::sync::CancellationToken;
 
 use super::persistence::persist_compaction;
-use crate::{SessionError, projection_context::context_snapshot, session::Session};
+use crate::{
+    SessionError, deferred_tools::split_native_deferred_tools,
+    projection_context::context_snapshot, session::Session,
+};
 
 pub(crate) struct CompactionPipeline<'a> {
     pub session: &'a Session,
@@ -35,6 +38,7 @@ pub(crate) struct CompactionPipeline<'a> {
     pub hook_call: RuntimeHookCallContext,
     pub pre_hook_messages: Vec<Arc<LlmMessage>>,
     pub tools: &'a [ToolDefinition],
+    pub deferred_catalog: &'a [ToolDefinition],
     pub strategy: CompactStrategy,
     pub use_llm: bool,
     /// `compact_gate` 阶段若已向 provider 请求过 pre-compact token 数，透传复用避免重复 HTTP
@@ -209,10 +213,12 @@ impl CompactionPipeline<'_> {
                 self.context_settings,
                 &render_options,
                 keep_recent_turns,
-                |messages| {
+                |compact_request| {
                     request_compact_summary(
                         Arc::clone(&self.llm),
-                        messages,
+                        compact_request,
+                        self.tools.to_vec(),
+                        self.deferred_catalog.to_vec(),
                         max_output_tokens,
                         cancel_for_llm.clone(),
                     )
@@ -453,12 +459,38 @@ async fn dispatch_post_compact(
 
 async fn request_compact_summary(
     llm: Arc<dyn LlmProvider>,
-    messages: Vec<LlmMessage>,
+    compact_request: CompactLlmRequest,
+    tools: Vec<ToolDefinition>,
+    deferred_catalog: Vec<ToolDefinition>,
     max_output_tokens: usize,
     cancellation: CancellationToken,
 ) -> Result<String, CompactError> {
-    let request = LlmRequest::new(messages.into_iter().map(Arc::new).collect(), vec![])
-        .with_max_output_tokens(max_output_tokens);
+    let messages: Vec<Arc<LlmMessage>> =
+        compact_request.messages.into_iter().map(Arc::new).collect();
+    let (tools, deferred_tools, cache_policy) = match compact_request.durable_prefix_len {
+        Some(durable_prefix_len) => {
+            let (eager, deferred) = if llm.supports_native_deferred_tools() {
+                split_native_deferred_tools(&tools, &deferred_catalog, &messages)
+            } else {
+                (tools, Vec::new())
+            };
+            (
+                eager,
+                deferred,
+                llm::LlmCachePolicy::ConversationPrefix { durable_prefix_len },
+            )
+        },
+        // PTL 降级路径已改写/裁剪前缀，不复用主对话缓存；省去工具 schema 腾出窗口空间。
+        None => (
+            Vec::new(),
+            Vec::new(),
+            llm::LlmCachePolicy::FullConversation,
+        ),
+    };
+    let request = LlmRequest::new(messages, tools)
+        .with_deferred_tools(deferred_tools)
+        .with_max_output_tokens(max_output_tokens)
+        .with_cache_policy(cache_policy);
     let rx = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {

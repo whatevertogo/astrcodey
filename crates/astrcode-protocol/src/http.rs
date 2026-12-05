@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{
     ApprovalDecisionDto, ApprovalModeDto, ExtensionCapabilityDto, ExtensionHttpMethodDto,
-    ExtensionSourceDto, ExtensionStageStatusDto, PhaseDto, ProviderAuthSchemeDto,
-    ProviderWireFormatDto, ThinkingCapabilityDto, ToolOriginDto, ToolOutputStreamDto,
-    impl_wire_values,
+    ExtensionSourceDto, ExtensionStageStatusDto, PhaseDto, PromptCacheRetentionDto,
+    ProviderAuthSchemeDto, ProviderWireFormatDto, ThinkingCapabilityDto, ToolOriginDto,
+    ToolOutputStreamDto, impl_wire_values,
 };
 pub use crate::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
@@ -933,6 +933,8 @@ pub struct SetExtensionEnabledResponseDto {
 pub struct ProfileCapabilitiesDto {
     #[serde(default)]
     pub prompt_cache_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<PromptCacheRetentionDto>,
     #[serde(default)]
     pub stream_usage: bool,
     #[serde(default)]

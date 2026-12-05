@@ -220,11 +220,11 @@ fn apply_prompt_cache_fields(
 
     body["prompt_cache_key"] =
         serde_json::json!(prompt_cache_key(config.model_id, system_text, body));
-    if let Some(retention) = config.prompt_cache_retention {
-        body["prompt_cache_retention"] = serde_json::json!(prompt_cache_retention_wire_value(
-            config.api_mode,
-            retention
-        ));
+    if let Some(retention) = config
+        .prompt_cache_retention
+        .and_then(|retention| prompt_cache_retention_wire_value(config.api_mode, retention))
+    {
+        body["prompt_cache_retention"] = serde_json::json!(retention);
     }
 }
 
@@ -653,6 +653,50 @@ mod tests {
             assert_eq!(body["input"][1]["call_id"], "w0");
             assert_eq!(body["input"][2]["call_id"], "r0");
             assert_eq!(body["input"][3]["call_id"], "r0");
+        }
+    }
+
+    #[test]
+    fn openai_omits_anthropic_only_one_hour_prompt_cache_retention() {
+        use astrcode_core::llm::{PromptCacheRetention, thinking::ThinkingConfig};
+
+        let thinking = ThinkingConfig::default();
+        for (api_mode, retention, expected) in [
+            (
+                OpenAiApiMode::ChatCompletions,
+                PromptCacheRetention::OneHour,
+                None,
+            ),
+            (
+                OpenAiApiMode::Responses,
+                PromptCacheRetention::OneHour,
+                None,
+            ),
+            (
+                OpenAiApiMode::Responses,
+                PromptCacheRetention::TwentyFourHours,
+                Some("24h"),
+            ),
+        ] {
+            let config = OpenAiRequestConfig {
+                api_mode,
+                model_id: "gpt-4.1",
+                max_output_tokens: 1024,
+                supports_stream_usage: false,
+                supports_prompt_cache_key: true,
+                supports_strict_tool_use: false,
+                prompt_cache_retention: Some(retention),
+                thinking: &thinking,
+                thinking_capability: None,
+            };
+            let body = match api_mode {
+                OpenAiApiMode::ChatCompletions => build_chat_request_body(config, &[], &[]),
+                OpenAiApiMode::Responses => build_responses_request_body(config, &[], &[]),
+            };
+            assert_eq!(
+                body.get("prompt_cache_retention").and_then(|v| v.as_str()),
+                expected
+            );
         }
     }
 }

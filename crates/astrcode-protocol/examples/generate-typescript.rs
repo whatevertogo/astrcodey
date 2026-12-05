@@ -187,6 +187,7 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ExtensionHttpMethodDto,
         ProviderWireFormatDto,
         ProviderAuthSchemeDto,
+        PromptCacheRetentionDto,
         AgentSessionStatusDto,
         ExtensionCapabilityDto,
         SessionCommandKindDto,
@@ -237,6 +238,11 @@ fn write_wire_values(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         &mut output,
         "PROVIDER_AUTH_SCHEMES",
         ProviderAuthSchemeDto::ALL,
+    )?;
+    push_wire_values(
+        &mut output,
+        "PROMPT_CACHE_RETENTIONS",
+        PromptCacheRetentionDto::ALL,
     )?;
     push_wire_values(
         &mut output,

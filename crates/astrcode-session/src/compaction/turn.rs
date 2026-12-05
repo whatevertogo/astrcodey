@@ -19,8 +19,8 @@ use super::{
     pipeline::{CompactionPipeline, CompactionPipelineOutcome, try_provider_input_tokens},
 };
 use crate::{
-    deferred_tools::append_deferred_tools_reminder, projection_context::context_snapshot,
-    session::Session, turn_context::TurnError, turn_stages::TurnState,
+    projection_context::context_snapshot, session::Session, turn_context::TurnError,
+    turn_stages::TurnState,
 };
 
 pub(crate) struct CompactionPlan {
@@ -103,29 +103,30 @@ pub(crate) async fn plan_auto_compaction(
 
 pub(crate) async fn prepare_provider_history(
     host: &CompactionHost<'_>,
-    state: &TurnState,
     initial_snapshot: ContextSnapshot,
     plan: Option<CompactionPlan>,
     tools: &[ToolDefinition],
+    deferred_catalog: &[ToolDefinition],
 ) -> Result<PreparedProviderHistory, TurnError> {
     let snapshot = match plan {
         Some(plan) => {
-            let (snapshot, _) =
-                run_compaction(host, initial_snapshot.messages.clone(), plan, tools).await?;
+            let (snapshot, _) = run_compaction(
+                host,
+                initial_snapshot.messages.clone(),
+                plan,
+                tools,
+                deferred_catalog,
+            )
+            .await?;
             snapshot
         },
         None => initial_snapshot,
     };
 
-    let mut messages = snapshot.messages.clone();
-    append_deferred_tools_reminder(
-        &mut messages,
-        state.all_tool_snapshots(),
-        state.active_deferred_tools(),
-    );
     // 仅做 provider 可见消息规范化；不再调用 prepare_messages(..., None) 触发会被丢弃的全量 token
-    // 估算。
-    let messages = provider_visible_shared_messages(messages);
+    // 估算。deferred MCP 工具清单已静态包含在 system prompt 的 [Tool Summary] 中，不再注入尾部
+    // system 消息。
+    let messages = provider_visible_shared_messages(snapshot.messages.clone());
 
     Ok(PreparedProviderHistory { snapshot, messages })
 }
@@ -145,6 +146,7 @@ pub(crate) async fn run_reactive_compaction(
             pre_tokens_hint: None,
         },
         tools,
+        state.deferred_catalog(),
     )
     .await?;
     if let CompactionOutcome::NotCommitted { reason } = &outcome {
@@ -158,6 +160,7 @@ async fn run_compaction(
     probe_messages: Vec<Arc<LlmMessage>>,
     plan: CompactionPlan,
     tools: &[ToolDefinition],
+    deferred_catalog: &[ToolDefinition],
 ) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
     let CompactionPlan {
         strategy,
@@ -177,6 +180,7 @@ async fn run_compaction(
         hook_call: host.hook_call.clone(),
         pre_hook_messages: probe_messages,
         tools,
+        deferred_catalog,
         strategy,
         use_llm,
         pre_tokens_hint,

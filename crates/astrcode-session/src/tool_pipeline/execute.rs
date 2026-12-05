@@ -53,7 +53,7 @@ impl ToolCalls {
         tools: Arc<[ToolDefinition]>,
         state: &mut TurnState,
         publisher: &TurnEvents,
-    ) -> Result<Vec<String>, TurnError> {
+    ) -> Result<(), TurnError> {
         // 尚未 commit 的 declared 调用：正常路径逐个移除；turn 出错时兜底补发失败结果。
         let mut uncommitted_calls = batch
             .iter()
@@ -81,8 +81,7 @@ impl ToolCalls {
         state: &mut TurnState,
         publisher: &TurnEvents,
         uncommitted_calls: &mut HashSet<String>,
-    ) -> Result<Vec<String>, TurnError> {
-        let mut discovered_tools = Vec::new();
+    ) -> Result<(), TurnError> {
         let mut parallel_batch = PendingParallelBatch::default();
 
         for (position, call) in batch.iter().enumerate() {
@@ -97,17 +96,15 @@ impl ToolCalls {
                 PreparedToolDisposition::Execute if call.mode == ExecutionMode::Parallel
             );
             if !joins_parallel {
-                discovered_tools.extend(
-                    self.flush_and_commit_parallel_batch(
-                        batch,
-                        &mut parallel_batch,
-                        Arc::clone(&tools),
-                        state,
-                        publisher,
-                        uncommitted_calls,
-                    )
-                    .await?,
-                );
+                self.flush_and_commit_parallel_batch(
+                    batch,
+                    &mut parallel_batch,
+                    Arc::clone(&tools),
+                    state,
+                    publisher,
+                    uncommitted_calls,
+                )
+                .await?;
             }
 
             // 每个分支只产出本调用的 outcome；None 表示已加入并行批次，稍后统一提交。
@@ -140,39 +137,35 @@ impl ToolCalls {
             };
             if let Some(outcome) = outcome {
                 let was_cancelled = matches!(outcome, ToolExecutionOutcome::Cancelled { .. });
-                discovered_tools.extend(
-                    self.commit_single_prepared_call(
-                        call,
-                        outcome,
-                        uncommitted_calls,
-                        state,
-                        publisher,
-                    )
-                    .await?,
-                );
+                self.commit_single_prepared_call(
+                    call,
+                    outcome,
+                    uncommitted_calls,
+                    state,
+                    publisher,
+                )
+                .await?;
                 if was_cancelled && self.cancellation_token().is_cancelled() {
                     return Err(TurnError::Aborted);
                 }
             }
         }
 
-        discovered_tools.extend(
-            self.flush_and_commit_parallel_batch(
-                batch,
-                &mut parallel_batch,
-                tools,
-                state,
-                publisher,
-                uncommitted_calls,
-            )
-            .await?,
-        );
+        self.flush_and_commit_parallel_batch(
+            batch,
+            &mut parallel_batch,
+            tools,
+            state,
+            publisher,
+            uncommitted_calls,
+        )
+        .await?;
 
         if self.cancellation_token().is_cancelled() {
             return Err(TurnError::Aborted);
         }
 
-        Ok(discovered_tools)
+        Ok(())
     }
 
     async fn complete_pending_declared_as_failed(
@@ -352,9 +345,9 @@ impl ToolCalls {
         state: &mut TurnState,
         publisher: &TurnEvents,
         uncommitted_calls: &mut HashSet<String>,
-    ) -> Result<Vec<String>, TurnError> {
+    ) -> Result<(), TurnError> {
         let Some(batch_start) = pending.start.take() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let batch_end = batch_start + pending.calls.len();
         // 连续性不变式：parallel_batch 条目按 position 升序逐调用压入（每个并行调用

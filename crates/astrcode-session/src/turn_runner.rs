@@ -26,8 +26,8 @@ use astrcode_core::{
         runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
     },
     llm::{
-        ConfiguredModelInfo, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest,
-        LlmTokenUsage, LlmTokenUsageSource, provider_visible_messages,
+        ConfiguredModelInfo, LlmCachePolicy, LlmError, LlmEvent, LlmMessage, LlmProvider,
+        LlmRequest, LlmTokenUsage, LlmTokenUsageSource, provider_visible_messages,
         provider_visible_shared_messages,
     },
     runtime_ports::{ProviderRequestAcknowledgements, TurnHooks},
@@ -42,11 +42,12 @@ use crate::{
         CompactionHost, PreparedProviderHistory, plan_auto_compaction, prepare_provider_history,
         run_reactive_compaction,
     },
+    deferred_tools::split_native_deferred_tools,
     llm_stream::{
         StreamFailure, StreamOutcome, StreamResponse, consume_llm_stream,
         non_empty_reasoning_content,
     },
-    projection_context::context_snapshot,
+    projection_context::context_snapshot_for_tools,
     session::Session,
     session_runtime_services::RuntimeGenerationView,
     steer::absorbable_inputs_for_turn,
@@ -225,6 +226,11 @@ impl TurnLoop {
                 .as_ref()
                 .ok()
                 .and_then(|model| model.execution.active_step.as_ref()),
+            initial_model
+                .as_ref()
+                .ok()
+                .map(|model| model.model_context.activated_deferred_tools.as_slice())
+                .unwrap_or(&[]),
         );
         if let Err(error) = &initial_model {
             // 拿不到快照就丢失 active_step 恢复信息,必须可观测。
@@ -393,13 +399,14 @@ impl TurnLoop {
         let StreamResponse {
             text,
             reasoning_content,
+            thinking_blocks,
             ..
         } = response;
         let reasoning_content = non_empty_reasoning_content(reasoning_content);
         let assistant_text_for_continue = text.clone();
         state
             .transcript
-            .record_assistant_text(&text, reasoning_content);
+            .record_assistant_text(&text, reasoning_content, thinking_blocks);
         self.acknowledge_provider_request(
             publisher,
             &prepared.request_id,
@@ -453,12 +460,14 @@ impl TurnLoop {
         let StreamResponse {
             text,
             reasoning_content,
+            thinking_blocks,
             tool_calls,
             ..
         } = outcome.response;
         state.transcript.record_assistant_tool_calls(
             &text,
             non_empty_reasoning_content(reasoning_content),
+            thinking_blocks,
             &tool_calls,
         );
         self.tools_stage(
@@ -490,20 +499,27 @@ impl TurnLoop {
     ) -> Result<PreparedProviderRequest, TurnError> {
         let host = self.compaction_host();
         let model = publisher.snapshot_model().await?;
-        let snapshot = context_snapshot(&model);
+        let snapshot = context_snapshot_for_tools(&model, visible_tools);
         let tools_tokens = state.tools_token_estimate();
         let compaction_plan =
             plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;
 
-        let PreparedProviderHistory { snapshot, messages } =
-            prepare_provider_history(&host, state, snapshot, compaction_plan, visible_tools)
-                .await?;
+        let PreparedProviderHistory { snapshot, messages } = prepare_provider_history(
+            &host,
+            snapshot,
+            compaction_plan,
+            visible_tools,
+            state.deferred_catalog(),
+        )
+        .await?;
 
         let mut messages = snapshot.request_messages(messages);
+        let durable_prefix_len = messages.len();
         if let Some(reminder) = state.tool_deduplicator.check_reminder() {
             tracing::debug!("injecting tool deduplication system-reminder");
             messages.push(Arc::new(LlmMessage::user(reminder)));
         }
+        let initial_cache_policy = cache_policy_for_prefix(durable_prefix_len, messages.len());
         let request_id = ProviderRequestId::new(uuid::Uuid::new_v4().to_string());
         let candidate_models = self.runtime_generation.candidate_models();
         let baseline_limits = self.llm.model_limits();
@@ -527,7 +543,9 @@ impl TurnLoop {
         let mut prepared = PreparedProviderRequest {
             request_id,
             messages,
+            cache_policy: initial_cache_policy,
             tools: visible_tools.to_vec(),
+            deferred_catalog: state.deferred_catalog().to_vec(),
             tools_token_estimate: tools_tokens,
             llm: Arc::clone(&self.llm),
             model: self.shared().model_selection.clone(),
@@ -562,7 +580,9 @@ impl TurnLoop {
                     &prepared.llm,
                     prepared.messages.clone(),
                     &prepared.tools,
+                    &prepared.deferred_catalog,
                     prepared.max_output_tokens,
+                    prepared.cache_policy,
                 )
                 .await
             {
@@ -888,11 +908,9 @@ impl TurnLoop {
         self.acknowledge_provider_request(publisher, &request_id, &model, &acknowledgements)
             .await?;
 
-        let discovered_tools = self
-            .tools
+        self.tools
             .execute_and_commit(plan, visible_tools, state, publisher)
             .await?;
-        state.activate_deferred_tools(discovered_tools);
         Ok(())
     }
 
@@ -941,17 +959,18 @@ impl TurnLoop {
         }
 
         if let Some(rewrite) = chain.messages_rewrite {
-            prepared.messages = match rewrite {
+            match rewrite {
                 MessagesRewrite::Replace(messages) => {
                     tracing::debug!(
                         message_count = messages.len(),
                         "BeforeProviderRequest ReplaceMessages applies only to this LLM request \
                          (not durable)"
                     );
-                    provider_visible_messages(messages)
+                    prepared.messages = provider_visible_messages(messages)
                         .into_iter()
                         .map(Arc::new)
-                        .collect()
+                        .collect();
+                    prepared.cache_policy = LlmCachePolicy::FullConversation;
                 },
                 MessagesRewrite::Append(messages) => {
                     tracing::debug!(
@@ -959,11 +978,19 @@ impl TurnLoop {
                         "BeforeProviderRequest AppendMessages applies only to this LLM request \
                          (not durable)"
                     );
+                    let durable_prefix_len = match prepared.cache_policy {
+                        LlmCachePolicy::ConversationPrefix { durable_prefix_len } => {
+                            durable_prefix_len
+                        },
+                        LlmCachePolicy::FullConversation => prepared.messages.len(),
+                    };
                     let mut combined = std::mem::take(&mut prepared.messages);
                     combined.extend(messages.into_iter().map(Arc::new));
-                    provider_visible_shared_messages(combined)
+                    prepared.messages = provider_visible_shared_messages(combined);
+                    prepared.cache_policy =
+                        cache_policy_for_prefix(durable_prefix_len, prepared.messages.len());
                 },
-            };
+            }
         }
 
         if let Some((profile_name, model_id)) = chain.model_override {
@@ -998,7 +1025,10 @@ impl TurnLoop {
                      ignoring"
                 );
             }
+            let (narrowed_deferred, _) =
+                narrow_provider_tools(&prepared.deferred_catalog, &requested_tools);
             prepared.tools = narrowed;
+            prepared.deferred_catalog = narrowed_deferred;
             prepared.tools_token_estimate =
                 token_estimate::estimate_tool_definition_tokens(&prepared.tools);
         }
@@ -1031,14 +1061,23 @@ impl TurnLoop {
         llm: &Arc<dyn LlmProvider>,
         send_messages: Vec<Arc<LlmMessage>>,
         tools: &[ToolDefinition],
+        deferred_catalog: &[ToolDefinition],
         max_output_tokens: usize,
+        cache_policy: LlmCachePolicy,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, TurnError> {
+        let (eager_tools, deferred_tools) = if llm.supports_native_deferred_tools() {
+            split_native_deferred_tools(tools, deferred_catalog, &send_messages)
+        } else {
+            (tools.to_vec(), Vec::new())
+        };
         let result = tokio::select! {
             biased;
             _ = self.cancellation_token.cancelled() => return Err(TurnError::Aborted),
             result = llm.generate_request(
-                LlmRequest::new(send_messages, tools.to_vec())
+                LlmRequest::new(send_messages, eager_tools)
+                    .with_deferred_tools(deferred_tools)
                     .with_max_output_tokens(max_output_tokens)
+                    .with_cache_policy(cache_policy)
             ) => result,
         };
         result.map_err(TurnError::Llm)
@@ -1263,5 +1302,16 @@ pub(crate) async fn run_turn(
             pending_error,
             terminal_persisted: false,
         },
+    }
+}
+
+fn cache_policy_for_prefix(durable_prefix_len: usize, total_len: usize) -> LlmCachePolicy {
+    let clamped = durable_prefix_len.min(total_len);
+    if total_len > clamped {
+        LlmCachePolicy::ConversationPrefix {
+            durable_prefix_len: clamped,
+        }
+    } else {
+        LlmCachePolicy::FullConversation
     }
 }

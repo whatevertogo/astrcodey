@@ -510,6 +510,51 @@ async fn provider_catalog_route_returns_endpoint_presets() {
             .any(|endpoint| endpoint.base_url.as_deref()
                 == Some("https://ark.cn-beijing.volces.com/api/v3"))
     );
+
+    // Claude 官方 API 默认走 5m 标准缓存（未设置 promptCacheRetention），支持显式切换 1h。
+    for retention in [None, Some("1h")] {
+        let mut caps = serde_json::json!({
+            "promptCacheKey": false,
+            "streamUsage": false,
+            "strictToolUse": true
+        });
+        if let Some(value) = retention {
+            caps["promptCacheRetention"] = serde_json::json!(value);
+        }
+        let body = serde_json::json!({
+            "originalName": retention.map(|_| "claude-official"),
+            "name": "claude-official",
+            "providerKind": "anthropic",
+            "wireFormat": "anthropic_messages",
+            "authScheme": "x_api_key",
+            "baseUrl": "https://api.anthropic.com/v1",
+            "apiKey": "env:ANTHROPIC_API_KEY",
+            "capabilities": caps,
+            "models": [{ "id": "claude-sonnet-4-6" }]
+        })
+        .to_string();
+        assert_eq!(
+            post_json_owned(
+                router(Arc::clone(&runtime)),
+                "/api/config/profiles/upsert",
+                body,
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let cfg = get_json::<serde_json::Value>(router(Arc::clone(&runtime)), "/api/config").await;
+        let profile = cfg["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "claude-official")
+            .unwrap();
+        assert_eq!(
+            profile["capabilities"]["promptCacheRetention"].as_str(),
+            retention
+        );
+    }
 }
 
 #[tokio::test]
@@ -2555,6 +2600,7 @@ async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapsh
                         message_id: new_message_id(),
                         text: format!("assistant-{index}"),
                         reasoning_content: None,
+                        thinking_blocks: Vec::new(),
                         outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                     },
                 ),
@@ -2694,6 +2740,7 @@ async fn replay_keeps_buffered_unfinished_output_and_discards_settled_text() {
                 message_id: "settled-message".into(),
                 text: "durable answer".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ))
@@ -3187,6 +3234,7 @@ async fn stream_replays_events_after_snapshot_cursor() {
                 message_id: "missed-assistant".into(),
                 text: "completed response after snapshot".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ))
@@ -3647,6 +3695,7 @@ async fn prompt_route_compact_returns_handled_and_rewrites_transcript() {
                     message_id: new_message_id(),
                     text: format!("answer {text}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             ))
@@ -3750,6 +3799,7 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
                     message_id: new_message_id(),
                     text: format!("answer {text}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             ))

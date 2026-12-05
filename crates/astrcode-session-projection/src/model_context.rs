@@ -68,12 +68,20 @@ pub struct SessionSystemPrompt {
     pub source: SystemPromptSource,
 }
 
-/// 当前发送给 provider 的有序上下文及其压缩、用量元数据。
+/// 当前发送给 provider 的有序上下文及其压缩、用量与缓存稳态元数据。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionModelContext {
     pub messages: Vec<SequencedLlmMessage>,
     pub usage: Option<ContextTokenAnchor>,
     pub compactions: Vec<CompactionView>,
+    /// 会话内已激活的 deferred 工具名（按激活顺序单调追加，跨 turn/重启/fork 保持稳定）。
+    pub activated_deferred_tools: Vec<String>,
+    /// 最近一次 `usage` 锚点覆盖时已激活的 deferred 工具数量（超出部分为尚未被 provider
+    /// 计量的增量）。
+    pub usage_deferred_tool_count: usize,
+    /// 当前会话已有已完成的模型响应且尚未因 compact/换模型/改工具边界重置；
+    /// 为真时原生会话应冻结 `system_prompt` 以复用 provider KV cache。
+    pub prompt_locked: bool,
 }
 
 pub(crate) struct ModelContextValidationState {
@@ -151,11 +159,34 @@ pub(crate) fn apply_event(
     match &event.payload {
         DurableEventPayload::ModelIdChanged { .. }
         | DurableEventPayload::SessionModelConfigured { .. }
-        | DurableEventPayload::SessionToolsConfigured { .. } => context.usage = None,
+        | DurableEventPayload::SessionToolsConfigured { .. } => {
+            context.usage = None;
+            context.usage_deferred_tool_count = 0;
+            context.prompt_locked = false;
+        },
+        DurableEventPayload::DeferredToolsActivated { tool_names, .. } => {
+            for name in tool_names {
+                if !context
+                    .activated_deferred_tools
+                    .iter()
+                    .any(|existing| existing == name)
+                {
+                    context.activated_deferred_tools.push(name.clone());
+                }
+            }
+        },
         DurableEventPayload::SessionForked {
-            input_token_anchor, ..
+            messages,
+            input_token_anchor,
+            ..
         } => {
             context.usage = input_token_anchor.clone();
+            context.usage_deferred_tool_count = if context.usage.is_some() {
+                context.activated_deferred_tools.len()
+            } else {
+                0
+            };
+            context.prompt_locked = !messages.is_empty();
         },
         DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
             fingerprint,
@@ -167,11 +198,14 @@ pub(crate) fn apply_event(
             system_prompt.fingerprint = fingerprint.clone();
             system_prompt.source = *source;
             context.usage = None;
+            context.usage_deferred_tool_count = 0;
         },
         DurableEventPayload::TranscriptRewritten {
             source_seq, reason, ..
         } => {
             context.usage = None;
+            context.usage_deferred_tool_count = 0;
+            context.prompt_locked = false;
             match reason {
                 TranscriptRewriteReason::Compaction(details) => {
                     context.compactions.push(CompactionView {
@@ -187,10 +221,16 @@ pub(crate) fn apply_event(
                 },
             }
         },
+        DurableEventPayload::AssistantMessage { outcome, .. }
+            if *outcome == AssistantAttemptOutcome::Completed =>
+        {
+            context.prompt_locked = true;
+        },
         DurableEventPayload::TokenUsageRecorded {
             usage,
             model_context_window,
         } => {
+            context.prompt_locked = true;
             if let Some(context_tokens) = usage
                 .context_tokens_after_response()
                 .and_then(|tokens| usize::try_from(tokens).ok())
@@ -200,6 +240,7 @@ pub(crate) fn apply_event(
                     model_context_window: *model_context_window,
                     covered_message_count: context.messages.len(),
                 });
+                context.usage_deferred_tool_count = context.activated_deferred_tools.len();
             }
         },
         _ => {},
@@ -230,11 +271,22 @@ fn apply_provider_event(
         DurableEventPayload::AssistantMessage {
             text,
             reasoning_content,
+            thinking_blocks,
             outcome,
             ..
         } => {
-            let mut message = LlmMessage::assistant(text);
-            message.reasoning_content = reasoning_content.clone();
+            let mut content =
+                Vec::with_capacity(thinking_blocks.len() + usize::from(!text.is_empty()));
+            content.extend(thinking_blocks.iter().cloned().map(LlmContent::from));
+            if !text.is_empty() || content.is_empty() {
+                content.push(LlmContent::Text { text: text.clone() });
+            }
+            let message = LlmMessage {
+                role: LlmRole::Assistant,
+                content,
+                name: None,
+                reasoning_content: reasoning_content.clone(),
+            };
             messages.push(SequencedLlmMessage {
                 message: Arc::new(message),
                 updated_seq: event_seq,
@@ -297,6 +349,34 @@ fn apply_provider_event(
             },
             event_seq,
         ),
+        DurableEventPayload::DeferredToolsActivated {
+            call_id: Some(call_id),
+            tool_names,
+        } => {
+            if let Some(entry) = messages.iter_mut().rev().find(|entry| {
+                entry.message.role == LlmRole::Tool
+                    && entry.message.content.iter().any(|content| {
+                        matches!(
+                            content,
+                            LlmContent::ToolResult { tool_call_id, .. }
+                                if tool_call_id == call_id.as_str()
+                        )
+                    })
+            }) {
+                let message = Arc::make_mut(&mut entry.message);
+                for name in tool_names {
+                    let already_present = message.content.iter().any(|content| {
+                        matches!(content, LlmContent::ToolReference { tool_name } if tool_name == name)
+                    });
+                    if !already_present {
+                        message.content.push(LlmContent::ToolReference {
+                            tool_name: name.clone(),
+                        });
+                    }
+                }
+                entry.updated_seq = event_seq;
+            }
+        },
         DurableEventPayload::TranscriptRewritten {
             source_seq,
             messages: rewritten,
@@ -565,5 +645,138 @@ mod tests {
             &mut context,
         );
         assert!(context.usage.is_none());
+    }
+
+    #[test]
+    fn projects_thinking_blocks_deferred_tools_and_prompt_lock_transitions() {
+        use astrcode_core::{
+            compaction::CompactStrategy,
+            event::{AssistantAttemptOutcome, CompactionDetails, TranscriptRewriteReason},
+            llm::{LlmContent, ThinkingBlock},
+            tool::SessionToolSelection,
+        };
+
+        struct Harness {
+            sid: SessionId,
+            seq: u64,
+            prompt: SessionSystemPrompt,
+            ctx: SessionModelContext,
+        }
+        impl Harness {
+            fn apply(&mut self, payload: DurableEventPayload) {
+                self.seq += 1;
+                apply_event(
+                    &StoredEvent::new(self.seq, DurableEvent::session(self.sid.clone(), payload)),
+                    &mut self.prompt,
+                    &mut self.ctx,
+                );
+            }
+        }
+        let mut h = Harness {
+            sid: SessionId::new("session-cache-projection"),
+            seq: 0,
+            prompt: SessionSystemPrompt {
+                text: "system".into(),
+                extra: None,
+                fingerprint: "fp-1".into(),
+                source: SystemPromptSource::Native,
+            },
+            ctx: SessionModelContext::default(),
+        };
+
+        assert!(!h.ctx.prompt_locked);
+        h.apply(DurableEventPayload::AssistantMessage {
+            message_id: new_message_id(),
+            text: String::new(),
+            reasoning_content: Some("plan".into()),
+            thinking_blocks: vec![
+                ThinkingBlock::Thinking {
+                    thinking: "plan".into(),
+                    signature: "sig-1".into(),
+                },
+                ThinkingBlock::RedactedThinking {
+                    data: "opaque".into(),
+                },
+            ],
+            outcome: AssistantAttemptOutcome::Completed,
+        });
+        assert!(h.ctx.prompt_locked);
+        assert_eq!(h.ctx.messages[0].message.content.len(), 2);
+
+        h.apply(DurableEventPayload::ToolCallSettled {
+            call_id: astrcode_core::types::ToolCallId::from("call_search"),
+            outcome: astrcode_core::event::ToolCallOutcome::Completed,
+            result: astrcode_core::tool::ToolResult::success("Loaded tools"),
+        });
+        h.apply(DurableEventPayload::DeferredToolsActivated {
+            call_id: Some(astrcode_core::types::ToolCallId::from("call_search")),
+            tool_names: vec!["mcp__b".into(), "mcp__a".into(), "mcp__b".into()],
+        });
+        h.apply(DurableEventPayload::DeferredToolsActivated {
+            call_id: None,
+            tool_names: vec!["mcp__a".into(), "mcp__c".into()],
+        });
+        assert_eq!(
+            h.ctx.activated_deferred_tools,
+            vec!["mcp__b", "mcp__a", "mcp__c"]
+        );
+        assert_eq!(
+            h.ctx.messages[1].message.content,
+            vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "call_search".into(),
+                    content: "Loaded tools".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__b".into()
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__a".into()
+                },
+            ]
+        );
+
+        h.apply(DurableEventPayload::SessionToolsConfigured {
+            selection: SessionToolSelection::All { except: vec![] },
+        });
+        assert!(!h.ctx.prompt_locked);
+
+        h.apply(DurableEventPayload::TokenUsageRecorded {
+            usage: LlmTokenUsage {
+                input_tokens: Some(1_500),
+                output_tokens: Some(100),
+                ..Default::default()
+            },
+            model_context_window: 200_000,
+        });
+        assert!(h.ctx.prompt_locked);
+        assert_eq!(h.ctx.usage_deferred_tool_count, 3);
+
+        h.apply(DurableEventPayload::DeferredToolsActivated {
+            call_id: None,
+            tool_names: vec!["mcp__d".into()],
+        });
+        assert_eq!(h.ctx.activated_deferred_tools.len(), 4);
+        assert_eq!(h.ctx.usage_deferred_tool_count, 3);
+
+        let source_seq = h.seq;
+        h.apply(DurableEventPayload::TranscriptRewritten {
+            source_seq,
+            source_fingerprint: "fp-1".into(),
+            messages: vec![],
+            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                trigger: "manual".into(),
+                pre_tokens: 1_500,
+                post_tokens: 200,
+                summary: "compacted".into(),
+                transcript_path: None,
+                strategy: CompactStrategy::Manual {
+                    keep_recent_turns: Some(1),
+                },
+            }),
+        });
+        assert!(!h.ctx.prompt_locked);
+        assert_eq!(h.ctx.usage_deferred_tool_count, 0);
     }
 }

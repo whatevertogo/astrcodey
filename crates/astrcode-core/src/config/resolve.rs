@@ -10,7 +10,10 @@ use crate::{
     config::{
         defaults,
         effective::*,
-        provider_catalog::{fallback_api_key_env_vars, resolve_thinking_capability},
+        provider_catalog::{
+            default_supports_prompt_cache_key, fallback_api_key_env_vars,
+            resolve_thinking_capability,
+        },
         raw::*,
     },
     llm::thinking::validate_thinking,
@@ -267,7 +270,9 @@ fn resolve_llm_settings(
         supports_prompt_cache_key: profile
             .capabilities
             .supports_prompt_cache_key
-            .unwrap_or(false),
+            .unwrap_or_else(|| {
+                default_supports_prompt_cache_key(&profile.base_url, profile.wire_format)
+            }),
         supports_stream_usage: profile.capabilities.supports_stream_usage.unwrap_or(false),
         supports_strict_tool_use: profile
             .capabilities
@@ -914,5 +919,98 @@ mod tests {
         let effective = config.into_effective().unwrap();
         assert!(effective.llm.thinking.enabled);
         assert_eq!(effective.llm.thinking.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn default_prompt_cache_key_only_for_official_openai_and_anthropic_retains_one_hour_ttl() {
+        use crate::llm::{LlmClientConfig, PromptCacheRetention};
+
+        let cases = [
+            (
+                "https://api.openai.com/v1",
+                ProviderWireFormat::OpenAiResponses,
+                None,
+                None,
+                true,
+                None,
+            ),
+            (
+                "https://api.openai.com/v1",
+                ProviderWireFormat::OpenAiChatCompletions,
+                None,
+                None,
+                true,
+                None,
+            ),
+            (
+                "https://api.openai.com/v1",
+                ProviderWireFormat::OpenAiResponses,
+                Some(false),
+                None,
+                false,
+                None,
+            ),
+            (
+                "https://api.deepseek.com",
+                ProviderWireFormat::OpenAiChatCompletions,
+                None,
+                None,
+                false,
+                None,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                ProviderWireFormat::AnthropicMessages,
+                None,
+                None,
+                false,
+                None,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                ProviderWireFormat::AnthropicMessages,
+                None,
+                Some(PromptCacheRetention::OneHour),
+                false,
+                Some(PromptCacheRetention::OneHour),
+            ),
+        ];
+
+        for (base_url, wire_format, key, retention, expected_key, expected_retention) in cases {
+            let effective = Config {
+                profiles: vec![Profile {
+                    name: "p".into(),
+                    provider_kind: "openai".into(),
+                    base_url: base_url.into(),
+                    api_key: Some("sk-test".into()),
+                    wire_format,
+                    auth_scheme: ProviderAuthScheme::Bearer,
+                    capabilities: ProviderCapabilities {
+                        supports_prompt_cache_key: key,
+                        prompt_cache_retention: retention,
+                        ..ProviderCapabilities::default()
+                    },
+                    models: vec![ModelConfig {
+                        id: "m".into(),
+                        max_tokens: Some(4096),
+                        context_limit: Some(128000),
+                        model_options: None,
+                        thinking_capability: None,
+                    }],
+                }],
+                active_profile: "p".into(),
+                active_model: "m".into(),
+                ..Config::default()
+            }
+            .into_effective()
+            .unwrap();
+
+            assert_eq!(effective.llm.supports_prompt_cache_key, expected_key);
+            assert_eq!(effective.llm.prompt_cache_retention, expected_retention);
+            assert_eq!(
+                LlmClientConfig::from_llm_settings(&effective.llm).prompt_cache_retention(),
+                expected_retention
+            );
+        }
     }
 }

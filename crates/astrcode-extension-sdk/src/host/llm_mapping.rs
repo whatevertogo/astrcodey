@@ -65,7 +65,7 @@ pub fn llm_message_to_wire(message: LlmMessage) -> HostLlmMessage {
         content: message
             .content
             .into_iter()
-            .map(llm_content_to_wire)
+            .filter_map(llm_content_to_wire)
             .collect(),
         name: message.name,
         reasoning_content: message.reasoning_content,
@@ -90,40 +90,44 @@ fn llm_message_from_wire(message: HostLlmMessage) -> LlmMessage {
     }
 }
 
-fn llm_content_to_wire(content: LlmContent) -> HostLlmContent {
+fn llm_content_to_wire(content: LlmContent) -> Option<HostLlmContent> {
     match content {
-        LlmContent::Text { text } => HostLlmContent::Text { text },
+        LlmContent::Text { text } => Some(HostLlmContent::Text { text }),
         LlmContent::Image {
             base64,
             media_type,
             filename,
-        } => HostLlmContent::Image {
+        } => Some(HostLlmContent::Image {
             base64,
             media_type,
             filename,
-        },
+        }),
         LlmContent::ToolCall {
             call_id,
             name,
             arguments,
             raw_arguments,
             provider_call_id,
-        } => HostLlmContent::ToolCall {
+        } => Some(HostLlmContent::ToolCall {
             call_id,
             name,
             arguments,
             raw_arguments,
             provider_call_id,
-        },
+        }),
         LlmContent::ToolResult {
             tool_call_id,
             content,
             is_error,
-        } => HostLlmContent::ToolResult {
+        } => Some(HostLlmContent::ToolResult {
             tool_call_id,
             content,
             is_error,
-        },
+        }),
+        // 带签名/密文的思维块与延迟工具引用块只用于 provider 回放，不跨越 S5R 扩展边界。
+        LlmContent::Thinking { .. }
+        | LlmContent::RedactedThinking { .. }
+        | LlmContent::ToolReference { .. } => None,
     }
 }
 

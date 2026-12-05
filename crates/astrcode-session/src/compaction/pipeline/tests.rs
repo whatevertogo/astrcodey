@@ -151,6 +151,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
                         message_id: new_message_id(),
                         text: format!("old answer {index}"),
                         reasoning_content: None,
+                        thinking_blocks: Vec::new(),
                         outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                     },
                 )
@@ -185,6 +186,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
             hook_call,
             pre_hook_messages,
             tools: &[],
+            deferred_catalog: &[],
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
@@ -312,6 +314,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
                     message_id: new_message_id(),
                     text: format!("assistant {index}"),
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
                 },
             )
@@ -356,6 +359,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             hook_call,
             pre_hook_messages,
             tools: &[],
+            deferred_catalog: &[],
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
@@ -385,4 +389,119 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             .is_empty(),
         "cancelled compaction must not persist a TranscriptRewritten event"
     );
+}
+
+#[tokio::test]
+async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_on_ptl_fallback() {
+    use astrcode_context::compaction::CompactLlmRequest;
+    use astrcode_core::{
+        llm::{
+            LlmCachePolicy, LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest,
+            LlmRole, ModelLimits,
+        },
+        tool::{ToolDefinition, ToolOrigin},
+    };
+    use parking_lot::Mutex;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::request_compact_summary;
+
+    struct CapturingCompactLlm(Mutex<Vec<LlmRequest>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CapturingCompactLlm {
+        async fn generate_request(
+            &self,
+            request: LlmRequest,
+        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+            self.0.lock().push(request);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(LlmEvent::ContentDelta { delta: "ok".into() });
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "stop".into(),
+            });
+            Ok(rx)
+        }
+
+        fn supports_native_deferred_tools(&self) -> bool {
+            true
+        }
+
+        fn model_limits(&self) -> ModelLimits {
+            ModelLimits::testing(8192)
+        }
+    }
+
+    let tool = |name: &str| ToolDefinition {
+        name: name.into(),
+        description: name.into(),
+        parameters: serde_json::json!({"type": "object"}),
+        strict: false,
+        origin: ToolOrigin::Bundled,
+    };
+    let llm = Arc::new(CapturingCompactLlm(Mutex::new(Vec::new())));
+    let visible = vec![tool("read"), tool("mcp__a")];
+    let deferred_catalog = vec![tool("mcp__a"), tool("mcp__b")];
+    let messages = vec![
+        LlmMessage::user("hi"),
+        LlmMessage {
+            role: LlmRole::Tool,
+            content: vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "c1".into(),
+                    content: "loaded".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__a".into(),
+                },
+            ],
+            name: None,
+            reasoning_content: None,
+        },
+        LlmMessage::user("compact prompt"),
+    ];
+
+    request_compact_summary(
+        llm.clone(),
+        CompactLlmRequest {
+            messages: messages.clone(),
+            durable_prefix_len: Some(2),
+        },
+        visible.clone(),
+        deferred_catalog.clone(),
+        512,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    request_compact_summary(
+        llm.clone(),
+        CompactLlmRequest {
+            messages,
+            durable_prefix_len: None,
+        },
+        visible,
+        deferred_catalog,
+        512,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let captured = llm.0.lock();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].tools.len(), 1);
+    assert_eq!(captured[0].tools[0].name, "read");
+    assert_eq!(captured[0].deferred_tools.len(), 2);
+    assert_eq!(
+        captured[0].cache_policy,
+        LlmCachePolicy::ConversationPrefix {
+            durable_prefix_len: 2,
+        }
+    );
+    assert!(captured[1].tools.is_empty());
+    assert!(captured[1].deferred_tools.is_empty());
+    assert_eq!(captured[1].cache_policy, LlmCachePolicy::FullConversation);
 }

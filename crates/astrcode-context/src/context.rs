@@ -131,13 +131,12 @@ impl ContextSnapshot {
         provider_visible_shared_messages(request)
     }
 
-    /// 估算由本 snapshot 直接组装的请求的输入 token,不物化请求 Vec。
+    /// 估算由本 snapshot 直接组装的请求的输入 token，不物化请求 Vec。
     ///
-    /// 与 [`Self::estimate_input_tokens`] 的锚点快路径等价:请求由 snapshot
-    /// 自身构建时前缀必然匹配,跳过了物化后的前缀验证。
-    ///
-    /// `tools_tokens` 由调用方按可见工具集 memo 后传入(由
-    /// `estimate_tool_definition_tokens` 预先计算)。
+    /// 与 [`Self::estimate_input_tokens`] 的锚点快路径等价：请求由 snapshot
+    /// 自身构建时前缀必然匹配，跳过物化后的前缀验证。命中 provider usage 锚点时，
+    /// 锚点已涵盖 `system_prompt`、`tools` 与已覆盖消息，仅累加新增尾部消息，
+    /// 避免把已计入锚点的 `tools_tokens` 重复相加。
     pub fn estimate_own_input_tokens(
         &self,
         tools_tokens: usize,
@@ -165,11 +164,9 @@ impl ContextSnapshot {
             .saturating_add(estimate_provider_message_tokens(
                 trailing_messages.iter().map(|message| message.as_ref()),
             ))
-            // 与 estimate_input_tokens 相同:再次计入工具是有意的保守上界。
-            .saturating_add(tools_tokens)
     }
 
-    /// 估算最终 provider 请求输入。优先复用最近 provider usage，仅估算新增尾部。
+    /// 估算最终 provider 请求输入。优先复用最近 provider usage，仅估算新增尾部消息。
     pub fn estimate_input_tokens(
         &self,
         request_messages: &[Arc<LlmMessage>],
@@ -213,9 +210,6 @@ impl ContextSnapshot {
             .saturating_add(estimate_provider_message_tokens(
                 trailing_messages.iter().map(|message| message.as_ref()),
             ))
-            // Provider usage 已包含上一请求的工具；再次计入当前工具是有意的保守上界，
-            // 同时覆盖 turn 中 deferred tool 激活或工具目录热更新。
-            .saturating_add(tools_tokens)
     }
 }
 
@@ -341,6 +335,11 @@ mod tests {
             .saturating_add(tools_tokens);
         assert!(anchored > 655_859);
         assert!(anchored > local);
+        // 锚点已涵盖工具定义，不应重复累加 tools_tokens。
+        assert_eq!(
+            snapshot.estimate_own_input_tokens(tools_tokens, 1_000_000),
+            655_859
+        );
         assert_eq!(
             snapshot.estimate_input_tokens(&request_messages, tools_tokens, 200_000),
             local

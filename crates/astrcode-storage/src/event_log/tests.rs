@@ -83,6 +83,7 @@ async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contra
                 message_id: "message-1".into(),
                 text: "done".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ),

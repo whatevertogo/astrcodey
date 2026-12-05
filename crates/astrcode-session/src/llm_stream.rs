@@ -3,7 +3,7 @@
 use astrcode_context::is_prompt_too_long_message;
 use astrcode_core::{
     event::{AssistantAttemptOutcome, DurableEventPayload, LiveEventPayload, TurnCompletionReason},
-    llm::{LlmError, LlmEvent, LlmTokenUsage},
+    llm::{LlmError, LlmEvent, LlmTokenUsage, ThinkingBlock},
     types::*,
 };
 use tokio::sync::mpsc;
@@ -36,6 +36,7 @@ pub(crate) struct StreamResponse {
     pub(crate) message_id: MessageId,
     pub(crate) text: String,
     pub(crate) reasoning_content: String,
+    pub(crate) thinking_blocks: Vec<ThinkingBlock>,
     pub(crate) tool_calls: Vec<StreamedToolCall>,
     pub(crate) usage: Option<LlmTokenUsage>,
 }
@@ -46,6 +47,7 @@ impl StreamResponse {
             message_id,
             text: String::new(),
             reasoning_content: String::new(),
+            thinking_blocks: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
         }
@@ -60,6 +62,7 @@ impl StreamResponse {
         let reasoning_content = non_empty_reasoning_content(self.reasoning_content.clone());
         let payload = if self.text.is_empty()
             && reasoning_content.is_none()
+            && self.thinking_blocks.is_empty()
             && (self.tool_calls.is_empty() || outcome != AssistantAttemptOutcome::Completed)
         {
             DurableEventPayload::AssistantAttemptSettled {
@@ -71,6 +74,7 @@ impl StreamResponse {
                 message_id: self.message_id.clone(),
                 text: self.text.clone(),
                 reasoning_content,
+                thinking_blocks: self.thinking_blocks.clone(),
                 outcome,
             }
         };
@@ -188,6 +192,7 @@ pub(crate) async fn consume_llm_stream(
                 },
                 LlmEvent::ContentDelta { delta } => consumer.handle_content_delta(delta),
                 LlmEvent::ThinkingDelta { delta } => consumer.handle_thinking_delta(delta),
+                LlmEvent::ThinkingBlock { block } => consumer.handle_thinking_block(block),
                 LlmEvent::ToolCallStart {
                     call_id,
                     name,
@@ -275,6 +280,10 @@ impl StreamConsumer<'_> {
                 message_id: self.response.message_id.clone(),
                 delta: astrcode_core::event::AssistantDelta::Reasoning(delta),
             });
+    }
+
+    fn handle_thinking_block(&mut self, block: ThinkingBlock) {
+        self.response.thinking_blocks.push(block);
     }
 
     fn handle_tool_call_start(
@@ -568,6 +577,7 @@ mod tests {
                         text,
                         reasoning_content,
                         outcome,
+                        ..
                     } => {
                         assert!(visible);
                         assert_eq!(id, &message_id);

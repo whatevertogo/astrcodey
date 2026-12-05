@@ -5,14 +5,76 @@
 
 use std::sync::Arc;
 
-use astrcode_core::{llm::*, tool::ToolDefinition};
+use astrcode_core::{config::provider_catalog::url_host, llm::*, tool::ToolDefinition};
 use tokio::sync::mpsc;
 
 use crate::{
-    common::{ConnectionSnapshot, HttpPostRequest, build_client, spawn_stream_task},
+    common::{
+        ConnectionSnapshot, HttpPostRequest, append_comma_header, build_client, spawn_stream_task,
+    },
     strict_tools::{StrictToolProvider, prepare_strict_tools},
     wire::anthropic as anthropic_wire,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnthropicDeferredToolsSupport {
+    Unsupported,
+    /// 官方 Anthropic Messages API（Claude 4.5+）：发送 `defer_loading` + `tool_reference` + beta
+    /// 头。
+    AnthropicBeta,
+    /// DeepSeek 官方 Anthropic Messages API（`deepseek-flash`）：原生支持 `defer_loading` +
+    /// `tool_reference`。
+    Native,
+}
+
+fn resolve_deferred_tools_support(base_url: &str, model_id: &str) -> AnthropicDeferredToolsSupport {
+    let Some(host) = url_host(base_url) else {
+        return AnthropicDeferredToolsSupport::Unsupported;
+    };
+    if host.eq_ignore_ascii_case("api.anthropic.com") && is_claude_4_5_or_newer(model_id) {
+        AnthropicDeferredToolsSupport::AnthropicBeta
+    } else if host.eq_ignore_ascii_case("api.deepseek.com") && is_deepseek_flash(model_id) {
+        AnthropicDeferredToolsSupport::Native
+    } else {
+        AnthropicDeferredToolsSupport::Unsupported
+    }
+}
+
+fn is_claude_4_5_or_newer(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    if !lower.contains("claude") {
+        return false;
+    }
+    let parts: Vec<&str> = lower.split(['-', '.', '_', '/', ':']).collect();
+    let Some(claude_idx) = parts.iter().position(|part| *part == "claude") else {
+        return false;
+    };
+    let Some((offset, major)) = parts[claude_idx + 1..]
+        .iter()
+        .enumerate()
+        .find_map(|(i, part)| part.parse::<u32>().ok().map(|n| (i, n)))
+    else {
+        return false;
+    };
+    if major > 4 {
+        return true;
+    }
+    if major < 4 {
+        return false;
+    }
+    // 跳过 8 位日期后缀（如 `claude-sonnet-4-20250514`），只把两位以内数字视作次版本号。
+    let minor = parts
+        .get(claude_idx + 1 + offset + 1)
+        .and_then(|part| part.parse::<u32>().ok())
+        .filter(|n| *n < 100)
+        .unwrap_or(0);
+    minor >= 5
+}
+
+fn is_deepseek_flash(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.starts_with("deepseek-") && lower.contains("flash")
+}
 
 pub(crate) struct AnthropicProvider {
     config: LlmClientConfig,
@@ -51,6 +113,7 @@ impl AnthropicProvider {
     fn wire_config(
         &self,
         max_output_tokens: Option<usize>,
+        cache_policy: LlmCachePolicy,
     ) -> anthropic_wire::AnthropicRequestConfig<'_> {
         anthropic_wire::AnthropicRequestConfig {
             model_id: &self.model_id,
@@ -58,22 +121,31 @@ impl AnthropicProvider {
                 .model_limits_val
                 .effective_output_cap(max_output_tokens),
             supports_strict_tool_use: self.config.supports_strict_tool_use,
+            prompt_cache_retention: self.config.prompt_cache_retention(),
+            cache_policy,
             thinking: &self.config.thinking,
             thinking_capability: self.config.effective_thinking_capability(),
         }
+    }
+
+    fn deferred_tools_support(&self) -> AnthropicDeferredToolsSupport {
+        resolve_deferred_tools_support(&self.config.base_url, &self.model_id)
     }
 
     fn build_request_body(
         &self,
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
+        deferred_tools: &[ToolDefinition],
         max_output_tokens: Option<usize>,
+        cache_policy: LlmCachePolicy,
         stream: bool,
     ) -> Result<serde_json::Value, LlmError> {
         anthropic_wire::build_request_body(
-            self.wire_config(max_output_tokens),
+            self.wire_config(max_output_tokens, cache_policy),
             messages,
             tools,
+            deferred_tools,
             stream,
         )
     }
@@ -83,7 +155,11 @@ impl AnthropicProvider {
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
     ) -> serde_json::Value {
-        anthropic_wire::build_count_tokens_body(self.wire_config(None), messages, tools)
+        anthropic_wire::build_count_tokens_body(
+            self.wire_config(None, LlmCachePolicy::FullConversation),
+            messages,
+            tools,
+        )
     }
 
     /// count_tokens（JSON）路径用的连接快照：基础头 + 重试策略，附 Anthropic 版本头。
@@ -108,17 +184,41 @@ impl LlmProvider for AnthropicProvider {
         let LlmRequest {
             messages,
             mut tools,
+            mut deferred_tools,
             max_output_tokens,
+            cache_policy,
         } = request;
         prepare_strict_tools(
             &mut tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
-        let request_body = self.build_request_body(&messages, &tools, max_output_tokens, true)?;
+        prepare_strict_tools(
+            &mut deferred_tools,
+            self.config.supports_strict_tool_use,
+            StrictToolProvider::Anthropic,
+        )?;
+        let request_body = self.build_request_body(
+            &messages,
+            &tools,
+            &deferred_tools,
+            max_output_tokens,
+            cache_policy,
+            true,
+        )?;
         let endpoint = self.endpoint();
         let client = self.client.clone();
-        let snapshot = ConnectionSnapshot::from_config(&self.config);
+        let mut snapshot = ConnectionSnapshot::from_config(&self.config);
+        if self.deferred_tools_support() == AnthropicDeferredToolsSupport::AnthropicBeta
+            && !tools.is_empty()
+            && !deferred_tools.is_empty()
+        {
+            append_comma_header(
+                &mut snapshot.headers,
+                "anthropic-beta",
+                anthropic_wire::body::ANTHROPIC_ADVANCED_TOOL_USE_BETA,
+            );
+        }
 
         let tx_stream = tx.clone();
         spawn_stream_task(
@@ -186,6 +286,10 @@ impl LlmProvider for AnthropicProvider {
         1
     }
 
+    fn supports_native_deferred_tools(&self) -> bool {
+        self.deferred_tools_support() != AnthropicDeferredToolsSupport::Unsupported
+    }
+
     fn model_limits(&self) -> ModelLimits {
         self.model_limits_val.clone()
     }
@@ -210,7 +314,14 @@ mod tests {
         )
         .unwrap();
         let body = provider
-            .build_request_body(&[Arc::new(LlmMessage::user("hi"))], &[], Some(123), true)
+            .build_request_body(
+                &[Arc::new(LlmMessage::user("hi"))],
+                &[],
+                &[],
+                Some(123),
+                LlmCachePolicy::FullConversation,
+                true,
+            )
             .unwrap();
         assert_eq!(body["max_tokens"], 123);
 
@@ -313,5 +424,63 @@ mod tests {
 
         assert_eq!(make_provider(false).minimum_output_tokens(), 1);
         assert_eq!(make_provider(true).minimum_output_tokens(), 4097);
+    }
+
+    #[test]
+    fn deferred_tools_support_matrix_only_enables_verified_endpoints_and_models() {
+        let cases = [
+            (
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-4-5-20250929",
+                AnthropicDeferredToolsSupport::AnthropicBeta,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-opus-4-6",
+                AnthropicDeferredToolsSupport::AnthropicBeta,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-4-20250514",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-opus-4-1-20250805",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-3-7-sonnet-20250219",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://api.deepseek.com/anthropic",
+                "deepseek-flash",
+                AnthropicDeferredToolsSupport::Native,
+            ),
+            (
+                "https://api.deepseek.com/anthropic",
+                "deepseek-v4-flash",
+                AnthropicDeferredToolsSupport::Native,
+            ),
+            (
+                "https://api.deepseek.com/anthropic",
+                "deepseek-v4-pro",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+            (
+                "https://proxy.example.com/v1",
+                "claude-opus-4-6",
+                AnthropicDeferredToolsSupport::Unsupported,
+            ),
+        ];
+        for (base_url, model_id, expected) in cases {
+            assert_eq!(
+                resolve_deferred_tools_support(base_url, model_id),
+                expected,
+                "{base_url} / {model_id}"
+            );
+        }
     }
 }

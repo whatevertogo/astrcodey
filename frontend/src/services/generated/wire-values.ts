@@ -12,6 +12,7 @@ export const MESSAGE_ROLES = ["system","user","assistant","tool"] as const
 export const EXTENSION_HTTP_METHODS = ["GET","POST","PUT","PATCH","DELETE"] as const
 export const PROVIDER_WIRE_FORMATS = ["openai_chat_completions","openai_responses","anthropic_messages"] as const
 export const PROVIDER_AUTH_SCHEMES = ["none","bearer","x_api_key"] as const
+export const PROMPT_CACHE_RETENTIONS = ["in_memory","1h","24h"] as const
 export const AGENT_SESSION_STATUSES = ["running","completed","failed"] as const
 export const EXTENSION_CAPABILITIES = ["session_control","session_command","session_inspect","public_http","authenticated_http","public_http_dispatch","model","session_history","emit_custom_events","consume_custom_events","workspace_read","workspace_write","workspace_sensitive_paths","tool_result_read","process_spawn","network_client","provider_request","input_delivery","tool_intercept","turn_continuation_control","live_conversation"] as const
 export const TOOL_ORIGINS = ["bundled","extension"] as const

@@ -81,6 +81,8 @@ function isDraftModified(
     draft.apiKey.trim().length > 0 ||
     draft.clearApiKey ||
     draft.capabilities.promptCacheKey !== saved.capabilities.promptCacheKey ||
+    (draft.capabilities.promptCacheRetention ?? null) !==
+      (saved.capabilities.promptCacheRetention ?? null) ||
     draft.capabilities.streamUsage !== saved.capabilities.streamUsage ||
     draft.capabilities.strictToolUse !== saved.capabilities.strictToolUse
   ) {
@@ -511,6 +513,7 @@ export function ProviderWorkbench({
         hasSavedApiKey: false,
         capabilities: {
           promptCacheKey: spec.capabilities.promptCacheKey,
+          promptCacheRetention: null,
           streamUsage: spec.capabilities.streamUsage,
           strictToolUse: spec.capabilities.strictToolUse,
         },
@@ -538,6 +541,7 @@ export function ProviderWorkbench({
       hasSavedApiKey: false,
       capabilities: {
         promptCacheKey: false,
+        promptCacheRetention: null,
         streamUsage: false,
         strictToolUse: false,
       },

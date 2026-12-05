@@ -26,6 +26,7 @@ struct ForkCreationInput {
     source_cursor: Cursor,
     first_user_message: Option<String>,
     messages: Vec<TranscriptMessage>,
+    activated_deferred_tools: Vec<String>,
     input_token_anchor: Option<ContextTokenAnchor>,
     source_extension: Option<String>,
 }
@@ -56,38 +57,50 @@ impl SessionManager {
 
         let fork_cursor = at_cursor.cloned().unwrap_or_else(|| source_model.cursor());
 
-        let (transcript_messages, first_user_message, input_token_anchor) = if at_cursor.is_some() {
-            let events = self.event_store.replay_events(source_id).await?;
-            let truncated_seq: u64 = fork_cursor
-                .parse()
-                .map_err(|_| SessionManagerError::InvalidCursor(fork_cursor.clone()))?;
-            let truncated_events: Vec<_> = events
-                .into_iter()
-                .filter(|event| event.seq <= truncated_seq)
-                .collect();
-            let truncated_model =
-                astrcode_session_projection::replay(source_id.clone(), &truncated_events)?;
-            let first_user_message = truncated_model.first_user_message().map(str::to_owned);
-            let input_token_anchor = if truncated_model.identity.model_id
-                == source_model.identity.model_id
-                && truncated_model.system_prompt.text == source_model.system_prompt.text
-            {
-                truncated_model.model_context.usage
+        let (transcript_messages, first_user_message, activated_deferred_tools, input_token_anchor) =
+            if at_cursor.is_some() {
+                let events = self.event_store.replay_events(source_id).await?;
+                let truncated_seq: u64 = fork_cursor
+                    .parse()
+                    .map_err(|_| SessionManagerError::InvalidCursor(fork_cursor.clone()))?;
+                let truncated_events: Vec<_> = events
+                    .into_iter()
+                    .filter(|event| event.seq <= truncated_seq)
+                    .collect();
+                let truncated_model =
+                    astrcode_session_projection::replay(source_id.clone(), &truncated_events)?;
+                let first_user_message = truncated_model.first_user_message().map(str::to_owned);
+                let input_token_anchor = if truncated_model.identity.model_id
+                    == source_model.identity.model_id
+                    && truncated_model.system_prompt.text == source_model.system_prompt.text
+                    && truncated_model.model_context.usage_deferred_tool_count
+                        == truncated_model.model_context.activated_deferred_tools.len()
+                {
+                    truncated_model.model_context.usage
+                } else {
+                    None
+                };
+                (
+                    truncated_model.model_context.messages,
+                    first_user_message,
+                    truncated_model.model_context.activated_deferred_tools,
+                    input_token_anchor,
+                )
             } else {
-                None
+                let input_token_anchor = if source_model.model_context.usage_deferred_tool_count
+                    == source_model.model_context.activated_deferred_tools.len()
+                {
+                    source_model.model_context.usage.clone()
+                } else {
+                    None
+                };
+                (
+                    source_model.model_context.messages.clone(),
+                    source_model.first_user_message().map(str::to_owned),
+                    source_model.model_context.activated_deferred_tools.clone(),
+                    input_token_anchor,
+                )
             };
-            (
-                truncated_model.model_context.messages,
-                first_user_message,
-                input_token_anchor,
-            )
-        } else {
-            (
-                source_model.model_context.messages.clone(),
-                source_model.first_user_message().map(str::to_owned),
-                source_model.model_context.usage.clone(),
-            )
-        };
 
         let input = ForkCreationInput {
             source_id: source_id.clone(),
@@ -108,6 +121,7 @@ impl SessionManager {
             },
             source_cursor: fork_cursor,
             first_user_message,
+            activated_deferred_tools,
             input_token_anchor,
             messages: transcript_messages
                 .into_iter()
@@ -158,6 +172,7 @@ impl SessionManager {
             source_cursor,
             first_user_message,
             messages,
+            activated_deferred_tools,
             input_token_anchor,
             source_extension,
         } = input;
@@ -199,6 +214,27 @@ impl SessionManager {
                 return Err(error.into());
             },
         };
+
+        if !activated_deferred_tools.is_empty()
+            && let Err(error) = session
+                .emit_durable(
+                    None,
+                    DurableEventPayload::DeferredToolsActivated {
+                        call_id: None,
+                        tool_names: activated_deferred_tools,
+                    },
+                )
+                .await
+        {
+            self.compensate_failed_fork_creation(
+                &source_id,
+                &session,
+                &error,
+                FailedForkCreationStage::Persisted,
+            )
+            .await;
+            return Err(error.into());
+        }
 
         if let Err(error) = session
             .emit_durable(

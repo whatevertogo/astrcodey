@@ -499,6 +499,7 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
                 message_id: new_message_id(),
                 text: "checking".into(),
                 reasoning_content: Some("reasoning".into()),
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ),
@@ -814,6 +815,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
                 message_id: new_message_id(),
                 text: "running tools".into(),
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
             },
         ),
@@ -1219,6 +1221,7 @@ fn assistant_message(seq: u64, session_id: &SessionId, text: &str) -> StoredEven
             message_id: new_message_id(),
             text: text.into(),
             reasoning_content: None,
+            thinking_blocks: Vec::new(),
             outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
         },
     )
