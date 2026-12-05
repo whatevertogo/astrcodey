@@ -187,10 +187,8 @@ mod tests {
             let with_tail = context_snapshot(&model);
             assert!(with_tail.estimate_own_input_tokens(0, 200_000) > 180_400);
         }
-    }
 
-    #[test]
-    fn usage_anchor_folds_only_unanchored_deferred_tools() {
+        // 刚激活未锚定 deferred 工具仅叠加新增工具增量，下一步重新锚定后归零。
         let mut model = sample_model();
         model.model_context.usage = Some(ContextTokenAnchor {
             context_tokens: 180_000,
@@ -199,31 +197,28 @@ mod tests {
         });
         model.model_context.activated_deferred_tools = vec!["mcp__old".into(), "mcp__new".into()];
         model.model_context.usage_deferred_tool_count = 1;
-
         let tool = |name: &str, desc: &str| ToolDefinition {
             name: name.into(),
             description: desc.into(),
-            parameters: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            parameters: serde_json::json!({"type": "object"}),
             strict: false,
             origin: astrcode_core::tool::ToolOrigin::Bundled,
         };
-        let old_tool = tool("mcp__old", "already anchored");
-        let new_tool = tool("mcp__new", &"newly activated schema ".repeat(40));
-        let visible = [old_tool.clone(), new_tool.clone()];
-        let new_tokens = estimate_tool_definition_tokens(&[&new_tool]);
+        let visible = [
+            tool("mcp__old", "old"),
+            tool("mcp__new", &"new ".repeat(40)),
+        ];
+        let new_tokens = estimate_tool_definition_tokens(&[&visible[1]]);
         let all_tokens = estimate_tool_definition_tokens(&visible);
-
-        let unanchored = context_snapshot_for_tools(&model, &visible);
         assert_eq!(
-            unanchored.estimate_own_input_tokens(all_tokens, 200_000),
+            context_snapshot_for_tools(&model, &visible)
+                .estimate_own_input_tokens(all_tokens, 200_000),
             180_000 + new_tokens
         );
-
-        // 下一步 usage 重新锚定后，不再叠加新增工具增量。
         model.model_context.usage_deferred_tool_count = 2;
-        let anchored = context_snapshot_for_tools(&model, &visible);
         assert_eq!(
-            anchored.estimate_own_input_tokens(all_tokens, 200_000),
+            context_snapshot_for_tools(&model, &visible)
+                .estimate_own_input_tokens(all_tokens, 200_000),
             180_000
         );
     }

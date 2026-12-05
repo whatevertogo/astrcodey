@@ -342,24 +342,13 @@ mod tests {
 
     #[test]
     fn split_native_deferred_tools_keeps_wire_tools_static_until_compacted() {
-        let catalog = vec![def("mcp__a"), def("mcp__b")];
-        let base_visible = vec![def("read"), def("tool_search_tool")];
-        let active_visible = vec![def("read"), def("tool_search_tool"), def("mcp__b")];
-
-        // 1. 首轮未激活：常驻工具进 eager，全部延迟工具进 deferred。
-        let (e1, d1) = split_native_deferred_tools(&base_visible, &catalog, &[]);
-        assert_eq!(
-            e1.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["read", "tool_search_tool"]
-        );
-        assert_eq!(
-            d1.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["mcp__a", "mcp__b"]
-        );
-
-        // 2. 激活 mcp__b 且消息含 ToolReference：顶层 eager 与 deferred
-        //    与首轮完全一致（零破缓存）。
-        let msg_with_ref = Arc::new(LlmMessage {
+        let catalog = [def("mcp__a"), def("mcp__b")];
+        let base = [def("read"), def("tool_search_tool")];
+        let active = [def("read"), def("tool_search_tool"), def("mcp__b")];
+        let names = |list: Vec<ToolDefinition>| -> Vec<String> {
+            list.into_iter().map(|t| t.name).collect()
+        };
+        let ref_msg = Arc::new(LlmMessage {
             role: astrcode_core::llm::LlmRole::Tool,
             content: vec![
                 LlmContent::ToolResult {
@@ -374,29 +363,20 @@ mod tests {
             name: None,
             reasoning_content: None,
         });
-        let (e2, d2) = split_native_deferred_tools(&active_visible, &catalog, &[msg_with_ref]);
-        assert_eq!(
-            e2.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["read", "tool_search_tool"]
-        );
-        assert_eq!(
-            d2.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["mcp__a", "mcp__b"]
-        );
 
-        // 3. compact 清掉历史 ToolReference 后：已激活的 mcp__b 提升到 eager，避免丢失 schema。
+        let (e1, d1) = split_native_deferred_tools(&base, &catalog, &[]);
+        let (e2, d2) = split_native_deferred_tools(&active, &catalog, &[ref_msg]);
         let (e3, d3) = split_native_deferred_tools(
-            &active_visible,
+            &active,
             &catalog,
             &[Arc::new(LlmMessage::user("summary"))],
         );
-        assert_eq!(
-            e3.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["read", "tool_search_tool", "mcp__b"]
-        );
-        assert_eq!(
-            d3.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["mcp__a"]
-        );
+
+        assert_eq!(names(e1), vec!["read", "tool_search_tool"]);
+        assert_eq!(names(d1), vec!["mcp__a", "mcp__b"]);
+        assert_eq!(names(e2), vec!["read", "tool_search_tool"]);
+        assert_eq!(names(d2), vec!["mcp__a", "mcp__b"]);
+        assert_eq!(names(e3), vec!["read", "tool_search_tool", "mcp__b"]);
+        assert_eq!(names(d3), vec!["mcp__a"]);
     }
 }

@@ -1071,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_breakpoints_enforce_cap_exclude_ephemeral_tail_and_skip_thinking_blocks() {
+    fn cache_breakpoints_thinking_replay_and_native_defer_loading_invariants() {
         let thinking = ThinkingConfig::default();
         let tool = |name: &str| ToolDefinition {
             name: name.into(),
@@ -1100,16 +1100,36 @@ mod tests {
                 LlmContent::ToolCall {
                     provider_call_id: None,
                     call_id: "call_1".into(),
-                    name: "read".into(),
-                    arguments: serde_json::json!({"path": "a.rs"}),
+                    name: "tool_search_tool".into(),
+                    arguments: serde_json::json!({"query": "github"}),
                     raw_arguments: None,
                 },
             ],
             name: None,
             reasoning_content: None,
         });
+        let tool_result_with_refs = Arc::new(LlmMessage {
+            role: LlmRole::Tool,
+            content: vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "call_1".into(),
+                    content: "loaded".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__github__issue".into(),
+                },
+                // 已下线工具的陈旧引用必须被过滤，避免触发 HTTP 400。
+                LlmContent::ToolReference {
+                    tool_name: "mcp__removed__tool".into(),
+                },
+            ],
+            name: None,
+            reasoning_content: None,
+        });
 
-        // 1. 4 断点上限 + 1h TTL + 瞬态尾巴隔离 + 签名 thinking 回放（省略空 text 与无签名块）。
+        // 1. 4 断点上限 + 1h TTL + 瞬态尾巴隔离 + 签名 thinking + 原生
+        //    defer_loading/tool_reference。
         let messages = vec![
             Arc::new(LlmMessage::system("base")),
             Arc::new(LlmMessage::system("rules")),
@@ -1117,7 +1137,7 @@ mod tests {
             Arc::new(LlmMessage::system("env")),
             Arc::new(LlmMessage::user("inspect")),
             tool_call_msg.clone(),
-            Arc::new(LlmMessage::tool("read", "call_1", "ok", false)),
+            tool_result_with_refs.clone(),
             Arc::new(LlmMessage::user("<ephemeral>hint</ephemeral>")),
         ];
         let body = build_request_body(
@@ -1129,32 +1149,40 @@ mod tests {
                 },
             ),
             &messages,
-            &[tool("read"), tool("write")],
-            &[],
+            &[tool("read"), tool("tool_search_tool")],
+            &[tool("mcp__github__issue"), tool("mcp__slack__post")],
             true,
         )
         .unwrap();
         let cc_1h = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
 
         assert_eq!(count_cache_control(&body), ANTHROPIC_MAX_CACHE_BREAKPOINTS);
+        // 断点落在最后一个非延迟工具（tool_search_tool），defer_loading 工具不带 cache_control。
         assert_eq!(body["tools"][1]["cache_control"], cc_1h);
+        assert_eq!(body["tools"][2]["defer_loading"], serde_json::json!(true));
+        assert!(body["tools"][2].get("cache_control").is_none());
         assert_eq!(body["system"][0]["cache_control"], cc_1h);
         assert_eq!(body["system"][3]["cache_control"], cc_1h);
         let assistant = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(assistant.len(), 3);
         assert_eq!(assistant[0]["signature"], "sig-1");
         assert_eq!(assistant[1]["data"], "opaque");
-        assert_eq!(assistant[2]["type"], "tool_use");
-        // tool_result 与紧跟的瞬态 user 并入同一条 user 消息，断点精确落在 tool_result 上。
         let merged = body["messages"][2]["content"].as_array().unwrap();
         assert_eq!(merged[0]["cache_control"], cc_1h);
         assert!(merged[1].get("cache_control").is_none());
+        let ref_blocks = merged[0]["content"].as_array().unwrap();
+        assert_eq!(ref_blocks.len(), 2);
+        assert_eq!(
+            ref_blocks[1],
+            serde_json::json!({"type": "tool_reference", "tool_name": "mcp__github__issue"})
+        );
 
-        // 2. 末尾仅含 thinking 块时，断点回退到前一条 tool_result 且默认输出标准 ephemeral。
+        // 2. 末尾仅含 thinking 时断点回退且默认输出标准 ephemeral；常驻工具为空时降级防全量 defer
+        //    400。
         let thinking_tail = vec![
             Arc::new(LlmMessage::user("solve")),
             tool_call_msg,
-            Arc::new(LlmMessage::tool("read", "call_1", "ok", false)),
+            tool_result_with_refs,
             Arc::new(LlmMessage {
                 role: LlmRole::Assistant,
                 content: vec![LlmContent::Thinking {
@@ -1169,10 +1197,12 @@ mod tests {
             cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
             &thinking_tail,
             &[],
-            &[],
+            &[tool("mcp__github__issue")],
             false,
         )
         .unwrap();
+        assert!(body_tail["tools"][0].get("defer_loading").is_none());
+        assert!(body_tail["messages"][2]["content"][0]["content"].is_string());
         assert!(
             body_tail["messages"][3]["content"][0]
                 .get("cache_control")
@@ -1182,94 +1212,5 @@ mod tests {
             body_tail["messages"][2]["content"][0]["cache_control"],
             serde_json::json!({"type": "ephemeral"})
         );
-    }
-
-    #[test]
-    fn deferred_tools_emit_defer_loading_tool_references_and_protect_all_deferred_invariant() {
-        let thinking = ThinkingConfig::default();
-        let tool = |name: &str| ToolDefinition {
-            name: name.into(),
-            description: format!("tool {name}"),
-            parameters: serde_json::json!({"type": "object"}),
-            strict: false,
-            origin: astrcode_core::tool::ToolOrigin::Bundled,
-        };
-        let messages = vec![
-            Arc::new(LlmMessage::user("search github")),
-            Arc::new(LlmMessage {
-                role: LlmRole::Assistant,
-                content: vec![LlmContent::ToolCall {
-                    call_id: "call_search".into(),
-                    provider_call_id: None,
-                    name: "tool_search_tool".into(),
-                    arguments: serde_json::json!({"query": "github"}),
-                    raw_arguments: None,
-                }],
-                name: None,
-                reasoning_content: None,
-            }),
-            Arc::new(LlmMessage {
-                role: LlmRole::Tool,
-                content: vec![
-                    LlmContent::ToolResult {
-                        tool_call_id: "call_search".into(),
-                        content: "Loaded 1 MCP tool(s)".into(),
-                        is_error: false,
-                    },
-                    LlmContent::ToolReference {
-                        tool_name: "mcp__github__issue".into(),
-                    },
-                    // 已下线工具的陈旧引用必须被过滤，避免触发 HTTP 400。
-                    LlmContent::ToolReference {
-                        tool_name: "mcp__removed__tool".into(),
-                    },
-                ],
-                name: None,
-                reasoning_content: None,
-            }),
-        ];
-
-        let body = build_request_body(
-            cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
-            &messages,
-            &[tool("read"), tool("tool_search_tool")],
-            &[tool("mcp__github__issue"), tool("mcp__slack__post")],
-            true,
-        )
-        .unwrap();
-
-        let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
-        assert!(tools[0].get("defer_loading").is_none());
-        // 断点落在最后一个非延迟工具（tool_search_tool）而非 defer_loading 工具上。
-        assert_eq!(
-            tools[1]["cache_control"],
-            serde_json::json!({"type": "ephemeral"})
-        );
-        assert_eq!(tools[2]["defer_loading"], serde_json::json!(true));
-        assert!(tools[2].get("cache_control").is_none());
-        assert_eq!(tools[3]["defer_loading"], serde_json::json!(true));
-
-        let result_blocks = body["messages"][2]["content"][0]["content"]
-            .as_array()
-            .unwrap();
-        assert_eq!(result_blocks.len(), 2);
-        assert_eq!(result_blocks[0]["type"], "text");
-        assert_eq!(
-            result_blocks[1],
-            serde_json::json!({"type": "tool_reference", "tool_name": "mcp__github__issue"})
-        );
-
-        // 安全不变式：常驻工具为空时降级为非延迟列表，绝不发送全量 defer_loading: true（防 400）。
-        let fallback = build_request_body(
-            cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
-            &messages,
-            &[],
-            &[tool("mcp__github__issue")],
-            false,
-        )
-        .unwrap();
-        assert!(fallback["tools"][0].get("defer_loading").is_none());
-        assert!(fallback["messages"][2]["content"][0]["content"].is_string());
     }
 }

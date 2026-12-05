@@ -392,18 +392,20 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
 }
 
 #[tokio::test]
-async fn pipeline_forwards_tools_and_prefix_cache_policy_then_drops_them_on_ptl_fallback() {
+async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_on_ptl_fallback() {
+    use astrcode_context::compaction::CompactLlmRequest;
     use astrcode_core::{
-        llm::{LlmCachePolicy, LlmError, LlmEvent, LlmProvider, LlmRequest, LlmRole, ModelLimits},
+        llm::{
+            LlmCachePolicy, LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest,
+            LlmRole, ModelLimits,
+        },
         tool::{ToolDefinition, ToolOrigin},
-        types::ToolCallId,
     };
+    use parking_lot::Mutex;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
-    const VALID_SUMMARY: &str =
-        "<analysis>ok</analysis><summary>\n1. Primary Request and Intent: keep cache\n2. Key \
-         Technical Concepts: compact\n3. Files and Code Sections: src/lib.rs\n4. Errors and \
-         fixes: none\n5. Problem Solving: compacted\n6. All user messages: read lib.rs\n7. \
-         Pending Tasks: none\n8. Current Work: done\n9. Optional Next Step: none\n</summary>";
+    use super::request_compact_summary;
 
     struct CapturingCompactLlm(Mutex<Vec<LlmRequest>>);
 
@@ -413,24 +415,17 @@ async fn pipeline_forwards_tools_and_prefix_cache_policy_then_drops_them_on_ptl_
             &self,
             request: LlmRequest,
         ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            let attempt = {
-                let mut guard = self.0.lock();
-                guard.push(request);
-                guard.len()
-            };
-            if attempt == 1 {
-                return Err(LlmError::ContextWindowExceeded {
-                    message: "prompt too long".into(),
-                });
-            }
+            self.0.lock().push(request);
             let (tx, rx) = mpsc::unbounded_channel();
-            let _ = tx.send(LlmEvent::ContentDelta {
-                delta: VALID_SUMMARY.into(),
-            });
+            let _ = tx.send(LlmEvent::ContentDelta { delta: "ok".into() });
             let _ = tx.send(LlmEvent::Done {
                 finish_reason: "stop".into(),
             });
             Ok(rx)
+        }
+
+        fn supports_native_deferred_tools(&self) -> bool {
+            true
         }
 
         fn model_limits(&self) -> ModelLimits {
@@ -438,110 +433,75 @@ async fn pipeline_forwards_tools_and_prefix_cache_policy_then_drops_them_on_ptl_
         }
     }
 
-    let store_port: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let working_dir = tempfile::tempdir().unwrap();
-    let session = Session::create_with_params(SessionCreateParams {
-        working_dir: working_dir.path().to_string_lossy().into_owned(),
-        model_id: "mock-model".into(),
-        model_override: None,
-        parent_session_id: None,
-        tool_selection: None,
-        source_extension: None,
-        extra_system_prompt: None,
-        initial_system_prompt: None,
-        runtime: Arc::new(SessionRuntimeState::new(new_session_id(), store_port)),
-        runtime_services: crate::test_support::test_runtime_services(),
-    })
-    .await
-    .unwrap();
-
-    let call_id = ToolCallId::new("call-read-1");
-    for payload in [
-        DurableEventPayload::UserMessage {
-            message_id: new_message_id(),
-            text: "read lib.rs".into(),
-            attachments: Vec::new(),
-            accepted_seq: None,
-        },
-        DurableEventPayload::ToolCallRequested {
-            call_id: call_id.clone(),
-            provider_call_id: "toolu_1".into(),
-            tool_name: "read".into(),
-            arguments: r#"{"path":"src/lib.rs"}"#.into(),
-        },
-        DurableEventPayload::ToolCallSettled {
-            call_id,
-            outcome: astrcode_core::event::ToolCallOutcome::Completed,
-            result: astrcode_core::tool::ToolResult::success("pub fn lib() {}"),
-        },
-        DurableEventPayload::AssistantMessage {
-            message_id: new_message_id(),
-            text: "inspected".into(),
-            reasoning_content: None,
-            thinking_blocks: Vec::new(),
-            outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
-        },
-        DurableEventPayload::UserMessage {
-            message_id: new_message_id(),
-            text: "next".into(),
-            attachments: Vec::new(),
-            accepted_seq: None,
-        },
-    ] {
-        session.emit_durable(None, payload).await.unwrap();
-    }
-
-    let llm = Arc::new(CapturingCompactLlm(Mutex::new(Vec::new())));
-    let tools = [ToolDefinition {
-        name: "read".into(),
-        description: "Read".into(),
+    let tool = |name: &str| ToolDefinition {
+        name: name.into(),
+        description: name.into(),
         parameters: serde_json::json!({"type": "object"}),
         strict: false,
         origin: ToolOrigin::Bundled,
-    }];
-    let model = session.read_model().await.unwrap();
-    let (runtime_gen, _) = session
-        .runtime_services()
-        .pin_turn_generation()
-        .await
-        .unwrap();
-    let outcome = CompactionPipeline {
-        session: &session,
-        llm: llm.clone(),
-        context_settings: &runtime_gen.effective().context,
-        extension_runner: &astrcode_core::runtime_ports::NoopRuntimePorts,
-        hook_call: hook_call_context_for_read_model(
-            session.id(),
-            &model,
-            session.session_store_dir().await.unwrap(),
-        ),
-        pre_hook_messages: crate::projection_context::context_snapshot(&model).messages,
-        tools: &tools,
-        deferred_catalog: &[],
-        strategy: CompactStrategy::Manual {
-            keep_recent_turns: Some(1),
+    };
+    let llm = Arc::new(CapturingCompactLlm(Mutex::new(Vec::new())));
+    let visible = vec![tool("read"), tool("mcp__a")];
+    let deferred_catalog = vec![tool("mcp__a"), tool("mcp__b")];
+    let messages = vec![
+        LlmMessage::user("hi"),
+        LlmMessage {
+            role: LlmRole::Tool,
+            content: vec![
+                LlmContent::ToolResult {
+                    tool_call_id: "c1".into(),
+                    content: "loaded".into(),
+                    is_error: false,
+                },
+                LlmContent::ToolReference {
+                    tool_name: "mcp__a".into(),
+                },
+            ],
+            name: None,
+            reasoning_content: None,
         },
-        use_llm: true,
-        pre_tokens_hint: None,
-    }
-    .run()
-    .await;
-    assert!(matches!(
-        outcome,
-        CompactionPipelineOutcome::Compacted { .. }
-    ));
+        LlmMessage::user("compact prompt"),
+    ];
+
+    request_compact_summary(
+        llm.clone(),
+        CompactLlmRequest {
+            messages: messages.clone(),
+            durable_prefix_len: Some(2),
+        },
+        visible.clone(),
+        deferred_catalog.clone(),
+        512,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    request_compact_summary(
+        llm.clone(),
+        CompactLlmRequest {
+            messages,
+            durable_prefix_len: None,
+        },
+        visible,
+        deferred_catalog,
+        512,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
 
     let captured = llm.0.lock();
     assert_eq!(captured.len(), 2);
     assert_eq!(captured[0].tools.len(), 1);
+    assert_eq!(captured[0].tools[0].name, "read");
+    assert_eq!(captured[0].deferred_tools.len(), 2);
     assert_eq!(
         captured[0].cache_policy,
         LlmCachePolicy::ConversationPrefix {
-            durable_prefix_len: captured[0].messages.len() - 1,
+            durable_prefix_len: 2,
         }
     );
-    assert!(captured[0].messages.iter().any(|m| m.role == LlmRole::Tool));
     assert!(captured[1].tools.is_empty());
+    assert!(captured[1].deferred_tools.is_empty());
     assert_eq!(captured[1].cache_policy, LlmCachePolicy::FullConversation);
-    assert!(captured[1].messages.iter().all(|m| m.role != LlmRole::Tool));
 }

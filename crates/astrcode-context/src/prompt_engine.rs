@@ -362,7 +362,12 @@ mod tests {
             ),
             tool(
                 "mcp__demo__search",
-                "Search demo server.",
+                "MCP tool from server 'demo': Search demo server.",
+                ToolOrigin::Bundled,
+            ),
+            tool(
+                "mcp__demo__deferred",
+                "MCP tool from server 'demo': Deferred action\nMore details...",
                 ToolOrigin::Bundled,
             ),
             tool(
@@ -406,6 +411,10 @@ mod tests {
                     ToolPromptMetadata::new("").prompt_tag(ToolPromptTag::System),
                 ),
                 (
+                    "mcp__demo__deferred".into(),
+                    ToolPromptMetadata::default().deferred_discovery_group("mcp"),
+                ),
+                (
                     "agent".into(),
                     ToolPromptMetadata::new("").prompt_tag(ToolPromptTag::Collaboration),
                 ),
@@ -428,7 +437,9 @@ mod tests {
         assert!(prompt.contains("[Tool Summary]"));
         assert!(prompt.contains("- `read`"));
         assert!(prompt.contains("External MCP Tools"));
-        assert!(prompt.contains("- `mcp__demo__search`"));
+        assert!(prompt.contains("- `mcp__demo__search`\n"));
+        assert!(prompt.contains("- `mcp__demo__deferred` — Deferred action"));
+        assert!(!prompt.contains("MCP tool from server"));
         assert!(prompt.contains("Agent Collaboration Tools"));
         assert_eq!(prompt.matches("- `mcp__demo__search`").count(), 1);
         assert_eq!(prompt.matches("- `agent`").count(), 1);

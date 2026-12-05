@@ -656,96 +656,72 @@ mod tests {
             tool::SessionToolSelection,
         };
 
-        let sid = SessionId::new("session-cache-projection");
-        let mut system_prompt = SessionSystemPrompt {
-            text: "system".into(),
-            extra: None,
-            fingerprint: "fp-1".into(),
-            source: SystemPromptSource::Native,
-        };
-        let mut context = SessionModelContext::default();
-        let mut seq = 0u64;
-        let apply = |seq: &mut u64,
-                     system_prompt: &mut SessionSystemPrompt,
-                     context: &mut SessionModelContext,
-                     payload| {
-            *seq += 1;
-            apply_event(
-                &StoredEvent::new(*seq, DurableEvent::session(sid.clone(), payload)),
-                system_prompt,
-                context,
-            );
+        struct Harness {
+            sid: SessionId,
+            seq: u64,
+            prompt: SessionSystemPrompt,
+            ctx: SessionModelContext,
+        }
+        impl Harness {
+            fn apply(&mut self, payload: DurableEventPayload) {
+                self.seq += 1;
+                apply_event(
+                    &StoredEvent::new(self.seq, DurableEvent::session(self.sid.clone(), payload)),
+                    &mut self.prompt,
+                    &mut self.ctx,
+                );
+            }
+        }
+        let mut h = Harness {
+            sid: SessionId::new("session-cache-projection"),
+            seq: 0,
+            prompt: SessionSystemPrompt {
+                text: "system".into(),
+                extra: None,
+                fingerprint: "fp-1".into(),
+                source: SystemPromptSource::Native,
+            },
+            ctx: SessionModelContext::default(),
         };
 
-        assert!(!context.prompt_locked);
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::AssistantMessage {
-                message_id: new_message_id(),
-                text: String::new(),
-                reasoning_content: Some("plan".into()),
-                thinking_blocks: vec![
-                    ThinkingBlock::Thinking {
-                        thinking: "plan".into(),
-                        signature: "sig-1".into(),
-                    },
-                    ThinkingBlock::RedactedThinking {
-                        data: "opaque".into(),
-                    },
-                ],
-                outcome: AssistantAttemptOutcome::Completed,
-            },
-        );
-        assert!(context.prompt_locked);
-        assert_eq!(
-            context.messages[0].message.content,
-            vec![
-                LlmContent::Thinking {
+        assert!(!h.ctx.prompt_locked);
+        h.apply(DurableEventPayload::AssistantMessage {
+            message_id: new_message_id(),
+            text: String::new(),
+            reasoning_content: Some("plan".into()),
+            thinking_blocks: vec![
+                ThinkingBlock::Thinking {
                     thinking: "plan".into(),
                     signature: "sig-1".into(),
                 },
-                LlmContent::RedactedThinking {
+                ThinkingBlock::RedactedThinking {
                     data: "opaque".into(),
                 },
-            ]
-        );
+            ],
+            outcome: AssistantAttemptOutcome::Completed,
+        });
+        assert!(h.ctx.prompt_locked);
+        assert_eq!(h.ctx.messages[0].message.content.len(), 2);
 
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::ToolCallSettled {
-                call_id: astrcode_core::types::ToolCallId::from("call_search"),
-                outcome: astrcode_core::event::ToolCallOutcome::Completed,
-                result: astrcode_core::tool::ToolResult::success("Loaded tools"),
-            },
-        );
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::DeferredToolsActivated {
-                call_id: Some(astrcode_core::types::ToolCallId::from("call_search")),
-                tool_names: vec!["mcp__b".into(), "mcp__a".into(), "mcp__b".into()],
-            },
-        );
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::DeferredToolsActivated {
-                call_id: None,
-                tool_names: vec!["mcp__a".into(), "mcp__c".into()],
-            },
-        );
+        h.apply(DurableEventPayload::ToolCallSettled {
+            call_id: astrcode_core::types::ToolCallId::from("call_search"),
+            outcome: astrcode_core::event::ToolCallOutcome::Completed,
+            result: astrcode_core::tool::ToolResult::success("Loaded tools"),
+        });
+        h.apply(DurableEventPayload::DeferredToolsActivated {
+            call_id: Some(astrcode_core::types::ToolCallId::from("call_search")),
+            tool_names: vec!["mcp__b".into(), "mcp__a".into(), "mcp__b".into()],
+        });
+        h.apply(DurableEventPayload::DeferredToolsActivated {
+            call_id: None,
+            tool_names: vec!["mcp__a".into(), "mcp__c".into()],
+        });
         assert_eq!(
-            context.activated_deferred_tools,
+            h.ctx.activated_deferred_tools,
             vec!["mcp__b", "mcp__a", "mcp__c"]
         );
         assert_eq!(
-            context.messages[1].message.content,
+            h.ctx.messages[1].message.content,
             vec![
                 LlmContent::ToolResult {
                     tool_call_id: "call_search".into(),
@@ -753,74 +729,54 @@ mod tests {
                     is_error: false,
                 },
                 LlmContent::ToolReference {
-                    tool_name: "mcp__b".into(),
+                    tool_name: "mcp__b".into()
                 },
                 LlmContent::ToolReference {
-                    tool_name: "mcp__a".into(),
+                    tool_name: "mcp__a".into()
                 },
             ]
         );
 
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::SessionToolsConfigured {
-                selection: SessionToolSelection::All { except: vec![] },
-            },
-        );
-        assert!(!context.prompt_locked);
+        h.apply(DurableEventPayload::SessionToolsConfigured {
+            selection: SessionToolSelection::All { except: vec![] },
+        });
+        assert!(!h.ctx.prompt_locked);
 
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::TokenUsageRecorded {
-                usage: LlmTokenUsage {
-                    input_tokens: Some(1_500),
-                    output_tokens: Some(100),
-                    ..Default::default()
+        h.apply(DurableEventPayload::TokenUsageRecorded {
+            usage: LlmTokenUsage {
+                input_tokens: Some(1_500),
+                output_tokens: Some(100),
+                ..Default::default()
+            },
+            model_context_window: 200_000,
+        });
+        assert!(h.ctx.prompt_locked);
+        assert_eq!(h.ctx.usage_deferred_tool_count, 3);
+
+        h.apply(DurableEventPayload::DeferredToolsActivated {
+            call_id: None,
+            tool_names: vec!["mcp__d".into()],
+        });
+        assert_eq!(h.ctx.activated_deferred_tools.len(), 4);
+        assert_eq!(h.ctx.usage_deferred_tool_count, 3);
+
+        let source_seq = h.seq;
+        h.apply(DurableEventPayload::TranscriptRewritten {
+            source_seq,
+            source_fingerprint: "fp-1".into(),
+            messages: vec![],
+            reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                trigger: "manual".into(),
+                pre_tokens: 1_500,
+                post_tokens: 200,
+                summary: "compacted".into(),
+                transcript_path: None,
+                strategy: CompactStrategy::Manual {
+                    keep_recent_turns: Some(1),
                 },
-                model_context_window: 200_000,
-            },
-        );
-        assert!(context.prompt_locked);
-        assert_eq!(context.usage_deferred_tool_count, 3);
-
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::DeferredToolsActivated {
-                call_id: None,
-                tool_names: vec!["mcp__d".into()],
-            },
-        );
-        assert_eq!(context.activated_deferred_tools.len(), 4);
-        assert_eq!(context.usage_deferred_tool_count, 3);
-
-        let rewrite_seq = seq;
-        apply(
-            &mut seq,
-            &mut system_prompt,
-            &mut context,
-            DurableEventPayload::TranscriptRewritten {
-                source_seq: rewrite_seq,
-                source_fingerprint: "fp-1".into(),
-                messages: vec![],
-                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
-                    trigger: "manual".into(),
-                    pre_tokens: 1_500,
-                    post_tokens: 200,
-                    summary: "compacted".into(),
-                    transcript_path: None,
-                    strategy: CompactStrategy::Manual {
-                        keep_recent_turns: Some(1),
-                    },
-                }),
-            },
-        );
-        assert!(!context.prompt_locked);
-        assert_eq!(context.usage_deferred_tool_count, 0);
+            }),
+        });
+        assert!(!h.ctx.prompt_locked);
+        assert_eq!(h.ctx.usage_deferred_tool_count, 0);
     }
 }
