@@ -29,8 +29,6 @@ pub struct SlashCommand {
     pub priority: i32,
     /// Whether the command should only appear in transports with an interactive UI.
     pub availability: CommandAvailability,
-    /// Responsibility boundary for command execution.
-    pub execution: CommandExecution,
 }
 
 /// Slash command visibility across transports.
@@ -39,26 +37,6 @@ pub struct SlashCommand {
 pub enum CommandAvailability {
     AllTransports,
     InteractiveOnly,
-}
-
-/// Declares whether an extension handler or the host owns execution.
-///
-/// `Host` commands are executed entirely by the host behind its session
-/// operation gate; the declaring extension supplies no handler. `Extension`
-/// commands dispatch to the extension's [`crate::extension::CommandHandler`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "command", rename_all = "snake_case")]
-pub enum CommandExecution {
-    Extension,
-    Host(SessionCommandKind),
-}
-
-/// Privileged session commands implemented by the host behind its operation gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionCommandKind {
-    CompactSession,
-    SelectModel,
 }
 
 fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

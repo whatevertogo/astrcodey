@@ -47,9 +47,11 @@ LAYERS: dict[str, int] = {
     "astrcode-extensions": 4,
     "astrcode-extension-worker": 4,
     "astrcode-builtin-extensions": 4,
+    "astrcode-extension-ask-user": 4,
     "astrcode-extension-coding": 4,
     "astrcode-extension-mcp": 4,
     "astrcode-extension-memory": 4,
+    "astrcode-extension-mode": 4,
     "astrcode-extension-channels": 4,
     "astrcode-extension-web-tools": 4,
     # L5 – First-party extension composition
@@ -118,10 +120,12 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
 CONCRETE_EXTENSION_CRATES: frozenset[str] = frozenset(
     {
         "astrcode-builtin-extensions",
+        "astrcode-extension-ask-user",
         "astrcode-extension-channels",
         "astrcode-extension-coding",
         "astrcode-extension-mcp",
         "astrcode-extension-memory",
+        "astrcode-extension-mode",
         "astrcode-extension-web-tools",
     }
 )

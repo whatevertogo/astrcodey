@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::ask_user::model::PendingQuestion;
+use crate::model::PendingQuestion;
 
 pub(crate) const PENDING_EVENT_TYPE: &str = "ask_user.pending";
 pub(crate) const RESOLVED_EVENT_TYPE: &str = "ask_user.resolved";

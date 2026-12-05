@@ -1,6 +1,6 @@
 # AstrCode 架构设计
 
-Rust 实现的 AI coding agent，由 `crates/` 下 23 个 crate 与 Tauri 桌面壳组成（共 24 个 workspace 成员），按 8 层严格单向依赖组织（由 `scripts/check-deps.py` 校验），支持 TUI、Web 前端、Desktop GUI 和 ACP 四种前端。
+Rust 实现的 AI coding agent，由 `crates/` 下 25 个 crate 与 Tauri 桌面壳组成（共 26 个 workspace 成员），按 8 层严格单向依赖组织（由 `scripts/check-deps.py` 校验），支持 TUI、Web 前端、Desktop GUI 和 ACP 四种前端。
 
 核心判断：**EventLog 是事实，SessionReadModel 是投影，Agent 是无状态运行时。**
 
@@ -295,7 +295,7 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 
 ### 当前状态
 
-内部插件实现统一依赖 `astrcode-extension-sdk`（其中 7 个纯 SDK 轻量内置扩展 `agent_tools` / `ask_user` / `goal` / `mode` / `session_commands` / `skill` / `todo_tool` 合并在 `astrcode-builtin-extensions`，其余 `coding` / `mcp` / `memory` / `channels` / `web-tools` 各自独立成 crate，统一由 `astrcode-bundled-extensions` 组合注册）；外置扩展通过 s5r 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
+内部插件实现统一依赖 `astrcode-extension-sdk`（其中 4 个纯 SDK 轻量内置扩展 `agent_tools` / `goal` / `skill` / `todo_tool` 合并在 `astrcode-builtin-extensions`，其余 `ask-user` / `coding` / `mcp` / `memory` / `mode` / `channels` / `web-tools` 各自独立成 crate，统一由 `astrcode-bundled-extensions` 组合注册）；外置扩展通过 s5r 子进程加载，并在 typed `InitializeManifest` 中声明所需宿主能力。
 
 ---
 

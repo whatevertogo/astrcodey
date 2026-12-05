@@ -102,7 +102,7 @@ async fn registered_handlers_deliver_continuation_and_budget_wrap_up_on_demand()
             .handler
             .handle(hooks().build_continue_after_stop("progress", "stop", 0))
     };
-    let slash = registrations.commands()[0].1.as_ref().unwrap();
+    let slash = &registrations.commands()[0].1;
 
     assert!(prepare().await.unwrap().is_none());
 
@@ -249,7 +249,7 @@ async fn update_goal_pause_and_resume_through_handlers() {
     let create = find_tool(registrations.tools(), "createGoal");
     let get = find_tool(registrations.tools(), "getGoal");
     let update = find_tool(registrations.tools(), "updateGoal");
-    let slash = registrations.commands()[0].1.as_ref().unwrap();
+    let slash = &registrations.commands()[0].1;
 
     assert!(
         !create

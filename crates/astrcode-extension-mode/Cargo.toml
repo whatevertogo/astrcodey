@@ -1,0 +1,19 @@
+[package]
+name = "astrcode-extension-mode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "First-party agent running mode switching extension (Code / Plan)"
+
+[dependencies]
+astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+astrcode-extension-sdk = { path = "../astrcode-extension-sdk", features = ["testing"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

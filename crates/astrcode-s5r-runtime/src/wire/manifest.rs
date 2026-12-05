@@ -377,9 +377,7 @@ pub struct ManifestHttpRoute {
 
 #[cfg(test)]
 mod tests {
-    use astrcode_extension_sdk::wire::command::{
-        CommandAvailability, CommandExecution, SessionCommandKind,
-    };
+    use astrcode_extension_sdk::wire::command::CommandAvailability;
 
     use super::*;
 
@@ -464,7 +462,6 @@ mod tests {
                 argument_completions: true,
                 priority: 17,
                 availability: CommandAvailability::InteractiveOnly,
-                execution: CommandExecution::Host(SessionCommandKind::SelectModel),
             }],
             http_routes: Vec::new(),
             custom_events: Vec::new(),
@@ -488,10 +485,6 @@ mod tests {
         assert_eq!(command["argument_completions"], true);
         assert_eq!(command["priority"], 17);
         assert_eq!(command["availability"], "interactive_only");
-        assert_eq!(
-            command["execution"],
-            serde_json::json!({"kind": "host", "command": "select_model"})
-        );
         let decoded = serde_json::from_value::<InitializeManifest>(value.clone()).unwrap();
         assert_eq!(
             decoded.required_transport_features,

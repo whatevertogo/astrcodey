@@ -6,28 +6,29 @@ license.workspace = true
 description = "First-party bundled extension registration"
 
 [features]
-default = ["agent-tools", "coding", "mcp", "skill", "todo-tool", "mode", "ask-user", "goal", "memory", "channels", "web-tools", "session-commands"]
+default = ["agent-tools", "coding", "mcp", "skill", "todo-tool", "mode", "ask-user", "goal", "memory", "channels", "web-tools"]
 agent-tools = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/agent-tools"]
 coding = ["dep:astrcode-extension-coding"]
 mcp = ["dep:astrcode-extension-mcp"]
 skill = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/skill"]
 todo-tool = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/todo-tool"]
-mode = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/mode"]
-ask-user = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/ask-user"]
+mode = ["dep:astrcode-extension-mode"]
+ask-user = ["dep:astrcode-extension-ask-user"]
 goal = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/goal"]
 memory = ["dep:astrcode-extension-memory"]
 channels = ["dep:astrcode-extension-channels"]
 web-tools = ["dep:astrcode-extension-web-tools"]
-session-commands = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/session-commands"]
 
 [dependencies]
 astrcode-builtin-extensions = { path = "../astrcode-builtin-extensions", optional = true, default-features = false }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 async-trait = { workspace = true }
+astrcode-extension-ask-user = { path = "../astrcode-extension-ask-user", optional = true, default-features = false }
 astrcode-extension-coding = { path = "../astrcode-extension-coding", optional = true, default-features = false }
 astrcode-extension-mcp = { path = "../astrcode-extension-mcp", optional = true, default-features = false }
 astrcode-extension-memory = { path = "../astrcode-extension-memory", optional = true, default-features = false }
+astrcode-extension-mode = { path = "../astrcode-extension-mode", optional = true, default-features = false }
 astrcode-extension-channels = { path = "../astrcode-extension-channels", optional = true, default-features = false }
 astrcode-extension-web-tools = { path = "../astrcode-extension-web-tools", optional = true, default-features = false }
 serde_json = { workspace = true }

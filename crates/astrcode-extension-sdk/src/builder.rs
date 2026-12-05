@@ -4,12 +4,12 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::{
     extension::{
-        CommandAvailability, CommandContext, CommandExecution, CommandHandler,
-        CustomEventDeclaration, CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
+        CommandAvailability, CommandContext, CommandHandler, CustomEventDeclaration,
+        CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
         DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, ExtensionCapability, ExtensionCommandResult,
         ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse, ExtensionManifest,
-        ExtensionManifestError, HttpContext, Keybinding, SessionCommandKind, SlashCommand,
-        StatusItem, ToolContext, ToolHandler, ToolPlanContext,
+        ExtensionManifestError, HttpContext, Keybinding, SlashCommand, StatusItem, ToolContext,
+        ToolHandler, ToolPlanContext,
     },
     tool::{
         ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin,
@@ -121,7 +121,6 @@ pub fn command(name: impl Into<String>) -> SlashCommandBuilder {
             argument_completions: false,
             priority: 0,
             availability: CommandAvailability::AllTransports,
-            execution: CommandExecution::Extension,
         },
     }
 }
@@ -158,11 +157,6 @@ impl SlashCommandBuilder {
 
     pub fn availability(mut self, availability: CommandAvailability) -> Self {
         self.command.availability = availability;
-        self
-    }
-
-    pub fn host_command(mut self, command: SessionCommandKind) -> Self {
-        self.command.execution = CommandExecution::Host(command);
         self
     }
 

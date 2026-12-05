@@ -22,10 +22,7 @@ pub use astrcode_core::{
     transport::TransportFeature,
 };
 pub use capability::ExtensionCapability;
-pub use command::{
-    CommandAvailability, CommandExecution, SessionCommandKind, SlashCommand,
-    normalize_slash_command_name,
-};
+pub use command::{CommandAvailability, SlashCommand, normalize_slash_command_name};
 pub use custom_event::{
     CustomEventDeclaration, CustomEventDelivery, CustomEventSourceFilter, CustomEventSubscription,
 };

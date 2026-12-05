@@ -210,15 +210,6 @@ fn registration_from_manifest(
             astrcode_extension_sdk::extension::internal::canonicalize_command_name(
                 &mut command.name,
             )?;
-            if matches!(
-                command.execution,
-                astrcode_extension_sdk::extension::CommandExecution::Host(_)
-            ) {
-                return Err(format!(
-                    "command `{}` is host-executed and cannot be declared by a disk extension",
-                    command.name
-                ));
-            }
             Ok(command)
         })
         .collect::<Result<_, String>>()?;

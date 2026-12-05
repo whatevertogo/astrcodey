@@ -106,23 +106,20 @@ export function commandNoteBlock(message: string): ConversationBlock {
 }
 
 /**
- * 是否为宿主执行的 compact 命令。
+ * 是否为宿主内置的 compact 命令。
  *
- * 依据 server 下发的命令元数据判断（`execution.kind === 'host'` +
- * `command === 'compact_session'`），不再按命令名硬编码：若第三方扩展以更高
- * priority 遮蔽 `/compact`，此处会正确地把它当普通扩展命令处理。
+ * 依据 server 下发的命令来源判断（`extensionId === 'host'` + 命令名 `compact`）：
+ * 若第三方扩展以更高 priority 遮蔽 `/compact`，其 `extensionId` 不为 `'host'`，
+ * 此处会正确地把它当普通扩展命令处理。
  */
 export function isCompactCommand(
   text: string,
   commands: SlashCommandInfo[]
 ): boolean {
   const parsed = parseSlashCommand(text)
-  if (!parsed || !parsed.name) return false
-  const command = commands.find((c) => c.name.toLowerCase() === parsed.name)
-  return (
-    command?.execution.kind === 'host' &&
-    command.execution.command === 'compact_session'
-  )
+  if (!parsed || parsed.name !== 'compact') return false
+  const command = commands.find((c) => c.name.toLowerCase() === 'compact')
+  return command?.extensionId === 'host'
 }
 
 export async function withTimeout<T>(

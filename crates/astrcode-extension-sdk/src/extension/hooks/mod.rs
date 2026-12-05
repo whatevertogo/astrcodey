@@ -7,8 +7,8 @@ mod results;
 mod types;
 
 pub use commands::{
-    CommandAvailability, CommandCompletionItem, CommandCompletions, CommandExecution,
-    ExtensionCommandResult, SessionCommandKind, SlashCommand,
+    CommandAvailability, CommandCompletionItem, CommandCompletions, ExtensionCommandResult,
+    SlashCommand,
 };
 pub use contexts::{
     CommandCompletionContext, CommandContext, CommandDiscoveryContext, ContinueAfterStopContext,

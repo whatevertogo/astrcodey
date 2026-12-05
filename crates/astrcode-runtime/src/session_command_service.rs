@@ -17,9 +17,10 @@ use astrcode_core::{
     user_input::UserInput,
 };
 use astrcode_extension_sdk::extension::{
-    CommandAvailability, CommandCompletions, CommandExecution, ExtensionCommandResult,
-    ExtensionError, SessionCommandKind, internal::RuntimeHookCallContext,
+    CommandAvailability, CommandCompletions, ExtensionCommandResult, ExtensionError,
+    internal::RuntimeHookCallContext,
 };
+use astrcode_extensions::runner::ResolvedSlashCommand;
 use astrcode_session::{
     ToolApprovalResolveError,
     compaction::{ManualCompactionOutcome, compact_manual_session},
@@ -33,9 +34,10 @@ use crate::{
     delivery_gates::SessionOperationGuard,
     runtime_event_bus::RuntimeEventBus,
     session_command_contract::{
-        AvailableModelsSnapshot, CommandInvocation, CommandList, CommandOutcome, HandlerError,
-        InteractiveCommandSurface, KeybindingSummary, ParsedSlashCommand, PromptSubmission,
-        SlashCommandSummary, StatusItemSummary, parse_slash_command,
+        AvailableModelsSnapshot, CommandInvocation, CommandList, HOST_SESSION_COMMAND_PRIORITY,
+        HandlerError, InteractiveCommandSurface, KeybindingSummary, ParsedSlashCommand,
+        PromptSubmission, SessionCommandEntry, SessionCommandSource, SlashCommandSummary,
+        StatusItemSummary, parse_slash_command,
     },
     turn_scheduler::{DeliveryOutcome, InputDelivery, TurnCompletion, TurnScheduler},
 };
@@ -51,8 +53,58 @@ pub struct SessionCommandService {
 }
 
 enum CommandDispatch {
-    Completed(CommandOutcome),
+    Completed(CommandInvocation),
     StartTurn(UserInput),
+}
+
+#[derive(Clone, Copy)]
+enum BuiltinSessionCommand {
+    Compact,
+    Recap,
+}
+
+impl BuiltinSessionCommand {
+    const ALL: [Self; 2] = [Self::Compact, Self::Recap];
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "compact" => Some(Self::Compact),
+            "recap" => Some(Self::Recap),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Recap => "recap",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact the current session context",
+            Self::Recap => "Show a brief recap of the conversation",
+        }
+    }
+
+    fn to_entry(self) -> SessionCommandEntry {
+        SessionCommandEntry {
+            name: self.name().to_owned(),
+            source: SessionCommandSource::Host,
+            description: self.description().to_owned(),
+            args_schema: None,
+            requires_idle: true,
+            argument_completions: false,
+            priority: HOST_SESSION_COMMAND_PRIORITY,
+            availability: CommandAvailability::AllTransports,
+        }
+    }
+}
+
+enum ResolvedEffectiveCommand {
+    Builtin(BuiltinSessionCommand),
+    Extension(ResolvedSlashCommand),
 }
 
 #[derive(Clone, Copy)]
@@ -115,7 +167,7 @@ impl SessionCommandService {
                     return self
                         .finish_command_dispatch(operation, dispatch)
                         .await
-                        .and_then(CommandOutcome::into_prompt_submission);
+                        .map(CommandInvocation::into_prompt_submission);
                 },
                 // 未注册的斜杠命令按普通文本透传给模型；只有显式命令端点保留报错。
                 Err(HandlerError::UnknownCommand(_)) => {},
@@ -131,12 +183,12 @@ impl SessionCommandService {
     }
 
     /// Interactive transport input submission (e.g. TUI): admits interactive-only
-    /// slash commands (such as `/model`) and injects into a running turn when active.
+    /// extension commands and injects into a running turn when active.
     pub async fn submit_interactive_input(
         &self,
         session_id: SessionId,
         input: UserInput,
-    ) -> Result<CommandOutcome, HandlerError> {
+    ) -> Result<CommandInvocation, HandlerError> {
         let input = prepare_input(input).await?;
 
         let operation = self
@@ -161,7 +213,7 @@ impl SessionCommandService {
             .scheduler()
             .deliver_input_in_operation(operation, input, InputDelivery::InjectIfRunningElseStart)
             .await?;
-        Ok(CommandOutcome::Invocation(delivery_to_invocation(outcome)))
+        Ok(delivery_to_invocation(outcome))
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, HandlerError> {
@@ -197,6 +249,16 @@ impl SessionCommandService {
         session_id: &SessionId,
         source: &str,
     ) -> Result<String, HandlerError> {
+        let operation = self.scheduler().begin_session_operation(session_id).await?;
+        self.recap_session_in_operation(&operation, source).await
+    }
+
+    async fn recap_session_in_operation(
+        &self,
+        operation: &SessionOperationGuard,
+        source: &str,
+    ) -> Result<String, HandlerError> {
+        let session_id = operation.session_id();
         if self.scheduler().has_active_turn(session_id) {
             return Err(HandlerError::TurnAlreadyRunning);
         }
@@ -330,10 +392,10 @@ impl SessionCommandService {
             commands: list
                 .commands
                 .into_iter()
-                .map(|resolved| SlashCommandSummary {
-                    name: resolved.command.name,
-                    description: resolved.command.description,
-                    needs_argument: resolved.command.args_schema.is_some(),
+                .map(|command| SlashCommandSummary {
+                    name: command.name,
+                    description: command.description,
+                    needs_argument: command.args_schema.is_some(),
                 })
                 .collect(),
             keybindings: list
@@ -562,7 +624,7 @@ impl SessionCommandService {
         &self,
         session_id: SessionId,
         command: ParsedSlashCommand,
-    ) -> Result<CommandOutcome, HandlerError> {
+    ) -> Result<CommandInvocation, HandlerError> {
         self.invoke_command(session_id, command, CommandTransport::Interactive)
             .await
     }
@@ -572,7 +634,7 @@ impl SessionCommandService {
         session_id: SessionId,
         command: ParsedSlashCommand,
         transport: CommandTransport,
-    ) -> Result<CommandOutcome, HandlerError> {
+    ) -> Result<CommandInvocation, HandlerError> {
         let operation = self
             .scheduler()
             .begin_session_operation(&session_id)
@@ -590,44 +652,29 @@ impl SessionCommandService {
         transport: CommandTransport,
     ) -> Result<CommandDispatch, HandlerError> {
         let command = normalize_command(command)?;
-        self.dispatch_extension_command(operation, command, transport)
-            .await
-    }
-
-    async fn dispatch_extension_command(
-        &self,
-        operation: &SessionOperationGuard,
-        command: ParsedSlashCommand,
-        transport: CommandTransport,
-    ) -> Result<CommandDispatch, HandlerError> {
         let session_id = operation.session_id();
         let context = self.command_context(session_id).await?;
         let resolved = self
-            .runtime
-            .extension_runner()
-            .resolve_commands_for_typed(&context.working_dir().to_string_lossy())
+            .resolve_effective_command(&context.working_dir().to_string_lossy(), &command.name)
             .await
-            .into_iter()
-            .find(|resolved| resolved.command.name == command.name)
             .ok_or_else(|| HandlerError::UnknownCommand(command.name.clone()))?;
-        admit_resolved_command(&resolved, transport)?;
 
-        if resolved.command.requires_idle && self.session_is_busy(session_id).await {
-            return if resolved.command.execution
-                == CommandExecution::Host(SessionCommandKind::CompactSession)
-            {
-                Err(HandlerError::CompactBlocked)
-            } else {
-                Err(HandlerError::TurnAlreadyRunning)
-            };
-        }
-
-        match resolved.command.execution {
-            CommandExecution::Host(kind) => {
-                self.dispatch_session_command(operation, kind, &command.arguments)
+        match resolved {
+            ResolvedEffectiveCommand::Builtin(builtin) => {
+                if self.session_is_busy(session_id).await {
+                    return match builtin {
+                        BuiltinSessionCommand::Compact => Err(HandlerError::CompactBlocked),
+                        BuiltinSessionCommand::Recap => Err(HandlerError::TurnAlreadyRunning),
+                    };
+                }
+                self.dispatch_builtin_command(operation, builtin, &command.arguments)
                     .await
             },
-            CommandExecution::Extension => {
+            ResolvedEffectiveCommand::Extension(resolved) => {
+                admit_resolved_command(&resolved, transport)?;
+                if resolved.command.requires_idle && self.session_is_busy(session_id).await {
+                    return Err(HandlerError::TurnAlreadyRunning);
+                }
                 match self
                     .runtime
                     .extension_runner()
@@ -648,14 +695,15 @@ impl SessionCommandService {
                             content.clone(),
                             is_error,
                         );
-                        Ok(CommandDispatch::Completed(CommandOutcome::Invocation(
-                            CommandInvocation::Display { content, is_error },
-                        )))
+                        Ok(CommandDispatch::Completed(CommandInvocation::Display {
+                            content,
+                            is_error,
+                        }))
                     },
                     Ok(ExtensionCommandResult::Handled { message }) => {
-                        Ok(CommandDispatch::Completed(CommandOutcome::Invocation(
-                            CommandInvocation::Handled { message },
-                        )))
+                        Ok(CommandDispatch::Completed(CommandInvocation::Handled {
+                            message,
+                        }))
                     },
                     Ok(ExtensionCommandResult::StartTurn { instructions }) => {
                         let user_text = if instructions.trim().is_empty() {
@@ -677,14 +725,40 @@ impl SessionCommandService {
         }
     }
 
-    async fn dispatch_session_command(
+    async fn resolve_effective_command(
+        &self,
+        working_dir: &str,
+        command_name: &str,
+    ) -> Option<ResolvedEffectiveCommand> {
+        let extension = self
+            .runtime
+            .extension_runner()
+            .resolve_commands_for_typed(working_dir)
+            .await
+            .into_iter()
+            .find(|resolved| resolved.command.name == command_name);
+        match (BuiltinSessionCommand::from_name(command_name), extension) {
+            (Some(builtin), Some(ext)) => {
+                if ext.command.priority > HOST_SESSION_COMMAND_PRIORITY {
+                    Some(ResolvedEffectiveCommand::Extension(ext))
+                } else {
+                    Some(ResolvedEffectiveCommand::Builtin(builtin))
+                }
+            },
+            (Some(builtin), None) => Some(ResolvedEffectiveCommand::Builtin(builtin)),
+            (None, Some(ext)) => Some(ResolvedEffectiveCommand::Extension(ext)),
+            (None, None) => None,
+        }
+    }
+
+    async fn dispatch_builtin_command(
         &self,
         operation: &SessionOperationGuard,
-        kind: SessionCommandKind,
+        builtin: BuiltinSessionCommand,
         arguments: &str,
     ) -> Result<CommandDispatch, HandlerError> {
-        match kind {
-            SessionCommandKind::CompactSession => {
+        match builtin {
+            BuiltinSessionCommand::Compact => {
                 let argument = arguments.trim();
                 let keep_recent_turns = if argument.is_empty() {
                     None
@@ -710,17 +784,18 @@ impl SessionCommandService {
                         CommandInvocation::Handled { message }
                     },
                 };
-                Ok(CommandDispatch::Completed(CommandOutcome::Invocation(
-                    invocation,
-                )))
+                Ok(CommandDispatch::Completed(invocation))
             },
-            SessionCommandKind::SelectModel => {
+            BuiltinSessionCommand::Recap => {
                 if !arguments.trim().is_empty() {
                     return Err(HandlerError::InvalidRequest(
-                        "model does not accept arguments".into(),
+                        "recap does not accept arguments".into(),
                     ));
                 }
-                Ok(CommandDispatch::Completed(CommandOutcome::ModelSelection))
+                let text = self.recap_session_in_operation(operation, "manual").await?;
+                Ok(CommandDispatch::Completed(CommandInvocation::Handled {
+                    message: text,
+                }))
             },
         }
     }
@@ -729,9 +804,9 @@ impl SessionCommandService {
         &self,
         operation: SessionOperationGuard,
         command: CommandDispatch,
-    ) -> Result<CommandOutcome, HandlerError> {
+    ) -> Result<CommandInvocation, HandlerError> {
         let input = match command {
-            CommandDispatch::Completed(outcome) => return Ok(outcome),
+            CommandDispatch::Completed(invocation) => return Ok(invocation),
             CommandDispatch::StartTurn(input) => input,
         };
         match self
@@ -739,11 +814,7 @@ impl SessionCommandService {
             .deliver_input_in_operation(operation, input, InputDelivery::StartNew)
             .await?
         {
-            DeliveryOutcome::Started { turn_id } => {
-                Ok(CommandOutcome::Invocation(CommandInvocation::Started {
-                    turn_id,
-                }))
-            },
+            DeliveryOutcome::Started { turn_id } => Ok(CommandInvocation::Started { turn_id }),
             DeliveryOutcome::Injected { .. } | DeliveryOutcome::Queued { .. } => Err(
                 HandlerError::InvalidRequest("command start returned a non-started outcome".into()),
             ),
@@ -764,8 +835,7 @@ impl SessionCommandService {
             },
             CommandTransport::NonInteractive,
         )
-        .await?
-        .into_noninteractive()
+        .await
     }
 
     pub async fn complete_command(
@@ -783,13 +853,12 @@ impl SessionCommandService {
         }
         let context = self.command_context(&session_id).await?;
         let resolved = self
-            .runtime
-            .extension_runner()
-            .resolve_commands_for_typed(&context.working_dir().to_string_lossy())
+            .resolve_effective_command(&context.working_dir().to_string_lossy(), &command_name)
             .await
-            .into_iter()
-            .find(|resolved| resolved.command.name == command_name)
             .ok_or_else(|| HandlerError::UnknownCommand(command_name.clone()))?;
+        let ResolvedEffectiveCommand::Extension(resolved) = resolved else {
+            return Ok(CommandCompletions::default());
+        };
         admit_resolved_command(&resolved, CommandTransport::NonInteractive)?;
         if !resolved.command.argument_completions {
             return Ok(CommandCompletions::default());
@@ -833,11 +902,7 @@ impl SessionCommandService {
         } else {
             CommandTransport::NonInteractive
         };
-        let commands = extension_surface
-            .commands
-            .into_iter()
-            .filter(|resolved| command_is_available(resolved, transport))
-            .collect();
+        let commands = merge_command_list(extension_surface.commands, transport);
         CommandList {
             commands,
             keybindings: extension_surface.ui.keybindings,
@@ -987,11 +1052,59 @@ fn visible_command_text(command: &ParsedSlashCommand) -> String {
     }
 }
 
+fn merge_command_list(
+    extension_commands: Vec<ResolvedSlashCommand>,
+    transport: CommandTransport,
+) -> Vec<SessionCommandEntry> {
+    let mut entries =
+        Vec::with_capacity(extension_commands.len() + BuiltinSessionCommand::ALL.len());
+    let mut shadowed_builtins = std::collections::HashSet::new();
+
+    for resolved in extension_commands {
+        let name = resolved.command.name;
+        if BuiltinSessionCommand::from_name(&name).is_some() {
+            if resolved.command.priority > HOST_SESSION_COMMAND_PRIORITY {
+                shadowed_builtins.insert(name.clone());
+            } else {
+                continue;
+            }
+        }
+        if !availability_matches(resolved.command.availability, transport) {
+            continue;
+        }
+        entries.push(SessionCommandEntry {
+            name,
+            source: SessionCommandSource::Extension(resolved.extension_id),
+            description: resolved.command.description,
+            args_schema: resolved.command.args_schema,
+            requires_idle: resolved.command.requires_idle,
+            argument_completions: resolved.command.argument_completions,
+            priority: resolved.command.priority,
+            availability: resolved.command.availability,
+        });
+    }
+
+    for builtin in BuiltinSessionCommand::ALL {
+        if !shadowed_builtins.contains(builtin.name()) {
+            entries.push(builtin.to_entry());
+        }
+    }
+
+    entries.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.source.as_str().cmp(right.source.as_str()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    entries
+}
+
 fn admit_resolved_command(
-    resolved: &astrcode_extensions::runner::ResolvedSlashCommand,
+    resolved: &ResolvedSlashCommand,
     transport: CommandTransport,
 ) -> Result<(), HandlerError> {
-    if command_is_available(resolved, transport) {
+    if availability_matches(resolved.command.availability, transport) {
         return Ok(());
     }
     Err(HandlerError::InvalidRequest(format!(
@@ -1000,10 +1113,7 @@ fn admit_resolved_command(
     )))
 }
 
-fn command_is_available(
-    resolved: &astrcode_extensions::runner::ResolvedSlashCommand,
-    transport: CommandTransport,
-) -> bool {
-    resolved.command.availability == CommandAvailability::AllTransports
+fn availability_matches(availability: CommandAvailability, transport: CommandTransport) -> bool {
+    availability == CommandAvailability::AllTransports
         || matches!(transport, CommandTransport::Interactive)
 }

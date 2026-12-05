@@ -165,7 +165,6 @@ impl Extension for GoalExtension {
                 argument_completions: false,
                 priority: 0,
                 availability: astrcode_extension_sdk::extension::CommandAvailability::AllTransports,
-                execution: astrcode_extension_sdk::extension::CommandExecution::Extension,
             },
             Arc::new(GoalSlashCommandHandler),
         );

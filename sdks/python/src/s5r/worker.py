@@ -537,22 +537,6 @@ class Worker:
                 WireErrorCode.INVALID_HOOK_REGISTRATION,
                 f"unknown command availability {command.availability!r}",
             )
-        if (
-            isinstance(command.execution, Mapping)
-            and command.execution.get("kind") == "host"
-        ):
-            raise S5rError.of(
-                WireErrorCode.INVALID_HOOK_REGISTRATION,
-                f"command `{name}` is host-executed and cannot be declared by a disk extension",
-            )
-        if (
-            not isinstance(command.execution, Mapping)
-            or dict(command.execution) != {"kind": "extension"}
-        ):
-            raise S5rError.of(
-                WireErrorCode.INVALID_HOOK_REGISTRATION,
-                f"invalid command execution {command.execution!r}",
-            )
         if name in self._commands:
             raise S5rError.of(
                 WireErrorCode.DUPLICATE_REGISTRATION,

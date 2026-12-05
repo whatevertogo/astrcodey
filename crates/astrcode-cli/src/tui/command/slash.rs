@@ -23,8 +23,8 @@ pub(crate) enum SlashCommand {
     New,
     /// 恢复指定 ID 的会话
     Resume(String),
-    /// 生成当前对话摘要
-    Recap,
+    /// 切换当前会话或全局默认模型
+    Model,
     /// 退出 astrcode
     Quit,
     /// 显示帮助信息
@@ -49,9 +49,9 @@ fn builtin_commands() -> Vec<SlashCommandSpec> {
             needs_argument: false,
         },
         SlashCommandSpec {
-            name: "recap".into(),
-            usage: "/recap".into(),
-            description: "Show a brief recap of the conversation".into(),
+            name: "model".into(),
+            usage: "/model".into(),
+            description: "Select the active AI model".into(),
             needs_argument: false,
         },
         SlashCommandSpec {
@@ -117,7 +117,7 @@ pub(crate) fn parse(input: &str, extension_command_names: &[String]) -> Option<S
     match cmd.as_str() {
         "new" => Some(SlashCommand::New),
         "resume" | "r" => Some(SlashCommand::Resume(arg.to_string())),
-        "recap" => Some(SlashCommand::Recap),
+        "model" => Some(SlashCommand::Model),
         "quit" | "q" | "exit" => Some(SlashCommand::Quit),
         "help" | "?" => Some(SlashCommand::Help),
         _ => {

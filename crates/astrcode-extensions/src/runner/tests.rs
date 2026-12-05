@@ -31,11 +31,11 @@ use astrcode_extension_sdk::host::{
 };
 use astrcode_extension_sdk::{
     WireErrorCode,
-    builder::{ExtensionToolDefinition, command, custom_event, manifest},
+    builder::{ExtensionToolDefinition, custom_event, manifest},
     extension::{
         AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandAvailability,
         CommandCompletionContext, CommandCompletionItem, CommandCompletions, CommandContext,
-        CommandExecution, CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
+        CommandHandler, ContinueAfterStopContext, ContinueAfterStopHandler,
         ContinueAfterStopOptions, ContinueAfterStopResult, CustomEventContext, CustomEventDelivery,
         CustomEventDisposition, CustomEventHandler, CustomEventSubscription, Extension,
         ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
@@ -48,10 +48,10 @@ use astrcode_extension_sdk::{
         PreToolUseHandler, PreToolUseResult, ProviderContext, ProviderContributionId,
         ProviderRequestEffect, ProviderRequestErrorContext, ProviderRequestErrorEffect,
         ProviderRequestErrorHandler, ProviderRequestErrorOptions, ProviderRequestId, Registrar,
-        SessionCommandKind, SlashCommand, StopReason, ToolContext, ToolDiscovery,
-        ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookTarget,
-        ToolInputTransformHandler, ToolInputTransformResult, ToolPlanContext,
-        UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
+        SlashCommand, StopReason, ToolContext, ToolDiscovery, ToolDiscoveryContext,
+        ToolDiscoveryHandler, ToolHandler, ToolHookTarget, ToolInputTransformHandler,
+        ToolInputTransformResult, ToolPlanContext, UserMessageEnvelopeContext,
+        UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
             RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimePreToolUseContext,
             RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
@@ -434,7 +434,6 @@ enum CapabilityRegistration {
     BlockingPreTool,
     BlockingPostTool,
     ContinueAfterStop,
-    SessionCommand,
 }
 
 struct RegistrationProbeExtension {
@@ -632,7 +631,6 @@ impl Extension for CommandProbeExtension {
                 argument_completions: self.argument_completions,
                 priority: self.priority,
                 availability: CommandAvailability::AllTransports,
-                execution: CommandExecution::Extension,
             },
             Arc::new(CommandProbe {
                 label: self.id,
@@ -1124,13 +1122,6 @@ impl Extension for RegistrationProbeExtension {
                     Arc::new(RegistrationProbeHandler),
                 );
             },
-            CapabilityRegistration::SessionCommand => {
-                reg.host_command(
-                    command("compact-probe")
-                        .host_command(SessionCommandKind::CompactSession)
-                        .build(),
-                );
-            },
         }
     }
 }
@@ -1355,11 +1346,6 @@ async fn privileged_registrations_require_their_declared_capabilities() {
             CapabilityRegistration::ContinueAfterStop,
             "continue_after_stop",
             ExtensionCapability::TurnContinuationControl,
-        ),
-        (
-            CapabilityRegistration::SessionCommand,
-            "command",
-            ExtensionCapability::SessionCommand,
         ),
     ];
 
@@ -2904,7 +2890,6 @@ async fn command_completion_dispatches_to_resolved_handler() {
             argument_completions: true,
             priority: 0,
             availability: CommandAvailability::AllTransports,
-            execution: CommandExecution::Extension,
         },
         Arc::new(ExecuteOnlyCommandProbe),
     );

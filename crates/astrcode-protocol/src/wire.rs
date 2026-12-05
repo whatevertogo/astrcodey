@@ -53,27 +53,6 @@ impl_wire_values!(CommandAvailabilityDto {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionCommandKindDto {
-    CompactSession,
-    SelectModel,
-}
-
-impl_wire_values!(SessionCommandKindDto {
-    CompactSession,
-    SelectModel,
-});
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "command", rename_all = "snake_case")]
-pub enum CommandExecutionDto {
-    Extension,
-    Host(SessionCommandKindDto),
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ExtensionSourceDto {
     Builtin,
     Disk,
@@ -308,7 +287,6 @@ impl_wire_values!(AgentSessionStatusDto {
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionCapabilityDto {
     SessionControl,
-    SessionCommand,
     SessionInspect,
     PublicHttp,
     AuthenticatedHttp,
@@ -332,7 +310,6 @@ pub enum ExtensionCapabilityDto {
 
 impl_wire_values!(ExtensionCapabilityDto {
     SessionControl,
-    SessionCommand,
     SessionInspect,
     PublicHttp,
     AuthenticatedHttp,
@@ -409,17 +386,6 @@ mod tests {
             CommandAvailabilityDto::ALL,
             &["all_transports", "interactive_only"],
         );
-        assert_wire_values(
-            SessionCommandKindDto::ALL,
-            &["compact_session", "select_model"],
-        );
-        assert_eq!(
-            serde_json::to_value(CommandExecutionDto::Host(
-                SessionCommandKindDto::CompactSession
-            ))
-            .unwrap(),
-            serde_json::json!({"kind": "host", "command": "compact_session"})
-        );
         assert_wire_values(ExtensionSourceDto::ALL, &["builtin", "disk", "unknown"]);
         assert_wire_values(
             ExtensionStageStatusDto::ALL,
@@ -445,7 +411,6 @@ mod tests {
             ExtensionCapabilityDto::ALL,
             &[
                 "session_control",
-                "session_command",
                 "session_inspect",
                 "public_http",
                 "authenticated_http",

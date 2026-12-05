@@ -180,7 +180,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ApprovalDecisionDto,
         ApprovalModeDto,
         CommandAvailabilityDto,
-        CommandExecutionDto,
         ExtensionSourceDto,
         ExtensionStageStatusDto,
         MessageRoleDto,
@@ -190,7 +189,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         PromptCacheRetentionDto,
         AgentSessionStatusDto,
         ExtensionCapabilityDto,
-        SessionCommandKindDto,
         ToolOriginDto,
         DirectoryEntryDto,
         DirectoryRootDto,
@@ -211,11 +209,6 @@ fn write_wire_values(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         &mut output,
         "COMMAND_AVAILABILITIES",
         CommandAvailabilityDto::ALL,
-    )?;
-    push_wire_values(
-        &mut output,
-        "SESSION_COMMAND_KINDS",
-        SessionCommandKindDto::ALL,
     )?;
     push_wire_values(&mut output, "EXTENSION_SOURCES", ExtensionSourceDto::ALL)?;
     push_wire_values(

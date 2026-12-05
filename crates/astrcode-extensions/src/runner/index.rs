@@ -17,7 +17,7 @@ type ContinueAfterStopExtensionHandler<H> = (String, ContinueAfterStopOptions, A
 type ProviderRequestErrorExtensionHandler<H> = (String, ProviderRequestErrorOptions, Arc<H>);
 pub(super) type SimpleExtensionHandler<H> = (String, Arc<H>);
 type CustomEventExtensionHandler = (String, CustomEventSubscription, Arc<dyn CustomEventHandler>);
-type StaticCommandEntry = (String, SlashCommand, Option<Arc<dyn CommandHandler>>);
+type StaticCommandEntry = (String, SlashCommand, Arc<dyn CommandHandler>);
 type Prioritized<T> = (i32, T);
 type PrioritizedEvent<K, T> = (K, i32, T);
 

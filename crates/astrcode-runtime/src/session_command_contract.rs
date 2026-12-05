@@ -1,11 +1,46 @@
 use astrcode_core::types::TurnId;
-use astrcode_extensions::runner::ResolvedSlashCommand;
+use astrcode_extension_sdk::extension::CommandAvailability;
 
 use crate::{session_manager::SessionManagerError, turn_scheduler::TurnScheduleError};
 
+/// Source identifier emitted on wire DTOs for host built-in session commands.
+pub const HOST_COMMAND_SOURCE: &str = "host";
+
+/// Fixed priority for host built-in session commands (`/compact`, `/recap`).
+/// Extensions registering the same command name with a strictly higher priority
+/// shadow the built-in command.
+pub const HOST_SESSION_COMMAND_PRIORITY: i32 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommandSource {
+    Host,
+    Extension(String),
+}
+
+impl SessionCommandSource {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Host => HOST_COMMAND_SOURCE,
+            Self::Extension(id) => id.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionCommandEntry {
+    pub name: String,
+    pub source: SessionCommandSource,
+    pub description: String,
+    pub args_schema: Option<serde_json::Value>,
+    pub requires_idle: bool,
+    pub argument_completions: bool,
+    pub priority: i32,
+    pub availability: CommandAvailability,
+}
+
 #[derive(Clone)]
 pub struct CommandList {
-    pub commands: Vec<ResolvedSlashCommand>,
+    pub commands: Vec<SessionCommandEntry>,
     pub keybindings: Vec<astrcode_extension_sdk::extension::Keybinding>,
     pub status_items: Vec<astrcode_extension_sdk::extension::StatusItem>,
 }
@@ -59,30 +94,6 @@ pub enum CommandInvocation {
     Display { content: String, is_error: bool },
     Handled { message: String },
     Started { turn_id: TurnId },
-}
-
-#[derive(Debug)]
-pub enum CommandOutcome {
-    Invocation(CommandInvocation),
-    /// The host executed the `select_model` session command; the interactive
-    /// transport owns the model-selection flow from here.
-    ModelSelection,
-}
-
-impl CommandOutcome {
-    pub fn into_noninteractive(self) -> Result<CommandInvocation, HandlerError> {
-        match self {
-            Self::Invocation(invocation) => Ok(invocation),
-            Self::ModelSelection => Err(HandlerError::InvalidRequest(
-                "interactive model selection is only available on interactive transports".into(),
-            )),
-        }
-    }
-
-    pub fn into_prompt_submission(self) -> Result<PromptSubmission, HandlerError> {
-        self.into_noninteractive()
-            .map(CommandInvocation::into_prompt_submission)
-    }
 }
 
 impl CommandInvocation {

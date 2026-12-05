@@ -78,14 +78,14 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
     BundledExtensionSpec {
         id: "astrcode-mode",
         default_enabled: true,
-        factory: astrcode_builtin_extensions::mode::extension,
+        factory: astrcode_extension_mode::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "ask-user")]
     BundledExtensionSpec {
         id: "astrcode-ask-user",
         default_enabled: true,
-        factory: astrcode_builtin_extensions::ask_user::extension,
+        factory: astrcode_extension_ask_user::extension,
         validate_config: reject_non_empty_config,
     },
     #[cfg(feature = "goal")]
@@ -115,13 +115,6 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
         default_enabled: true,
         factory: astrcode_extension_web_tools::extension,
         validate_config: astrcode_extension_web_tools::validate_config,
-    },
-    #[cfg(feature = "session-commands")]
-    BundledExtensionSpec {
-        id: "astrcode-session-commands",
-        default_enabled: true,
-        factory: astrcode_builtin_extensions::session_commands::extension,
-        validate_config: reject_non_empty_config,
     },
 ];
 

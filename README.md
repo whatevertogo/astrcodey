@@ -199,10 +199,9 @@ First-party extensions are wired through [`astrcode-bundled-extensions`](crates/
 | **Agent Tools** | `astrcode-builtin-extensions` (`agent_tools`) | Sub-agent delegation, agent discovery |
 | **MCP** | `astrcode-extension-mcp` | MCP protocol client with persistent process pool, background pre-warm, inflight merge |
 | **Skill** | `astrcode-builtin-extensions` (`skill`) | Slash-command skill discovery and dispatch |
-| **Session Commands** | `astrcode-builtin-extensions` (`session_commands`) | Declarative `/compact` and `/model` host session commands |
 | **Todo Tool** | `astrcode-builtin-extensions` (`todo_tool`) | Progress tracking todo list tool |
-| **Mode** | `astrcode-builtin-extensions` (`mode`) | Agent running mode switching (Code / Plan), with Exit Gate, plan artifact persistence, keybinding & status item registration |
-| **Ask User** | `astrcode-builtin-extensions` (`ask_user`) | Structured interactive user prompts (`askUser`) with pending state recovery |
+| **Mode** | `astrcode-extension-mode` | Agent running mode switching (Code / Plan), with Exit Gate, plan artifact persistence, keybinding & status item registration |
+| **Ask User** | `astrcode-extension-ask-user` | Structured interactive user prompts (`askUser`) with pending state recovery |
 | **Goal** | `astrcode-builtin-extensions` (`goal`) | Codex-style session goal tracking, token budgets, and automatic continuation |
 | **Memory** | `astrcode-extension-memory` | Project-scoped markdown memory storage (disabled by default) |
 | **Channels** | `astrcode-extension-channels` | Telegram channel bridge for using AstrCode from an external chat (disabled by default) |
@@ -330,7 +329,7 @@ For detailed configuration documentation, see [Configuration Guide](docs/configu
                    ┌──────────────────┴─────────┐
                    │ Extension layer             │
                    │ bundled-extensions          │
-                   │ builtin-extensions (7 mods) │
+                   │ builtin-extensions (4 mods) │
                    │ coding · mcp · memory       │
                    │ channels · web-tools + IPC  │
                    └────────────────────────────┘
@@ -376,10 +375,12 @@ The Cargo workspace under [`crates/`](crates/) contains **23 crates**, plus [`sr
 | [`astrcode-session`](crates/astrcode-session) | Agent loop executing against `astrcode-core::runtime_ports`: turn runner, tool pipeline, LLM stream, compact orchestration |
 | [`astrcode-extensions`](crates/astrcode-extensions) | Host-side extension lifecycle, hook dispatch, capability gating, and disk IPC loader |
 | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime hosting `astrcode-extension-sdk` `Extension` implementations over stdio |
-| [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | Consolidated lightweight pure-SDK built-in extensions (`agent_tools`, `ask_user`, `goal`, `mode`, `session_commands`, `skill`, `todo_tool`) |
+| [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | Consolidated lightweight pure-SDK built-in extensions (`agent_tools`, `goal`, `skill`, `todo_tool`) |
+| [`astrcode-extension-ask-user`](crates/astrcode-extension-ask-user) | Structured interactive user prompts (`askUser`) with pending state recovery |
 | [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Nine first-party tools—read, read_tool_result, write, edit, patch, glob, grep, shell, and shell_poll—using only SDK host capabilities |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP client: stdio/HTTP transports, persistent process pool, pre-warm, and health checks |
 | [`astrcode-extension-memory`](crates/astrcode-extension-memory) | Project-scoped markdown memory (disabled by default) |
+| [`astrcode-extension-mode`](crates/astrcode-extension-mode) | Agent running mode switching (Code / Plan), plan artifact persistence, keybinding & status item registration |
 | [`astrcode-extension-channels`](crates/astrcode-extension-channels) | Telegram channel bridge (disabled by default) |
 | [`astrcode-extension-web-tools`](crates/astrcode-extension-web-tools) | Web search and URL fetch tools with SSRF guards and fetch cache |
 

@@ -1217,11 +1217,6 @@ class CommandRegistrationAndAckClientsTest(unittest.IsolatedAsyncioTestCase):
             SlashCommand(name="1start", description="digit start"),
             SlashCommand(name="bad space", description="space"),
             SlashCommand(name="valid", description="bad avail", availability="bogus"),
-            SlashCommand(
-                name="compact",
-                description="host owned",
-                execution={"kind": "host", "command": "compact_session"},
-            ),
         ):
             with self.subTest(command=bad_cmd):
                 with self.assertRaises(S5rError) as raised:

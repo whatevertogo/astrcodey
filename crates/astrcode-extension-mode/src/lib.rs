@@ -39,7 +39,7 @@ use astrcode_extension_sdk::{
 };
 use serde_json::json;
 
-use crate::mode::{
+use crate::{
     catalog::{ModeCatalog, ModeId, builtin_catalog},
     tools::{
         ModeTransitionSource, SWITCH_MODE_TOOL_NAME, UPSERT_PLAN_TOOL_NAME, apply_mode_transition,
@@ -119,7 +119,6 @@ impl Extension for ModeExtension {
                 argument_completions: false,
                 priority: 0,
                 availability: astrcode_extension_sdk::extension::CommandAvailability::AllTransports,
-                execution: astrcode_extension_sdk::extension::CommandExecution::Extension,
             },
             Arc::new(ModeSlashCommandHandler {
                 catalog: Arc::clone(&catalog),

@@ -9,18 +9,12 @@ description = "First-party lightweight pure-SDK built-in extensions"
 [features]
 default = [
     "agent-tools",
-    "ask-user",
     "goal",
-    "mode",
-    "session-commands",
     "skill",
     "todo-tool",
 ]
 agent-tools = []
-ask-user = []
 goal = []
-mode = []
-session-commands = []
 skill = []
 todo-tool = []
 
@@ -33,10 +27,8 @@ astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 async-trait = { workspace = true }
 jiff = { workspace = true }
 noyalib = { workspace = true }
-parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 

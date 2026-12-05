@@ -302,7 +302,6 @@ pub struct SlashCommandInfoDto {
     pub argument_completions: bool,
     pub priority: i32,
     pub availability: crate::wire::CommandAvailabilityDto,
-    pub execution: crate::wire::CommandExecutionDto,
 }
 
 /// Fork a session from the latest durable event or an explicit durable sequence.

@@ -36,8 +36,7 @@ use astrcode_core::{
     user_input::UserInput,
 };
 use astrcode_runtime::{
-    BootstrapOptions, SessionCommandService,
-    session_command_contract::{CommandOutcome, ParsedSlashCommand},
+    BootstrapOptions, SessionCommandService, session_command_contract::ParsedSlashCommand,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use futures_util::StreamExt;
@@ -548,8 +547,8 @@ async fn submit_current_input(app: &mut App, commands: &SessionCommandService) -
     app.remember_input(&input);
     app.push_user(&input);
 
-    if let Some(sid) = ensure_session(app, commands).await {
-        match commands
+    if let Some(sid) = ensure_session(app, commands).await
+        && let Err(error) = commands
             .submit_interactive_input(
                 sid,
                 UserInput {
@@ -558,11 +557,8 @@ async fn submit_current_input(app: &mut App, commands: &SessionCommandService) -
                 },
             )
             .await
-        {
-            Ok(CommandOutcome::ModelSelection) => start_model_picker(app),
-            Ok(CommandOutcome::Invocation(_)) => {},
-            Err(error) => app.show_error(&error.to_string()),
-        }
+    {
+        app.show_error(&error.to_string());
     }
 
     Ok(())
@@ -604,13 +600,9 @@ async fn execute_slash_command(
                 }
             }
         },
-        SlashCommand::Recap => {
-            if let Some(sid) = ensure_session(app, commands).await {
-                app.status_text = "Generating recap...".into();
-                if let Err(error) = commands.recap_session(&sid, "manual").await {
-                    app.show_error(&error.to_string());
-                }
-            }
+        SlashCommand::Model => {
+            let _ = ensure_session(app, commands).await;
+            start_model_picker(app);
         },
         SlashCommand::Quit => {
             app.should_quit = true;
@@ -620,6 +612,7 @@ async fn execute_slash_command(
                 "/new                 create a fresh session".into(),
                 "/resume              resume a session (picker)".into(),
                 "/resume <id>         resume a session by id".into(),
+                "/model               select the active AI model".into(),
                 "/help                show this help".into(),
                 "/quit                exit astrcode".into(),
             ];
@@ -632,13 +625,11 @@ async fn execute_slash_command(
         SlashCommand::Extension { name, arguments } => {
             if let Some(sid) = ensure_session(app, commands).await {
                 app.status_text = "Executing command".into();
-                match commands
+                if let Err(error) = commands
                     .invoke_interactive_command(sid, ParsedSlashCommand { name, arguments })
                     .await
                 {
-                    Ok(CommandOutcome::ModelSelection) => start_model_picker(app),
-                    Ok(CommandOutcome::Invocation(_)) => {},
-                    Err(error) => app.show_error(&error.to_string()),
+                    app.show_error(&error.to_string());
                 }
             }
         },
@@ -656,15 +647,11 @@ async fn dispatch_keybinding(
         .map(|(command, arguments)| (command.to_string(), arguments.to_string()));
     if let Some((name, arguments)) = found
         && let Some(sid) = ensure_session(app, commands).await
-    {
-        match commands
+        && let Err(error) = commands
             .invoke_interactive_command(sid, ParsedSlashCommand { name, arguments })
             .await
-        {
-            Ok(CommandOutcome::ModelSelection) => start_model_picker(app),
-            Ok(CommandOutcome::Invocation(_)) => {},
-            Err(error) => app.show_error(&error.to_string()),
-        }
+    {
+        app.show_error(&error.to_string());
     }
     Ok(())
 }

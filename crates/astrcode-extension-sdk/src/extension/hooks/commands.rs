@@ -3,9 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::types::StatusItemUpdatePayload;
-pub use crate::wire::command::{
-    CommandAvailability, CommandExecution, SessionCommandKind, SlashCommand,
-};
+pub use crate::wire::command::{CommandAvailability, SlashCommand};
 
 /// Completion item for slash command arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

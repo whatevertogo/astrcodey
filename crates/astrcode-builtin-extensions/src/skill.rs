@@ -175,7 +175,6 @@ impl CommandDiscoveryHandler for SkillCommandDiscovery {
                     priority: 0,
                     availability:
                         astrcode_extension_sdk::extension::CommandAvailability::AllTransports,
-                    execution: astrcode_extension_sdk::extension::CommandExecution::Extension,
                 };
                 DiscoveredCommand::new(
                     cmd,

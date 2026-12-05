@@ -25,8 +25,7 @@ pub struct ResolvedSlashCommand {
     pub extension_id: String,
     pub command: astrcode_extension_sdk::extension::SlashCommand,
     pub shadowed: Vec<ShadowedSlashCommand>,
-    /// `None` for host-executed commands, which dispatch without an extension handler.
-    handler: Option<Arc<dyn CommandHandler>>,
+    handler: Arc<dyn CommandHandler>,
     index: Weak<HandlerIndex>,
 }
 
@@ -135,7 +134,7 @@ impl ExtensionView {
     async fn collect_commands_for_typed(
         &self,
         working_dir: &str,
-    ) -> Vec<(String, SlashCommand, Option<Arc<dyn CommandHandler>>)> {
+    ) -> Vec<(String, SlashCommand, Arc<dyn CommandHandler>)> {
         let index = &self.index;
         let mut cmds = index.static_commands.clone();
         for (extension_id, discovery) in &index.command_discoveries {
@@ -169,14 +168,6 @@ impl ExtensionView {
                 Ok(discovered) => {
                     for command in discovered.into_commands() {
                         let (mut cmd, handler) = command.into_parts();
-                        if matches!(cmd.execution, CommandExecution::Host(_)) {
-                            tracing::warn!(
-                                extension_id,
-                                command = %cmd.name,
-                                "command discovery cannot declare host-executed commands"
-                            );
-                            continue;
-                        }
                         if let Err(reason) = canonicalize_command_name(&mut cmd.name) {
                             tracing::warn!(
                                 extension_id,
@@ -186,7 +177,7 @@ impl ExtensionView {
                             );
                             continue;
                         }
-                        cmds.push((extension_id.clone(), cmd, Some(handler)));
+                        cmds.push((extension_id.clone(), cmd, handler));
                     }
                 },
                 Err(error) => {
@@ -251,10 +242,6 @@ impl ExtensionView {
     }
 
     /// Execute an already-resolved slash command without re-reading the command registry.
-    ///
-    /// Host-executed commands never reach this path: the server dispatches them
-    /// behind its session operation gate. The `None` handler guard below turns a
-    /// violation of that invariant into a typed internal error instead of a panic.
     pub(crate) async fn invoke_resolved_command_typed(
         &self,
         resolved: &ResolvedSlashCommand,
@@ -264,12 +251,6 @@ impl ExtensionView {
         let active_index = resolved.index.upgrade().ok_or_else(|| {
             ExtensionError::NotFound(format!(
                 "command {} generation is no longer available",
-                resolved.command.name
-            ))
-        })?;
-        let handler = resolved.handler.as_ref().ok_or_else(|| {
-            ExtensionError::Internal(format!(
-                "host-executed command {} reached the extension invoke path",
                 resolved.command.name
             ))
         })?;
@@ -285,7 +266,7 @@ impl ExtensionView {
                 &resolved.extension_id,
                 "command",
                 cancellation,
-                handler.execute(ctx),
+                resolved.handler.execute(ctx),
             )
             .await?;
         Ok(result)
@@ -305,12 +286,6 @@ impl ExtensionView {
                 resolved.command.name
             ))
         })?;
-        let handler = resolved.handler.as_ref().ok_or_else(|| {
-            ExtensionError::Internal(format!(
-                "host-executed command {} reached the completion path",
-                resolved.command.name
-            ))
-        })?;
         let (ctx, cancellation) = self.extension_command_context(
             &active_index,
             &resolved.extension_id,
@@ -323,7 +298,7 @@ impl ExtensionView {
             &resolved.extension_id,
             "command_complete",
             cancellation,
-            handler.complete(ctx),
+            resolved.handler.complete(ctx),
         )
         .await
     }
@@ -386,8 +361,8 @@ impl ExtensionRunner {
 }
 
 fn compare_command_registration(
-    left: &(String, SlashCommand, Option<Arc<dyn CommandHandler>>),
-    right: &(String, SlashCommand, Option<Arc<dyn CommandHandler>>),
+    left: &(String, SlashCommand, Arc<dyn CommandHandler>),
+    right: &(String, SlashCommand, Arc<dyn CommandHandler>),
 ) -> std::cmp::Ordering {
     right
         .1

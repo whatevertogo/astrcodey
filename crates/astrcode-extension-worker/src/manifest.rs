@@ -4,13 +4,13 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::{
     extension::{
-        AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandExecution,
-        CommandHandler, ContinueAfterStopHandler, CustomEventDeclaration, CustomEventHandler,
-        Extension, ExtensionCapability, ExtensionHttpHandler, ExtensionHttpRoute,
-        ExtensionRegistrations, HookMode, LifecycleEvent, LifecycleHandler, PostCompactHandler,
-        PostToolUseHandler, PreCompactHandler, PreToolUseHandler, PromptBuildHandler,
-        ProviderContributionHandler, ProviderRequestErrorHandler, Registrar, ServiceHandler,
-        ToolHandler, ToolHookTarget, ToolInputTransformHandler, UserMessageEnvelopeHandler,
+        AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandHandler,
+        ContinueAfterStopHandler, CustomEventDeclaration, CustomEventHandler, Extension,
+        ExtensionCapability, ExtensionHttpHandler, ExtensionHttpRoute, ExtensionRegistrations,
+        HookMode, LifecycleEvent, LifecycleHandler, PostCompactHandler, PostToolUseHandler,
+        PreCompactHandler, PreToolUseHandler, PromptBuildHandler, ProviderContributionHandler,
+        ProviderRequestErrorHandler, Registrar, ServiceHandler, ToolHandler, ToolHookTarget,
+        ToolInputTransformHandler, UserMessageEnvelopeHandler,
     },
     tool::ExecutionMode,
     wire::WireErrorCode,
@@ -113,7 +113,7 @@ pub(crate) fn compile_extension(extension: &dyn Extension) -> Result<CompiledWor
         .collect();
 
     let tools = compile_tools(&registrations, &mut manifest.tools)?;
-    let commands = compile_commands(&registrations, &mut manifest.commands)?;
+    let commands = compile_commands(&registrations, &mut manifest.commands);
     let http_routes =
         compile_http_routes(&extension_id, &registrations, &mut manifest.http_routes)?;
     let hooks = compile_hooks(&registrations, &mut manifest.hooks)?;
@@ -228,31 +228,13 @@ fn validate_tool_timeout_ms(timeout: Duration) -> Result<u64, ErrorPayload> {
 fn compile_commands(
     registrations: &ExtensionRegistrations,
     out: &mut Vec<astrcode_extension_sdk::extension::SlashCommand>,
-) -> Result<HashMap<String, Arc<dyn CommandHandler>>, ErrorPayload> {
+) -> HashMap<String, Arc<dyn CommandHandler>> {
     let mut commands = HashMap::with_capacity(registrations.commands().len());
     for (command, handler) in registrations.commands() {
-        if matches!(command.execution, CommandExecution::Host(_)) {
-            return Err(ErrorPayload::new(
-                WireErrorCode::InvalidHookRegistration,
-                format!(
-                    "command `{}` is host-executed and cannot be declared by a disk extension",
-                    command.name
-                ),
-            ));
-        }
-        let Some(handler) = handler else {
-            return Err(ErrorPayload::new(
-                WireErrorCode::InvalidHookRegistration,
-                format!(
-                    "extension command `{}` is missing its handler",
-                    command.name
-                ),
-            ));
-        };
         out.push(command.clone());
         commands.insert(command.name.clone(), Arc::clone(handler));
     }
-    Ok(commands)
+    commands
 }
 
 fn compile_http_routes(
@@ -740,30 +722,6 @@ mod tests {
                 .unwrap()
                 .code_enum(),
             Some(WireErrorCode::Unsupported)
-        );
-
-        struct HostCmdExt;
-        impl Extension for HostCmdExt {
-            fn manifest(&self) -> astrcode_extension_sdk::extension::ExtensionManifest {
-                manifest("host-cmd")
-                    .version("1.0.0")
-                    .capability(ExtensionCapability::SessionCommand)
-                    .build()
-            }
-
-            fn register(&self, registrar: &mut Registrar) {
-                registrar.host_command(
-                    command("compact")
-                        .host_command(
-                            astrcode_extension_sdk::extension::SessionCommandKind::CompactSession,
-                        )
-                        .build(),
-                );
-            }
-        }
-        assert_eq!(
-            compile_extension(&HostCmdExt).err().unwrap().code_enum(),
-            Some(WireErrorCode::InvalidHookRegistration)
         );
         let _ = json!({});
     }

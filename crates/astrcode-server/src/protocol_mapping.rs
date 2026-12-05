@@ -2,10 +2,9 @@
 
 use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
-    CommandAvailability, CommandExecution, CustomEventDeclaration, CustomEventSourceFilter,
-    CustomEventSubscription, ExtensionCapability, ExtensionHttpMethod, Keybinding,
-    SessionCommandKind, SlashCommand, StatusItem, TransportFeature, WorkbenchView,
-    WorkbenchViewSurface,
+    CommandAvailability, CustomEventDeclaration, CustomEventSourceFilter, CustomEventSubscription,
+    ExtensionCapability, ExtensionHttpMethod, Keybinding, SlashCommand, StatusItem,
+    TransportFeature, WorkbenchView, WorkbenchViewSurface,
 };
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
@@ -14,12 +13,11 @@ use astrcode_protocol::{
         CustomEventSubscriptionDto, KeybindingDto, SlashCommandInfoDto, StatusItemDto,
         TransportFeatureDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
     },
-    wire::{
-        CommandAvailabilityDto, CommandExecutionDto, ExtensionCapabilityDto,
-        ExtensionHttpMethodDto, SessionCommandKindDto,
-    },
+    wire::{CommandAvailabilityDto, ExtensionCapabilityDto, ExtensionHttpMethodDto},
 };
-use astrcode_runtime::runtime_event_bus::AgentSessionProgressView;
+use astrcode_runtime::{
+    runtime_event_bus::AgentSessionProgressView, session_command_contract::SessionCommandEntry,
+};
 use astrcode_session_projection::{AgentSessionLinkView, AgentSessionStatus};
 
 pub(crate) fn agent_session_progress_to_dto(
@@ -59,7 +57,6 @@ pub(crate) fn extension_capability_to_dto(
 ) -> ExtensionCapabilityDto {
     match capability {
         ExtensionCapability::SessionControl => ExtensionCapabilityDto::SessionControl,
-        ExtensionCapability::SessionCommand => ExtensionCapabilityDto::SessionCommand,
         ExtensionCapability::SessionInspect => ExtensionCapabilityDto::SessionInspect,
         ExtensionCapability::PublicHttp => ExtensionCapabilityDto::PublicHttp,
         ExtensionCapability::AuthenticatedHttp => ExtensionCapabilityDto::AuthenticatedHttp,
@@ -150,7 +147,21 @@ pub(crate) fn slash_command_to_dto(
         argument_completions: command.argument_completions,
         priority: command.priority,
         availability: command_availability_to_dto(command.availability),
-        execution: command_execution_to_dto(command.execution),
+    }
+}
+
+pub(crate) fn session_command_entry_to_dto(entry: SessionCommandEntry) -> SlashCommandInfoDto {
+    let needs_argument = entry.args_schema.is_some();
+    SlashCommandInfoDto {
+        name: entry.name,
+        extension_id: entry.source.as_str().to_owned(),
+        description: entry.description,
+        args_schema: entry.args_schema,
+        needs_argument,
+        requires_idle: entry.requires_idle,
+        argument_completions: entry.argument_completions,
+        priority: entry.priority,
+        availability: command_availability_to_dto(entry.availability),
     }
 }
 
@@ -158,16 +169,6 @@ fn command_availability_to_dto(availability: CommandAvailability) -> CommandAvai
     match availability {
         CommandAvailability::AllTransports => CommandAvailabilityDto::AllTransports,
         CommandAvailability::InteractiveOnly => CommandAvailabilityDto::InteractiveOnly,
-    }
-}
-
-fn command_execution_to_dto(execution: CommandExecution) -> CommandExecutionDto {
-    match execution {
-        CommandExecution::Extension => CommandExecutionDto::Extension,
-        CommandExecution::Host(command) => CommandExecutionDto::Host(match command {
-            SessionCommandKind::CompactSession => SessionCommandKindDto::CompactSession,
-            SessionCommandKind::SelectModel => SessionCommandKindDto::SelectModel,
-        }),
     }
 }
 
@@ -245,7 +246,6 @@ mod tests {
             argument_completions: true,
             priority: 7,
             availability: CommandAvailability::AllTransports,
-            execution: CommandExecution::Extension,
         };
 
         let dto = slash_command_to_dto("review-extension", command.clone());
@@ -258,6 +258,5 @@ mod tests {
         assert_eq!(dto.argument_completions, command.argument_completions);
         assert_eq!(dto.priority, command.priority);
         assert_eq!(dto.availability, CommandAvailabilityDto::AllTransports);
-        assert_eq!(dto.execution, CommandExecutionDto::Extension);
     }
 }

@@ -21,10 +21,10 @@ use astrcode_extension_sdk::{
     builder::manifest,
     config::ModelSelection,
     extension::{
-        CommandAvailability, CommandExecution, Extension, ExtensionCapability,
-        ExtensionCommandResult, ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod,
-        ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
-        ExtensionPackageManifest, HttpContext, PreToolUseAdmission, Registrar, StopReason,
+        CommandAvailability, Extension, ExtensionCapability, ExtensionCommandResult,
+        ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpRequest,
+        ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest, ExtensionPackageManifest,
+        HttpContext, PreToolUseAdmission, Registrar, StopReason,
         internal::{
             RuntimeHookCallContext, RuntimePreToolUseContext, extension_stop_context,
             runtime_pre_tool_use_context,
@@ -673,7 +673,6 @@ async fn s5r_demo_command() {
         resolved.command.availability,
         CommandAvailability::InteractiveOnly
     );
-    assert_eq!(resolved.command.execution, CommandExecution::Extension);
     let result = runner
         .invoke_resolved_command_typed(&resolved, "", &runtime)
         .await

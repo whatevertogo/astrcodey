@@ -6,7 +6,7 @@ use astrcode_extension_sdk::tool::{ToolDefinition, ToolOrigin, ToolResult, tool_
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::mode::{
+use crate::{
     catalog::{ModeCatalog, ModeId, validate_transition},
     prompts, store,
 };
@@ -298,7 +298,7 @@ pub(crate) async fn handle_upsert_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mode::catalog::builtin_catalog;
+    use crate::catalog::builtin_catalog;
 
     #[tokio::test]
     async fn switch_to_plan_persists_state() {

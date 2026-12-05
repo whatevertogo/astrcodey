@@ -3599,10 +3599,18 @@ async fn command_list_route_exposes_backend_slash_commands() {
         .iter()
         .find(|command| command.name == "compact")
         .expect("compact command");
-    assert_eq!(compact.extension_id, "astrcode-session-commands");
+    assert_eq!(compact.extension_id, "host");
     assert!(!compact.needs_argument);
     assert!(compact.requires_idle);
     assert!(!compact.argument_completions);
+
+    let recap = body
+        .commands
+        .iter()
+        .find(|command| command.name == "recap")
+        .expect("recap command");
+    assert_eq!(recap.extension_id, "host");
+    assert!(recap.requires_idle);
 
     let mode_cmd = body
         .commands
@@ -4474,7 +4482,7 @@ async fn runtime_with_event_store(
         &session_manager,
     );
     let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
-    // bundled extensions(含 astrcode-mode、session-commands、coding)经 source
+    // bundled extensions(含 astrcode-mode、coding 等)经 source
     // generation 加载,与生产 reconcile 同 origin;publication 用测试注入的 LLM
     // 发布同一 extension epoch,既不覆盖测试 provider,也让 turn pin 的 expected
     // epoch 与 runner Stable 一致。

@@ -59,7 +59,6 @@ class ToolMode:
 
 class ExtensionCapability:
     SESSION_CONTROL = "session_control"
-    SESSION_COMMAND = "session_command"
     SESSION_INSPECT = "session_inspect"
     PUBLIC_HTTP = "public_http"
     AUTHENTICATED_HTTP = "authenticated_http"
@@ -217,7 +216,6 @@ class SlashCommand:
     argument_completions: bool = False
     priority: int = 0
     availability: str = CommandAvailability.ALL_TRANSPORTS
-    execution: dict[str, Any] = field(default_factory=lambda: {"kind": "extension"})
 
     def to_manifest(self) -> dict[str, Any]:
         return {
@@ -228,7 +226,6 @@ class SlashCommand:
             "argument_completions": self.argument_completions,
             "priority": self.priority,
             "availability": self.availability,
-            "execution": self.execution,
         }
 
 

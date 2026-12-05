@@ -45,7 +45,9 @@ use super::super::{
     },
     session_read_error_response,
 };
-use crate::protocol_mapping::{keybinding_to_dto, slash_command_to_dto, status_item_to_dto};
+use crate::protocol_mapping::{
+    keybinding_to_dto, session_command_entry_to_dto, status_item_to_dto,
+};
 
 const MAX_SESSION_LIST_LIMIT: usize = 500;
 
@@ -610,7 +612,7 @@ pub(in crate::http) async fn list_commands(
                 commands: command_list
                     .commands
                     .into_iter()
-                    .map(|resolved| slash_command_to_dto(&resolved.extension_id, resolved.command))
+                    .map(session_command_entry_to_dto)
                     .collect(),
                 keybindings,
                 status_items,

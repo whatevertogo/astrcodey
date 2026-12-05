@@ -20,7 +20,7 @@ use astrcode_extension_sdk::{
 };
 use serde_json::json;
 
-use crate::ask_user::{
+use crate::{
     model::{
         ASK_USER_TOOL_NAME, AnswerRequest, AskUserInput, PendingQuestion, tool_definition,
         validate_input,
@@ -360,7 +360,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::ask_user::model::{AskUserOption, AskUserQuestion};
+    use crate::model::{AskUserOption, AskUserQuestion};
 
     #[derive(Default)]
     struct RecordingEvents(Mutex<Vec<(String, serde_json::Value)>>);

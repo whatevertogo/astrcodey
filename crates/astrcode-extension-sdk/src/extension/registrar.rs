@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AfterProviderResponseHandler, BeforeProviderRequestHandler, CommandDiscoveryHandler,
-    CommandExecution, CommandHandler, ContinueAfterStopHandler, ContinueAfterStopOptions,
+    CommandHandler, ContinueAfterStopHandler, ContinueAfterStopOptions,
     ContinueAfterStopRegistration, CustomEventDeclaration, CustomEventHandler,
     CustomEventSubscription, ExtensionCapability, ExtensionHttpAccess, ExtensionHttpHandler,
     ExtensionHttpRoute, ExtensionHttpRouteRegistration, ExtensionManifest, HookMode,
@@ -58,7 +58,7 @@ pub struct ExtensionRegistrations {
     services: Vec<super::ServiceRegistration>,
     tools: Vec<ToolRegistration>,
     tool_discovery: Vec<Arc<dyn ToolDiscoveryHandler>>,
-    commands: Vec<(SlashCommand, Option<Arc<dyn CommandHandler>>)>,
+    commands: Vec<(SlashCommand, Arc<dyn CommandHandler>)>,
     command_discovery: Vec<Arc<dyn CommandDiscoveryHandler>>,
     http_routes: Vec<ExtensionHttpRouteRegistration>,
     workbench_views: Vec<WorkbenchView>,
@@ -159,19 +159,7 @@ impl Registrar {
 
     pub fn command(&mut self, mut cmd: SlashCommand, handler: Arc<dyn CommandHandler>) {
         canonical_registration_name(&mut cmd.name);
-        self.registrations.commands.push((cmd, Some(handler)));
-    }
-
-    /// Declare a host-executed session command.
-    ///
-    /// The command's `execution` must be [`CommandExecution::Host`]; the host
-    /// owns parsing and execution behind its session operation gate, so no
-    /// extension handler exists for it. `finish()` rejects a host command
-    /// registered through [`Registrar::command`] and a non-host command
-    /// registered here.
-    pub fn host_command(&mut self, mut cmd: SlashCommand) {
-        canonical_registration_name(&mut cmd.name);
-        self.registrations.commands.push((cmd, None));
+        self.registrations.commands.push((cmd, handler));
     }
 
     pub fn command_discovery(&mut self, handler: Arc<dyn CommandDiscoveryHandler>) {
@@ -434,7 +422,7 @@ impl ExtensionRegistrations {
         &self.tool_discovery
     }
 
-    pub fn commands(&self) -> &[(SlashCommand, Option<Arc<dyn CommandHandler>>)] {
+    pub fn commands(&self) -> &[(SlashCommand, Arc<dyn CommandHandler>)] {
         &self.commands
     }
 
@@ -609,15 +597,6 @@ impl ExtensionRegistrations {
             "continue_after_stop",
             ExtensionCapability::TurnContinuationControl,
         )?;
-        require_capability(
-            extension_id,
-            capabilities,
-            self.commands
-                .iter()
-                .any(|(command, _)| matches!(command.execution, CommandExecution::Host(_))),
-            "command",
-            ExtensionCapability::SessionCommand,
-        )?;
 
         for (event, mode, _, _) in &self.lifecycle {
             if matches!(
@@ -672,50 +651,15 @@ impl ExtensionRegistrations {
             canonicalize_command_name(&mut command.name).map_err(|reason| {
                 invalid_registration(extension_id, format!("command {reason}"))
             })?;
-            match (&command.execution, handler.as_ref()) {
-                (CommandExecution::Extension, Some(handler)) => {
-                    if command.argument_completions && !handler.supports_argument_completions() {
-                        return Err(invalid_registration(
-                            extension_id,
-                            format!(
-                                "command `{}` declares argument completions, but its handler does \
-                                 not support them",
-                                command.name
-                            ),
-                        ));
-                    }
-                },
-                (CommandExecution::Host(_), None) => {
-                    if command.argument_completions {
-                        return Err(invalid_registration(
-                            extension_id,
-                            format!(
-                                "host-executed command `{}` cannot declare argument completions",
-                                command.name
-                            ),
-                        ));
-                    }
-                },
-                (CommandExecution::Host(_), Some(_)) => {
-                    return Err(invalid_registration(
-                        extension_id,
-                        format!(
-                            "command `{}` is host-executed and must be registered through \
-                             registrar::host_command()",
-                            command.name
-                        ),
-                    ));
-                },
-                (CommandExecution::Extension, None) => {
-                    return Err(invalid_registration(
-                        extension_id,
-                        format!(
-                            "command `{}` needs an extension handler; registrar::host_command() \
-                             requires CommandExecution::Host",
-                            command.name
-                        ),
-                    ));
-                },
+            if command.argument_completions && !handler.supports_argument_completions() {
+                return Err(invalid_registration(
+                    extension_id,
+                    format!(
+                        "command `{}` declares argument completions, but its handler does not \
+                         support them",
+                        command.name
+                    ),
+                ));
             }
             let name = command.name.as_str();
             if has_duplicate_registration_name(command_names.iter().copied(), name) {
@@ -950,7 +894,7 @@ mod tests {
         builder::{command, command_handler, manifest, tool, tool_handler},
         extension::{
             CommandDiscovery, CommandDiscoveryContext, CustomEventDelivery, ExtensionCommandResult,
-            ExtensionError, SessionCommandKind,
+            ExtensionError,
         },
         tool::{ToolPlan, ToolResult},
     };
@@ -1096,62 +1040,6 @@ mod tests {
                 },
             }
         }
-    }
-
-    #[test]
-    fn host_commands_must_use_the_host_command_registration() {
-        let mut registrar = Registrar::new();
-        registrar.command(
-            command("compact")
-                .host_command(SessionCommandKind::CompactSession)
-                .build(),
-            command_handler(|_| async { Ok(ExtensionCommandResult::handled("ok")) }),
-        );
-        let error = match registrar.finish(
-            manifest("host-command-test")
-                .version("1.0.0")
-                .capability(ExtensionCapability::SessionCommand)
-                .build(),
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("handler-backed host command must be rejected"),
-        };
-        assert!(error.to_string().contains("host_command"), "{error}");
-    }
-
-    #[test]
-    fn host_command_registration_requires_host_execution() {
-        let mut registrar = Registrar::new();
-        registrar.host_command(command("review").build());
-        let error = match registrar.finish(manifest("host-command-test").version("1.0.0").build()) {
-            Err(error) => error,
-            Ok(_) => panic!("handlerless extension command must be rejected"),
-        };
-        assert!(
-            error.to_string().contains("CommandExecution::Host"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn host_command_registration_requires_the_session_command_capability() {
-        let mut registrar = Registrar::new();
-        registrar.host_command(
-            command("compact")
-                .host_command(SessionCommandKind::CompactSession)
-                .build(),
-        );
-        let error = match registrar.finish(manifest("host-command-test").version("1.0.0").build()) {
-            Err(error) => error,
-            Ok(_) => panic!("host command without capability must be rejected"),
-        };
-        assert!(matches!(
-            error,
-            RegistrationError::MissingCapability {
-                capability: ExtensionCapability::SessionCommand,
-                ..
-            }
-        ));
     }
 
     #[test]

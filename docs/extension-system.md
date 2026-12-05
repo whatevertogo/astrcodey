@@ -159,7 +159,7 @@ capability。
 | 动态发现 | `ToolDiscoveryContext` / `CommandDiscoveryContext` | workspace 与 discovery generation |
 | Hook | `PreToolUseContext`、`PostToolUseContext`、`ProviderContext`、`PromptBuildContext`、`CompactContext`、`ContinueAfterStopContext`、`UserMessageEnvelopeContext`、`LifecycleContext` | `ToolInputTransformHandler` 与 `PreToolUseHandler` 共用只读的 `PreToolUseContext`，但前者只变换输入、后者只做 Allow/Ask/Block 准入；其他 context 也只增加所属 hook 的输入 |
 
-`SlashCommand` 是 list、execute、completion 共用的完整声明：参数 schema、idle 要求、completion、priority、transport availability 和 execution owner 只定义一次。命令名在注册期规范化为小写 `[a-z][a-z0-9_-]*`，输入侧用同一套 trim/去斜杠/小写规则匹配。命令冲突只比较显式 priority，再用 extension ID/name 确定稳定顺序；runtime 不按某个产品 Extension ID 推断“skill”来源或隐式优先级。普通命令由 extension handler 完成；`Host(SessionCommandKind)` 命令只能由声明 `session_command` capability 的扩展经 `Registrar::host_command()` 注册，是纯声明：宿主在同一个 session operation guard 内直接解析参数并执行，不存在 extension handler 或 intent 回声。server 在 dispatch 前统一执行 transport/busy admission。非空 `/name` 始终按命令语法解析；未注册的命令按普通文本透传给模型（与 TUI/前端一致），只有显式命令端点（execute API）返回 UnknownCommand。
+`SlashCommand` 是 list、execute、completion 共用的完整声明：参数 schema、idle 要求、completion、priority 和 transport availability 只定义一次。命令名在注册期规范化为小写 `[a-z][a-z0-9_-]*`，输入侧用同一套 trim/去斜杠/小写规则匹配。命令冲突只比较显式 priority，再用来源 ID/name 确定稳定顺序；runtime 不按某个产品 Extension ID 推断“skill”来源或隐式优先级。扩展命令一律由 extension handler 完成；宿主内置会话命令（`/compact`、`/recap`）由 `SessionCommandService` 直接以固定 priority（`100`）合并进命令面并在 session operation gate 内执行（第三方扩展仍可通过更高 priority 覆写）。server 在 dispatch 前统一执行 transport/busy admission。非空 `/name` 始终按命令语法解析；未注册的命令按普通文本透传给模型（与 TUI/前端一致），只有显式命令端点（execute API）返回 UnknownCommand。
 
 生产代码不能用 struct literal 构造这些 context；测试在 SDK 依赖启用 `testing` feature 后，
 从 `astrcode_extension_sdk::testing` 使用 builder。
@@ -256,10 +256,9 @@ builder 的默认值没有 session、workspace、capability 或可用 backend，
 | `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 委派与发现 |
 | `astrcode-mcp` | `astrcode-extension-mcp` | 启用 | MCP 客户端（stdio/HTTP） |
 | `astrcode-skill` | `astrcode-builtin-extensions`（`skill`） | 启用 | 斜杠命令 Skill 发现与调度 |
-| `astrcode-session-commands` | `astrcode-builtin-extensions`（`session_commands`） | 启用 | 声明 `/compact`、`/model` 和类型化 Host command intent |
 | `astrcode-todo-tool` | `astrcode-builtin-extensions`（`todo_tool`） | 启用 | Todo 进度追踪工具 |
-| `astrcode-mode` | `astrcode-builtin-extensions`（`mode`） | 启用 | Code / Plan 模式切换 |
-| `astrcode-ask-user` | `astrcode-builtin-extensions`（`ask_user`） | 启用 | `askUser` 结构化用户提问与挂起交互恢复 |
+| `astrcode-mode` | `astrcode-extension-mode` | 启用 | Code / Plan 模式切换 |
+| `astrcode-ask-user` | `astrcode-extension-ask-user` | 启用 | `askUser` 结构化用户提问与挂起交互恢复 |
 | `astrcode-goal` | `astrcode-builtin-extensions`（`goal`） | 启用 | Codex-style session goal 与自动续跑 |
 | `astrcode.memory` | `astrcode-extension-memory` | **关闭** | 项目级 Markdown 记忆 |
 | `astrcode-channels` | `astrcode-extension-channels` | **关闭** | Telegram 通道桥接 |

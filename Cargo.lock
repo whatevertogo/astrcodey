@@ -220,7 +220,6 @@ dependencies = [
  "async-trait",
  "jiff",
  "noyalib",
- "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
@@ -234,10 +233,12 @@ name = "astrcode-bundled-extensions"
 version = "0.3.21"
 dependencies = [
  "astrcode-builtin-extensions",
+ "astrcode-extension-ask-user",
  "astrcode-extension-channels",
  "astrcode-extension-coding",
  "astrcode-extension-mcp",
  "astrcode-extension-memory",
+ "astrcode-extension-mode",
  "astrcode-extension-sdk",
  "astrcode-extension-web-tools",
  "astrcode-extensions",
@@ -345,6 +346,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "astrcode-extension-ask-user"
+version = "0.3.21"
+dependencies = [
+ "astrcode-extension-sdk",
+ "async-trait",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "astrcode-extension-channels"
 version = "0.3.21"
 dependencies = [
@@ -415,6 +429,19 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "astrcode-extension-mode"
+version = "0.3.21"
+dependencies = [
+ "astrcode-extension-sdk",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "uuid",
 ]
 
