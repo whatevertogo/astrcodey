@@ -240,18 +240,6 @@ impl TurnState {
         self.tools_token_estimate
     }
 
-    /// 估算自上次 provider usage 之后新增的未锚定工具 token，稳态为 0。
-    pub(crate) fn unanchored_tools_token_estimate(&self, unanchored_names: &[String]) -> usize {
-        if unanchored_names.is_empty() {
-            return 0;
-        }
-        astrcode_context::token_estimate::estimate_tool_definition_tokens_iter(
-            self.visible_tool_defs
-                .iter()
-                .filter(|tool| unanchored_names.iter().any(|name| name == &tool.name)),
-        )
-    }
-
     pub(crate) fn activate_deferred_tools(&mut self, discovered_tools: Vec<String>) -> Vec<String> {
         let newly_activated = activate_deferred_tools(
             &mut self.active_deferred_tools,
@@ -286,7 +274,6 @@ pub(crate) struct PreparedProviderRequest {
     pub(crate) cache_policy: LlmCachePolicy,
     pub(crate) tools: Vec<ToolDefinition>,
     pub(crate) tools_token_estimate: usize,
-    pub(crate) unanchored_tools_token_estimate: usize,
     pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
     pub(crate) model: astrcode_core::config::ModelSelection,
     pub(crate) max_output_tokens: usize,

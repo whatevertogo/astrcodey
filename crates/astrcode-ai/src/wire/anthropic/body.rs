@@ -970,151 +970,130 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cache_breakpoints_enforce_four_slot_cap_exclude_ephemeral_tail_and_emit_1h_ttl() {
-        let tools = vec![
-            ToolDefinition {
-                name: "read".into(),
-                description: "Read a file".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Bundled,
-            },
-            ToolDefinition {
-                name: "write".into(),
-                description: "Write a file".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                strict: false,
-                origin: ToolOrigin::Bundled,
-            },
-        ];
-        let messages = vec![
-            Arc::new(LlmMessage::system("static base prompt")),
-            Arc::new(LlmMessage::system("project rules")),
-            Arc::new(LlmMessage::system("tool summary")),
-            Arc::new(LlmMessage::system("session env")),
-            Arc::new(LlmMessage::user("inspect lib.rs")),
-            Arc::new(LlmMessage {
-                role: LlmRole::Assistant,
-                content: vec![LlmContent::ToolCall {
-                    provider_call_id: None,
-                    call_id: "call_1".into(),
-                    name: "read".into(),
-                    arguments: serde_json::json!({"path": "src/lib.rs"}),
-                    raw_arguments: None,
-                }],
-                name: None,
-                reasoning_content: None,
-            }),
-            Arc::new(LlmMessage::tool("read", "call_1", "fn main() {}", false)),
-            Arc::new(LlmMessage::user(
-                "<ephemeral_reminder>stay focused</ephemeral_reminder>",
-            )),
-        ];
-        let config = AnthropicRequestConfig {
+    fn cache_test_config(
+        thinking: &ThinkingConfig,
+        retention: Option<PromptCacheRetention>,
+        cache_policy: LlmCachePolicy,
+    ) -> AnthropicRequestConfig<'_> {
+        AnthropicRequestConfig {
             model_id: "claude-sonnet-4-6",
             max_output_tokens: 4096,
             supports_strict_tool_use: false,
-            prompt_cache_retention: Some(PromptCacheRetention::OneHour),
-            cache_policy: LlmCachePolicy::ConversationPrefix {
-                durable_prefix_len: 7,
-            },
-            thinking: &ThinkingConfig::default(),
+            prompt_cache_retention: retention,
+            cache_policy,
+            thinking,
             thinking_capability: None,
-        };
-
-        let body = build_request_body(config, &messages, &tools, true).unwrap();
-        let expected_cc = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
-
-        assert_eq!(count_cache_control(&body), ANTHROPIC_MAX_CACHE_BREAKPOINTS);
-        assert!(body["tools"][0].get("cache_control").is_none());
-        assert_eq!(body["tools"][1]["cache_control"], expected_cc);
-        assert_eq!(body["system"][0]["cache_control"], expected_cc);
-        assert!(body["system"][1].get("cache_control").is_none());
-        assert!(body["system"][2].get("cache_control").is_none());
-        assert_eq!(body["system"][3]["cache_control"], expected_cc);
-
-        // tool_result 与紧跟的瞬态 user 消息并入同一条 user 消息，断点精确挂在 tool_result 上。
-        let api_messages = body["messages"].as_array().unwrap();
-        assert_eq!(api_messages.len(), 3);
-        let merged_user = api_messages[2]["content"].as_array().unwrap();
-        assert_eq!(merged_user.len(), 2);
-        assert_eq!(merged_user[0]["type"], "tool_result");
-        assert_eq!(merged_user[0]["cache_control"], expected_cc);
-        assert_eq!(merged_user[1]["type"], "text");
-        assert!(merged_user[1].get("cache_control").is_none());
+        }
     }
 
     #[test]
-    fn assistant_replays_signed_thinking_omits_empty_text_and_never_marks_thinking_blocks() {
+    fn cache_breakpoints_enforce_cap_exclude_ephemeral_tail_and_skip_thinking_blocks() {
+        let thinking = ThinkingConfig::default();
+        let tool = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: name.into(),
+            parameters: serde_json::json!({"type": "object"}),
+            strict: false,
+            origin: ToolOrigin::Bundled,
+        };
+        let tool_call_msg = Arc::new(LlmMessage {
+            role: LlmRole::Assistant,
+            content: vec![
+                LlmContent::Thinking {
+                    thinking: "step 1".into(),
+                    signature: "sig-1".into(),
+                },
+                LlmContent::RedactedThinking {
+                    data: "opaque".into(),
+                },
+                LlmContent::Thinking {
+                    thinking: "unsigned drops".into(),
+                    signature: String::new(),
+                },
+                LlmContent::Text {
+                    text: String::new(),
+                },
+                LlmContent::ToolCall {
+                    provider_call_id: None,
+                    call_id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    raw_arguments: None,
+                },
+            ],
+            name: None,
+            reasoning_content: None,
+        });
+
+        // 1. 4 断点上限 + 1h TTL + 瞬态尾巴隔离 + 签名 thinking 回放（省略空 text 与无签名块）。
         let messages = vec![
-            Arc::new(LlmMessage::user("solve this")),
-            Arc::new(LlmMessage {
-                role: LlmRole::Assistant,
-                content: vec![
-                    LlmContent::Thinking {
-                        thinking: "step 1".into(),
-                        signature: "sig-1".into(),
-                    },
-                    LlmContent::RedactedThinking {
-                        data: "opaque-blob".into(),
-                    },
-                    LlmContent::Thinking {
-                        thinking: "unsigned should drop".into(),
-                        signature: String::new(),
-                    },
-                    LlmContent::Text {
-                        text: String::new(),
-                    },
-                    LlmContent::ToolCall {
-                        provider_call_id: None,
-                        call_id: "call_1".into(),
-                        name: "read".into(),
-                        arguments: serde_json::json!({"path": "a.rs"}),
-                        raw_arguments: None,
-                    },
-                ],
-                name: None,
-                reasoning_content: None,
-            }),
+            Arc::new(LlmMessage::system("base")),
+            Arc::new(LlmMessage::system("rules")),
+            Arc::new(LlmMessage::system("tools")),
+            Arc::new(LlmMessage::system("env")),
+            Arc::new(LlmMessage::user("inspect")),
+            tool_call_msg.clone(),
+            Arc::new(LlmMessage::tool("read", "call_1", "ok", false)),
+            Arc::new(LlmMessage::user("<ephemeral>hint</ephemeral>")),
+        ];
+        let body = build_request_body(
+            cache_test_config(
+                &thinking,
+                Some(PromptCacheRetention::OneHour),
+                LlmCachePolicy::ConversationPrefix {
+                    durable_prefix_len: 7,
+                },
+            ),
+            &messages,
+            &[tool("read"), tool("write")],
+            true,
+        )
+        .unwrap();
+        let cc_1h = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
+
+        assert_eq!(count_cache_control(&body), ANTHROPIC_MAX_CACHE_BREAKPOINTS);
+        assert_eq!(body["tools"][1]["cache_control"], cc_1h);
+        assert_eq!(body["system"][0]["cache_control"], cc_1h);
+        assert_eq!(body["system"][3]["cache_control"], cc_1h);
+        let assistant = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant.len(), 3);
+        assert_eq!(assistant[0]["signature"], "sig-1");
+        assert_eq!(assistant[1]["data"], "opaque");
+        assert_eq!(assistant[2]["type"], "tool_use");
+        // tool_result 与紧跟的瞬态 user 并入同一条 user 消息，断点精确落在 tool_result 上。
+        let merged = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(merged[0]["cache_control"], cc_1h);
+        assert!(merged[1].get("cache_control").is_none());
+
+        // 2. 末尾仅含 thinking 块时，断点回退到前一条 tool_result 且默认输出标准 ephemeral。
+        let thinking_tail = vec![
+            Arc::new(LlmMessage::user("solve")),
+            tool_call_msg,
             Arc::new(LlmMessage::tool("read", "call_1", "ok", false)),
             Arc::new(LlmMessage {
                 role: LlmRole::Assistant,
                 content: vec![LlmContent::Thinking {
-                    thinking: "only thinking at tail".into(),
+                    thinking: "tail".into(),
                     signature: "sig-tail".into(),
                 }],
                 name: None,
                 reasoning_content: None,
             }),
         ];
-        let config = AnthropicRequestConfig {
-            model_id: "claude-sonnet-4-6",
-            max_output_tokens: 4096,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            cache_policy: LlmCachePolicy::FullConversation,
-            thinking: &ThinkingConfig::default(),
-            thinking_capability: None,
-        };
-
-        let body = build_request_body(config, &messages, &[], false).unwrap();
-        let first_assistant = body["messages"][1]["content"].as_array().unwrap();
-        assert_eq!(first_assistant.len(), 3);
-        assert_eq!(first_assistant[0]["type"], "thinking");
-        assert_eq!(first_assistant[0]["thinking"], "step 1");
-        assert_eq!(first_assistant[0]["signature"], "sig-1");
-        assert_eq!(first_assistant[1]["type"], "redacted_thinking");
-        assert_eq!(first_assistant[1]["data"], "opaque-blob");
-        assert_eq!(first_assistant[2]["type"], "tool_use");
-
-        // 末尾 assistant 仅含 thinking 块，cache_control 必须回退到前一条 tool_result，绝不挂在
-        // thinking 上。
-        let tail_assistant = body["messages"][3]["content"].as_array().unwrap();
-        assert_eq!(tail_assistant[0]["type"], "thinking");
-        assert!(tail_assistant[0].get("cache_control").is_none());
+        let body_tail = build_request_body(
+            cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
+            &thinking_tail,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(
+            body_tail["messages"][3]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
         assert_eq!(
-            body["messages"][2]["content"][0]["cache_control"],
+            body_tail["messages"][2]["content"][0]["cache_control"],
             serde_json::json!({"type": "ephemeral"})
         );
     }

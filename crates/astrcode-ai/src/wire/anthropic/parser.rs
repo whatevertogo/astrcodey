@@ -774,84 +774,50 @@ mod tests {
     fn thinking_block_emits_deltas_signed_block_and_redacted_thinking() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut state = AnthropicStreamState::default();
-
-        // 1. Signed thinking block with chunked thinking + signature deltas.
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &serde_json::json!({
-                "index": 0,
-                "content_block": {"type": "thinking", "thinking": "Plan: "}
-            }),
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
-            "content_block_delta",
-            &serde_json::json!({
-                "index": 0,
-                "delta": {"type": "thinking_delta", "thinking": "inspect files"}
-            }),
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
-            "content_block_delta",
-            &serde_json::json!({
-                "index": 0,
-                "delta": {"type": "signature_delta", "signature": "sig-part-1"}
-            }),
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
-            "content_block_delta",
-            &serde_json::json!({
-                "index": 0,
-                "delta": {"type": "signature_delta", "signature": "-part-2"}
-            }),
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
-            "content_block_stop",
-            &serde_json::json!({"index": 0}),
-            &tx,
-            &mut state,
-        ));
-
-        // 2. Unsigned thinking block must NOT emit ThinkingBlock on stop.
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &serde_json::json!({
-                "index": 1,
-                "content_block": {"type": "thinking", "thinking": "unsigned"}
-            }),
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
-            "content_block_stop",
-            &serde_json::json!({"index": 1}),
-            &tx,
-            &mut state,
-        ));
-
-        // 3. Redacted thinking block emits immediately on start.
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &serde_json::json!({
-                "index": 2,
-                "content_block": {"type": "redacted_thinking", "data": "opaque-ciphertext"}
-            }),
-            &tx,
-            &mut state,
-        ));
+        let frames = [
+            (
+                "content_block_start",
+                serde_json::json!({"index": 0, "content_block": {"type": "thinking", "thinking": "Plan: "}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"index": 0, "delta": {"type": "thinking_delta", "thinking": "inspect"}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"index": 0, "delta": {"type": "signature_delta", "signature": "-2"}}),
+            ),
+            ("content_block_stop", serde_json::json!({"index": 0})),
+            (
+                "content_block_start",
+                serde_json::json!({"index": 1, "content_block": {"type": "thinking", "thinking": "unsigned"}}),
+            ),
+            ("content_block_stop", serde_json::json!({"index": 1})),
+            (
+                "content_block_start",
+                serde_json::json!({"index": 2, "content_block": {"type": "redacted_thinking", "data": "opaque"}}),
+            ),
+        ];
+        for (kind, payload) in &frames {
+            assert!(handle_anthropic_event(kind, payload, &tx, &mut state));
+        }
 
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let blocks: Vec<_> = events
             .iter()
-            .filter_map(|event| match event {
+            .filter_map(|e| match e {
                 LlmEvent::ThinkingBlock { block } => Some(block.clone()),
+                _ => None,
+            })
+            .collect();
+        let deltas: String = events
+            .iter()
+            .filter_map(|e| match e {
+                LlmEvent::ThinkingDelta { delta } => Some(delta.as_str()),
                 _ => None,
             })
             .collect();
@@ -859,21 +825,14 @@ mod tests {
             blocks,
             vec![
                 ThinkingBlock::Thinking {
-                    thinking: "Plan: inspect files".into(),
-                    signature: "sig-part-1-part-2".into(),
+                    thinking: "Plan: inspect".into(),
+                    signature: "sig-1-2".into(),
                 },
                 ThinkingBlock::RedactedThinking {
-                    data: "opaque-ciphertext".into(),
+                    data: "opaque".into(),
                 },
             ]
         );
-        let deltas: String = events
-            .iter()
-            .filter_map(|event| match event {
-                LlmEvent::ThinkingDelta { delta } => Some(delta.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(deltas, "Plan: inspect filesunsigned");
+        assert_eq!(deltas, "Plan: inspectunsigned");
     }
 }

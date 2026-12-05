@@ -131,18 +131,15 @@ impl ContextSnapshot {
         provider_visible_shared_messages(request)
     }
 
-    /// 估算由本 snapshot 直接组装的请求的输入 token,不物化请求 Vec。
+    /// 估算由本 snapshot 直接组装的请求的输入 token，不物化请求 Vec。
     ///
-    /// 与 [`Self::estimate_input_tokens`] 的锚点快路径等价:请求由 snapshot
-    /// 自身构建时前缀必然匹配,跳过了物化后的前缀验证。
-    ///
-    /// `tools_tokens` 用于无锚点或锚点失效时的全量估算；`unanchored_tools_tokens` 仅包含
-    /// 最近一次 provider usage 之后新增的未锚定工具（稳态为 0，避免把已计入 `anchor`
-    /// 的全量工具重复相加）。
+    /// 与 [`Self::estimate_input_tokens`] 的锚点快路径等价：请求由 snapshot
+    /// 自身构建时前缀必然匹配，跳过物化后的前缀验证。命中 provider usage 锚点时，
+    /// 锚点已涵盖 `system_prompt`、`tools` 与已覆盖消息，仅累加新增尾部消息，
+    /// 避免把已计入锚点的 `tools_tokens` 重复相加。
     pub fn estimate_own_input_tokens(
         &self,
         tools_tokens: usize,
-        unanchored_tools_tokens: usize,
         model_context_window: usize,
     ) -> usize {
         let full_estimate = || {
@@ -167,15 +164,13 @@ impl ContextSnapshot {
             .saturating_add(estimate_provider_message_tokens(
                 trailing_messages.iter().map(|message| message.as_ref()),
             ))
-            .saturating_add(unanchored_tools_tokens)
     }
 
-    /// 估算最终 provider 请求输入。优先复用最近 provider usage，仅估算新增尾部与未锚定工具。
+    /// 估算最终 provider 请求输入。优先复用最近 provider usage，仅估算新增尾部消息。
     pub fn estimate_input_tokens(
         &self,
         request_messages: &[Arc<LlmMessage>],
         tools_tokens: usize,
-        unanchored_tools_tokens: usize,
         model_context_window: usize,
     ) -> usize {
         let full_estimate = || {
@@ -215,7 +210,6 @@ impl ContextSnapshot {
             .saturating_add(estimate_provider_message_tokens(
                 trailing_messages.iter().map(|message| message.as_ref()),
             ))
-            .saturating_add(unanchored_tools_tokens)
     }
 }
 
@@ -336,28 +330,24 @@ mod tests {
         }];
         let tools_tokens = estimate_tool_definition_tokens(&tools);
 
-        let anchored =
-            snapshot.estimate_input_tokens(&request_messages, tools_tokens, 0, 1_000_000);
+        let anchored = snapshot.estimate_input_tokens(&request_messages, tools_tokens, 1_000_000);
         let local = estimate_provider_message_tokens(request_messages.iter().map(Arc::as_ref))
             .saturating_add(tools_tokens);
         assert!(anchored > 655_859);
         assert!(anchored > local);
-        // 锚点未变更工具时不应重复计入全量 tools_tokens，新增未锚定工具才按增量累加。
-        let anchored_with_new_tool =
-            snapshot.estimate_input_tokens(&request_messages, tools_tokens, 250, 1_000_000);
-        assert_eq!(anchored_with_new_tool, anchored + 250);
+        // 锚点已涵盖工具定义，不应重复累加 tools_tokens。
         assert_eq!(
-            snapshot.estimate_own_input_tokens(tools_tokens, 0, 1_000_000),
+            snapshot.estimate_own_input_tokens(tools_tokens, 1_000_000),
             655_859
         );
         assert_eq!(
-            snapshot.estimate_input_tokens(&request_messages, tools_tokens, 0, 200_000),
+            snapshot.estimate_input_tokens(&request_messages, tools_tokens, 200_000),
             local
         );
 
         let changed_prefix = snapshot.request_messages(shared(vec![LlmMessage::user("changed")]));
         assert_eq!(
-            snapshot.estimate_input_tokens(&changed_prefix, tools_tokens, 0, 1_000_000),
+            snapshot.estimate_input_tokens(&changed_prefix, tools_tokens, 1_000_000),
             estimate_provider_message_tokens(changed_prefix.iter().map(Arc::as_ref))
                 .saturating_add(tools_tokens)
         );

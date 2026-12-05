@@ -380,17 +380,83 @@ async fn inherited_initial_prompt_survives_initialization_and_reopen() {
     );
 }
 
+struct RecordingLlm {
+    requests: Mutex<Vec<astrcode_core::llm::LlmRequest>>,
+    first_call_tool: Option<&'static str>,
+}
+
+impl RecordingLlm {
+    fn new(first_call_tool: Option<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            first_call_tool,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for RecordingLlm {
+    async fn generate_request(
+        &self,
+        request: astrcode_core::llm::LlmRequest,
+    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+        let call_index = {
+            let mut guard = self.requests.lock().unwrap();
+            guard.push(request);
+            guard.len()
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        if call_index == 1
+            && let Some(tool_name) = self.first_call_tool
+        {
+            let _ = tx.send(LlmEvent::ToolCallStart {
+                call_id: "call-1".into(),
+                name: tool_name.into(),
+                arguments: "{}".into(),
+            });
+            let _ = tx.send(LlmEvent::ToolCallArgumentsCompleted {
+                call_id: "call-1".into(),
+            });
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "tool_use".into(),
+            });
+        } else {
+            let _ = tx.send(LlmEvent::ContentDelta { delta: "ok".into() });
+            let _ = tx.send(LlmEvent::Done {
+                finish_reason: "stop".into(),
+            });
+        }
+        Ok(rx)
+    }
+
+    fn model_limits(&self) -> ModelLimits {
+        ModelLimits::testing(8192)
+    }
+}
+
+async fn run_turn(session: &Session, text: &str) {
+    session
+        .submit(text.into(), new_turn_id(), None)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+}
+
 #[tokio::test]
-async fn deferred_mcp_tools_persist_in_activation_order_without_trailing_system_reminder() {
+async fn prompt_cache_preserves_deferred_tools_frozen_prompt_and_ephemeral_prefix() {
     use astrcode_core::{
-        llm::{LlmRequest, LlmRole},
+        hooks::{ProviderEvent, ProviderResult, RuntimeProviderContext},
+        llm::{LlmCachePolicy, LlmMessage, LlmRole},
         tool::{ToolExecutionResult, ToolPromptMetadata, ToolResult},
     };
 
     struct DeferredTool {
         name: &'static str,
-        gate: bool,
-        discover: Vec<&'static str>,
+        discover: &'static [&'static str],
     }
 
     #[async_trait::async_trait]
@@ -398,7 +464,7 @@ async fn deferred_mcp_tools_persist_in_activation_order_without_trailing_system_
         fn definition(&self) -> ToolDefinition {
             ToolDefinition {
                 name: self.name.into(),
-                description: format!("tool {}", self.name),
+                description: self.name.into(),
                 parameters: serde_json::json!({"type": "object"}),
                 strict: false,
                 origin: ToolOrigin::Extension,
@@ -406,11 +472,12 @@ async fn deferred_mcp_tools_persist_in_activation_order_without_trailing_system_
         }
 
         fn prompt_metadata(&self) -> Option<ToolPromptMetadata> {
-            if self.gate {
-                Some(ToolPromptMetadata::default().deferred_discovery_gate("mcp"))
+            let meta = ToolPromptMetadata::default();
+            Some(if self.discover.is_empty() {
+                meta.deferred_discovery_group("mcp")
             } else {
-                Some(ToolPromptMetadata::default().deferred_discovery_group("mcp"))
-            }
+                meta.deferred_discovery_gate("mcp")
+            })
         }
 
         async fn plan(
@@ -426,17 +493,14 @@ async fn deferred_mcp_tools_persist_in_activation_order_without_trailing_system_
             _arguments: serde_json::Value,
             _ctx: &ToolExecutionContext,
         ) -> Result<ToolExecutionResult, ToolError> {
-            if self.discover.is_empty() {
-                Ok(ToolExecutionResult::completed(ToolResult::success("ok")))
+            Ok(if self.discover.is_empty() {
+                ToolExecutionResult::completed(ToolResult::success("ok"))
             } else {
-                Ok(ToolExecutionResult::completed_with_discovered_tools(
+                ToolExecutionResult::completed_with_discovered_tools(
                     ToolResult::success("loaded"),
-                    self.discover
-                        .iter()
-                        .map(|name| (*name).to_string())
-                        .collect(),
-                ))
-            }
+                    self.discover.iter().map(|&n| n.to_string()).collect(),
+                )
+            })
         }
     }
 
@@ -457,277 +521,42 @@ async fn deferred_mcp_tools_persist_in_activation_order_without_trailing_system_
                 vec![
                     Arc::new(DeferredTool {
                         name: "mcp__demo__alpha",
-                        gate: false,
-                        discover: vec![],
+                        discover: &[],
                     }),
                     Arc::new(NamedTool("read")),
                     Arc::new(DeferredTool {
                         name: "mcp__demo__zeta",
-                        gate: false,
-                        discover: vec![],
+                        discover: &[],
                     }),
                     Arc::new(DeferredTool {
                         name: "tool_search_tool",
-                        gate: true,
-                        discover: vec!["mcp__demo__zeta", "mcp__demo__alpha"],
+                        discover: &["mcp__demo__zeta", "mcp__demo__alpha"],
                     }),
                 ],
             ))
         }
     }
 
-    struct ScriptedDeferredLlm {
-        requests: Mutex<Vec<LlmRequest>>,
-    }
+    struct ChangingPrompt(AtomicUsize);
 
     #[async_trait::async_trait]
-    impl LlmProvider for ScriptedDeferredLlm {
-        async fn generate_request(
-            &self,
-            request: LlmRequest,
-        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            let call_index = {
-                let mut guard = self.requests.lock().unwrap();
-                guard.push(request);
-                guard.len()
-            };
-            let (tx, rx) = mpsc::unbounded_channel();
-            if call_index == 1 {
-                tx.send(LlmEvent::ToolCallStart {
-                    call_id: "call-discover".into(),
-                    name: "tool_search_tool".into(),
-                    arguments: "{}".into(),
-                })
-                .unwrap();
-                tx.send(LlmEvent::ToolCallArgumentsCompleted {
-                    call_id: "call-discover".into(),
-                })
-                .unwrap();
-                tx.send(LlmEvent::Done {
-                    finish_reason: "tool_use".into(),
-                })
-                .unwrap();
-            } else {
-                tx.send(LlmEvent::ContentDelta {
-                    delta: format!("reply-{call_index}"),
-                })
-                .unwrap();
-                tx.send(LlmEvent::Done {
-                    finish_reason: "stop".into(),
-                })
-                .unwrap();
-            }
-            Ok(rx)
-        }
-
-        fn model_limits(&self) -> ModelLimits {
-            ModelLimits::testing(8192)
-        }
-    }
-
-    let llm = Arc::new(ScriptedDeferredLlm {
-        requests: Mutex::new(Vec::new()),
-    });
-    let session = TestSessionBuilder::new(llm.clone())
-        .working_dir(".")
-        .tool_catalog(Arc::new(DeferredCatalog))
-        .build()
-        .await;
-
-    // Turn 1: step 1 calls tool_search_tool -> activates zeta then alpha; step 2 completes.
-    let turn1 = session
-        .submit("discover mcp tools".into(), new_turn_id(), None)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert!(turn1.output.is_ok(), "turn 1 failed: {:?}", turn1.output);
-
-    // Reopen session from event store to confirm persistence across restarts.
-    let sid = session.id().clone();
-    let store = Arc::clone(&session.store);
-    let services = Arc::clone(&session.services);
-    drop(session);
-    let reopened = Session::open(runtime(sid, store), services).await.unwrap();
-
-    let turn2 = reopened
-        .submit("use loaded tools".into(), new_turn_id(), None)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert!(turn2.output.is_ok(), "turn 2 failed: {:?}", turn2.output);
-
-    let requests = llm.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-
-    let tool_names = |req: &LlmRequest| -> Vec<String> {
-        req.tools.iter().map(|tool| tool.name.clone()).collect()
-    };
-    // Step 1: only non-deferred + gate tools are sent.
-    assert_eq!(tool_names(&requests[0]), vec!["read", "tool_search_tool"]);
-    // Step 2 & Turn 2 after reopen: activated deferred tools stay appended at the end in activation
-    // order.
-    assert_eq!(
-        tool_names(&requests[1]),
-        vec![
-            "read",
-            "tool_search_tool",
-            "mcp__demo__zeta",
-            "mcp__demo__alpha",
-        ]
-    );
-    assert_eq!(tool_names(&requests[2]), tool_names(&requests[1]));
-
-    // No trailing `<available-deferred-tools>` system reminder may ever be injected.
-    for req in requests.iter() {
-        assert!(
-            req.messages.iter().all(|msg| !msg
-                .joined_display_text("\n")
-                .contains("<available-deferred-tools>")),
-            "dynamic deferred-tools system reminder must not be injected"
-        );
-        let system_text: String = req
-            .messages
-            .iter()
-            .filter(|msg| msg.role == LlmRole::System)
-            .map(|msg| msg.joined_display_text("\n"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            system_text.contains("Listed by name only until loaded"),
-            "static [Tool Summary] must document deferred MCP loading"
-        );
-    }
-}
-
-#[tokio::test]
-async fn native_session_freezes_system_prompt_mid_session_until_tools_reconfigured() {
-    use astrcode_core::llm::{LlmRequest, LlmRole};
-
-    struct ChangingPromptContributor(AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl PromptContributor for ChangingPromptContributor {
+    impl PromptContributor for ChangingPrompt {
         async fn collect_prompt_contributions(
             &self,
             _ctx: RuntimePromptBuildContext,
         ) -> Result<PromptContributions, RuntimePortError> {
-            let version = self.0.fetch_add(1, Ordering::SeqCst);
+            let v = self.0.fetch_add(1, Ordering::SeqCst);
             Ok(PromptContributions {
-                additional_instructions: vec![format!("dynamic-note-v{version}")],
+                additional_instructions: vec![format!("note-v{v}")],
                 ..PromptContributions::default()
             })
         }
     }
 
-    struct RecordingSystemPromptLlm {
-        system_prompts: Mutex<Vec<String>>,
-    }
+    struct EphemeralAppendHook;
 
     #[async_trait::async_trait]
-    impl LlmProvider for RecordingSystemPromptLlm {
-        async fn generate_request(
-            &self,
-            request: LlmRequest,
-        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            let system_text = request
-                .messages
-                .iter()
-                .filter(|msg| msg.role == LlmRole::System)
-                .map(|msg| msg.joined_display_text("\n"))
-                .collect::<Vec<_>>()
-                .join("\n---\n");
-            self.system_prompts.lock().unwrap().push(system_text);
-            let (tx, rx) = mpsc::unbounded_channel();
-            tx.send(LlmEvent::ContentDelta { delta: "ok".into() })
-                .unwrap();
-            tx.send(LlmEvent::Done {
-                finish_reason: "stop".into(),
-            })
-            .unwrap();
-            Ok(rx)
-        }
-
-        fn model_limits(&self) -> ModelLimits {
-            ModelLimits::testing(8192)
-        }
-    }
-
-    let llm = Arc::new(RecordingSystemPromptLlm {
-        system_prompts: Mutex::new(Vec::new()),
-    });
-    let session = TestSessionBuilder::new(llm.clone())
-        .working_dir(".")
-        .tool_catalog(Arc::new(ReadWriteToolCatalog))
-        .prompt_contributor(Arc::new(ChangingPromptContributor(AtomicUsize::new(0))))
-        .build()
-        .await;
-
-    // Turn 1 locks the system prompt after completion.
-    session
-        .submit("turn 1".into(), new_turn_id(), None)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-        .output
-        .unwrap();
-
-    // Turn 2 must reuse Turn 1's exact system prompt even though PromptContributor would change.
-    session
-        .submit("turn 2".into(), new_turn_id(), None)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-        .output
-        .unwrap();
-
-    // Reconfiguring tools explicitly unlocks the system prompt for Turn 3.
-    session
-        .configure_tools(SessionToolSelection::Only {
-            names: vec!["read".into()],
-        })
-        .await
-        .unwrap();
-    session
-        .submit("turn 3".into(), new_turn_id(), None)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-        .output
-        .unwrap();
-
-    let prompts = llm.system_prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    assert_eq!(
-        prompts[0], prompts[1],
-        "mid-session turn must keep frozen system prompt to preserve KV cache"
-    );
-    assert_ne!(
-        prompts[1], prompts[2],
-        "reconfiguring session tools must allow refreshing system prompt on next turn"
-    );
-}
-
-#[tokio::test]
-async fn ephemeral_provider_append_excludes_tail_from_durable_cache_prefix() {
-    use astrcode_core::{
-        hooks::{ProviderEvent, ProviderResult, RuntimeProviderContext},
-        llm::{LlmCachePolicy, LlmMessage, LlmRequest},
-    };
-
-    struct AppendingHook;
-
-    #[async_trait::async_trait]
-    impl TurnHooks for AppendingHook {
+    impl TurnHooks for EphemeralAppendHook {
         async fn emit_provider(
             &self,
             event: ProviderEvent,
@@ -742,66 +571,74 @@ async fn ephemeral_provider_append_excludes_tail_from_durable_cache_prefix() {
         }
     }
 
-    struct RecordingCachePolicyLlm {
-        requests: Mutex<Vec<LlmRequest>>,
-    }
-
-    #[async_trait::async_trait]
-    impl LlmProvider for RecordingCachePolicyLlm {
-        async fn generate_request(
-            &self,
-            request: LlmRequest,
-        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            self.requests.lock().unwrap().push(request);
-            let (tx, rx) = mpsc::unbounded_channel();
-            tx.send(LlmEvent::ContentDelta { delta: "ok".into() })
-                .unwrap();
-            tx.send(LlmEvent::Done {
-                finish_reason: "stop".into(),
-            })
-            .unwrap();
-            Ok(rx)
-        }
-
-        fn model_limits(&self) -> ModelLimits {
-            ModelLimits::testing(8192)
-        }
-    }
-
-    let llm = Arc::new(RecordingCachePolicyLlm {
-        requests: Mutex::new(Vec::new()),
-    });
+    let llm = RecordingLlm::new(Some("tool_search_tool"));
     let session = TestSessionBuilder::new(llm.clone())
         .working_dir(".")
-        .turn_hooks(Arc::new(AppendingHook))
+        .tool_catalog(Arc::new(DeferredCatalog))
+        .prompt_contributor(Arc::new(ChangingPrompt(AtomicUsize::new(0))))
+        .turn_hooks(Arc::new(EphemeralAppendHook))
         .build()
         .await;
 
-    session
-        .submit("hello".into(), new_turn_id(), None)
+    // Turn 1: 激活 zeta -> alpha 并锁定 system_prompt。
+    run_turn(&session, "discover mcp").await;
+
+    // 重启后 Turn 2: 激活顺序与冻结 system_prompt 保持不变，瞬态尾巴位于 durable_prefix_len 之外。
+    let sid = session.id().clone();
+    let (store, services) = (Arc::clone(&session.store), Arc::clone(&session.services));
+    drop(session);
+    let reopened = Session::open(runtime(sid, store), services).await.unwrap();
+    run_turn(&reopened, "use mcp").await;
+
+    // 重新配置工具边界解锁 system_prompt，Turn 3 刷新。
+    reopened
+        .configure_tools(SessionToolSelection::Only {
+            names: vec!["read".into()],
+        })
         .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-        .output
         .unwrap();
+    run_turn(&reopened, "after reconfig").await;
 
     let requests = llm.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    let req = &requests[0];
-    assert!(
-        req.messages
-            .last()
-            .unwrap()
-            .joined_display_text("\n")
-            .contains("<memory_recall>ephemeral</memory_recall>")
-    );
+    assert_eq!(requests.len(), 4);
+
+    let names =
+        |i: usize| -> Vec<&str> { requests[i].tools.iter().map(|t| t.name.as_str()).collect() };
+    let sys = |i: usize| -> String {
+        requests[i]
+            .messages
+            .iter()
+            .filter(|m| m.role == LlmRole::System)
+            .map(|m| m.joined_display_text("\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    assert_eq!(names(0), vec!["read", "tool_search_tool"]);
     assert_eq!(
-        req.cache_policy,
-        LlmCachePolicy::ConversationPrefix {
-            durable_prefix_len: req.messages.len() - 1,
-        },
-        "ephemeral hook-appended messages must stay outside durable_prefix_len"
+        names(1),
+        vec![
+            "read",
+            "tool_search_tool",
+            "mcp__demo__zeta",
+            "mcp__demo__alpha"
+        ]
     );
+    assert_eq!(names(2), names(1));
+    assert_eq!(sys(0), sys(2));
+    assert_ne!(sys(2), sys(3));
+    assert!(sys(0).contains("Listed by name only until loaded"));
+
+    for req in requests.iter() {
+        assert!(req.messages.iter().all(|m| {
+            !m.joined_display_text("\n")
+                .contains("<available-deferred-tools>")
+        }));
+        assert_eq!(
+            req.cache_policy,
+            LlmCachePolicy::ConversationPrefix {
+                durable_prefix_len: req.messages.len() - 1,
+            }
+        );
+    }
 }

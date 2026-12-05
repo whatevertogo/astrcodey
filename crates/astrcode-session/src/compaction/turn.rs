@@ -53,7 +53,6 @@ pub(crate) async fn plan_auto_compaction(
     snapshot: &ContextSnapshot,
     tools: &[ToolDefinition],
     tools_tokens: usize,
-    unanchored_tools_tokens: usize,
 ) -> Option<CompactionPlan> {
     if !host.context_settings.auto_compact_enabled {
         return None;
@@ -67,11 +66,8 @@ pub(crate) async fn plan_auto_compaction(
         host.context_settings.compact_threshold_percent,
     );
     let gate_floor = (threshold_tokens as f64 * PROVIDER_COUNT_GATE_RATIO) as usize;
-    let estimated_input_tokens = snapshot.estimate_own_input_tokens(
-        tools_tokens,
-        unanchored_tools_tokens,
-        model_limits.max_input_tokens,
-    );
+    let estimated_input_tokens =
+        snapshot.estimate_own_input_tokens(tools_tokens, model_limits.max_input_tokens);
     let provider_input_tokens = if estimated_input_tokens >= gate_floor {
         let request_messages = snapshot.request_messages(snapshot.messages.clone());
         try_provider_input_tokens(

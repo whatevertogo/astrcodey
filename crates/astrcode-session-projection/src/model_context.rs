@@ -76,8 +76,6 @@ pub struct SessionModelContext {
     pub compactions: Vec<CompactionView>,
     /// 会话内已激活的 deferred 工具名（按激活顺序单调追加，跨 turn/重启/fork 保持稳定）。
     pub activated_deferred_tools: Vec<String>,
-    /// 自最近一次 `TokenUsageRecorded` 以来新激活的 deferred 工具名，供增量 token 估算使用。
-    pub unanchored_deferred_tools: Vec<String>,
     /// 当前会话已有已完成的模型响应且尚未因 compact/换模型/改工具边界重置；
     /// 为真时原生会话应冻结 `system_prompt` 以复用 provider KV cache。
     pub prompt_locked: bool,
@@ -160,7 +158,6 @@ pub(crate) fn apply_event(
         | DurableEventPayload::SessionModelConfigured { .. }
         | DurableEventPayload::SessionToolsConfigured { .. } => {
             context.usage = None;
-            context.unanchored_deferred_tools.clear();
             context.prompt_locked = false;
         },
         DurableEventPayload::DeferredToolsActivated { tool_names } => {
@@ -171,7 +168,6 @@ pub(crate) fn apply_event(
                     .any(|existing| existing == name)
                 {
                     context.activated_deferred_tools.push(name.clone());
-                    context.unanchored_deferred_tools.push(name.clone());
                 }
             }
         },
@@ -181,7 +177,6 @@ pub(crate) fn apply_event(
             ..
         } => {
             context.usage = input_token_anchor.clone();
-            context.unanchored_deferred_tools.clear();
             context.prompt_locked = !messages.is_empty();
         },
         DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
@@ -194,13 +189,11 @@ pub(crate) fn apply_event(
             system_prompt.fingerprint = fingerprint.clone();
             system_prompt.source = *source;
             context.usage = None;
-            context.unanchored_deferred_tools.clear();
         },
         DurableEventPayload::TranscriptRewritten {
             source_seq, reason, ..
         } => {
             context.usage = None;
-            context.unanchored_deferred_tools.clear();
             context.prompt_locked = false;
             match reason {
                 TranscriptRewriteReason::Compaction(details) => {
@@ -226,7 +219,6 @@ pub(crate) fn apply_event(
             usage,
             model_context_window,
         } => {
-            context.unanchored_deferred_tools.clear();
             context.prompt_locked = true;
             if let Some(context_tokens) = usage
                 .context_tokens_after_response()
@@ -618,12 +610,13 @@ mod tests {
     #[test]
     fn projects_thinking_blocks_deferred_tools_and_prompt_lock_transitions() {
         use astrcode_core::{
-            event::AssistantAttemptOutcome,
+            compaction::CompactStrategy,
+            event::{AssistantAttemptOutcome, CompactionDetails, TranscriptRewriteReason},
             llm::{LlmContent, ThinkingBlock},
             tool::SessionToolSelection,
         };
 
-        let session_id = SessionId::new("session-cache-projection");
+        let sid = SessionId::new("session-cache-projection");
         let mut system_prompt = SessionSystemPrompt {
             text: "system".into(),
             extra: None,
@@ -631,38 +624,41 @@ mod tests {
             source: SystemPromptSource::Native,
         };
         let mut context = SessionModelContext::default();
-        let stored = |seq, payload| {
-            StoredEvent::new(seq, DurableEvent::session(session_id.clone(), payload))
+        let mut seq = 0u64;
+        let apply = |seq: &mut u64,
+                     system_prompt: &mut SessionSystemPrompt,
+                     context: &mut SessionModelContext,
+                     payload| {
+            *seq += 1;
+            apply_event(
+                &StoredEvent::new(*seq, DurableEvent::session(sid.clone(), payload)),
+                system_prompt,
+                context,
+            );
         };
 
         assert!(!context.prompt_locked);
-
-        // 1. AssistantMessage with thinking_blocks + empty text omits empty text block and locks
-        //    prompt.
-        apply_event(
-            &stored(
-                1,
-                DurableEventPayload::AssistantMessage {
-                    message_id: new_message_id(),
-                    text: String::new(),
-                    reasoning_content: Some("plan".into()),
-                    thinking_blocks: vec![
-                        ThinkingBlock::Thinking {
-                            thinking: "plan".into(),
-                            signature: "sig-1".into(),
-                        },
-                        ThinkingBlock::RedactedThinking {
-                            data: "opaque".into(),
-                        },
-                    ],
-                    outcome: AssistantAttemptOutcome::Completed,
-                },
-            ),
+        apply(
+            &mut seq,
             &mut system_prompt,
             &mut context,
+            DurableEventPayload::AssistantMessage {
+                message_id: new_message_id(),
+                text: String::new(),
+                reasoning_content: Some("plan".into()),
+                thinking_blocks: vec![
+                    ThinkingBlock::Thinking {
+                        thinking: "plan".into(),
+                        signature: "sig-1".into(),
+                    },
+                    ThinkingBlock::RedactedThinking {
+                        data: "opaque".into(),
+                    },
+                ],
+                outcome: AssistantAttemptOutcome::Completed,
+            },
         );
         assert!(context.prompt_locked);
-        assert_eq!(context.messages.len(), 1);
         assert_eq!(
             context.messages[0].message.content,
             vec![
@@ -676,109 +672,71 @@ mod tests {
             ]
         );
 
-        // 2. DeferredToolsActivated records monotonic order without duplicates in both lists.
-        apply_event(
-            &stored(
-                2,
-                DurableEventPayload::DeferredToolsActivated {
-                    tool_names: vec!["mcp__b".into(), "mcp__a".into(), "mcp__b".into()],
-                },
-            ),
+        apply(
+            &mut seq,
             &mut system_prompt,
             &mut context,
+            DurableEventPayload::DeferredToolsActivated {
+                tool_names: vec!["mcp__b".into(), "mcp__a".into(), "mcp__b".into()],
+            },
         );
-        assert_eq!(context.activated_deferred_tools, vec!["mcp__b", "mcp__a"]);
-        assert_eq!(context.unanchored_deferred_tools, vec!["mcp__b", "mcp__a"]);
-
-        // 3. TokenUsageRecorded anchors previously activated tools and clears unanchored delta.
-        apply_event(
-            &stored(
-                3,
-                DurableEventPayload::TokenUsageRecorded {
-                    usage: LlmTokenUsage {
-                        input_tokens: Some(1_200),
-                        ..Default::default()
-                    },
-                    model_context_window: 200_000,
-                },
-            ),
+        apply(
+            &mut seq,
             &mut system_prompt,
             &mut context,
-        );
-        assert_eq!(context.activated_deferred_tools, vec!["mcp__b", "mcp__a"]);
-        assert!(context.unanchored_deferred_tools.is_empty());
-
-        // 4. Subsequent activation only marks newly added tool as unanchored.
-        apply_event(
-            &stored(
-                4,
-                DurableEventPayload::DeferredToolsActivated {
-                    tool_names: vec!["mcp__a".into(), "mcp__c".into()],
-                },
-            ),
-            &mut system_prompt,
-            &mut context,
+            DurableEventPayload::DeferredToolsActivated {
+                tool_names: vec!["mcp__a".into(), "mcp__c".into()],
+            },
         );
         assert_eq!(
             context.activated_deferred_tools,
             vec!["mcp__b", "mcp__a", "mcp__c"]
         );
-        assert_eq!(context.unanchored_deferred_tools, vec!["mcp__c"]);
 
-        // 5. Tool/model/compaction boundary resets unlock system prompt and drop stale anchor
-        //    delta.
-        apply_event(
-            &stored(
-                5,
-                DurableEventPayload::SessionToolsConfigured {
-                    selection: SessionToolSelection::All { except: vec![] },
-                },
-            ),
+        apply(
+            &mut seq,
             &mut system_prompt,
             &mut context,
+            DurableEventPayload::SessionToolsConfigured {
+                selection: SessionToolSelection::All { except: vec![] },
+            },
         );
         assert!(!context.prompt_locked);
-        assert!(context.unanchored_deferred_tools.is_empty());
 
-        apply_event(
-            &stored(
-                6,
-                DurableEventPayload::TokenUsageRecorded {
-                    usage: LlmTokenUsage {
-                        input_tokens: Some(1_500),
-                        ..Default::default()
-                    },
-                    model_context_window: 200_000,
-                },
-            ),
+        apply(
+            &mut seq,
             &mut system_prompt,
             &mut context,
+            DurableEventPayload::TokenUsageRecorded {
+                usage: LlmTokenUsage {
+                    input_tokens: Some(1_500),
+                    ..Default::default()
+                },
+                model_context_window: 200_000,
+            },
         );
         assert!(context.prompt_locked);
 
-        apply_event(
-            &stored(
-                7,
-                DurableEventPayload::TranscriptRewritten {
-                    source_seq: 6,
-                    source_fingerprint: "fp-1".into(),
-                    messages: vec![],
-                    reason: astrcode_core::event::TranscriptRewriteReason::Compaction(
-                        astrcode_core::event::CompactionDetails {
-                            trigger: "manual".into(),
-                            pre_tokens: 1_500,
-                            post_tokens: 200,
-                            summary: "compacted".into(),
-                            transcript_path: None,
-                            strategy: astrcode_core::compaction::CompactStrategy::Manual {
-                                keep_recent_turns: Some(1),
-                            },
-                        },
-                    ),
-                },
-            ),
+        let rewrite_seq = seq;
+        apply(
+            &mut seq,
             &mut system_prompt,
             &mut context,
+            DurableEventPayload::TranscriptRewritten {
+                source_seq: rewrite_seq,
+                source_fingerprint: "fp-1".into(),
+                messages: vec![],
+                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                    trigger: "manual".into(),
+                    pre_tokens: 1_500,
+                    post_tokens: 200,
+                    summary: "compacted".into(),
+                    transcript_path: None,
+                    strategy: CompactStrategy::Manual {
+                        keep_recent_turns: Some(1),
+                    },
+                }),
+            },
         );
         assert!(!context.prompt_locked);
     }

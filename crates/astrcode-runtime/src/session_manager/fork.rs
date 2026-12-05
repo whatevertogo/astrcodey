@@ -206,8 +206,6 @@ impl SessionManager {
             },
         };
 
-        // 先写入继承的 deferred tools，再写 SessionForked，使 fork 携带的 input_token_anchor
-        // 自动覆盖这些工具而不触发重复增量估算。
         if !activated_deferred_tools.is_empty()
             && let Err(error) = session
                 .emit_durable(

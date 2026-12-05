@@ -39,15 +39,8 @@ pub(crate) fn estimate_provider_message_tokens<'a>(
 
 /// 估算 provider 请求中的工具定义 token。
 pub fn estimate_tool_definition_tokens(tools: &[ToolDefinition]) -> usize {
-    estimate_tool_definition_tokens_iter(tools.iter())
-}
-
-/// 估算迭代器中工具定义的 token（避免调用方过滤子集时克隆 `ToolDefinition`）。
-pub fn estimate_tool_definition_tokens_iter<'a>(
-    tools: impl IntoIterator<Item = &'a ToolDefinition>,
-) -> usize {
     let raw_total = tools
-        .into_iter()
+        .iter()
         .map(|tool| {
             TOOL_CALL_BASE_TOKENS
                 + estimate_text_tokens(&tool.name)

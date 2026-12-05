@@ -661,42 +661,42 @@ mod tests {
         use astrcode_core::llm::{PromptCacheRetention, thinking::ThinkingConfig};
 
         let thinking = ThinkingConfig::default();
-        let make_config = |api_mode, retention| OpenAiRequestConfig {
-            api_mode,
-            model_id: "gpt-4.1",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: true,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: Some(retention),
-            thinking: &thinking,
-            thinking_capability: None,
-        };
-
-        let chat_1h = build_chat_request_body(
-            make_config(
+        for (api_mode, retention, expected) in [
+            (
                 OpenAiApiMode::ChatCompletions,
                 PromptCacheRetention::OneHour,
+                None,
             ),
-            &[],
-            &[],
-        );
-        let responses_1h = build_responses_request_body(
-            make_config(OpenAiApiMode::Responses, PromptCacheRetention::OneHour),
-            &[],
-            &[],
-        );
-        assert!(chat_1h.get("prompt_cache_retention").is_none());
-        assert!(responses_1h.get("prompt_cache_retention").is_none());
-
-        let responses_24h = build_responses_request_body(
-            make_config(
+            (
+                OpenAiApiMode::Responses,
+                PromptCacheRetention::OneHour,
+                None,
+            ),
+            (
                 OpenAiApiMode::Responses,
                 PromptCacheRetention::TwentyFourHours,
+                Some("24h"),
             ),
-            &[],
-            &[],
-        );
-        assert_eq!(responses_24h["prompt_cache_retention"], "24h");
+        ] {
+            let config = OpenAiRequestConfig {
+                api_mode,
+                model_id: "gpt-4.1",
+                max_output_tokens: 1024,
+                supports_stream_usage: false,
+                supports_prompt_cache_key: true,
+                supports_strict_tool_use: false,
+                prompt_cache_retention: Some(retention),
+                thinking: &thinking,
+                thinking_capability: None,
+            };
+            let body = match api_mode {
+                OpenAiApiMode::ChatCompletions => build_chat_request_body(config, &[], &[]),
+                OpenAiApiMode::Responses => build_responses_request_body(config, &[], &[]),
+            };
+            assert_eq!(
+                body.get("prompt_cache_retention").and_then(|v| v.as_str()),
+                expected
+            );
+        }
     }
 }

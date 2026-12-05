@@ -500,25 +500,11 @@ impl TurnLoop {
         let model = publisher.snapshot_model().await?;
         let snapshot = context_snapshot(&model);
         let tools_tokens = state.tools_token_estimate();
-        let unanchored_tools_tokens =
-            state.unanchored_tools_token_estimate(&model.model_context.unanchored_deferred_tools);
-        let compaction_plan = plan_auto_compaction(
-            &host,
-            &snapshot,
-            visible_tools,
-            tools_tokens,
-            unanchored_tools_tokens,
-        )
-        .await;
-        let compaction_attempted = compaction_plan.is_some();
+        let compaction_plan =
+            plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;
 
         let PreparedProviderHistory { snapshot, messages } =
             prepare_provider_history(&host, snapshot, compaction_plan, visible_tools).await?;
-        let unanchored_tools_tokens = if compaction_attempted {
-            0
-        } else {
-            unanchored_tools_tokens
-        };
 
         let mut messages = snapshot.request_messages(messages);
         let durable_prefix_len = messages.len();
@@ -526,11 +512,7 @@ impl TurnLoop {
             tracing::debug!("injecting tool deduplication system-reminder");
             messages.push(Arc::new(LlmMessage::user(reminder)));
         }
-        let initial_cache_policy = if messages.len() > durable_prefix_len {
-            LlmCachePolicy::ConversationPrefix { durable_prefix_len }
-        } else {
-            LlmCachePolicy::FullConversation
-        };
+        let initial_cache_policy = cache_policy_for_prefix(durable_prefix_len, messages.len());
         let request_id = ProviderRequestId::new(uuid::Uuid::new_v4().to_string());
         let candidate_models = self.runtime_generation.candidate_models();
         let baseline_limits = self.llm.model_limits();
@@ -538,7 +520,6 @@ impl TurnLoop {
             self.llm.as_ref(),
             &messages,
             tools_tokens,
-            unanchored_tools_tokens,
             Some(&snapshot),
         );
         let preparation = self
@@ -558,7 +539,6 @@ impl TurnLoop {
             cache_policy: initial_cache_policy,
             tools: visible_tools.to_vec(),
             tools_token_estimate: tools_tokens,
-            unanchored_tools_token_estimate: unanchored_tools_tokens,
             llm: Arc::clone(&self.llm),
             model: self.shared().model_selection.clone(),
             max_output_tokens: baseline_max_output_tokens
@@ -939,18 +919,14 @@ impl TurnLoop {
         llm: &dyn LlmProvider,
         messages: &[Arc<LlmMessage>],
         tools_token_estimate: usize,
-        unanchored_tools_token_estimate: usize,
         snapshot: Option<&astrcode_context::ContextSnapshot>,
     ) -> Option<usize> {
         let model_limits = llm.model_limits();
         let model_context_window = model_limits.max_input_tokens;
         let context_tokens = match snapshot {
-            Some(snapshot) => snapshot.estimate_input_tokens(
-                messages,
-                tools_token_estimate,
-                unanchored_tools_token_estimate,
-                model_context_window,
-            ),
+            Some(snapshot) => {
+                snapshot.estimate_input_tokens(messages, tools_token_estimate, model_context_window)
+            },
             None => token_estimate::estimate_request_tokens(messages)
                 .saturating_add(tools_token_estimate),
         };
@@ -1011,14 +987,8 @@ impl TurnLoop {
                     let mut combined = std::mem::take(&mut prepared.messages);
                     combined.extend(messages.into_iter().map(Arc::new));
                     prepared.messages = provider_visible_shared_messages(combined);
-                    let clamped_prefix = durable_prefix_len.min(prepared.messages.len());
-                    prepared.cache_policy = if prepared.messages.len() > clamped_prefix {
-                        LlmCachePolicy::ConversationPrefix {
-                            durable_prefix_len: clamped_prefix,
-                        }
-                    } else {
-                        LlmCachePolicy::FullConversation
-                    };
+                    prepared.cache_policy =
+                        cache_policy_for_prefix(durable_prefix_len, prepared.messages.len());
                 },
             }
         }
@@ -1069,7 +1039,6 @@ impl TurnLoop {
                 prepared.llm.as_ref(),
                 &prepared.messages,
                 prepared.tools_token_estimate,
-                prepared.unanchored_tools_token_estimate,
                 snapshot,
             )
             .ok_or_else(|| {
@@ -1323,5 +1292,16 @@ pub(crate) async fn run_turn(
             pending_error,
             terminal_persisted: false,
         },
+    }
+}
+
+fn cache_policy_for_prefix(durable_prefix_len: usize, total_len: usize) -> LlmCachePolicy {
+    let clamped = durable_prefix_len.min(total_len);
+    if total_len > clamped {
+        LlmCachePolicy::ConversationPrefix {
+            durable_prefix_len: clamped,
+        }
+    } else {
+        LlmCachePolicy::FullConversation
     }
 }
