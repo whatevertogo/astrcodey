@@ -1,0 +1,58 @@
+{
+  "skill_name": "pr-generator",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我完成了一个新功能，帮我创建 PR。这个功能是添加了用户登录的 JWT 认证，修改了 src/auth.py 添加了 token 验证，新增了 tests/test_auth.py 测试文件。",
+      "expected_output": "生成一个完整的 PR 描述，包含：PR 概述、背景动机、改动内容、实现说明、行为变化、测试验证、Checklist",
+      "assertions": [
+        {"name": "has_pr_overview", "description": "包含 PR 概述部分"},
+        {"name": "has_background", "description": "包含背景/动机部分"},
+        {"name": "has_changes_list", "description": "包含改动内容列表"},
+        {"name": "has_change_type_checkboxes", "description": "包含改动类型的 checkbox"},
+        {"name": "has_implementation_details", "description": "包含实现说明"},
+        {"name": "has_behavior_changes", "description": "包含行为变化说明"},
+        {"name": "has_test_verification", "description": "包含测试与验证部分"},
+        {"name": "mentions_files", "description": "提到了修改的文件（src/auth.py, tests/test_auth.py）"}
+      ],
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "create a pull request for my bug fix. I fixed the memory leak in the data processing module. Changed files: src/processor.py (fixed the leak), tests/test_processor.py (added regression test). Issue #42.",
+      "expected_output": "生成一个英文 PR 描述，关联 Issue #42，说明内存泄漏修复",
+      "assertions": [
+        {"name": "has_pr_overview", "description": "包含 PR 概述部分"},
+        {"name": "has_background", "description": "包含背景/动机部分"},
+        {"name": "mentions_issue", "description": "关联了 Issue #42"},
+        {"name": "mentions_files", "description": "提到了修改的文件"},
+        {"name": "has_test_verification", "description": "包含测试与验证部分"},
+        {"name": "bug_fix_checked", "description": "改动类型中缺陷修复被选中"}
+      ],
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "帮我开个 PR，我重构了代码结构，把 utils 目录下的工具函数按功能拆分成了多个文件，没有功能变化。",
+      "expected_output": "生成 PR 描述，标记为重构，说明无功能变化",
+      "assertions": [
+        {"name": "has_pr_overview", "description": "包含 PR 概述部分"},
+        {"name": "refactor_checked", "description": "改动类型中重构被选中"},
+        {"name": "no_breaking_changes", "description": "说明无 Breaking Changes 或无行为变化"},
+        {"name": "has_implementation_details", "description": "包含实现说明"}
+      ],
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "帮我开个 PR。这次把单体通知模块拆成了事件总线 + 多个订阅者，引入异步消息流转：新增 src/event/bus.rs（事件总线）、src/event/subscribers/（3 个订阅者），src/notifier.rs 改为发布事件而非直接调用。改动涉及多个组件的新交互方式。",
+      "expected_output": "生成 PR 描述，标记为重构，并按需用 mermaid 图说明新的事件流转",
+      "assertions": [
+        {"name": "has_pr_overview", "description": "包含 PR 概述部分"},
+        {"name": "has_mermaid_diagram", "description": "包含 mermaid 代码块，可视化事件流转/组件交互"},
+        {"name": "has_implementation_details", "description": "包含实现说明"}
+      ],
+      "files": []
+    }
+  ]
+}
