@@ -250,8 +250,6 @@ impl_bidirectional_wire_conversion!(ProviderAuthScheme => ProviderAuthSchemeDto 
 #[serde(rename_all = "snake_case")]
 pub enum PromptCacheRetentionDto {
     InMemory,
-    #[serde(rename = "5m")]
-    FiveMinutes,
     #[serde(rename = "1h")]
     OneHour,
     #[serde(rename = "24h")]
@@ -260,7 +258,6 @@ pub enum PromptCacheRetentionDto {
 
 impl_bidirectional_wire_conversion!(PromptCacheRetention => PromptCacheRetentionDto {
     InMemory,
-    FiveMinutes,
     OneHour,
     TwentyFourHours,
 });
@@ -438,10 +435,7 @@ mod tests {
         );
         assert_wire_values(ToolOutputStreamDto::ALL, &["stdout", "stderr"]);
         assert_wire_values(ProviderAuthSchemeDto::ALL, &["none", "bearer", "x_api_key"]);
-        assert_wire_values(
-            PromptCacheRetentionDto::ALL,
-            &["in_memory", "5m", "1h", "24h"],
-        );
+        assert_wire_values(PromptCacheRetentionDto::ALL, &["in_memory", "1h", "24h"]);
         assert_wire_values(
             AgentSessionStatusDto::ALL,
             &["running", "completed", "failed"],

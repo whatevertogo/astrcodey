@@ -5,10 +5,7 @@
 //! wire format, auth scheme, common endpoint presets, seed model names, and
 //! built-in thinking capability defaults.
 
-use crate::{
-    config::{ProviderAuthScheme, ProviderWireFormat},
-    llm::PromptCacheRetention,
-};
+use crate::config::{ProviderAuthScheme, ProviderWireFormat};
 
 mod thinking;
 
@@ -25,7 +22,6 @@ pub struct ProviderEndpointPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderSpecCapabilities {
     pub prompt_cache_key: bool,
-    pub prompt_cache_retention: Option<PromptCacheRetention>,
     pub stream_usage: bool,
     pub reasoning_effort: bool,
     pub strict_tool_use: bool,
@@ -103,7 +99,6 @@ const OPENAI_COMPATIBLE_ENDPOINTS: &[ProviderEndpointPreset] = &[ProviderEndpoin
 
 const OPENAI_RESPONSES_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
     prompt_cache_key: true,
-    prompt_cache_retention: None,
     stream_usage: true,
     reasoning_effort: true,
     strict_tool_use: true,
@@ -111,7 +106,6 @@ const OPENAI_RESPONSES_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapa
 
 const BASIC_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
     prompt_cache_key: false,
-    prompt_cache_retention: None,
     stream_usage: false,
     reasoning_effort: false,
     strict_tool_use: false,
@@ -332,16 +326,5 @@ mod tests {
         assert!(spec.endpoints.iter().any(
             |endpoint| endpoint.base_url == Some("https://open.bigmodel.cn/api/coding/paas/v4")
         ));
-    }
-
-    #[test]
-    fn builtin_presets_leave_prompt_cache_retention_at_provider_default() {
-        for spec in builtin_provider_catalog() {
-            assert_eq!(
-                spec.capabilities.prompt_cache_retention, None,
-                "provider spec {}",
-                spec.id
-            );
-        }
     }
 }

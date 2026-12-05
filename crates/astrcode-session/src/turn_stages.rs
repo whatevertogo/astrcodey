@@ -245,16 +245,11 @@ impl TurnState {
         if unanchored_names.is_empty() {
             return 0;
         }
-        let unanchored: Vec<ToolDefinition> = self
-            .visible_tool_defs
-            .iter()
-            .filter(|tool| unanchored_names.iter().any(|name| name == &tool.name))
-            .cloned()
-            .collect();
-        if unanchored.is_empty() {
-            return 0;
-        }
-        astrcode_context::token_estimate::estimate_tool_definition_tokens(&unanchored)
+        astrcode_context::token_estimate::estimate_tool_definition_tokens_iter(
+            self.visible_tool_defs
+                .iter()
+                .filter(|tool| unanchored_names.iter().any(|name| name == &tool.name)),
+        )
     }
 
     pub(crate) fn activate_deferred_tools(&mut self, discovered_tools: Vec<String>) -> Vec<String> {

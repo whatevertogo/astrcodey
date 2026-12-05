@@ -513,7 +513,7 @@ export function ProviderWorkbench({
         hasSavedApiKey: false,
         capabilities: {
           promptCacheKey: spec.capabilities.promptCacheKey,
-          promptCacheRetention: spec.capabilities.promptCacheRetention ?? null,
+          promptCacheRetention: null,
           streamUsage: spec.capabilities.streamUsage,
           strictToolUse: spec.capabilities.strictToolUse,
         },

@@ -34,6 +34,34 @@ pub(crate) struct PreparedCompactInput {
     pub prompt_mode: CompactPromptMode,
 }
 
+/// 零分配判断前缀中是否存在可压缩的可见消息（与 `prepare_compact_input` 过滤条件等价）。
+pub(crate) fn has_compressible_messages(messages: &[LlmMessage]) -> bool {
+    messages.iter().any(|message| match message.role {
+        LlmRole::System => false,
+        LlmRole::User if is_synthetic_context_message(message) => false,
+        LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
+            message.content.iter().any(|content| match content {
+                LlmContent::Text { text } => !text.trim().is_empty(),
+                LlmContent::Image { .. } | LlmContent::ToolCall { .. } => true,
+                LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
+                LlmContent::Thinking { .. } | LlmContent::RedactedThinking { .. } => false,
+            })
+        },
+    })
+}
+
+/// 零分配判断前缀中是否已包含上一轮 `<compact_summary>`。
+pub(crate) fn has_previous_summary(messages: &[LlmMessage]) -> bool {
+    messages.iter().rev().any(|message| {
+        message.role == LlmRole::User
+            && message
+                .content
+                .iter()
+                .filter_map(LlmContent::as_text)
+                .any(|text| parse_compact_summary_message(text).is_some())
+    })
+}
+
 /// 准备摘要模型要读取的消息前缀。
 ///
 /// Synthetic compact summary 不再作为普通用户消息重复压缩，而是转成

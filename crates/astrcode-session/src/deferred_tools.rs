@@ -1,6 +1,6 @@
 //! Deferred tool visibility for provider requests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata};
 
@@ -22,18 +22,18 @@ pub(crate) fn provider_visible_tools(
     tools: &[ToolSnapshot],
     active_deferred_tools: &[String],
 ) -> Vec<ToolSnapshot> {
-    let mut visible: Vec<ToolSnapshot> = tools
-        .iter()
-        .filter(|tool| !is_deferred_tool(tool) || is_deferred_gate(tool))
-        .cloned()
-        .collect();
-    for active_name in active_deferred_tools {
-        if let Some(tool) = tools.iter().find(|tool| {
-            is_deferred_tool(tool)
-                && !is_deferred_gate(tool)
-                && tool.definition.name == *active_name
-        }) {
+    let mut visible = Vec::with_capacity(tools.len());
+    let mut deferred_by_name: HashMap<&str, &ToolSnapshot> = HashMap::new();
+    for tool in tools {
+        if !is_deferred_tool(tool) || is_deferred_gate(tool) {
             visible.push(tool.clone());
+        } else {
+            deferred_by_name.insert(tool.definition.name.as_str(), tool);
+        }
+    }
+    for active_name in active_deferred_tools {
+        if let Some(tool) = deferred_by_name.get(active_name.as_str()) {
+            visible.push((*tool).clone());
         }
     }
     visible
@@ -45,18 +45,17 @@ pub(crate) fn activate_deferred_tools(
     tools: &[ToolSnapshot],
     discovered: Vec<String>,
 ) -> Vec<String> {
-    let available = tools
+    let mut available: HashSet<&str> = tools
         .iter()
         .filter(|tool| is_deferred_tool(tool) && !is_deferred_gate(tool))
         .map(|tool| tool.definition.name.as_str())
-        .collect::<HashSet<_>>();
+        .collect();
+    for existing in active_deferred_tools.iter() {
+        available.remove(existing.as_str());
+    }
     let mut newly_activated = Vec::new();
     for name in discovered {
-        if available.contains(name.as_str())
-            && !active_deferred_tools
-                .iter()
-                .any(|existing| existing == &name)
-        {
+        if available.remove(name.as_str()) {
             active_deferred_tools.push(name.clone());
             newly_activated.push(name);
         }
@@ -235,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn activate_only_inserts_available_tools_in_order() {
+    fn activate_inserts_available_tools_in_order_and_skips_duplicates() {
         let tools = vec![deferred_snapshot("a", "g"), deferred_snapshot("b", "g")];
         let mut active = Vec::new();
         let added = activate_deferred_tools(
@@ -245,14 +244,9 @@ mod tests {
         );
         assert_eq!(added, vec!["b", "a"]);
         assert_eq!(active, vec!["b", "a"]);
-    }
 
-    #[test]
-    fn activate_returns_empty_when_no_new_tools() {
-        let tools = vec![deferred_snapshot("a", "g")];
-        let mut active = vec!["a".to_string()];
-        let added = activate_deferred_tools(&mut active, &tools, vec!["a".into()]);
-        assert!(added.is_empty());
+        let repeated = activate_deferred_tools(&mut active, &tools, vec!["a".into(), "b".into()]);
+        assert!(repeated.is_empty());
     }
 
     #[test]

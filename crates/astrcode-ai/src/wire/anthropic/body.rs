@@ -276,14 +276,6 @@ impl AnthropicMapper {
         content
     }
 
-    #[cfg(test)]
-    fn map_user<'a>(
-        message: &'a LlmMessage,
-        call_ids: &ProviderCallIdResolver<'a>,
-    ) -> serde_json::Value {
-        serde_json::json!({"role": "user", "content": Self::map_user_blocks(message, call_ids)})
-    }
-
     fn map_assistant<'a>(
         message: &'a LlmMessage,
         call_ids: &mut ProviderCallIdResolver<'a>,
@@ -545,10 +537,9 @@ mod tests {
     #[test]
     fn user_message_converts_text() {
         let msg = Arc::new(LlmMessage::user("hello"));
-        let json = AnthropicMapper::map_user(&msg, &ProviderCallIdResolver::new());
-        assert_eq!(json["role"], "user");
-        assert_eq!(json["content"][0]["type"], "text");
-        assert_eq!(json["content"][0]["text"], "hello");
+        let blocks = AnthropicMapper::map_user_blocks(&msg, &ProviderCallIdResolver::new());
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "hello");
 
         let inline_image = ReadToolInlinePayload::image("image/png", "aGVsbG8=")
             .to_content_string()
@@ -563,8 +554,9 @@ mod tests {
             name: None,
             reasoning_content: None,
         };
-        let mapped = AnthropicMapper::map_user(&user_tool_result, &ProviderCallIdResolver::new());
-        assert_eq!(mapped["content"][0]["content"][0]["type"], "image");
+        let mapped =
+            AnthropicMapper::map_user_blocks(&user_tool_result, &ProviderCallIdResolver::new());
+        assert_eq!(mapped[0]["content"][0]["type"], "image");
     }
 
     #[test]
@@ -1051,22 +1043,6 @@ mod tests {
         assert_eq!(merged_user[0]["cache_control"], expected_cc);
         assert_eq!(merged_user[1]["type"], "text");
         assert!(merged_user[1].get("cache_control").is_none());
-
-        // 显式 `5m` 时回退到标准 `{"type": "ephemeral"}`（不带 ttl）。
-        let body_5m = build_request_body(
-            AnthropicRequestConfig {
-                prompt_cache_retention: Some(PromptCacheRetention::FiveMinutes),
-                ..config
-            },
-            &messages,
-            &tools,
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            body_5m["tools"][1]["cache_control"],
-            serde_json::json!({"type": "ephemeral"})
-        );
     }
 
     #[test]

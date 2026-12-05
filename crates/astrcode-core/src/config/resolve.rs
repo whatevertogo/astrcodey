@@ -1045,24 +1045,5 @@ mod tests {
             client_config.prompt_cache_retention(),
             Some(PromptCacheRetention::OneHour)
         );
-
-        let anthropic_official_5m = make_config(
-            "anthropic-5m",
-            "anthropic",
-            "https://api.anthropic.com/v1",
-            ProviderWireFormat::AnthropicMessages,
-            ProviderAuthScheme::XApiKey,
-            ProviderCapabilities {
-                prompt_cache_retention: Some(PromptCacheRetention::FiveMinutes),
-                ..ProviderCapabilities::default()
-            },
-            "claude-sonnet-4-6",
-        )
-        .into_effective()
-        .unwrap();
-        assert_eq!(
-            anthropic_official_5m.llm.prompt_cache_retention,
-            Some(PromptCacheRetention::FiveMinutes)
-        );
     }
 }

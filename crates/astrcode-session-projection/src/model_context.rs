@@ -171,13 +171,7 @@ pub(crate) fn apply_event(
                     .any(|existing| existing == name)
                 {
                     context.activated_deferred_tools.push(name.clone());
-                    if !context
-                        .unanchored_deferred_tools
-                        .iter()
-                        .any(|existing| existing == name)
-                    {
-                        context.unanchored_deferred_tools.push(name.clone());
-                    }
+                    context.unanchored_deferred_tools.push(name.clone());
                 }
             }
         },

@@ -496,7 +496,6 @@ async fn provider_catalog_route_returns_endpoint_presets() {
             .find(|provider| provider.id == provider_id)
             .expect("strict provider preset exists");
         assert!(provider.capabilities.strict_tool_use);
-        assert_eq!(provider.capabilities.prompt_cache_retention, None);
     }
 
     let ark = catalog

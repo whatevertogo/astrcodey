@@ -421,7 +421,6 @@ fn provider_spec_to_dto(spec: &ProviderSpec) -> ProviderSpecDto {
             .collect(),
         capabilities: ProviderSpecCapabilitiesDto {
             prompt_cache_key: spec.capabilities.prompt_cache_key,
-            prompt_cache_retention: spec.capabilities.prompt_cache_retention.map(Into::into),
             stream_usage: spec.capabilities.stream_usage,
             reasoning_effort: spec.capabilities.reasoning_effort,
             strict_tool_use: spec.capabilities.strict_tool_use,

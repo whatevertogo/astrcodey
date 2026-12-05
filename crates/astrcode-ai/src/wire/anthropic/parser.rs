@@ -282,7 +282,7 @@ fn handle_anthropic_event(
                     tx,
                     LlmEvent::ThinkingBlock {
                         block: ThinkingBlock::Thinking {
-                            thinking: block_state.thinking.accumulated().to_string(),
+                            thinking: block_state.thinking.into_accumulated(),
                             signature: block_state.signature,
                         },
                     },

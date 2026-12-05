@@ -1003,8 +1003,6 @@ pub struct ProviderEndpointPresetDto {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSpecCapabilitiesDto {
     pub prompt_cache_key: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_retention: Option<PromptCacheRetentionDto>,
     pub stream_usage: bool,
     pub reasoning_effort: bool,
     pub strict_tool_use: bool,

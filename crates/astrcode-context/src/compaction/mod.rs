@@ -56,7 +56,6 @@ pub enum LlmCompactAttempt {
 
 struct PreparedCompactParts {
     prefix: Vec<LlmMessage>,
-    prepared_input: PreparedCompactInput,
     retained_messages: Vec<LlmMessage>,
     pre_tokens: usize,
     messages_removed: usize,
@@ -103,55 +102,63 @@ where
     Fut: Future<Output = Result<String, CompactError>>,
 {
     let parts = prepare_compact_parts(messages, system_prompt, keep_recent_turns)?;
-    let round_starts = api_round_starts(&parts.prepared_input.messages);
-    let has_previous_summary = matches!(
-        parts.prepared_input.prompt_mode,
-        CompactPromptMode::Incremental { .. }
-    );
+    let primary_mode = if plan::has_previous_summary(&parts.prefix) {
+        CompactPromptMode::IncrementalInTranscript
+    } else {
+        CompactPromptMode::Fresh
+    };
     let mut repair_feedback: Option<String> = None;
-    let mut use_normalized_fallback = false;
+    let mut fallback_state: Option<(PreparedCompactInput, Vec<usize>)> = None;
     let mut ptl_rounds_dropped = 0usize;
     let mut repair_attempts = 0u8;
     let max_attempts = settings.compact_max_retry_attempts.max(1);
     let mut last_error: Option<CompactError> = None;
 
     while repair_attempts < max_attempts {
-        let compact_request = if !use_normalized_fallback {
-            raw_compact_request(
+        let compact_request = match &fallback_state {
+            None => build_compact_request(
                 &parts.prefix,
-                has_previous_summary,
+                &primary_mode,
+                true,
                 system_prompt,
                 settings,
                 repair_feedback.as_deref(),
                 &render_options.custom_instructions,
-            )
-        } else {
-            let Some(message_start) = round_starts.get(ptl_rounds_dropped).copied() else {
-                break;
-            };
-            fallback_compact_request(
-                &parts.prepared_input,
-                message_start,
-                system_prompt,
-                settings,
-                repair_feedback.as_deref(),
-                &render_options.custom_instructions,
-            )
+            ),
+            Some((prepared_input, round_starts)) => {
+                let Some(message_start) = round_starts.get(ptl_rounds_dropped).copied() else {
+                    break;
+                };
+                build_compact_request(
+                    &prepared_input.messages[message_start..],
+                    &prepared_input.prompt_mode,
+                    false,
+                    system_prompt,
+                    settings,
+                    repair_feedback.as_deref(),
+                    &render_options.custom_instructions,
+                )
+            },
         };
         let output = match request_text(compact_request).await {
             Ok(output) => output,
             Err(error) if should_retry_prompt_too_long(&error) => {
-                if !use_normalized_fallback {
-                    use_normalized_fallback = true;
+                if fallback_state.is_none() {
+                    let prepared_input = plan::prepare_compact_input(&parts.prefix);
+                    let round_starts = api_round_starts(&prepared_input.messages);
                     ptl_rounds_dropped = usize::from(round_starts.len() > 1);
                     if ptl_rounds_dropped >= round_starts.len() {
                         last_error = Some(error);
                         break;
                     }
+                    fallback_state = Some((prepared_input, round_starts));
                     continue;
                 }
+                let round_count = fallback_state
+                    .as_ref()
+                    .map_or(0, |(_, starts)| starts.len());
                 let next_drop = ptl_rounds_dropped + 1;
-                if next_drop > MAX_PTL_RETRIES || next_drop >= round_starts.len() {
+                if next_drop > MAX_PTL_RETRIES || next_drop >= round_count {
                     last_error = Some(error);
                     break;
                 }
@@ -360,8 +367,7 @@ fn prepare_compact_parts(
         .ok_or(CompactSkipReason::NothingToCompact)?;
 
     let prefix = messages[..keep_start].to_vec();
-    let prepared_input = plan::prepare_compact_input(&prefix);
-    if prepared_input.messages.is_empty() {
+    if !plan::has_compressible_messages(&prefix) {
         return Err(CompactSkipReason::NothingToCompact);
     }
 
@@ -371,7 +377,6 @@ fn prepare_compact_parts(
     let messages_removed = removed_visible_messages(&prefix);
     Ok(PreparedCompactParts {
         prefix,
-        prepared_input,
         retained_messages,
         pre_tokens,
         messages_removed,
@@ -389,64 +394,32 @@ fn user_turn_starts(messages: &[LlmMessage]) -> Vec<usize> {
         .collect()
 }
 
-fn raw_compact_request(
-    prefix: &[LlmMessage],
-    has_previous_summary: bool,
+fn build_compact_request(
+    history: &[LlmMessage],
+    mode: &CompactPromptMode,
+    share_prefix_cache: bool,
     system_prompt: Option<&str>,
     settings: &ContextSettings,
     repair_feedback: Option<&str>,
     custom_instructions: &[String],
 ) -> CompactLlmRequest {
-    let mut messages = Vec::with_capacity(prefix.len() + 3);
+    let mut messages = Vec::with_capacity(history.len() + 3);
     if let Some(system_prompt) = system_prompt {
         messages.extend(crate::prompt_engine::system_messages_from_prompt(
             system_prompt,
         ));
     }
-    messages.extend_from_slice(prefix);
-    let durable_prefix_len = messages.len();
-    let mode = if has_previous_summary {
-        CompactPromptMode::IncrementalInTranscript
-    } else {
-        CompactPromptMode::Fresh
-    };
+    messages.extend_from_slice(history);
+    let durable_prefix_len = share_prefix_cache.then_some(messages.len());
     messages.push(LlmMessage::user(prompt::render_compact_request(
-        &mode,
+        mode,
         settings,
         repair_feedback,
         custom_instructions,
     )));
     CompactLlmRequest {
         messages,
-        durable_prefix_len: Some(durable_prefix_len),
-    }
-}
-
-fn fallback_compact_request(
-    prepared_input: &PreparedCompactInput,
-    message_start: usize,
-    system_prompt: Option<&str>,
-    settings: &ContextSettings,
-    repair_feedback: Option<&str>,
-    custom_instructions: &[String],
-) -> CompactLlmRequest {
-    let input_messages = &prepared_input.messages[message_start..];
-    let mut messages = Vec::with_capacity(input_messages.len() + 3);
-    if let Some(system_prompt) = system_prompt {
-        messages.extend(crate::prompt_engine::system_messages_from_prompt(
-            system_prompt,
-        ));
-    }
-    messages.extend_from_slice(input_messages);
-    messages.push(LlmMessage::user(prompt::render_compact_request(
-        &prepared_input.prompt_mode,
-        settings,
-        repair_feedback,
-        custom_instructions,
-    )));
-    CompactLlmRequest {
-        messages,
-        durable_prefix_len: None,
+        durable_prefix_len,
     }
 }
 

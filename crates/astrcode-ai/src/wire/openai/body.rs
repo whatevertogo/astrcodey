@@ -686,14 +686,8 @@ mod tests {
             &[],
             &[],
         );
-        let responses_5m = build_responses_request_body(
-            make_config(OpenAiApiMode::Responses, PromptCacheRetention::FiveMinutes),
-            &[],
-            &[],
-        );
         assert!(chat_1h.get("prompt_cache_retention").is_none());
         assert!(responses_1h.get("prompt_cache_retention").is_none());
-        assert!(responses_5m.get("prompt_cache_retention").is_none());
 
         let responses_24h = build_responses_request_body(
             make_config(
