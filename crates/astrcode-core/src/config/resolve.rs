@@ -11,8 +11,8 @@ use crate::{
         defaults,
         effective::*,
         provider_catalog::{
-            default_prompt_cache_retention, default_supports_prompt_cache_key,
-            fallback_api_key_env_vars, resolve_thinking_capability,
+            default_supports_prompt_cache_key, fallback_api_key_env_vars,
+            resolve_thinking_capability,
         },
         raw::*,
     },
@@ -278,10 +278,7 @@ fn resolve_llm_settings(
             .capabilities
             .supports_strict_tool_use
             .unwrap_or(false),
-        prompt_cache_retention: profile
-            .capabilities
-            .prompt_cache_retention
-            .or_else(|| default_prompt_cache_retention(&profile.base_url, profile.wire_format)),
+        prompt_cache_retention: profile.capabilities.prompt_cache_retention,
         thinking,
         thinking_capability: capability,
         thinking_configured,
@@ -1023,11 +1020,27 @@ mod tests {
         .into_effective()
         .unwrap();
         assert!(!anthropic_official_default.llm.supports_prompt_cache_key);
+        assert_eq!(anthropic_official_default.llm.prompt_cache_retention, None);
+
+        let anthropic_official_1h = make_config(
+            "anthropic-1h",
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            ProviderWireFormat::AnthropicMessages,
+            ProviderAuthScheme::XApiKey,
+            ProviderCapabilities {
+                prompt_cache_retention: Some(PromptCacheRetention::OneHour),
+                ..ProviderCapabilities::default()
+            },
+            "claude-sonnet-4-6",
+        )
+        .into_effective()
+        .unwrap();
         assert_eq!(
-            anthropic_official_default.llm.prompt_cache_retention,
+            anthropic_official_1h.llm.prompt_cache_retention,
             Some(PromptCacheRetention::OneHour)
         );
-        let client_config = LlmClientConfig::from_llm_settings(&anthropic_official_default.llm);
+        let client_config = LlmClientConfig::from_llm_settings(&anthropic_official_1h.llm);
         assert_eq!(
             client_config.prompt_cache_retention(),
             Some(PromptCacheRetention::OneHour)
@@ -1051,18 +1064,5 @@ mod tests {
             anthropic_official_5m.llm.prompt_cache_retention,
             Some(PromptCacheRetention::FiveMinutes)
         );
-
-        let anthropic_proxy = make_config(
-            "anthropic-proxy",
-            "anthropic",
-            "https://proxy.example.com/v1",
-            ProviderWireFormat::AnthropicMessages,
-            ProviderAuthScheme::XApiKey,
-            ProviderCapabilities::default(),
-            "claude-sonnet-4-6",
-        )
-        .into_effective()
-        .unwrap();
-        assert_eq!(anthropic_proxy.llm.prompt_cache_retention, None);
     }
 }

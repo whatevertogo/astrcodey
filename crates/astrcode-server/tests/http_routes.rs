@@ -496,12 +496,7 @@ async fn provider_catalog_route_returns_endpoint_presets() {
             .find(|provider| provider.id == provider_id)
             .expect("strict provider preset exists");
         assert!(provider.capabilities.strict_tool_use);
-        let expected_retention = (provider_id == "anthropic")
-            .then_some(astrcode_protocol::wire::PromptCacheRetentionDto::OneHour);
-        assert_eq!(
-            provider.capabilities.prompt_cache_retention,
-            expected_retention
-        );
+        assert_eq!(provider.capabilities.prompt_cache_retention, None);
     }
 
     let ark = catalog
@@ -517,7 +512,7 @@ async fn provider_catalog_route_returns_endpoint_presets() {
                 == Some("https://ark.cn-beijing.volces.com/api/v3"))
     );
 
-    // Claude 官方 API 省略 promptCacheRetention 时默认返回 1h，显式传 5m 后持久化覆盖。
+    // Claude 官方 API 默认走 5m 标准缓存（未设置 promptCacheRetention），支持按需显式切换 1h。
     let claude_create = serde_json::json!({
         "name": "claude-official",
         "providerKind": "anthropic",
@@ -551,9 +546,9 @@ async fn provider_catalog_route_returns_endpoint_presets() {
         .iter()
         .find(|p| p["name"] == "claude-official")
         .unwrap();
-    assert_eq!(claude_default["capabilities"]["promptCacheRetention"], "1h");
+    assert!(claude_default["capabilities"]["promptCacheRetention"].is_null());
 
-    let claude_5m = serde_json::json!({
+    let claude_1h = serde_json::json!({
         "originalName": "claude-official",
         "name": "claude-official",
         "providerKind": "anthropic",
@@ -562,7 +557,7 @@ async fn provider_catalog_route_returns_endpoint_presets() {
         "baseUrl": "https://api.anthropic.com/v1",
         "capabilities": {
             "promptCacheKey": false,
-            "promptCacheRetention": "5m",
+            "promptCacheRetention": "1h",
             "streamUsage": false,
             "strictToolUse": true
         },
@@ -573,15 +568,14 @@ async fn provider_catalog_route_returns_endpoint_presets() {
         post_json_owned(
             router(Arc::clone(&runtime)),
             "/api/config/profiles/upsert",
-            claude_5m,
+            claude_1h,
         )
         .await
         .status(),
         StatusCode::OK
     );
-    let cfg_override =
-        get_json::<serde_json::Value>(router(Arc::clone(&runtime)), "/api/config").await;
-    let claude_override = cfg_override["profiles"]
+    let cfg_1h = get_json::<serde_json::Value>(router(Arc::clone(&runtime)), "/api/config").await;
+    let claude_override = cfg_1h["profiles"]
         .as_array()
         .unwrap()
         .iter()
@@ -589,7 +583,7 @@ async fn provider_catalog_route_returns_endpoint_presets() {
         .unwrap();
     assert_eq!(
         claude_override["capabilities"]["promptCacheRetention"],
-        "5m"
+        "1h"
     );
 }
 

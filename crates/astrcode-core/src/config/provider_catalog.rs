@@ -118,7 +118,6 @@ const BASIC_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
 };
 
 const ANTHROPIC_CAPABILITIES: ProviderSpecCapabilities = ProviderSpecCapabilities {
-    prompt_cache_retention: Some(PromptCacheRetention::OneHour),
     strict_tool_use: true,
     ..BASIC_CAPABILITIES
 };
@@ -207,7 +206,12 @@ pub fn builtin_provider_catalog() -> &'static [ProviderSpec] {
     BUILTIN_PROVIDER_CATALOG
 }
 
-fn url_host_matches(base_url: &str, expected_host: &str) -> bool {
+/// 未显式声明 `supports_prompt_cache_key` 时，仅对已知支持该字段的官方 OpenAI 端点默认开启，
+/// 避免向拒绝未知字段的第三方 OpenAI 兼容网关误发 `prompt_cache_key`。
+pub fn default_supports_prompt_cache_key(base_url: &str, wire_format: ProviderWireFormat) -> bool {
+    if !wire_format.is_openai_compatible() {
+        return false;
+    }
     let trimmed = base_url.trim();
     let Some(rest) = trimmed
         .strip_prefix("https://")
@@ -217,25 +221,7 @@ fn url_host_matches(base_url: &str, expected_host: &str) -> bool {
     };
     let host_port = rest.split('/').next().unwrap_or("");
     let host = host_port.split(':').next().unwrap_or("");
-    host.eq_ignore_ascii_case(expected_host)
-}
-
-/// 未显式声明 `supports_prompt_cache_key` 时，仅对已知支持该字段的官方 OpenAI 端点默认开启，
-/// 避免向拒绝未知字段的第三方 OpenAI 兼容网关误发 `prompt_cache_key`。
-pub fn default_supports_prompt_cache_key(base_url: &str, wire_format: ProviderWireFormat) -> bool {
-    wire_format.is_openai_compatible() && url_host_matches(base_url, "api.openai.com")
-}
-
-/// 未显式声明 `prompt_cache_retention` 时，仅对已知支持 1h 扩展缓存的官方 Claude API
-/// 端点默认启用 `1h`，避免向第三方 Anthropic 兼容网关误发 `ttl: "1h"`。
-/// 如需在官方端点回退到标准 5 分钟缓存，可显式配置 `promptCacheRetention = "5m"`。
-pub fn default_prompt_cache_retention(
-    base_url: &str,
-    wire_format: ProviderWireFormat,
-) -> Option<PromptCacheRetention> {
-    (wire_format == ProviderWireFormat::AnthropicMessages
-        && url_host_matches(base_url, "api.anthropic.com"))
-    .then_some(PromptCacheRetention::OneHour)
+    host.eq_ignore_ascii_case("api.openai.com")
 }
 
 /// Derive fallback API key environment variable names for a profile from
@@ -349,35 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_official_preset_enables_one_hour_prompt_cache_retention_only() {
+    fn builtin_presets_leave_prompt_cache_retention_at_provider_default() {
         for spec in builtin_provider_catalog() {
-            let expected = (spec.id == "anthropic").then_some(PromptCacheRetention::OneHour);
             assert_eq!(
-                spec.capabilities.prompt_cache_retention, expected,
+                spec.capabilities.prompt_cache_retention, None,
                 "provider spec {}",
                 spec.id
             );
         }
-        assert_eq!(
-            default_prompt_cache_retention(
-                "https://api.anthropic.com/v1",
-                ProviderWireFormat::AnthropicMessages
-            ),
-            Some(PromptCacheRetention::OneHour)
-        );
-        assert_eq!(
-            default_prompt_cache_retention(
-                "https://open.bigmodel.cn/api/anthropic",
-                ProviderWireFormat::AnthropicMessages
-            ),
-            None
-        );
-        assert_eq!(
-            default_prompt_cache_retention(
-                "https://api.anthropic.com/v1",
-                ProviderWireFormat::OpenAiChatCompletions
-            ),
-            None
-        );
     }
 }

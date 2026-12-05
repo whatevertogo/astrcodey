@@ -54,9 +54,9 @@ const ANTHROPIC_CACHE_RETENTION_OPTIONS: readonly {
   value: '' | PromptCacheRetention
   label: string
 }[] = [
-  { value: '', label: '自动（官方 API 默认 1h，其他端点默认 5m）' },
-  { value: '1h', label: '1h（1 小时扩展缓存）' },
+  { value: '', label: '默认（5 分钟标准缓存）' },
   { value: '5m', label: '5m（5 分钟标准缓存）' },
+  { value: '1h', label: '1h（1 小时扩展缓存，写入 2× 费率）' },
 ]
 
 const OPENAI_CACHE_RETENTION_OPTIONS: readonly {
