@@ -7,8 +7,8 @@ use std::{
 };
 
 use astrcode_extension_sdk::{
-    extension::{ExtensionError, ExtensionTasks},
-    host::SessionControlClient,
+    extension::{ExtensionError, ExtensionTasks, ServiceKey},
+    host::{ServiceClient, SessionControlClient},
     wire::session::{
         HostCreateRootSessionRequest, HostForkRootSessionRequest, HostRootSubmitTurnRequest,
         HostSessionStateOutput, HostSessionTargetRequest, HostSubmitTurnOutput,
@@ -239,6 +239,7 @@ impl OriginConcurrency {
 pub(crate) struct ChannelRouter {
     sessions: SessionStore,
     session_control: SessionControlClient,
+    services: Option<ServiceClient>,
     concurrency: OriginConcurrency,
     status: Arc<ChannelStatusTracker>,
 }
@@ -261,9 +262,15 @@ impl ChannelRouter {
         Self {
             sessions,
             session_control,
+            services: None,
             concurrency: OriginConcurrency::default(),
             status,
         }
+    }
+
+    pub(crate) fn with_services(mut self, services: Option<ServiceClient>) -> Self {
+        self.services = services;
+        self
     }
 
     pub(crate) fn list_sessions(&self) -> Vec<ChannelSessionBinding> {
@@ -656,7 +663,42 @@ impl ChannelRouter {
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
+        self.bind_memory_scope_best_effort(&handle.session_id, envelope)
+            .await;
         Ok(handle.session_id)
+    }
+
+    async fn bind_memory_scope_best_effort(&self, session_id: &str, envelope: &InboundEnvelope) {
+        let Some(ref services) = self.services else {
+            return;
+        };
+        let Ok(key) = ServiceKey::new("memory.session.bind", 1) else {
+            return;
+        };
+        let umo = envelope.origin.umo();
+        let (namespace, chat_kind, primary_subject) = match envelope.origin.chat_kind {
+            ChatKind::Direct | ChatKind::GuildDirect => {
+                ("owner".to_owned(), "direct", "owner".to_owned())
+            },
+            ChatKind::Group | ChatKind::GuildChannel => {
+                (format!("group:{umo}"), "group", format!("group:{umo}"))
+            },
+        };
+        let payload = serde_json::json!({
+            "sessionId": session_id,
+            "namespace": namespace,
+            "overlayScopes": [],
+            "chatKind": chat_kind,
+            "primarySubject": primary_subject,
+        });
+        if let Err(error) = services.invoke(&key, payload).await {
+            tracing::debug!(
+                extension_id = EXTENSION_ID,
+                session_id,
+                %error,
+                "optional memory.session.bind@1 skipped"
+            );
+        }
     }
 
     async fn cached_session_alive(&self, session_id: &str) -> bool {

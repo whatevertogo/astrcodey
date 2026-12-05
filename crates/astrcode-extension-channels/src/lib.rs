@@ -19,9 +19,10 @@ use std::sync::Arc;
 use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
-        Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate,
-        ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest,
-        ExtensionStartContext, ExtensionStopContext, Registrar, WorkbenchAsset, WorkbenchView,
+        DependencyKind, Extension, ExtensionCall, ExtensionCapability, ExtensionConfig,
+        ExtensionConfigUpdate, ExtensionError, ExtensionHttpMethod, ExtensionHttpRoute,
+        ExtensionManifest, ExtensionStartContext, ExtensionStopContext, Registrar, ServiceKey,
+        WorkbenchAsset, WorkbenchView,
     },
 };
 use http_api::{ChannelsHttpHandler, ChannelsRuntime};
@@ -58,13 +59,16 @@ impl ChannelsExtension {
 #[async_trait::async_trait]
 impl Extension for ChannelsExtension {
     fn manifest(&self) -> ExtensionManifest {
-        manifest(EXTENSION_ID)
+        let mut builder = manifest(EXTENSION_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .description(env!("CARGO_PKG_DESCRIPTION"))
             .capability(ExtensionCapability::InputDelivery)
             .capability(ExtensionCapability::NetworkClient)
-            .capability(ExtensionCapability::AuthenticatedHttp)
-            .build()
+            .capability(ExtensionCapability::AuthenticatedHttp);
+        if let Ok(key) = ServiceKey::new("memory.session.bind", 1) {
+            builder = builder.dependency(key, DependencyKind::Optional);
+        }
+        builder.build()
     }
 
     fn register(&self, registrar: &mut Registrar) {
@@ -147,11 +151,10 @@ impl Extension for ChannelsExtension {
         let sessions = SessionStore::load(ctx.paths().global_data_dir())?;
         let status = Arc::new(ChannelStatusTracker::new(&config));
         let qq_hub = Arc::new(OneBotConnectionHub::default());
-        let router = Arc::new(ChannelRouter::with_status(
-            sessions,
-            session_control,
-            Arc::clone(&status),
-        ));
+        let router = Arc::new(
+            ChannelRouter::with_status(sessions, session_control, Arc::clone(&status))
+                .with_services(ctx.host().services().ok()),
+        );
 
         if config.telegram.enabled {
             let api = Arc::new(HttpTelegramApi::new());

@@ -398,13 +398,21 @@ version = "0.3.21"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
+ "futures-util",
  "jiff",
+ "libc",
  "parking_lot",
+ "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
+ "thiserror 2.0.19",
  "tokio",
+ "tokio-util",
  "tracing",
+ "url",
  "uuid",
 ]
 
