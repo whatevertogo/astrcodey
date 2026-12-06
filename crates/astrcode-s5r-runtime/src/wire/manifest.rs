@@ -527,9 +527,15 @@ mod tests {
             "requires_idle": false,
             "argument_completions": false,
             "priority": 0,
-            "availability": "all_transports",
-            "execution": {"kind": "extension"}
+            "availability": "all_transports"
         });
+        assert!(
+            serde_json::from_value::<InitializeManifest>(serde_json::json!({
+                "required_transport_features": [],
+                "commands": [command.clone()]
+            }))
+            .is_ok()
+        );
         for required_field in [
             "name",
             "description",
@@ -538,7 +544,6 @@ mod tests {
             "argument_completions",
             "priority",
             "availability",
-            "execution",
         ] {
             let mut incomplete = command.clone();
             incomplete.as_object_mut().unwrap().remove(required_field);
