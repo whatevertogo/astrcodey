@@ -88,23 +88,11 @@ pub(crate) fn estimate_char_budget(tokens: usize) -> usize {
 fn estimate_content_tokens(content: &LlmContent) -> usize {
     match content {
         LlmContent::Text { text } => estimate_text_tokens(text),
-        LlmContent::Image { base64, .. } => {
+        LlmContent::Image { source, .. } => {
             // Base64 是 ASCII，字节长度等于字符数；视觉块 token 按上限封顶避免数 MB 图虚高。
-            estimate_char_tokens(base64.len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
+            estimate_char_tokens(source.estimated_base64_len()).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
         },
-        LlmContent::BlobRef {
-            media_type,
-            byte_len,
-            ..
-        } => {
-            let bytes = usize::try_from(*byte_len).unwrap_or(usize::MAX);
-            if media_type.starts_with("image/") {
-                let base64_len = bytes.div_ceil(3).saturating_mul(4);
-                estimate_char_tokens(base64_len).clamp(1, MAX_IMAGE_ESTIMATED_TOKENS)
-            } else {
-                estimate_char_tokens(bytes).max(1)
-            }
-        },
+        LlmContent::Attachment { blob, .. } => estimate_char_tokens(blob.byte_len_usize()).max(1),
         LlmContent::ToolCall {
             call_id,
             name,
@@ -154,11 +142,7 @@ mod tests {
     fn mixed_request_estimate_preserves_content_overhead_and_padding() {
         let mut message = LlmMessage::user("1234");
         message.content.extend([
-            LlmContent::Image {
-                base64: "1234".into(),
-                media_type: "image/png".into(),
-                filename: None,
-            },
+            LlmContent::image_base64("1234", "image/png", None),
             LlmContent::ToolCall {
                 provider_call_id: None,
                 call_id: "1".into(),
@@ -194,11 +178,11 @@ mod tests {
     fn large_images_and_inline_image_tool_results_are_capped() {
         let large_base64 = "A".repeat(400_000);
         let mut user_img = LlmMessage::user("");
-        user_img.content = vec![LlmContent::Image {
-            base64: large_base64.clone(),
-            media_type: "image/png".into(),
-            filename: None,
-        }];
+        user_img.content = vec![LlmContent::image_base64(
+            large_base64.clone(),
+            "image/png",
+            None,
+        )];
         assert_eq!(
             estimate_message_tokens(&user_img),
             MESSAGE_BASE_TOKENS + MAX_IMAGE_ESTIMATED_TOKENS
@@ -211,6 +195,32 @@ mod tests {
         assert_eq!(
             estimate_message_tokens(&tool_img),
             MESSAGE_BASE_TOKENS + estimate_text_tokens("call-1") + MAX_IMAGE_ESTIMATED_TOKENS
+        );
+
+        let large_blob = astrcode_core::blob::SessionBlobRef {
+            blob_id: format!("sha256-{}", "c".repeat(64)),
+            byte_len: 300_000,
+        };
+        let mut blob_img = LlmMessage::user("");
+        blob_img.content = vec![LlmContent::Image {
+            source: astrcode_core::blob::InlineOrBlob::Blob(large_blob.clone()),
+            media_type: "image/png".into(),
+            filename: Some("big.png".into()),
+        }];
+        assert_eq!(
+            estimate_message_tokens(&blob_img),
+            MESSAGE_BASE_TOKENS + MAX_IMAGE_ESTIMATED_TOKENS
+        );
+
+        let mut blob_doc = LlmMessage::user("");
+        blob_doc.content = vec![LlmContent::Attachment {
+            blob: large_blob,
+            media_type: "text/plain".into(),
+            filename: Some("log.txt".into()),
+        }];
+        assert_eq!(
+            estimate_message_tokens(&blob_doc),
+            MESSAGE_BASE_TOKENS + estimate_char_tokens(300_000)
         );
     }
 }

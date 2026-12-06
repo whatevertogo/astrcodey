@@ -22,6 +22,70 @@ pub struct SessionBlobRef {
     pub byte_len: u64,
 }
 
+impl SessionBlobRef {
+    /// Exact raw byte length saturated to `usize`.
+    pub fn byte_len_usize(&self) -> usize {
+        usize::try_from(self.byte_len).unwrap_or(usize::MAX)
+    }
+
+    /// Estimated Base64 character length with zero disk I/O (3 raw bytes -> 4 base64 chars).
+    pub fn estimated_base64_len(&self) -> usize {
+        self.byte_len_usize().div_ceil(3).saturating_mul(4)
+    }
+}
+
+/// Orthogonal payload location for an immutable image or attachment: either inline data
+/// (Base64 for images, UTF-8 text for text attachments) or a content-addressed `<session>/blobs/`
+/// reference.
+///
+/// Encoding the storage form as a sum type makes dual-populated or ambiguous states
+/// unrepresentable at compile time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineOrBlob {
+    /// Inline payload string (standard RFC 4648 Base64 for images; UTF-8 text for text
+    /// attachments).
+    Inline(String),
+    /// Content-addressed reference stored in `<session>/blobs/<blob_id>`.
+    Blob(SessionBlobRef),
+}
+
+impl InlineOrBlob {
+    pub fn as_inline(&self) -> Option<&str> {
+        match self {
+            Self::Inline(data) => Some(data.as_str()),
+            Self::Blob(_) => None,
+        }
+    }
+
+    pub fn as_blob(&self) -> Option<&SessionBlobRef> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Blob(blob_ref) => Some(blob_ref),
+        }
+    }
+
+    pub fn is_blob(&self) -> bool {
+        matches!(self, Self::Blob(_))
+    }
+
+    /// Estimated Base64 character length with zero disk I/O (used for image token & page budgets).
+    pub fn estimated_base64_len(&self) -> usize {
+        match self {
+            Self::Inline(base64) => base64.len(),
+            Self::Blob(blob_ref) => blob_ref.estimated_base64_len(),
+        }
+    }
+
+    /// Estimated UTF-8 byte length with zero disk I/O (used for non-image text budgets).
+    pub fn estimated_raw_bytes(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.len(),
+            Self::Blob(blob_ref) => blob_ref.byte_len_usize(),
+        }
+    }
+}
+
 /// Validate a session blob ID as a single safe content-addressed filename component.
 pub fn validate_blob_id(blob_id: &str) -> Result<(), &'static str> {
     let mut components = Path::new(blob_id).components();

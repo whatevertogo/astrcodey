@@ -2143,12 +2143,11 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
         .expect("prompt must persist a user message");
     assert_eq!(attachments.len(), 1);
     assert!(
-        attachments[0].content.is_empty(),
+        attachments[0].inline_content().is_none(),
         "persisted UserMessage must externalize image bytes instead of storing base64 inline"
     );
     let blob_ref = attachments[0]
-        .blob_ref
-        .as_ref()
+        .blob_ref()
         .expect("image attachment must carry a session blob reference");
 
     let stored_bytes = runtime
@@ -2283,8 +2282,8 @@ async fn inject_route_writes_mid_turn_user_message() {
     assert_eq!(accepted.attachments.len(), 1);
     assert_eq!(accepted.attachments[0].filename, "steer.png");
     assert_eq!(accepted.attachments[0].media_type, "image/png");
-    assert!(accepted.attachments[0].content.is_empty());
-    assert!(accepted.attachments[0].blob_ref.is_some());
+    assert!(accepted.attachments[0].inline_content().is_none());
+    assert!(accepted.attachments[0].is_externalized());
 }
 
 #[tokio::test]

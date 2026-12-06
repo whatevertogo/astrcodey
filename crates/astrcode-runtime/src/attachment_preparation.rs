@@ -30,13 +30,12 @@ pub(crate) async fn normalize_image_attachments(attachments: &mut [MessageAttach
     let jobs: Vec<_> = attachments
         .iter()
         .enumerate()
-        .filter(|(_, attachment)| attachment.media_type.starts_with("image/"))
-        .map(|(index, attachment)| {
-            (
-                index,
-                attachment.content.clone(),
-                attachment.media_type.clone(),
-            )
+        .filter_map(|(index, attachment)| {
+            if !attachment.is_image() {
+                return None;
+            }
+            let content = attachment.inline_content()?;
+            Some((index, content.to_owned(), attachment.media_type.clone()))
         })
         .collect();
     if jobs.is_empty() {
@@ -52,7 +51,7 @@ pub(crate) async fn normalize_image_attachments(attachments: &mut [MessageAttach
     match normalized {
         Ok(images) => {
             for (index, image) in images {
-                attachments[index].content = image.content;
+                attachments[index].data = astrcode_core::blob::InlineOrBlob::Inline(image.content);
                 attachments[index].media_type = image.media_type;
             }
         },

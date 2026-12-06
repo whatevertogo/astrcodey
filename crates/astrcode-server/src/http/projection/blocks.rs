@@ -446,7 +446,7 @@ fn visible_ui_text(message: &LlmMessage) -> String {
         .filter_map(|content| match content {
             LlmContent::ToolCall { .. }
             | LlmContent::Image { .. }
-            | LlmContent::BlobRef { .. }
+            | LlmContent::Attachment { .. }
             | LlmContent::Thinking { .. }
             | LlmContent::RedactedThinking { .. }
             | LlmContent::ToolReference { .. } => None,
@@ -464,22 +464,23 @@ pub(in crate::http) async fn hydrate_attachments_to_dtos(
 
     let mut dtos = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        let content = if let Some(blob_ref) = &attachment.blob_ref {
-            match store.read_session_blob(session_id, &blob_ref.blob_id).await {
-                Ok(bytes) if attachment.is_image() => BASE64_STANDARD.encode(&bytes),
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(error) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        blob_id = %blob_ref.blob_id,
-                        %error,
-                        "failed to hydrate session attachment blob for HTTP response"
-                    );
-                    String::new()
-                },
-            }
-        } else {
-            attachment.content.clone()
+        let content = match &attachment.data {
+            astrcode_core::blob::InlineOrBlob::Blob(blob_ref) => {
+                match store.read_session_blob(session_id, &blob_ref.blob_id).await {
+                    Ok(bytes) if attachment.is_image() => BASE64_STANDARD.encode(&bytes),
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            blob_id = %blob_ref.blob_id,
+                            %error,
+                            "failed to hydrate session attachment blob for HTTP response"
+                        );
+                        String::new()
+                    },
+                }
+            },
+            astrcode_core::blob::InlineOrBlob::Inline(inline) => inline.clone(),
         };
         dtos.push(astrcode_protocol::http::PromptAttachmentDto {
             filename: attachment.filename.clone(),
@@ -500,7 +501,7 @@ pub(in crate::http) async fn hydrate_event_for_http(
     else {
         return None;
     };
-    if !attachments.iter().any(|att| att.blob_ref.is_some()) {
+    if !attachments.iter().any(|att| att.is_externalized()) {
         return None;
     }
     let mut cloned = event.clone();
@@ -528,7 +529,7 @@ pub(in crate::http) async fn hydrate_snapshot_user_blocks(
             continue;
         }
         let raw = attachments_from_user_message(&seq_msg.message);
-        if raw.iter().any(|att| att.blob_ref.is_some()) {
+        if raw.iter().any(|att| att.is_externalized()) {
             raw_by_block_id.insert(format!("snapshot-message-{index}"), raw);
         }
     }

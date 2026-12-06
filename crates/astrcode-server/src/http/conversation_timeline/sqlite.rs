@@ -797,7 +797,7 @@ fn project_stored_event(
         payload => {
             let raw_attachments = match payload {
                 DurableEventPayload::UserMessage { attachments, .. }
-                    if attachments.iter().any(|att| att.blob_ref.is_some()) =>
+                    if attachments.iter().any(|att| att.is_externalized()) =>
                 {
                     Some(attachments.as_slice())
                 },

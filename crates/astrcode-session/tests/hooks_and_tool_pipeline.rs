@@ -1731,7 +1731,7 @@ async fn provider_request_error_retries_with_override_and_skips_context_window_e
 #[tokio::test]
 async fn externalizes_user_and_tool_images_into_session_blobs_and_hydrates_for_provider() {
     use astrcode_core::{
-        llm::LlmContent, message_attachment::MessageAttachment,
+        blob::InlineOrBlob, llm::LlmContent, message_attachment::MessageAttachment,
         tool::read_image::ReadToolInlinePayload,
     };
     use astrcode_storage::SessionBlobStore;
@@ -1828,10 +1828,10 @@ async fn externalizes_user_and_tool_images_into_session_blobs_and_hydrates_for_p
             DurableEventPayload::UserMessage { attachments, .. } => {
                 assert_eq!(attachments.len(), 1);
                 assert!(
-                    attachments[0].content.is_empty(),
+                    attachments[0].inline_content().is_none(),
                     "durable UserMessage must not inline image base64"
                 );
-                attachments[0].blob_ref.clone()
+                attachments[0].blob_ref().cloned()
             },
             _ => None,
         })
@@ -1845,7 +1845,7 @@ async fn externalizes_user_and_tool_images_into_session_blobs_and_hydrates_for_p
         user_raw
     );
 
-    let (tool_blob_id, tool_media_type, tool_byte_len) = events
+    let (tool_blob_ref, tool_media_type) = events
         .iter()
         .find_map(|stored| match &stored.event.payload {
             DurableEventPayload::ToolCallSettled { result, .. } => {
@@ -1857,25 +1857,28 @@ async fn externalizes_user_and_tool_images_into_session_blobs_and_hydrates_for_p
             },
             _ => None,
         })
-        .expect("ToolCallSettled must carry image_blob reference");
+        .expect("ToolCallSettled must carry image blob reference");
     assert_eq!(tool_media_type, "image/png");
-    assert_eq!(tool_byte_len, tool_raw.len() as u64);
+    assert_eq!(tool_blob_ref.byte_len, tool_raw.len() as u64);
     assert_eq!(
         harness
             .store
-            .read_session_blob(harness.id(), &tool_blob_id)
+            .read_session_blob(harness.id(), &tool_blob_ref.blob_id)
             .await
             .unwrap(),
         tool_raw
     );
 
-    // 2. SessionReadModel keeps compact BlobRef in memory instead of megabytes of base64.
+    // 2. SessionReadModel keeps compact blob ref in memory instead of megabytes of base64.
     let read_model = harness.read_model().await.unwrap();
     assert!(read_model.model_context.messages.iter().any(|entry| {
         entry.message.content.iter().any(|block| {
             matches!(
                 block,
-                LlmContent::BlobRef { blob_id, .. } if blob_id == &user_blob_ref.blob_id
+                LlmContent::Image {
+                    source: InlineOrBlob::Blob(blob),
+                    ..
+                } if blob.blob_id == user_blob_ref.blob_id
             )
         })
     }));
@@ -1888,7 +1891,7 @@ async fn externalizes_user_and_tool_images_into_session_blobs_and_hydrates_for_p
             matches!(
                 block,
                 LlmContent::Image {
-                    base64,
+                    source: InlineOrBlob::Inline(base64),
                     media_type,
                     filename,
                 } if base64 == &user_b64

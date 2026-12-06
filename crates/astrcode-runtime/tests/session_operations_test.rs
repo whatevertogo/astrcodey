@@ -3688,13 +3688,9 @@ async fn fork_session_copies_referenced_blobs_independently_of_source() {
         .write_session_blob(&source_id, tool_blob_bytes.clone())
         .await
         .unwrap();
-    let tool_image_content = ReadToolInlinePayload::image_blob(
-        "image/png",
-        tool_blob_ref.blob_id.clone(),
-        tool_blob_ref.byte_len,
-    )
-    .to_content_string()
-    .unwrap();
+    let tool_image_content = ReadToolInlinePayload::image_blob("image/png", tool_blob_ref.clone())
+        .to_content_string()
+        .unwrap();
 
     let call_id = ToolCallId::from("call-fork-img");
     let turn_id = new_turn_id();

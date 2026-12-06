@@ -344,14 +344,8 @@ fn encoded_entry_bytes(
     // 计入外置附件水合后的预估字节数，避免单页同时水合多张大图撑爆 PageBudget。
     if let Some(attachments) = raw_attachments {
         for att in attachments {
-            if let Some(blob_ref) = &att.blob_ref {
-                let raw_len = usize::try_from(blob_ref.byte_len).unwrap_or(usize::MAX);
-                let hydrated_len = if att.is_image() {
-                    raw_len.div_ceil(3).saturating_mul(4)
-                } else {
-                    raw_len
-                };
-                encoded_bytes = encoded_bytes.saturating_add(hydrated_len);
+            if att.is_externalized() {
+                encoded_bytes = encoded_bytes.saturating_add(att.estimated_hydrated_bytes());
             }
         }
     }
@@ -433,7 +427,7 @@ fn project_events(
             payload => {
                 let raw_attachments = match &payload {
                     DurableEventPayload::UserMessage { attachments, .. }
-                        if attachments.iter().any(|att| att.blob_ref.is_some()) =>
+                        if attachments.iter().any(|att| att.is_externalized()) =>
                     {
                         Some(attachments.clone())
                     },
@@ -470,7 +464,7 @@ fn fork_user_attachments_by_id(
             continue;
         }
         let attachments = attachments_from_user_message(&entry.message);
-        if attachments.iter().any(|att| att.blob_ref.is_some()) {
+        if attachments.iter().any(|att| att.is_externalized()) {
             map.insert(format!("snapshot-message-{index}"), attachments);
         }
     }

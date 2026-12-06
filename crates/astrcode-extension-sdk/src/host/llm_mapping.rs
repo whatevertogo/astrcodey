@@ -94,7 +94,7 @@ fn llm_content_to_wire(content: LlmContent) -> Option<HostLlmContent> {
     match content {
         LlmContent::Text { text } => Some(HostLlmContent::Text { text }),
         LlmContent::Image {
-            base64,
+            source: astrcode_core::blob::InlineOrBlob::Inline(base64),
             media_type,
             filename,
         } => Some(HostLlmContent::Image {
@@ -102,6 +102,29 @@ fn llm_content_to_wire(content: LlmContent) -> Option<HostLlmContent> {
             media_type,
             filename,
         }),
+        // 外置 session blob 不经 S5R IPC 搬运原始二进制，按可读占位符透传给扩展。
+        LlmContent::Image {
+            source: astrcode_core::blob::InlineOrBlob::Blob(_),
+            media_type,
+            filename,
+        } => {
+            let text = match filename.as_deref() {
+                Some(name) if !name.is_empty() => format!("[image: {name} ({media_type})]"),
+                _ => "[image]".into(),
+            };
+            Some(HostLlmContent::Text { text })
+        },
+        LlmContent::Attachment {
+            media_type,
+            filename,
+            ..
+        } => {
+            let text = match filename.as_deref() {
+                Some(name) if !name.is_empty() => format!("[attachment: {name} ({media_type})]"),
+                _ => format!("[attachment ({media_type})]"),
+            };
+            Some(HostLlmContent::Text { text })
+        },
         LlmContent::ToolCall {
             call_id,
             name,
@@ -124,19 +147,6 @@ fn llm_content_to_wire(content: LlmContent) -> Option<HostLlmContent> {
             content,
             is_error,
         }),
-        // 外置 session blob 不经 S5R IPC 搬运原始二进制，按可读占位符透传给扩展。
-        LlmContent::BlobRef {
-            media_type,
-            filename,
-            ..
-        } => {
-            let text = match filename.as_deref() {
-                Some(name) if !name.is_empty() => format!("[attachment: {name} ({media_type})]"),
-                _ if media_type.starts_with("image/") => "[image]".into(),
-                _ => format!("[attachment ({media_type})]"),
-            };
-            Some(HostLlmContent::Text { text })
-        },
         // 带签名/密文的思维块与延迟工具引用块只用于 provider 回放，不跨越 S5R 扩展边界。
         LlmContent::Thinking { .. }
         | LlmContent::RedactedThinking { .. }
@@ -151,11 +161,7 @@ fn llm_content_from_wire(content: HostLlmContent) -> LlmContent {
             base64,
             media_type,
             filename,
-        } => LlmContent::Image {
-            base64,
-            media_type,
-            filename,
-        },
+        } => LlmContent::image_base64(base64, media_type, filename),
         HostLlmContent::ToolCall {
             call_id,
             name,
