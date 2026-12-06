@@ -1,13 +1,12 @@
-//! Four DSH-adapted backend user-path benchmark suites.
+//! Six DSH-adapted backend user-path benchmark suites with deterministic invariant gates.
 //!
-//! Workloads and calibration methodology adapted from DeepSeek Harness
-//! (`deepseek-ai/deepseek-harness`, `benchmarks/{session-open,session-corpus,
-//! agent-continuation,terminal-io}`), licensed under the MIT License
+//! Workloads, calibration methodology, and invariant checks adapted from DeepSeek Harness
+//! (`deepseek-ai/deepseek-harness`, `benchmarks/`), licensed under the MIT License
 //! (Copyright (c) 2026 DeepSeek).
 
 use std::{
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -26,9 +25,9 @@ use astrcode_core::{
     },
     event::{
         AssistantAttemptOutcome, DurableEvent, DurableEventPayload, ParentSessionRef,
-        PersistedSystemPrompt, SessionStarted, StepEndReason, SystemPromptSource, ToolCallOutcome,
-        TurnCompletionReason, TurnEndReason, system_prompt_fingerprint,
-        transcript_prefix_fingerprint,
+        PersistedSystemPrompt, Phase, SessionStarted, StepEndReason, StoredEvent,
+        SystemPromptSource, ToolCallOutcome, TurnCompletionReason, TurnEndReason,
+        system_prompt_fingerprint, transcript_prefix_fingerprint,
     },
     llm::{
         LlmContent, LlmError, LlmEvent, LlmMessage, LlmProvider, LlmRequest, LlmRole,
@@ -51,11 +50,13 @@ use astrcode_session::{
     Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices,
     SessionRuntimeState,
 };
+use astrcode_session_projection::{SessionReadModelProjection, SessionSummaryProjection, replay};
 use astrcode_storage::{
-    SessionEventJournal, SessionQuery, SessionReader, SessionStore, ToolResultArtifactInput,
-    ToolResultArtifactStore,
+    SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionQuery, SessionReader,
+    SessionStore, ToolResultArtifactInput, ToolResultArtifactStore,
     session_repo::{FileSystemSessionRepository, replay_session_events_read_only},
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::{
@@ -72,6 +73,76 @@ const BENCH_MODEL_ID: &str = "bench-mock-model";
 const BENCH_SYSTEM_PROMPT: &str = "You are AstrCode executing a deterministic internal benchmark.";
 const CORPUS_NEEDLE: &str = "astrcode_bench_needle";
 const CORPUS_PROJECT_COUNT: usize = 4;
+const CORPUS_SEED_BATCH_EVENTS: usize = 256;
+const CORPUS_SEED_REPO_ROTATE_SESSIONS: usize = 32;
+const CORPUS_MANIFEST_FILE: &str = "corpus-manifest.json";
+
+/// Calibrated reference-machine expectations (ms) backed by recorded `ubuntu-latest`
+/// (AMD EPYC 9V74 / 7763) CI medians. Each budget equals `ci_time_budget(expected_ms)`
+/// (`2.0x CI_TIME_SCALE * 1.25x PERFORMANCE_BUDGET_HEADROOM = 2.5x`).
+pub(crate) mod budgets {
+    use super::ci_time_budget;
+
+    // session-open (ubuntu-latest EPYC 9V74 observed: 3.4 / 0.0 / 2.5 / 7.7 ms)
+    pub(crate) const OPEN_HEAVY_COLD: f64 = 15.0;
+    pub(crate) const OPEN_HEAVY_WARM: f64 = 2.0;
+    pub(crate) const OPEN_HEAVY_READ_ONLY: f64 = 12.0;
+    pub(crate) const OPEN_RETRY_COLD: f64 = 25.0;
+
+    // session-corpus standard (EPYC 9V74: 38.6 / 0.2 / 1.6 / 1.4 / 6.5 ms)
+    // session-corpus full 1,000 sessions (EPYC 7763: 845.0 / 1.4 / 2.7 / 1.3 / 80.8 ms)
+    pub(crate) const CORPUS_COLD_STANDARD: f64 = 80.0;
+    pub(crate) const CORPUS_COLD_FULL: f64 = 1_600.0;
+    pub(crate) const CORPUS_STEADY: f64 = 5.0;
+    pub(crate) const CORPUS_FTS5: f64 = 5.0;
+    pub(crate) const CORPUS_FORK_P50: f64 = 10.0;
+    pub(crate) const CORPUS_FORK_P99_STANDARD: f64 = 20.0;
+    pub(crate) const CORPUS_FORK_P99_FULL: f64 = 200.0;
+
+    // agent-continuation (EPYC 9V74: 180.9 / 48.5 / 0.5 / 1.5 ms)
+    pub(crate) const AGENT_REQUEST_PREP: f64 = 180.0;
+    pub(crate) const AGENT_LIVE_20_TURNS: f64 = 80.0;
+    pub(crate) const AGENT_SINGLE_TURN_COMPACT: f64 = 5.0;
+    pub(crate) const AGENT_CHILD_CATALOG: f64 = 15.0;
+
+    // terminal-io (EPYC 9V74: 5.4 / 16.8 ms)
+    pub(crate) const TERMINAL_SPILL_1MIB: f64 = 20.0;
+    pub(crate) const TERMINAL_SPILL_5MIB: f64 = 40.0;
+
+    // blob-io (1 MiB / 4 MiB content-addressed write+dedup+read, 8x1 MiB fork copy)
+    pub(crate) const BLOB_ROUNDTRIP_1MIB: f64 = 40.0;
+    pub(crate) const BLOB_ROUNDTRIP_4MIB: f64 = 120.0;
+    pub(crate) const BLOB_FORK_COPY_8X1MIB: f64 = 200.0;
+
+    // stream-reconnect (50,000 durable events batch replay & incremental reduce)
+    pub(crate) const STREAM_REPLAY_50K: f64 = 120.0;
+    pub(crate) const STREAM_REDUCE_50K: f64 = 120.0;
+
+    pub(crate) fn limit(expected_ms: f64) -> u64 {
+        ci_time_budget(expected_ms)
+    }
+}
+
+/// Metadata saved outside `storage_root/projects/` so an isolated worker process can measure
+/// a pre-seeded corpus without inheriting seeder Peak RSS or caches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CorpusFixtureManifest {
+    pub(crate) session_count: usize,
+    pub(crate) expected_needle_matches: usize,
+    pub(crate) p50_session_id: String,
+    pub(crate) p99_session_id: String,
+}
+
+impl CorpusFixtureManifest {
+    pub(crate) fn path_in(fixture_root: &Path) -> PathBuf {
+        fixture_root.join(CORPUS_MANIFEST_FILE)
+    }
+
+    pub(crate) fn storage_root_in(fixture_root: &Path) -> PathBuf {
+        fixture_root.join("storage")
+    }
+}
 
 // ── Shared timing harness ────────────────────────────────────────────────
 
@@ -165,7 +236,7 @@ fn storage_err(context: &str, error: astrcode_storage::StorageError) -> EvalErro
     EvalError::Other(format!("{context}: {error}"))
 }
 
-// ── Durable event fixture builders ───────────────────────────────────────
+// ── Deterministic fixture builders ───────────────────────────────────────
 
 fn session_started_event(
     session_id: &SessionId,
@@ -202,7 +273,7 @@ fn build_turn_events(
     extra_user_tag: Option<&str>,
 ) -> Vec<DurableEvent> {
     let turn_id = new_turn_id();
-    let mut events = Vec::with_capacity(5 + tool_calls_per_turn * 2);
+    let mut events = Vec::with_capacity(6 + tool_calls_per_turn * 2);
     events.push(DurableEvent::new(
         session_id.clone(),
         Some(turn_id.clone()),
@@ -286,6 +357,24 @@ fn build_turn_events(
     events
 }
 
+async fn append_events_chunked(
+    repo: &FileSystemSessionRepository,
+    events: Vec<DurableEvent>,
+    chunk_size: usize,
+) -> Result<(), EvalError> {
+    let mut iter = events.into_iter();
+    loop {
+        let chunk: Vec<DurableEvent> = iter.by_ref().take(chunk_size.max(1)).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        repo.append_events(chunk)
+            .await
+            .map_err(|e| storage_err("append chunked events", e))?;
+    }
+    Ok(())
+}
+
 fn synthetic_text_payload(target_bytes: usize, seed: &str) -> String {
     if target_bytes == 0 {
         return String::new();
@@ -298,6 +387,27 @@ fn synthetic_text_payload(target_bytes: usize, seed: &str) -> String {
     }
     out.truncate(target_bytes);
     out
+}
+
+/// Deterministic xorshift32 byte generator (mirrors DSH `historical-image` seeded payloads).
+fn xorshift32_bytes(seed: u32, len: usize) -> Vec<u8> {
+    let mut state = if seed == 0 { 0x9e37_79b9 } else { seed };
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let remaining = len - out.len();
+        let word = state.to_le_bytes();
+        out.extend_from_slice(&word[..remaining.min(4)]);
+    }
+    out
+}
+
+fn sqlite_index_path(storage_root: &Path) -> PathBuf {
+    storage_root
+        .join("projects")
+        .join(".astrcode-session-index.sqlite3")
 }
 
 fn remove_sqlite_index_files(storage_root: &Path) -> Result<(), EvalError> {
@@ -326,7 +436,7 @@ const SESSION_OPEN_RETRY_CASE: BenchmarkCase = BenchmarkCase {
     affects: "Replaying sessions with dense transient API retry error chains.",
 };
 
-pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
+pub(crate) async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
     const ATTEMPTS: usize = 5;
     const HEAVY_TURNS: usize = 200;
     const RETRY_TURNS: usize = 20;
@@ -335,7 +445,6 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
     let tempdir = tempfile::tempdir()?;
     let storage_root = tempdir.path().to_path_buf();
 
-    // Seed fixtures using an initial repo, then drop so cold opens start with empty memory caches.
     let heavy_sid = SessionId::new("bench-open-heavy-200");
     let retry_sid = SessionId::new("bench-open-retry-heavy");
     {
@@ -345,7 +454,7 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
         repo.create_session(session_started_event(&heavy_sid, "/bench/open", None))
             .await
             .map_err(|e| storage_err("create heavy session", e))?;
-        let mut heavy_events = Vec::with_capacity(HEAVY_TURNS * 7);
+        let mut heavy_events = Vec::with_capacity(HEAVY_TURNS * 8);
         for turn_index in 0..HEAVY_TURNS {
             heavy_events.extend(build_turn_events(
                 &heavy_sid,
@@ -366,7 +475,7 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
             .await
             .map_err(|e| storage_err("create retry session", e))?;
         let mut retry_events =
-            Vec::with_capacity(RETRY_TURNS * (FAILED_ATTEMPTS_PER_TURN as usize * 3 + 5));
+            Vec::with_capacity(RETRY_TURNS * (FAILED_ATTEMPTS_PER_TURN as usize * 3 + 6));
         for turn_index in 0..RETRY_TURNS {
             let turn_id = new_turn_id();
             retry_events.push(DurableEvent::new(
@@ -471,8 +580,12 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
                 .session_read_model(&sid)
                 .await
                 .map_err(|e| storage_err("cold open heavy", e))?;
-            if model.stats.last_seq < (HEAVY_TURNS as u64) * 5 {
-                return Err(EvalError::Other("unexpectedly short heavy replay".into()));
+            if model.stats.last_seq < (HEAVY_TURNS as u64) * 5
+                || model.execution.phase != Phase::Idle
+            {
+                return Err(EvalError::Other(
+                    "invariant failed: unexpected heavy replay state".into(),
+                ));
             }
             Ok(())
         }
@@ -482,7 +595,7 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
         SESSION_OPEN_HEAVY_CASE,
         "cold_open_read_model",
         cold_open_heavy,
-        Some(ci_time_budget(25.0)),
+        Some(budgets::limit(budgets::OPEN_HEAVY_COLD)),
     );
 
     let warm_repo = FileSystemSessionRepository::with_storage_root(storage_root.clone());
@@ -507,7 +620,7 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
         SESSION_OPEN_HEAVY_CASE,
         "warm_open_cached",
         warm_open_heavy,
-        Some(ci_time_budget(2.0)),
+        Some(budgets::limit(budgets::OPEN_HEAVY_WARM)),
     );
     drop(warm_repo);
 
@@ -529,7 +642,7 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
         SESSION_OPEN_HEAVY_CASE,
         "cold_replay_read_only",
         cold_replay_ro,
-        Some(ci_time_budget(20.0)),
+        Some(budgets::limit(budgets::OPEN_HEAVY_READ_ONLY)),
     );
 
     let cold_open_retry = measure_async(ATTEMPTS, 0.30, |_| {
@@ -541,8 +654,10 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
                 .session_read_model(&sid)
                 .await
                 .map_err(|e| storage_err("cold open retry", e))?;
-            if model.stats.last_seq < 5_000 {
-                return Err(EvalError::Other("unexpectedly short retry replay".into()));
+            if model.stats.last_seq < 5_000 || model.execution.phase != Phase::Idle {
+                return Err(EvalError::Other(
+                    "invariant failed: unexpected retry replay state".into(),
+                ));
             }
             Ok(())
         }
@@ -552,7 +667,7 @@ pub async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(), EvalEr
         SESSION_OPEN_RETRY_CASE,
         "cold_open_read_model",
         cold_open_retry,
-        Some(ci_time_budget(40.0)),
+        Some(budgets::limit(budgets::OPEN_RETRY_COLD)),
     );
 
     record_suite_peak_rss(recorder, SESSION_OPEN_HEAVY_CASE);
@@ -610,83 +725,170 @@ fn effective_corpus_shape(rank: usize, total: usize, scale: BenchScale) -> Sessi
     }
 }
 
-pub async fn run_session_corpus(
-    recorder: &mut BenchRecorder,
+/// Seed a deterministic multi-project corpus in bounded memory (chunked appends + periodic
+/// repository rotation so the 64-entry hot cache never accumulates tail `SessionReadModel`s).
+pub(crate) async fn seed_session_corpus(
+    fixture_root: &Path,
     scale: BenchScale,
-) -> Result<(), EvalError> {
-    let (session_count, cold_attempts) = match scale {
-        BenchScale::Standard => (120usize, 3usize),
-        BenchScale::Full => (1_000usize, 1usize),
+) -> Result<CorpusFixtureManifest, EvalError> {
+    let session_count = match scale {
+        BenchScale::Standard => 120usize,
+        BenchScale::Full => 1_000usize,
     };
-    const WARM_ATTEMPTS: usize = 5;
-
-    let tempdir = tempfile::tempdir()?;
-    let storage_root = tempdir.path().to_path_buf();
+    let storage_root = CorpusFixtureManifest::storage_root_in(fixture_root);
+    std::fs::create_dir_all(&storage_root)?;
 
     let mut session_ids = Vec::with_capacity(session_count);
     let mut expected_needle_matches = 0usize;
-    {
-        let repo = FileSystemSessionRepository::with_storage_root(storage_root.clone());
-        for rank in 0..session_count {
-            let shape = effective_corpus_shape(rank, session_count, scale);
-            let sid = SessionId::new(format!("bench-corpus-{rank:04}"));
-            let project = format!("/bench/corpus-project-{}", rank % CORPUS_PROJECT_COUNT);
-            repo.create_session(session_started_event(&sid, &project, None))
-                .await
-                .map_err(|e| storage_err("create corpus session", e))?;
+    let mut repo = FileSystemSessionRepository::with_storage_root(storage_root.clone());
 
-            let has_needle = rank % 10 == 0;
-            if has_needle {
-                expected_needle_matches += 1;
-            }
-            let turns = shape.turns.max(1);
-            // Approximate target event budget (~6-8 events per turn, with at least 1 tool call
-            // when `events` exceeds basic turn overhead).
-            let approx_events_per_turn = (shape.events / turns).max(5);
-            let tools_per_turn = approx_events_per_turn.saturating_sub(5) / 2;
-            let total_tool_calls = (turns * tools_per_turn).max(1);
-            let payload_bytes = (shape.logical_bytes / total_tool_calls).clamp(128, 8_192);
-            let payload = synthetic_text_payload(payload_bytes, "corpus");
-
-            let mut events = Vec::with_capacity(turns * (5 + tools_per_turn * 2));
-            for turn_idx in 0..turns {
-                let tag = (has_needle && turn_idx == 0).then_some(CORPUS_NEEDLE);
-                events.extend(build_turn_events(
-                    &sid,
-                    turn_idx,
-                    tools_per_turn,
-                    &payload,
-                    tag,
-                ));
-            }
-            repo.append_events(events)
-                .await
-                .map_err(|e| storage_err("append corpus events", e))?;
-            session_ids.push(sid);
+    for rank in 0..session_count {
+        if rank > 0 && rank % CORPUS_SEED_REPO_ROTATE_SESSIONS == 0 {
+            repo = FileSystemSessionRepository::with_storage_root(storage_root.clone());
         }
-    }
+        let shape = effective_corpus_shape(rank, session_count, scale);
+        let sid = SessionId::new(format!("bench-corpus-{rank:04}"));
+        let project = format!("/bench/corpus-project-{}", rank % CORPUS_PROJECT_COUNT);
+        repo.create_session(session_started_event(&sid, &project, None))
+            .await
+            .map_err(|e| storage_err("create corpus session", e))?;
 
+        let has_needle = rank % 10 == 0;
+        if has_needle {
+            expected_needle_matches += 1;
+        }
+        let turns = shape.turns.max(1);
+        let approx_events_per_turn = (shape.events / turns).max(5);
+        let tools_per_turn = approx_events_per_turn.saturating_sub(5) / 2;
+        let total_tool_calls = (turns * tools_per_turn).max(1);
+        let payload_bytes = (shape.logical_bytes / total_tool_calls).clamp(128, 8_192);
+        let payload = synthetic_text_payload(payload_bytes, "corpus");
+
+        let mut buffer = Vec::with_capacity(CORPUS_SEED_BATCH_EVENTS);
+        for turn_idx in 0..turns {
+            let tag = (has_needle && turn_idx == 0).then_some(CORPUS_NEEDLE);
+            let turn_events = build_turn_events(&sid, turn_idx, tools_per_turn, &payload, tag);
+            if buffer.len() + turn_events.len() > CORPUS_SEED_BATCH_EVENTS && !buffer.is_empty() {
+                append_events_chunked(&repo, std::mem::take(&mut buffer), CORPUS_SEED_BATCH_EVENTS)
+                    .await?;
+            }
+            if turn_events.len() >= CORPUS_SEED_BATCH_EVENTS {
+                append_events_chunked(&repo, turn_events, CORPUS_SEED_BATCH_EVENTS).await?;
+            } else {
+                buffer.extend(turn_events);
+            }
+        }
+        if !buffer.is_empty() {
+            append_events_chunked(&repo, buffer, CORPUS_SEED_BATCH_EVENTS).await?;
+        }
+        session_ids.push(sid);
+    }
+    drop(repo);
+
+    let manifest = CorpusFixtureManifest {
+        session_count,
+        expected_needle_matches,
+        p50_session_id: session_ids[session_count / 2].to_string(),
+        p99_session_id: session_ids[(session_count * 99 / 100).min(session_count - 1)].to_string(),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| EvalError::Other(format!("serialize corpus manifest: {e}")))?;
+    std::fs::write(CorpusFixtureManifest::path_in(fixture_root), manifest_json)?;
+    Ok(manifest)
+}
+
+async fn measure_fork_prep(
+    storage_root: &Path,
+    sid: &SessionId,
+    attempts: usize,
+    label: &str,
+) -> Result<TimingSample, EvalError> {
+    measure_async(attempts, 0.30, |_| {
+        let root = storage_root.to_path_buf();
+        let sid = sid.clone();
+        async move {
+            let repo = FileSystemSessionRepository::with_storage_root(root);
+            let model = repo
+                .session_read_model(&sid)
+                .await
+                .map_err(|e| storage_err(&format!("fork {label} open"), e))?;
+            let shared: Vec<SharedTranscriptMessage> = model
+                .model_context
+                .messages
+                .iter()
+                .map(|m| SharedTranscriptMessage {
+                    message: Arc::clone(&m.message),
+                    origin: m.origin,
+                })
+                .collect();
+            let snapshot = ContextSnapshot::from_shared_transcript(
+                model.stats.last_seq,
+                model.system_prompt.text.clone(),
+                shared,
+            );
+            let fp = transcript_prefix_fingerprint(&snapshot.system_prompt, &snapshot.messages)
+                .map_err(|e| EvalError::Other(format!("{label} fingerprint: {e}")))?;
+            if fp.is_empty() || snapshot.messages.is_empty() {
+                return Err(EvalError::Other(format!(
+                    "invariant failed: empty fork snapshot for {label}"
+                )));
+            }
+            std::hint::black_box(fp);
+            Ok(())
+        }
+    })
+    .await
+}
+
+pub(crate) async fn run_session_corpus_on_fixture(
+    recorder: &mut BenchRecorder,
+    scale: BenchScale,
+    fixture_root: &Path,
+) -> Result<(), EvalError> {
+    const WARM_ATTEMPTS: usize = 5;
+    let cold_attempts = match scale {
+        BenchScale::Standard => 3usize,
+        BenchScale::Full => 1usize,
+    };
+
+    let manifest_raw = std::fs::read_to_string(CorpusFixtureManifest::path_in(fixture_root))?;
+    let manifest: CorpusFixtureManifest = serde_json::from_str(&manifest_raw)
+        .map_err(|e| EvalError::Other(format!("parse corpus manifest: {e}")))?;
+    let storage_root = CorpusFixtureManifest::storage_root_in(fixture_root);
+    let session_count = manifest.session_count;
     let list_case = corpus_list_case(scale);
 
     // 1. Cold catalog reconcile from JSONL with no pre-built SQLite index.
     let cold_budget_ms = match scale {
-        BenchScale::Standard => ci_time_budget(120.0),
-        BenchScale::Full => ci_time_budget(6_000.0),
+        BenchScale::Standard => budgets::limit(budgets::CORPUS_COLD_STANDARD),
+        BenchScale::Full => budgets::limit(budgets::CORPUS_COLD_FULL),
     };
     let cold_reconcile = measure_async(cold_attempts, 0.55, |_| {
         let root = storage_root.clone();
         async move {
             remove_sqlite_index_files(&root)?;
-            let repo = FileSystemSessionRepository::with_storage_root(root);
+            let repo = FileSystemSessionRepository::with_storage_root(root.clone());
             let catalog = repo
                 .query_session_catalog(&SessionQuery::default())
                 .await
                 .map_err(|e| storage_err("cold catalog reconcile", e))?;
-            if catalog.total_count != session_count {
+            if catalog.total_count != session_count
+                || catalog.corrupt_log_count != 0
+                || catalog.unsupported_log_count != 0
+            {
                 return Err(EvalError::Other(format!(
-                    "expected {session_count} corpus sessions, got {}",
-                    catalog.total_count
+                    "invariant failed: cold catalog expected {session_count} clean sessions, got \
+                     total={} corrupt={} unsupported={}",
+                    catalog.total_count, catalog.corrupt_log_count, catalog.unsupported_log_count
                 )));
+            }
+            let index_len = std::fs::metadata(sqlite_index_path(&root))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if index_len == 0 {
+                return Err(EvalError::Other(
+                    "invariant failed: SQLite session index not materialized on disk".into(),
+                ));
             }
             Ok(())
         }
@@ -723,7 +925,7 @@ pub async fn run_session_corpus(
         list_case,
         "steady_state_catalog",
         steady_catalog,
-        Some(ci_time_budget(5.0)),
+        Some(budgets::limit(budgets::CORPUS_STEADY)),
     );
 
     // 3. FTS5 full-text search across corpus.
@@ -732,6 +934,7 @@ pub async fn run_session_corpus(
         limit: Some(50),
         ..SessionQuery::default()
     };
+    let expected_matches = manifest.expected_needle_matches;
     let search_sample = measure_async(WARM_ATTEMPTS, 0.15, |_| {
         let repo = &warm_repo;
         let query = fts_query.clone();
@@ -740,9 +943,9 @@ pub async fn run_session_corpus(
                 .query_session_catalog(&query)
                 .await
                 .map_err(|e| storage_err("fts5 query", e))?;
-            if catalog.total_count != expected_needle_matches {
+            if catalog.total_count != expected_matches {
                 return Err(EvalError::Other(format!(
-                    "expected {expected_needle_matches} FTS5 matches, got {}",
+                    "expected {expected_matches} FTS5 matches, got {}",
                     catalog.total_count
                 )));
             }
@@ -754,85 +957,26 @@ pub async fn run_session_corpus(
         CORPUS_SEARCH_CASE,
         "fts5_query",
         search_sample,
-        Some(ci_time_budget(5.0)),
+        Some(budgets::limit(budgets::CORPUS_FTS5)),
     );
     drop(warm_repo);
 
-    // 4. Cold fork prep (replay + ContextSnapshot + transcript_prefix_fingerprint) at p50 & p99.
-    let p50_sid = session_ids[session_count / 2].clone();
-    let p99_sid = session_ids[(session_count * 99 / 100).min(session_count - 1)].clone();
-
-    let fork_p50 = measure_async(WARM_ATTEMPTS, 0.30, |_| {
-        let root = storage_root.clone();
-        let sid = p50_sid.clone();
-        async move {
-            let repo = FileSystemSessionRepository::with_storage_root(root);
-            let model = repo
-                .session_read_model(&sid)
-                .await
-                .map_err(|e| storage_err("fork p50 open", e))?;
-            let shared: Vec<SharedTranscriptMessage> = model
-                .model_context
-                .messages
-                .iter()
-                .map(|m| SharedTranscriptMessage {
-                    message: Arc::clone(&m.message),
-                    origin: m.origin,
-                })
-                .collect();
-            let snapshot = ContextSnapshot::from_shared_transcript(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                shared,
-            );
-            let fp = transcript_prefix_fingerprint(&snapshot.system_prompt, &snapshot.messages)
-                .map_err(|e| EvalError::Other(format!("p50 fingerprint: {e}")))?;
-            std::hint::black_box(fp);
-            Ok(())
-        }
-    })
-    .await?;
+    // 4. Cold fork prep at p50 and p99.
+    let p50_sid = SessionId::new(manifest.p50_session_id);
+    let p99_sid = SessionId::new(manifest.p99_session_id);
+    let fork_p50 = measure_fork_prep(&storage_root, &p50_sid, WARM_ATTEMPTS, "p50").await?;
     recorder.record_timing(
         CORPUS_FORK_CASE,
         "replay_and_snapshot_p50",
         fork_p50,
-        Some(ci_time_budget(20.0)),
+        Some(budgets::limit(budgets::CORPUS_FORK_P50)),
     );
 
     let fork_p99_budget = match scale {
-        BenchScale::Standard => ci_time_budget(30.0),
-        BenchScale::Full => ci_time_budget(600.0),
+        BenchScale::Standard => budgets::limit(budgets::CORPUS_FORK_P99_STANDARD),
+        BenchScale::Full => budgets::limit(budgets::CORPUS_FORK_P99_FULL),
     };
-    let fork_p99 = measure_async(WARM_ATTEMPTS, 0.30, |_| {
-        let root = storage_root.clone();
-        let sid = p99_sid.clone();
-        async move {
-            let repo = FileSystemSessionRepository::with_storage_root(root);
-            let model = repo
-                .session_read_model(&sid)
-                .await
-                .map_err(|e| storage_err("fork p99 open", e))?;
-            let shared: Vec<SharedTranscriptMessage> = model
-                .model_context
-                .messages
-                .iter()
-                .map(|m| SharedTranscriptMessage {
-                    message: Arc::clone(&m.message),
-                    origin: m.origin,
-                })
-                .collect();
-            let snapshot = ContextSnapshot::from_shared_transcript(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                shared,
-            );
-            let fp = transcript_prefix_fingerprint(&snapshot.system_prompt, &snapshot.messages)
-                .map_err(|e| EvalError::Other(format!("p99 fingerprint: {e}")))?;
-            std::hint::black_box(fp);
-            Ok(())
-        }
-    })
-    .await?;
+    let fork_p99 = measure_fork_prep(&storage_root, &p99_sid, WARM_ATTEMPTS, "p99").await?;
     recorder.record_timing(
         CORPUS_FORK_CASE,
         "replay_and_snapshot_p99",
@@ -844,12 +988,21 @@ pub async fn run_session_corpus(
     Ok(())
 }
 
+pub(crate) async fn run_session_corpus(
+    recorder: &mut BenchRecorder,
+    scale: BenchScale,
+) -> Result<(), EvalError> {
+    let tempdir = tempfile::tempdir()?;
+    seed_session_corpus(tempdir.path(), scale).await?;
+    run_session_corpus_on_fixture(recorder, scale, tempdir.path()).await
+}
+
 // ── Suite 3: agent-continuation ──────────────────────────────────────────
 
 const AGENT_REQUEST_HISTORY_CASE: BenchmarkCase = BenchmarkCase {
     id: "agent-continuation/request-history",
     measures: "Prepare 40 provider requests over an 800-turn x 4-tool x 2 KiB transcript (5,600 \
-               messages).",
+               messages) with zero-copy Arc sharing gate.",
     affects: "Per-step CPU overhead assembling LLM context on long coding sessions.",
 };
 
@@ -1129,7 +1282,7 @@ fn build_single_turn_autonomous_messages(steps: usize) -> Vec<LlmMessage> {
     messages
 }
 
-pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
+pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
     // DSH exact workload dimensions (`benchmarks/agent-continuation`).
     const HISTORY_TURNS: usize = 800;
     const TOOLS_PER_HISTORICAL_TURN: usize = 4;
@@ -1141,13 +1294,13 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
     const CHILDREN: usize = 16;
     const CHILD_HISTORY_TURNS: usize = 80;
 
-    // 1. Request preparation over 800-turn x 4-tool history across 40 rounds.
+    // 1. Request preparation over 800-turn x 4-tool history across 40 rounds + zero-copy Arc gate.
     let shared_history = build_historical_shared_transcript(
         HISTORY_TURNS,
         TOOLS_PER_HISTORICAL_TURN,
         TOOL_RESULT_CHARS,
     );
-    let request_prep = measure_sync(3, 0.0, |_| {
+    let request_prep = measure_sync(3, 0.0, |attempt| {
         for round in 0..REQUEST_TURNS {
             let snapshot = ContextSnapshot::from_shared_transcript(
                 round as u64,
@@ -1157,10 +1310,24 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
             let request = snapshot.request_messages(snapshot.messages.clone());
             let tokens = snapshot.estimate_own_input_tokens(1_200, 200_000);
             let compactable = can_compact_messages(&snapshot.messages, Some(2));
-            if !compactable || tokens == 0 || request.is_empty() {
+            if !compactable || tokens == 0 || request.len() <= shared_history.len() {
                 return Err(EvalError::Other(
                     "invalid request preparation output".into(),
                 ));
+            }
+            // Deterministic zero-copy invariant: verify every historical message reuses the
+            // exact `Arc<LlmMessage>` allocation without deep cloning.
+            if attempt == 0 && round == 0 {
+                let tail_offset = request.len() - shared_history.len();
+                let all_shared = shared_history
+                    .iter()
+                    .zip(&request[tail_offset..])
+                    .all(|(orig, req)| Arc::ptr_eq(&orig.message, req));
+                if !all_shared {
+                    return Err(EvalError::Other(
+                        "invariant failed: request_messages deep-cloned shared transcript".into(),
+                    ));
+                }
             }
             std::hint::black_box((request.len(), tokens));
         }
@@ -1170,7 +1337,7 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
         AGENT_REQUEST_HISTORY_CASE,
         "prepare_40_turns",
         request_prep,
-        Some(ci_time_budget(250.0)),
+        Some(budgets::limit(budgets::AGENT_REQUEST_PREP)),
     );
 
     // 2. Live 20-turn x 8-parallel-tool continuation through real Session + TurnLoop + Storage.
@@ -1251,10 +1418,10 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
         AGENT_LIVE_CONTINUATION_CASE,
         "continue_20_turns",
         live_sample,
-        Some(ci_time_budget(120.0)),
+        Some(budgets::limit(budgets::AGENT_LIVE_20_TURNS)),
     );
 
-    // 3. Single-turn 800-step deterministic compaction split.
+    // 3. Single-turn 800-step deterministic compaction split + structural boundary invariant.
     let autonomous_messages = build_single_turn_autonomous_messages(SINGLE_TURN_STEPS);
     let autonomous_snapshot = ContextSnapshot::new(
         SINGLE_TURN_STEPS as u64,
@@ -1272,10 +1439,16 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
         let retained = autonomous_snapshot
             .retained_transcript_messages(&exec.result.retained_messages)
             .ok_or_else(|| EvalError::Other("retained tail mismatch".into()))?;
-        if exec.result.messages_removed == 0 || retained.is_empty() {
-            return Err(EvalError::Other(
-                "invalid single-turn compact output".into(),
-            ));
+        let leading_orphan_tool = retained
+            .first()
+            .is_some_and(|entry| entry.message.role == LlmRole::Tool);
+        if exec.result.messages_removed < 790 || retained.is_empty() || leading_orphan_tool {
+            return Err(EvalError::Other(format!(
+                "invariant failed: invalid single-turn compact split (removed={}, retained={}, \
+                 orphan_tool={leading_orphan_tool})",
+                exec.result.messages_removed,
+                retained.len()
+            )));
         }
         std::hint::black_box((exec.result.messages_removed, retained.len()));
         Ok(())
@@ -1284,7 +1457,7 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
         AGENT_SINGLE_TURN_COMPACT_CASE,
         "compact_800_step_split",
         compact_sample,
-        Some(ci_time_budget(10.0)),
+        Some(budgets::limit(budgets::AGENT_SINGLE_TURN_COMPACT)),
     );
 
     // 4. Nested subagent child catalog discovery (1 parent + 16 children x 80 turns).
@@ -1309,7 +1482,7 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
             ))
             .await
             .map_err(|e| storage_err("create child session", e))?;
-            let mut events = Vec::with_capacity(CHILD_HISTORY_TURNS * 7);
+            let mut events = Vec::with_capacity(CHILD_HISTORY_TURNS * 8);
             for turn_idx in 0..CHILD_HISTORY_TURNS {
                 events.extend(build_turn_events(&child_sid, turn_idx, 1, &payload, None));
             }
@@ -1317,7 +1490,6 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
                 .await
                 .map_err(|e| storage_err("append child events", e))?;
         }
-        // Prime SQLite index once before measuring cold repo restart + filtered child query.
         repo.list_all_session_summaries()
             .await
             .map_err(|e| storage_err("prime child catalog", e))?;
@@ -1357,7 +1529,7 @@ pub async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Result<(), 
         AGENT_CHILD_CATALOG_CASE,
         "list_16_children",
         child_catalog_sample,
-        Some(ci_time_budget(25.0)),
+        Some(budgets::limit(budgets::AGENT_CHILD_CATALOG)),
     );
 
     record_suite_peak_rss(recorder, AGENT_LIVE_CONTINUATION_CASE);
@@ -1396,10 +1568,72 @@ fn synthetic_terminal_output(target_bytes: usize) -> String {
     out
 }
 
-pub async fn run_terminal_io(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
+async fn measure_artifact_spill(
+    repo: &FileSystemSessionRepository,
+    sid: &SessionId,
+    tag: &str,
+    payload: &str,
+    attempts: usize,
+) -> Result<(TimingSample, String), EvalError> {
+    let mut last_artifact_id = String::new();
+    let mut wall_samples = Vec::with_capacity(attempts);
+    let mut cpu_samples = Vec::with_capacity(attempts);
+    for attempt in 0..attempts {
+        let cpu_before = process_cpu_ms();
+        let started = Instant::now();
+        let written = repo
+            .write_tool_result_artifact(
+                sid,
+                ToolResultArtifactInput {
+                    call_id: format!("{tag}_{attempt}"),
+                    tool_name: "shell".to_owned(),
+                    content: payload.to_owned(),
+                },
+            )
+            .await
+            .map_err(|e| storage_err(&format!("write {tag} artifact"), e))?;
+        for offset in [
+            0,
+            written.bytes / 2,
+            written.bytes.saturating_sub(HOST_TOOL_RESULT_MAX_BYTES),
+        ] {
+            let slice = repo
+                .read_tool_result_artifact(
+                    sid,
+                    &written.artifact_id,
+                    offset,
+                    HOST_TOOL_RESULT_MAX_BYTES,
+                )
+                .await
+                .map_err(|e| storage_err(&format!("read {tag} slice"), e))?;
+            if slice.content.is_empty() || slice.content.len() > HOST_TOOL_RESULT_MAX_BYTES {
+                return Err(EvalError::Other(format!(
+                    "invariant failed: {tag} slice length {}",
+                    slice.content.len()
+                )));
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let cpu_after = process_cpu_ms();
+        wall_samples.push(elapsed_ms);
+        if let (Some(before), Some(after)) = (cpu_before, cpu_after) {
+            cpu_samples.push((after - before).max(0.0));
+        }
+        last_artifact_id = written.artifact_id;
+    }
+    Ok((
+        build_timing_sample(&wall_samples, &cpu_samples, 0.30),
+        last_artifact_id,
+    ))
+}
+
+pub(crate) async fn run_terminal_io(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
     const ATTEMPTS: usize = 5;
     const ONE_MIB: usize = 1_048_576;
     const FIVE_MIB: usize = 5 * ONE_MIB;
+    // Guards against quadratic O(N^2) rescanning as payload grows 5x (DSH MAX_CAPACITY_RATIO
+    // pattern).
+    const MAX_5X_SCALING_RATIO: f64 = 10.0;
 
     let tempdir = tempfile::tempdir()?;
     let repo = FileSystemSessionRepository::with_storage_root(tempdir.path().to_path_buf());
@@ -1409,97 +1643,324 @@ pub async fn run_terminal_io(recorder: &mut BenchRecorder) -> Result<(), EvalErr
         .map_err(|e| storage_err("create terminal-io session", e))?;
 
     let payload_1mib = synthetic_terminal_output(ONE_MIB);
-    let sample_1mib = measure_async(ATTEMPTS, 0.30, |attempt| {
-        let repo = &repo;
-        let sid = sid.clone();
-        let content = payload_1mib.clone();
-        async move {
-            let written = repo
-                .write_tool_result_artifact(
-                    &sid,
-                    ToolResultArtifactInput {
-                        call_id: format!("term_1m_{attempt}"),
-                        tool_name: "shell".to_owned(),
-                        content,
-                    },
-                )
-                .await
-                .map_err(|e| storage_err("write 1 MiB artifact", e))?;
-            for offset in [
-                0,
-                written.bytes / 2,
-                written.bytes.saturating_sub(HOST_TOOL_RESULT_MAX_BYTES),
-            ] {
-                let slice = repo
-                    .read_tool_result_artifact(
-                        &sid,
-                        &written.artifact_id,
-                        offset,
-                        HOST_TOOL_RESULT_MAX_BYTES,
-                    )
-                    .await
-                    .map_err(|e| storage_err("read 1 MiB slice", e))?;
-                if slice.content.is_empty() {
-                    return Err(EvalError::Other("empty 1 MiB artifact slice".into()));
-                }
-            }
-            Ok(())
-        }
-    })
-    .await?;
+    let (sample_1mib, _) =
+        measure_artifact_spill(&repo, &sid, "term_1m", &payload_1mib, ATTEMPTS).await?;
     recorder.record_timing(
         TERMINAL_IO_1MIB_CASE,
         "write_and_slice",
         sample_1mib,
-        Some(ci_time_budget(30.0)),
+        Some(budgets::limit(budgets::TERMINAL_SPILL_1MIB)),
     );
 
     let payload_5mib = synthetic_terminal_output(FIVE_MIB);
-    let sample_5mib = measure_async(ATTEMPTS, 0.30, |attempt| {
+    let (sample_5mib, artifact_5m_id) =
+        measure_artifact_spill(&repo, &sid, "term_5m", &payload_5mib, ATTEMPTS).await?;
+    recorder.record_timing(
+        TERMINAL_IO_5MIB_CASE,
+        "write_and_slice",
+        sample_5mib,
+        Some(budgets::limit(budgets::TERMINAL_SPILL_5MIB)),
+    );
+
+    // Deterministic invariant 1: 5 MiB repetitive log must compress at least 4x via zstd on disk.
+    if !artifact_5m_id.ends_with(".zst") {
+        return Err(EvalError::Other(format!(
+            "invariant failed: expected 5 MiB artifact to use zstd (.zst), got `{artifact_5m_id}`"
+        )));
+    }
+    let session_dir = repo
+        .session_store_dir(&sid)
+        .await
+        .map_err(|e| storage_err("resolve terminal-io session dir", e))?
+        .ok_or_else(|| EvalError::Other("terminal-io session dir missing".into()))?;
+    let zstd_path = session_dir.join("tool-results").join(&artifact_5m_id);
+    let compressed_bytes = std::fs::metadata(&zstd_path)
+        .map_err(|e| {
+            EvalError::Other(format!(
+                "stat compressed artifact {}: {e}",
+                zstd_path.display()
+            ))
+        })?
+        .len();
+    if compressed_bytes == 0 || compressed_bytes >= (FIVE_MIB as u64) / 4 {
+        return Err(EvalError::Other(format!(
+            "invariant failed: expected 5 MiB zstd artifact < {} bytes, got {compressed_bytes}",
+            FIVE_MIB / 4
+        )));
+    }
+
+    // Deterministic invariant 2: 5 MiB must scale sub-quadratically relative to 1 MiB.
+    if sample_1mib.ms() >= 1.0 {
+        let ratio = sample_5mib.ms() / sample_1mib.ms();
+        if ratio > MAX_5X_SCALING_RATIO {
+            return Err(EvalError::Other(format!(
+                "invariant failed: 5 MiB / 1 MiB scaling ratio {ratio:.2}x exceeded \
+                 {MAX_5X_SCALING_RATIO:.1}x"
+            )));
+        }
+    }
+
+    record_suite_peak_rss(recorder, TERMINAL_IO_5MIB_CASE);
+    Ok(())
+}
+
+// ── Suite 5: blob-io (DSH historical-image counterpart) ──────────────────
+
+const BLOB_IO_1MIB_CASE: BenchmarkCase = BenchmarkCase {
+    id: "blob-io/attachment-1mib",
+    measures: "Write, deduplicate, and SHA-256-verified read of a 1 MiB binary attachment in \
+               <session>/blobs/.",
+    affects: "Attaching and rehydrating historical images or binary files in a session.",
+};
+
+const BLOB_IO_4MIB_CASE: BenchmarkCase = BenchmarkCase {
+    id: "blob-io/attachment-4mib",
+    measures: "Write, deduplicate, and SHA-256-verified read of a 4 MiB binary attachment in \
+               <session>/blobs/.",
+    affects: "Latency when sessions carry high-resolution screenshots or large binary attachments.",
+};
+
+const BLOB_IO_FORK_COPY_CASE: BenchmarkCase = BenchmarkCase {
+    id: "blob-io/fork-copy-8x1mib",
+    measures: "Copy 8 distinct 1 MiB session blobs from source to forked session with digest \
+               verification.",
+    affects: "Forking sessions that contain multiple externalized attachments.",
+};
+
+async fn measure_blob_roundtrip(
+    repo: &FileSystemSessionRepository,
+    sid: &SessionId,
+    bytes: &[u8],
+    attempts: usize,
+) -> Result<TimingSample, EvalError> {
+    measure_async(attempts, 0.35, |_| async move {
+        let first = repo
+            .write_session_blob(sid, bytes.to_vec())
+            .await
+            .map_err(|e| storage_err("write session blob", e))?;
+        let dedup = repo
+            .write_session_blob(sid, bytes.to_vec())
+            .await
+            .map_err(|e| storage_err("dedup write session blob", e))?;
+        if first.blob_id != dedup.blob_id || first.byte_len != bytes.len() as u64 {
+            return Err(EvalError::Other(
+                "invariant failed: content-addressed blob deduplication mismatch".into(),
+            ));
+        }
+        let read_back = repo
+            .read_session_blob(sid, &first.blob_id)
+            .await
+            .map_err(|e| storage_err("read session blob", e))?;
+        if read_back != bytes {
+            return Err(EvalError::Other(
+                "invariant failed: session blob round-trip payload mismatch".into(),
+            ));
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn run_blob_io(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
+    const ATTEMPTS: usize = 5;
+    const ONE_MIB: usize = 1_048_576;
+    const FOUR_MIB: usize = 4 * ONE_MIB;
+    const FORK_BLOBS: usize = 8;
+
+    let tempdir = tempfile::tempdir()?;
+    let repo = FileSystemSessionRepository::with_storage_root(tempdir.path().to_path_buf());
+    let source_sid = SessionId::new("bench-blob-source");
+    repo.create_session(session_started_event(&source_sid, "/bench/blobs", None))
+        .await
+        .map_err(|e| storage_err("create blob source session", e))?;
+
+    let blob_1mib = xorshift32_bytes(0x1111_2222, ONE_MIB);
+    let sample_1mib = measure_blob_roundtrip(&repo, &source_sid, &blob_1mib, ATTEMPTS).await?;
+    recorder.record_timing(
+        BLOB_IO_1MIB_CASE,
+        "write_dedup_read",
+        sample_1mib,
+        Some(budgets::limit(budgets::BLOB_ROUNDTRIP_1MIB)),
+    );
+
+    let blob_4mib = xorshift32_bytes(0x3333_4444, FOUR_MIB);
+    let sample_4mib = measure_blob_roundtrip(&repo, &source_sid, &blob_4mib, ATTEMPTS).await?;
+    recorder.record_timing(
+        BLOB_IO_4MIB_CASE,
+        "write_dedup_read",
+        sample_4mib,
+        Some(budgets::limit(budgets::BLOB_ROUNDTRIP_4MIB)),
+    );
+
+    let mut fork_blob_ids = Vec::with_capacity(FORK_BLOBS);
+    for idx in 0..FORK_BLOBS {
+        let payload = xorshift32_bytes(0x5000 + idx as u32, ONE_MIB);
+        let blob_ref = repo
+            .write_session_blob(&source_sid, payload)
+            .await
+            .map_err(|e| storage_err("seed fork blob", e))?;
+        fork_blob_ids.push(blob_ref.blob_id);
+    }
+
+    let fork_copy_sample = measure_async(3, 0.45, |attempt| {
         let repo = &repo;
-        let sid = sid.clone();
-        let content = payload_5mib.clone();
+        let source_sid = source_sid.clone();
+        let ids = fork_blob_ids.clone();
         async move {
-            let written = repo
-                .write_tool_result_artifact(
-                    &sid,
-                    ToolResultArtifactInput {
-                        call_id: format!("term_5m_{attempt}"),
-                        tool_name: "shell".to_owned(),
-                        content,
-                    },
-                )
+            let target_sid = SessionId::new(format!("bench-blob-fork-{attempt}"));
+            repo.create_session(session_started_event(&target_sid, "/bench/blobs", None))
                 .await
-                .map_err(|e| storage_err("write 5 MiB artifact", e))?;
-            for offset in [
-                0,
-                written.bytes / 2,
-                written.bytes.saturating_sub(HOST_TOOL_RESULT_MAX_BYTES),
-            ] {
-                let slice = repo
-                    .read_tool_result_artifact(
-                        &sid,
-                        &written.artifact_id,
-                        offset,
-                        HOST_TOOL_RESULT_MAX_BYTES,
-                    )
-                    .await
-                    .map_err(|e| storage_err("read 5 MiB slice", e))?;
-                if slice.content.is_empty() {
-                    return Err(EvalError::Other("empty 5 MiB artifact slice".into()));
-                }
+                .map_err(|e| storage_err("create blob fork target", e))?;
+            repo.copy_session_blobs(&source_sid, &target_sid, &ids)
+                .await
+                .map_err(|e| storage_err("copy session blobs", e))?;
+            let verified = repo
+                .read_session_blob(&target_sid, &ids[FORK_BLOBS - 1])
+                .await
+                .map_err(|e| storage_err("verify copied blob", e))?;
+            if verified.len() != ONE_MIB {
+                return Err(EvalError::Other(
+                    "invariant failed: copied blob length mismatch".into(),
+                ));
             }
             Ok(())
         }
     })
     .await?;
     recorder.record_timing(
-        TERMINAL_IO_5MIB_CASE,
-        "write_and_slice",
-        sample_5mib,
-        Some(ci_time_budget(60.0)),
+        BLOB_IO_FORK_COPY_CASE,
+        "copy_session_blobs",
+        fork_copy_sample,
+        Some(budgets::limit(budgets::BLOB_FORK_COPY_8X1MIB)),
     );
 
-    record_suite_peak_rss(recorder, TERMINAL_IO_5MIB_CASE);
+    record_suite_peak_rss(recorder, BLOB_IO_FORK_COPY_CASE);
+    Ok(())
+}
+
+// ── Suite 6: stream-reconnect (DSH active-stream-reconnect counterpart) ──
+
+const STREAM_REPLAY_50K_CASE: BenchmarkCase = BenchmarkCase {
+    id: "stream-reconnect/replay-50k",
+    measures: "Batch replay 50,000 dense durable events into a SessionReadModel.",
+    affects: "Catch-up latency when reconnecting to or hydrating a very long active session.",
+};
+
+const STREAM_REDUCE_50K_CASE: BenchmarkCase = BenchmarkCase {
+    id: "stream-reconnect/incremental-50k",
+    measures: "Incrementally reduce 50,000 events through SessionReadModelProjection + \
+               SessionSummaryProjection with full-replay equivalence gate.",
+    affects: "Per-event state fold overhead during bursty streaming catch-up.",
+};
+
+fn build_stored_event_burst(session_id: &SessionId, target_events: usize) -> Vec<StoredEvent> {
+    let mut stored = Vec::with_capacity(target_events);
+    let mut seq = 0u64;
+    stored.push(StoredEvent::new(
+        seq,
+        session_started_event(session_id, "/bench/stream", None),
+    ));
+    seq += 1;
+
+    let payload = "tool output line: ok verified invariant";
+    let mut turn_idx = 0usize;
+    while stored.len() < target_events {
+        let batch = build_turn_events(session_id, turn_idx, 2, payload, None);
+        if stored.len() + batch.len() > target_events {
+            // Fill remaining slots with complete standalone user messages so the stream stays
+            // structurally valid and ends in `Phase::Idle`.
+            while stored.len() < target_events {
+                stored.push(StoredEvent::new(
+                    seq,
+                    DurableEvent::session(
+                        session_id.clone(),
+                        DurableEventPayload::ErrorOccurred {
+                            code: -32000,
+                            message: format!("reconnect notice {seq}"),
+                            recoverable: true,
+                        },
+                    ),
+                ));
+                seq += 1;
+            }
+            break;
+        }
+        for event in batch {
+            stored.push(StoredEvent::new(seq, event));
+            seq += 1;
+        }
+        turn_idx += 1;
+    }
+    stored
+}
+
+pub(crate) async fn run_stream_reconnect(recorder: &mut BenchRecorder) -> Result<(), EvalError> {
+    const ATTEMPTS: usize = 5;
+    const BURST_EVENTS: usize = 50_000;
+
+    let sid = SessionId::new("bench-stream-reconnect-50k");
+    let events = build_stored_event_burst(&sid, BURST_EVENTS);
+    let expected_last_seq = (BURST_EVENTS - 1) as u64;
+
+    let batch_reference = replay(sid.clone(), &events)
+        .map_err(|e| EvalError::Other(format!("reference 50k replay: {e}")))?;
+
+    let batch_sample = measure_sync(ATTEMPTS, 0.0, |_| {
+        let model = replay(sid.clone(), &events)
+            .map_err(|e| EvalError::Other(format!("50k batch replay: {e}")))?;
+        if model.stats.last_seq != expected_last_seq {
+            return Err(EvalError::Other(format!(
+                "invariant failed: expected last_seq {expected_last_seq}, got {}",
+                model.stats.last_seq
+            )));
+        }
+        std::hint::black_box(model.model_context.messages.len());
+        Ok(())
+    })?;
+    recorder.record_timing(
+        STREAM_REPLAY_50K_CASE,
+        "full_replay",
+        batch_sample,
+        Some(budgets::limit(budgets::STREAM_REPLAY_50K)),
+    );
+
+    let incremental_sample = measure_sync(ATTEMPTS, 0.0, |_| {
+        let mut projection = SessionReadModelProjection::new(sid.clone());
+        let mut summary_proj = SessionSummaryProjection::new(sid.clone());
+        for event in &events {
+            projection
+                .apply(event)
+                .map_err(|e| EvalError::Other(format!("incremental read model apply: {e}")))?;
+            summary_proj
+                .apply(event)
+                .map_err(|e| EvalError::Other(format!("incremental summary apply: {e}")))?;
+        }
+        let model = projection
+            .into_model()
+            .map_err(|e| EvalError::Other(format!("finalize read model: {e}")))?;
+        let summary = summary_proj
+            .into_summary()
+            .map_err(|e| EvalError::Other(format!("finalize summary: {e}")))?;
+        if model.stats.last_seq != batch_reference.stats.last_seq
+            || model.model_context.messages.len() != batch_reference.model_context.messages.len()
+            || model.execution.phase != batch_reference.execution.phase
+            || summary.session_id != sid
+            || summary.latest_cursor != expected_last_seq.to_string()
+        {
+            return Err(EvalError::Other(
+                "invariant failed: incremental projection diverged from batch replay".into(),
+            ));
+        }
+        std::hint::black_box((model.stats.last_seq, summary.latest_cursor.len()));
+        Ok(())
+    })?;
+    recorder.record_timing(
+        STREAM_REDUCE_50K_CASE,
+        "reduce_stream",
+        incremental_sample,
+        Some(budgets::limit(budgets::STREAM_REDUCE_50K)),
+    );
+
+    record_suite_peak_rss(recorder, STREAM_REDUCE_50K_CASE);
     Ok(())
 }

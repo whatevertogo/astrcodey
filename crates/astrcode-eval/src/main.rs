@@ -8,7 +8,8 @@ use std::{
 use astrcode_eval::{
     EvalConfig, EvalReport, EvalSource, SweBenchInstanceConfig, SweBenchStreamingHarnessConfig,
     internal_bench::{
-        BenchScale, BenchSuiteSelection, InternalBenchConfig, run_internal_benchmarks,
+        BenchScale, BenchSuiteSelection, InternalBenchConfig, run_internal_bench_worker,
+        run_internal_benchmarks,
     },
     run_eval,
 };
@@ -21,6 +22,8 @@ enum BenchSuiteArg {
     SessionCorpus,
     AgentContinuation,
     TerminalIo,
+    BlobIo,
+    StreamReconnect,
 }
 
 impl From<BenchSuiteArg> for BenchSuiteSelection {
@@ -31,6 +34,8 @@ impl From<BenchSuiteArg> for BenchSuiteSelection {
             BenchSuiteArg::SessionCorpus => Self::SessionCorpus,
             BenchSuiteArg::AgentContinuation => Self::AgentContinuation,
             BenchSuiteArg::TerminalIo => Self::TerminalIo,
+            BenchSuiteArg::BlobIo => Self::BlobIo,
+            BenchSuiteArg::StreamReconnect => Self::StreamReconnect,
         }
     }
 }
@@ -158,7 +163,7 @@ struct EvalCli {
     /// 运行借鉴自 DeepSeek Harness (dsh, MIT) 的内部性能与可扩展性基准套件（零网络、合成数据）。
     #[arg(long)]
     internal_bench: bool,
-    /// 指定内部基准子套件（默认运行全部 4 个用户路径套件）。
+    /// 指定内部基准子套件（默认运行全部 6 个用户路径套件）。
     #[arg(long, value_enum, default_value = "all", requires = "internal_bench")]
     bench_suite: BenchSuiteArg,
     /// 内部基准 `session-corpus` 语料规模：`standard`（120 会话快速门禁）或 `full`（1,000
@@ -180,6 +185,16 @@ struct EvalCli {
     /// 内部基准若存在超出预算的端点则返回非零退出码（用于 CI 性能门禁）。
     #[arg(long, requires = "internal_bench")]
     bench_enforce_budgets: bool,
+    /// 在当前进程内串行执行全部基准，不按赛道派生隔离子进程（默认按赛道隔离以测量独立 Peak
+    /// RSS）。
+    #[arg(long, requires = "internal_bench")]
+    bench_in_process: bool,
+    /// 内部子进程 worker 产物输出路径（由协调进程自动传递）。
+    #[arg(long, hide = true, requires = "internal_bench")]
+    bench_worker_out: Option<PathBuf>,
+    /// 内部子进程 worker 使用的预置语料目录（由协调进程自动传递）。
+    #[arg(long, hide = true, requires = "bench_worker_out")]
+    bench_fixture_root: Option<PathBuf>,
 }
 
 fn swe_to_source(raw: String) -> EvalSource {
@@ -254,11 +269,29 @@ async fn main() -> ExitCode {
     let _guard = astrcode_infra::log::init();
 
     if cli.internal_bench {
+        if let Some(worker_out) = cli.bench_worker_out {
+            return match run_internal_bench_worker(
+                cli.bench_suite.into(),
+                cli.bench_scale.into(),
+                &worker_out,
+                cli.bench_fixture_root.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Internal benchmark worker error: {error}");
+                    ExitCode::from(1)
+                },
+            };
+        }
+
         let bench_config = InternalBenchConfig {
             suite: cli.bench_suite.into(),
             scale: cli.bench_scale.into(),
             report_dir: cli.bench_report_dir,
             enforce_budgets: cli.bench_enforce_budgets,
+            isolated_workers: !cli.bench_in_process,
         };
         return match run_internal_benchmarks(bench_config).await {
             Ok(result) => {

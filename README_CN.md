@@ -517,13 +517,13 @@ Identity → System → Task Guidelines → Communication → Environment
 
 ### 内部性能评测
 
-AstrCode 在 `astrcode-eval` 中内置了一套零网络的内部性能与可扩展性评测套件，其评测方法论、17 种机型跨机缩放模型与交互式 HTML 报告（`report.html`）、基于 1,650 个真实本地会话统计的 22 分位经验语料分布，以及四条核心后端用户路径工作负载（`session-open`、`session-corpus`、`agent-continuation`、`terminal-io`）直接借鉴并移植自 **[DeepSeek Harness（`deepseek-ai/deepseek-harness`）](https://github.com/deepseek-ai/deepseek-harness)** 的内部评测套件（`benchmarks/`，MIT License）：
+AstrCode 在 `astrcode-eval` 中内置了一套零网络的内部性能与可扩展性评测套件（含前端流式归并与 10 万条 delta 重连压测），其评测方法论、按赛道独立子进程隔离（真实独立 Peak RSS）、17 种机型跨机缩放模型与交互式 HTML 报告（`report.html`）、基于 1,650 个真实本地会话统计的 22 分位经验语料分布、确定性复杂度/零拷贝不变量门禁，以及六条核心后端用户路径工作负载（`session-open`、`session-corpus`、`agent-continuation`、`terminal-io`、`blob-io`、`stream-reconnect`）直接借鉴并移植自 **[DeepSeek Harness（`deepseek-ai/deepseek-harness`）](https://github.com/deepseek-ai/deepseek-harness)** 的内部评测套件（`benchmarks/`，MIT License）：
 
 ```bash
 cargo run --release -p astrcode-eval -- --internal-bench
 ```
 
-运行结果（`results.jsonl`、`environment.json` 以及独立可交互的 `report.html`）默认输出到 `target/astrcode-bench/`。各子套件说明、完整 1,000 会话规模（`--bench-scale full`）及 CI 预算门禁（`--bench-enforce-budgets`）详见[内部性能评测文档](docs/internal-benchmarks.md)。
+运行结果（`results.jsonl`、`environment.json` 以及独立可交互的 `report.html`）默认输出到 `target/astrcode-bench/`。各子套件说明、完整 1,000 会话规模（`--bench-scale full`）、前端重连压测及 CI 预算门禁（`--bench-enforce-budgets`）详见[内部性能评测文档](docs/internal-benchmarks.md)。
 
 ### TUI 参考
 
@@ -589,7 +589,7 @@ cargo run --release -p astrcode-eval -- --internal-bench
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — 工具执行管线、系统提示词设计
 - **[OpenCode](https://github.com/anomalyco/opencode)** — 前后端分离（HTTP/SSE + JSON-RPC）参考了 OpenCode 的架构。
 - **[Codex CLI](https://github.com/openai/codex)** — TUI 布局和终端 UI 设计借鉴了 Codex 在终端中渲染 Agent 交互的方式。
-- **[DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness)** — 本项目的内部性能评测套件（`astrcode-eval --internal-bench`），包括 17 机型跨机缩放模型、交互式 HTML 报告、22 分位会话语料分布与四条后端用户路径基准，借鉴并移植自 DeepSeek Harness（MIT License）的 `benchmarks/` 内部评测实现。
+- **[DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness)** — 本项目的内部性能评测套件（`astrcode-eval --internal-bench` 与前端流式重连压测），包括独立子进程隔离、17 机型跨机缩放模型、交互式 HTML 报告、22 分位会话语料分布、确定性不变量门禁与六条后端用户路径基准，借鉴并移植自 DeepSeek Harness（MIT License）的 `benchmarks/` 内部评测实现。
 
 ## License
 

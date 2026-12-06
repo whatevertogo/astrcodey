@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::machine_profiles::{MACHINE_PROFILES, match_machine_profile};
 use crate::EvalError;
@@ -39,28 +39,26 @@ impl TimingSample {
 }
 
 /// One recorded wall-clock endpoint (wire schema mirrors DSH `TimingRecord`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimingRecord {
-    pub kind: &'static str,
     pub benchmark: String,
     pub measures: String,
     pub affects: String,
     pub metric: String,
     pub ms: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_share: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_ms: Option<u64>,
 }
 
 /// One recorded peak memory measurement (wire schema mirrors DSH `MemoryRecord`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryRecord {
-    pub kind: &'static str,
     pub benchmark: String,
     pub measures: String,
     pub affects: String,
@@ -69,8 +67,8 @@ pub struct MemoryRecord {
 }
 
 /// Tagged union emitted to `results.jsonl` and embedded into `report.html`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum BenchRecord {
     Time(TimingRecord),
     Memory(MemoryRecord),
@@ -125,7 +123,6 @@ impl BenchRecorder {
             },
         };
         self.records.push(BenchRecord::Time(TimingRecord {
-            kind: "time",
             benchmark: case.id.to_owned(),
             measures: case.measures.to_owned(),
             affects: case.affects.to_owned(),
@@ -139,13 +136,51 @@ impl BenchRecorder {
 
     pub fn record_peak_memory(&mut self, case: BenchmarkCase, metric: &str, mb: f64) {
         self.records.push(BenchRecord::Memory(MemoryRecord {
-            kind: "memory",
             benchmark: case.id.to_owned(),
             measures: case.measures.to_owned(),
             affects: case.affects.to_owned(),
             metric: metric.to_owned(),
             mb,
         }));
+    }
+
+    pub fn write_jsonl(&self, path: &Path) -> Result<(), EvalError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                EvalError::Setup(format!(
+                    "create benchmark jsonl directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut jsonl = String::new();
+        for record in &self.records {
+            let line = serde_json::to_string(record)
+                .map_err(|error| EvalError::Other(format!("serialize bench record: {error}")))?;
+            jsonl.push_str(&line);
+            jsonl.push('\n');
+        }
+        std::fs::write(path, jsonl)?;
+        Ok(())
+    }
+
+    pub fn extend_from_jsonl(&mut self, path: &Path) -> Result<(), EvalError> {
+        let content = std::fs::read_to_string(path)?;
+        for (line_idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let record: BenchRecord = serde_json::from_str(trimmed).map_err(|error| {
+                EvalError::Other(format!(
+                    "parse bench record {}: line {}: {error}",
+                    path.display(),
+                    line_idx + 1
+                ))
+            })?;
+            self.records.push(record);
+        }
+        Ok(())
     }
 
     pub fn records(&self) -> &[BenchRecord] {
@@ -231,14 +266,7 @@ impl BenchRecorder {
         })?;
 
         let results_path = dir.join(RESULTS_FILE);
-        let mut jsonl = String::new();
-        for record in &self.records {
-            let line = serde_json::to_string(record)
-                .map_err(|error| EvalError::Other(format!("serialize bench record: {error}")))?;
-            jsonl.push_str(&line);
-            jsonl.push('\n');
-        }
-        std::fs::write(&results_path, jsonl)?;
+        self.write_jsonl(&results_path)?;
 
         let env_path = dir.join(ENVIRONMENT_FILE);
         let env_json = serde_json::to_string_pretty(&env)

@@ -13,6 +13,8 @@ on:
       - crates/astrcode-storage/**
       - crates/astrcode-session/**
       - crates/astrcode-eval/**
+      - frontend/src/store/delta/**
+      - frontend/scripts/conversation-performance.mjs
       - .github/workflows/internal-benchmarks.yml
   pull_request:
     branches: [main]
@@ -26,14 +28,16 @@ on:
       - crates/astrcode-storage/**
       - crates/astrcode-session/**
       - crates/astrcode-eval/**
+      - frontend/src/store/delta/**
+      - frontend/scripts/conversation-performance.mjs
       - .github/workflows/internal-benchmarks.yml
   schedule:
-    # Weekly Sunday UTC 02:00 (Beijing 10:00) to track runner and toolchain drift
-    - cron: "0 2 * * 0"
+    # Weekly Sunday UTC 02:17 (off the top-of-hour cron stampede)
+    - cron: "17 2 * * 0"
   workflow_dispatch:
     inputs:
       suite:
-        description: "Benchmark suite to run"
+        description: "Backend benchmark suite to run"
         type: choice
         default: all
         options:
@@ -42,6 +46,8 @@ on:
           - session-corpus
           - agent-continuation
           - terminal-io
+          - blob-io
+          - stream-reconnect
       scale:
         description: "session-corpus workload scale"
         type: choice
@@ -67,7 +73,7 @@ env:
 
 jobs:
   internal-benchmarks:
-    name: Internal Performance Benchmarks (${{ inputs.scale || 'standard' }})
+    name: Backend Internal Benchmarks (${{ inputs.scale || 'standard' }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -84,7 +90,7 @@ jobs:
       - name: Build astrcode-eval (release)
         run: cargo build --release -p astrcode-eval
 
-      - name: Run internal benchmark suite
+      - name: Run backend internal benchmark suite
         id: run_bench
         shell: bash
         env:
@@ -98,21 +104,34 @@ jobs:
             ENFORCE_ARGS+=(--bench-enforce-budgets)
           fi
 
-          set +e
-          target/release/astrcode-eval \
-            --internal-bench \
-            --bench-suite "${BENCH_SUITE}" \
-            --bench-scale "${BENCH_SCALE}" \
-            --bench-report-dir target/astrcode-bench \
-            "${ENFORCE_ARGS[@]}" \
-            > target/astrcode-bench-summary.md
-          STATUS=$?
-          set -e
+          # DSH flake policy: if a shared runner causes a budget failure, re-run the suite
+          # once end-to-end with unchanged budgets; a real regression fails both attempts.
+          STATUS=0
+          ATTEMPT=1
+          for attempt in 1 2; do
+            ATTEMPT="${attempt}"
+            set +e
+            target/release/astrcode-eval \
+              --internal-bench \
+              --bench-suite "${BENCH_SUITE}" \
+              --bench-scale "${BENCH_SCALE}" \
+              --bench-report-dir target/astrcode-bench \
+              "${ENFORCE_ARGS[@]}" \
+              > target/astrcode-bench-summary.md
+            STATUS=$?
+            set -e
+            if [ "${STATUS}" -eq 0 ] || [ "${ENFORCE_BUDGETS}" = "false" ]; then
+              break
+            fi
+            if [ "${attempt}" -eq 1 ]; then
+              echo "::warning::Internal benchmarks failed on attempt 1; re-running once with unchanged budgets." >&2
+            fi
+          done
 
           if [ -s target/astrcode-bench-summary.md ]; then
             cat target/astrcode-bench-summary.md
             {
-              echo "## Internal Performance Benchmarks (${BENCH_SUITE} / ${BENCH_SCALE})"
+              echo "## Backend Internal Benchmarks (${BENCH_SUITE} / ${BENCH_SCALE}, attempt ${ATTEMPT})"
               echo ""
               cat target/astrcode-bench-summary.md
               echo ""
@@ -132,3 +151,53 @@ jobs:
             target/astrcode-bench/environment.json
           retention-days: 30
           if-no-files-found: error
+
+  frontend-benchmarks:
+    name: Frontend Delta & Reconnect Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: Run frontend conversation fold & 100k reconnect benchmark
+        shell: bash
+        env:
+          ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${ENFORCE_BUDGETS}" != "false" ]; then
+            EXTRA_ARGS+=(--enforce-budgets)
+          fi
+
+          STATUS=0
+          for attempt in 1 2; do
+            set +e
+            npm --prefix frontend run profile:conversation -- "${EXTRA_ARGS[@]}" > target/frontend-bench-summary.json
+            STATUS=$?
+            set -e
+            if [ "${STATUS}" -eq 0 ] || [ "${ENFORCE_BUDGETS}" = "false" ]; then
+              break
+            fi
+            if [ "${attempt}" -eq 1 ]; then
+              echo "::warning::Frontend benchmarks failed on attempt 1; re-running once with unchanged budgets." >&2
+            fi
+          done
+
+          if [ -s target/frontend-bench-summary.json ]; then
+            cat target/frontend-bench-summary.json
+            {
+              echo "## Frontend Delta & 100k Reconnect Benchmarks"
+              echo ""
+              echo '```json'
+              cat target/frontend-bench-summary.json
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${STATUS}"

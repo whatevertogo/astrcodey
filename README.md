@@ -518,13 +518,13 @@ Stable sections (Identity, System, Task Guidelines) come first to leverage promp
 
 ### Internal Performance Benchmarks
 
-AstrCode includes a zero-network internal performance benchmark suite inside `astrcode-eval` whose methodology, 17-machine interactive scaling report (`report.html`), 22-quantile empirical session length distribution, and four backend user-path workloads (`session-open`, `session-corpus`, `agent-continuation`, `terminal-io`) are adapted from **[DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness)** (`benchmarks/`, MIT License):
+AstrCode includes a zero-network internal performance benchmark suite inside `astrcode-eval` (plus a frontend streaming-fold & 100k-delta reconnect profile) whose methodology, per-track child-process isolation, 17-machine interactive scaling report (`report.html`), 22-quantile empirical session length distribution, deterministic invariant gates, and six backend user-path workloads (`session-open`, `session-corpus`, `agent-continuation`, `terminal-io`, `blob-io`, `stream-reconnect`) are adapted from **[DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness)** (`benchmarks/`, MIT License):
 
 ```bash
 cargo run --release -p astrcode-eval -- --internal-bench
 ```
 
-Artifacts (`results.jsonl`, `environment.json`, and self-contained `report.html`) are written to `target/astrcode-bench/`. See [Internal Performance Benchmarks](docs/internal-benchmarks.md) for track details, `--bench-scale full`, and CI budget enforcement (`--bench-enforce-budgets`).
+Artifacts (`results.jsonl`, `environment.json`, and self-contained `report.html`) are written to `target/astrcode-bench/`. See [Internal Performance Benchmarks](docs/internal-benchmarks.md) for track details, `--bench-scale full`, frontend reconnect benchmarks, and CI budget enforcement (`--bench-enforce-budgets`).
 
 ### TUI Reference
 
@@ -590,7 +590,7 @@ This project drew inspiration and design patterns from several open-source proje
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — tool execution pipeline, system prompt design, compact design
 - **[OpenCode](https://github.com/anomalyco/opencode)** — the frontend-backend separation (HTTP/SSE + JSON-RPC) references OpenCode's architecture.
 - **[Codex CLI](https://github.com/openai/codex)** — TUI layout and terminal UI design borrow from Codex's approach to rendering agent interactions in the terminal.
-- **[DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness)** — AstrCode's internal performance benchmark suite (`astrcode-eval --internal-bench`), including the 17-machine scaling model, interactive HTML report, 22-quantile empirical session corpus distribution, and four backend user-path workloads, is adapted from DeepSeek Harness's MIT-licensed `benchmarks/` suite.
+- **[DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness)** — AstrCode's internal performance benchmark suite (`astrcode-eval --internal-bench` and `frontend` delta/reconnect profile), including per-track worker isolation, the 17-machine scaling model, interactive HTML report, 22-quantile empirical session corpus distribution, deterministic invariant gates, and six backend user-path workloads, is adapted from DeepSeek Harness's MIT-licensed `benchmarks/` suite.
 
 ## License
 
