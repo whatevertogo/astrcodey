@@ -2144,16 +2144,17 @@ mod tests {
             .expect("create child session");
 
         assert_eq!(output["session_id"], "child-1");
-        let requests = ops.creates.lock().expect("creates lock");
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].tool_call_id.is_none());
-        assert_eq!(
-            requests[0].tool_selection,
-            Some(SessionToolSelection::All {
-                except: vec!["agent".into()]
-            })
-        );
-        drop(requests);
+        {
+            let requests = ops.creates.lock().expect("creates lock");
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].tool_call_id.is_none());
+            assert_eq!(
+                requests[0].tool_selection,
+                Some(SessionToolSelection::All {
+                    except: vec!["agent".into()]
+                })
+            );
+        }
 
         let empty_output = router
             .invoke(

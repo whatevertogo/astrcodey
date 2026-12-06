@@ -29,7 +29,7 @@ use astrcode_extensions::{runner::ExtensionRunner, testing::extension_runner_wit
 use astrcode_runtime::test_support::{
     DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
     SessionManager, StartedExecution, TurnScheduleError, TurnScheduler, cleanup_execution_for_test,
-    finish_and_watch_next_for_test, session_started_event_for_test, start_with_completion_for_test,
+    session_started_event_for_test, start_with_completion_for_test,
 };
 use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
 use tokio::sync::{Semaphore, mpsc};

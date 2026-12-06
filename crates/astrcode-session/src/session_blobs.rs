@@ -257,6 +257,8 @@ fn message_needs_hydration(message: &LlmMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use astrcode_core::llm::LlmRole;
+
     use super::*;
 
     #[tokio::test]

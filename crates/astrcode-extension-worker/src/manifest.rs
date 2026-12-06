@@ -566,13 +566,11 @@ mod tests {
     use astrcode_extension_sdk::{
         builder::{command, command_handler, manifest, tool, tool_handler},
         extension::{
-            CommandDiscovery, CommandDiscoveryContext, CommandDiscoveryHandler,
             ExtensionCapability, PreToolUseContext, PreToolUseHandler, PreToolUseResult,
             ToolDiscovery, ToolDiscoveryContext, ToolDiscoveryHandler,
         },
         tool::{ToolPlan, ToolResult},
     };
-    use serde_json::json;
 
     use super::*;
 

@@ -291,7 +291,6 @@ mod tests {
                 TelegramApi, TelegramBotCommand, TelegramError, TelegramUpdate, inbound_message,
                 telegram_bot_fingerprint,
             },
-            telegram_commands,
         },
     };
 

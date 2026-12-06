@@ -561,7 +561,6 @@ mod tests {
     use std::time::Duration;
 
     use astrcode_extension_sdk::wire::WireErrorCode;
-    use tokio::sync::Semaphore;
 
     use super::*;
 
