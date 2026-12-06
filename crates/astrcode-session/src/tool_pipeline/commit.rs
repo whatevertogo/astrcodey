@@ -1,8 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
+use astrcode_context::prompt_engine::discover_nested_rule_files;
 use astrcode_core::{
     event::DurableEventPayload,
     hooks::{PostToolUseResult, runtime_post_tool_use_context},
+    tool::read_image::ReadToolInlinePayload,
     types::ToolCallId,
 };
 
@@ -64,6 +69,7 @@ impl ToolCalls {
             crate::session_blobs::externalize_image_tool_result(&self.session, result).await?;
             self.persist_large_tool_result(&call.name, &call.call_id, result)
                 .await?;
+            self.append_nested_rule_reminders(call, result).await;
         }
 
         if !matches!(&call.disposition, PreparedToolDisposition::ReuseSameStep) {
@@ -214,5 +220,134 @@ impl ToolCalls {
             persisted_tool_result_summary(&reference, &preview),
         );
         Ok(())
+    }
+
+    /// 首次触及含 `AGENTS.md`/`CLAUDE.md` 的子目录时，在工具结果尾部一次性注入
+    /// `<system-reminder>`， 既保持 token 0 system prompt KV cache 不失效，又使规则随 durable
+    /// ToolResult 持久化。
+    async fn append_nested_rule_reminders(
+        &self,
+        call: &PreparedToolInvocation,
+        result: &mut ToolResultCommit,
+    ) {
+        if result.result().is_error {
+            return;
+        }
+        let content = result.result().content.as_str();
+        if ReadToolInlinePayload::parse_image_blob(content).is_some()
+            || ReadToolInlinePayload::is_inline_image_json(content)
+        {
+            return;
+        }
+        let touched_paths: Vec<PathBuf> = extract_touched_file_paths(&call.name, &call.tool_input)
+            .into_iter()
+            .filter(|path| {
+                path.is_absolute()
+                    || path.parent().is_some_and(|parent| {
+                        !parent.as_os_str().is_empty() && parent != std::path::Path::new(".")
+                    })
+            })
+            .collect();
+        if touched_paths.is_empty() {
+            return;
+        }
+        let working_dir = PathBuf::from(&self.turn.shared.working_dir);
+        let discovered = tokio::task::spawn_blocking(move || {
+            let mut rules = Vec::new();
+            for rel in touched_paths {
+                rules.extend(discover_nested_rule_files(&working_dir, &rel));
+            }
+            rules
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut appended = String::new();
+        for rule in discovered {
+            if self
+                .session
+                .runtime()
+                .mark_rule_file_loaded(rule.canonical_path)
+            {
+                appended.push_str(&format!(
+                    "\n\n<system-reminder>\nAdditional directory instructions from {} (follow \
+                     these rules when working in this directory):\n{}\n</system-reminder>",
+                    rule.display_path, rule.content
+                ));
+            }
+        }
+        if !appended.is_empty() {
+            result.append_content(&appended);
+        }
+    }
+}
+
+fn extract_touched_file_paths(tool_name: &str, input: &serde_json::Value) -> Vec<PathBuf> {
+    match tool_name {
+        "read" | "edit" | "write" => input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        "patch" => input
+            .get("patch")
+            .and_then(serde_json::Value::as_str)
+            .map(extract_unified_diff_target_paths)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_unified_diff_target_paths(patch: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let raw = if let Some(rest) = line.strip_prefix("+++ ") {
+            rest
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            rest
+        } else {
+            continue;
+        };
+        let path = raw.split('\t').next().unwrap_or(raw).trim();
+        let path = path
+            .strip_prefix("a/")
+            .or_else(|| path.strip_prefix("b/"))
+            .unwrap_or(path);
+        if path.is_empty() || path == "/dev/null" {
+            continue;
+        }
+        paths.push(PathBuf::from(path));
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_touched_file_paths_handles_read_edit_write_and_patch() {
+        assert_eq!(
+            extract_touched_file_paths("read", &serde_json::json!({ "path": "crates/a/lib.rs" })),
+            vec![PathBuf::from("crates/a/lib.rs")]
+        );
+        assert_eq!(
+            extract_touched_file_paths(
+                "patch",
+                &serde_json::json!({
+                    "patch": "--- a/crates/a/lib.rs\n+++ b/crates/a/lib.rs\n@@ -1 +1 @@\n-x\n+y\n"
+                })
+            ),
+            vec![
+                PathBuf::from("crates/a/lib.rs"),
+                PathBuf::from("crates/a/lib.rs"),
+            ]
+        );
+        assert!(
+            extract_touched_file_paths("shell", &serde_json::json!({ "command": "ls" })).is_empty()
+        );
     }
 }

@@ -91,7 +91,19 @@ impl ToolHandler for GlobHandler {
         } else {
             paths.join("\n")
         };
-        append_pagination_notice(&mut content, has_more, next_offset);
+        if has_more && offset == 0 {
+            if let Some(total) = total_matches {
+                content.push_str(&format!(
+                    "\n\n[Showing {} of {total} matches (balanced across directories). Narrow \
+                     with `path`/`pattern` or continue with offset={next_offset}.]",
+                    paths.len()
+                ));
+            } else {
+                append_pagination_notice(&mut content, has_more, next_offset);
+            }
+        } else {
+            append_pagination_notice(&mut content, has_more, next_offset);
+        }
         append_scan_limit_notice(&mut content, scan_truncated);
         let mut metadata = BTreeMap::from([
             ("count".into(), serde_json::json!(paths.len())),

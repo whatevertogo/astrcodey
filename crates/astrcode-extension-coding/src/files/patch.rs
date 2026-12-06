@@ -74,7 +74,7 @@ impl ToolHandler for PatchHandler {
                 })
             })
             .collect::<Vec<_>>();
-        let content = if failed == 0 {
+        let header = if failed == 0 {
             format!(
                 "patch: {applied}/{} files changed successfully",
                 output.changes.len()
@@ -90,6 +90,7 @@ impl ToolHandler for PatchHandler {
                 output.changes.len()
             )
         };
+        let content = format_patch_content(&header, &output.changes);
         let metadata = BTreeMap::from([
             ("filesChanged".into(), serde_json::json!(applied)),
             ("filesApplied".into(), serde_json::json!(applied)),
@@ -107,6 +108,32 @@ impl ToolHandler for PatchHandler {
         }
         Ok(result.into())
     }
+}
+
+fn format_patch_content(
+    header: &str,
+    changes: &[astrcode_extension_sdk::host::HostWorkspacePatchChange],
+) -> String {
+    if changes.is_empty() {
+        return header.to_owned();
+    }
+    let mut lines = Vec::with_capacity(changes.len() + 1);
+    lines.push(header.to_owned());
+    for change in changes {
+        let kind = kind_name(change.kind);
+        if let Some(error) = &change.error {
+            lines.push(format!("- FAILED ({kind}) {}: {error}", change.path));
+        } else if change.applied {
+            if change.summary.trim().is_empty() {
+                lines.push(format!("- {kind} {}", change.path));
+            } else {
+                lines.push(format!("- {kind} {}: {}", change.path, change.summary));
+            }
+        } else {
+            lines.push(format!("- skipped ({kind}) {}", change.path));
+        }
+    }
+    lines.join("\n")
 }
 
 const fn kind_name(kind: HostWorkspacePatchChangeKind) -> &'static str {
@@ -140,5 +167,39 @@ pub(super) fn definition() -> ToolDefinition {
             "required": ["patch"],
             "additionalProperties": false
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_extension_sdk::host::HostWorkspacePatchChange;
+
+    use super::*;
+
+    #[test]
+    fn format_patch_content_surfaces_per_file_errors_and_summaries() {
+        let rendered = format_patch_content(
+            "patch: no files changed (1 of 2 file(s) failed validation)",
+            &[
+                HostWorkspacePatchChange {
+                    kind: HostWorkspacePatchChangeKind::Updated,
+                    path: "src/ok.rs".into(),
+                    applied: false,
+                    summary: "+1 -1".into(),
+                    error: None,
+                },
+                HostWorkspacePatchChange {
+                    kind: HostWorkspacePatchChangeKind::Updated,
+                    path: "src/fail.rs".into(),
+                    applied: false,
+                    summary: String::new(),
+                    error: Some("hunk 1 context mismatch at line 42".into()),
+                },
+            ],
+        );
+        assert!(
+            rendered.contains("FAILED (updated) src/fail.rs: hunk 1 context mismatch at line 42")
+        );
+        assert!(rendered.contains("skipped (updated) src/ok.rs"));
     }
 }

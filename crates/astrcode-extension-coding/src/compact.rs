@@ -12,6 +12,9 @@ use astrcode_extension_sdk::{
 };
 
 const READ_TOOL_NAME: &str = "read";
+const EDIT_TOOL_NAME: &str = "edit";
+const WRITE_TOOL_NAME: &str = "write";
+const PATCH_TOOL_NAME: &str = "patch";
 const COMPACT_PRIORITY: i32 = 50;
 
 pub(super) fn register(registrar: &mut Registrar) {
@@ -26,7 +29,7 @@ struct CodingPreCompactHandler;
 #[async_trait::async_trait]
 impl PreCompactHandler for CodingPreCompactHandler {
     async fn handle(&self, ctx: PreCompactContext) -> Result<PreCompactResult, ExtensionError> {
-        let paths = recent_successful_read_paths(ctx.source_messages(), ctx.retained_file_limit());
+        let paths = recent_successful_file_paths(ctx.source_messages(), ctx.retained_file_limit());
         if paths.is_empty() {
             return Ok(PreCompactResult::Allow);
         }
@@ -52,8 +55,8 @@ impl PreCompactHandler for CodingPreCompactHandler {
     }
 }
 
-fn recent_successful_read_paths(messages: &[LlmMessage], limit: usize) -> Vec<String> {
-    let mut calls = HashMap::new();
+fn recent_successful_file_paths(messages: &[LlmMessage], limit: usize) -> Vec<String> {
+    let mut calls: HashMap<&str, Vec<String>> = HashMap::new();
     let mut successful_paths = Vec::new();
 
     for message in messages {
@@ -69,15 +72,41 @@ fn recent_successful_read_paths(messages: &[LlmMessage], limit: usize) -> Vec<St
                     else {
                         continue;
                     };
-                    if name == READ_TOOL_NAME
-                        && let Some(path) =
-                            arguments.get("path").and_then(serde_json::Value::as_str)
-                    {
-                        calls.insert(call_id.as_str(), path);
+                    match name.as_str() {
+                        READ_TOOL_NAME | EDIT_TOOL_NAME | WRITE_TOOL_NAME => {
+                            if let Some(path) =
+                                arguments.get("path").and_then(serde_json::Value::as_str)
+                            {
+                                calls.insert(call_id.as_str(), vec![path.to_owned()]);
+                            }
+                        },
+                        PATCH_TOOL_NAME => {
+                            if let Some(patch) =
+                                arguments.get("patch").and_then(serde_json::Value::as_str)
+                                && let Ok(entries) =
+                                    astrcode_extension_sdk::host::analyze_unified_diff_paths(patch)
+                            {
+                                let paths: Vec<String> = entries
+                                    .into_iter()
+                                    .filter_map(|entry| entry.new_path.or(entry.old_path))
+                                    .collect();
+                                if !paths.is_empty() {
+                                    calls.insert(call_id.as_str(), paths);
+                                }
+                            }
+                        },
+                        _ => {},
                     }
                 }
             },
             LlmRole::Tool => {
+                let is_file_tool = matches!(
+                    message.name.as_deref(),
+                    Some(READ_TOOL_NAME | EDIT_TOOL_NAME | WRITE_TOOL_NAME | PATCH_TOOL_NAME)
+                );
+                if !is_file_tool {
+                    continue;
+                }
                 for content in &message.content {
                     let LlmContent::ToolResult {
                         tool_call_id,
@@ -87,10 +116,8 @@ fn recent_successful_read_paths(messages: &[LlmMessage], limit: usize) -> Vec<St
                     else {
                         continue;
                     };
-                    if message.name.as_deref() == Some(READ_TOOL_NAME)
-                        && let Some(path) = calls.get(tool_call_id.as_str())
-                    {
-                        successful_paths.push((*path).to_string());
+                    if let Some(paths) = calls.get(tool_call_id.as_str()) {
+                        successful_paths.extend(paths.iter().cloned());
                     }
                 }
             },
@@ -115,13 +142,13 @@ mod tests {
 
     use super::*;
 
-    fn read_call(call_id: &str, path: &str) -> LlmMessage {
+    fn file_call(tool_name: &str, call_id: &str, path: &str) -> LlmMessage {
         LlmMessage {
             role: LlmRole::Assistant,
             content: vec![LlmContent::ToolCall {
                 provider_call_id: None,
                 call_id: call_id.into(),
-                name: READ_TOOL_NAME.into(),
+                name: tool_name.into(),
                 arguments: json!({ "path": path }),
                 raw_arguments: None,
             }],
@@ -131,20 +158,20 @@ mod tests {
     }
 
     #[test]
-    fn recent_paths_require_success_and_keep_latest_unique_order() {
+    fn recent_paths_require_success_and_include_read_edit_write_in_latest_unique_order() {
         let messages = vec![
-            read_call("one", "src/one.rs"),
+            file_call(READ_TOOL_NAME, "one", "src/one.rs"),
             LlmMessage::tool(READ_TOOL_NAME, "one", "old", false),
-            read_call("bad", "src/bad.rs"),
+            file_call(READ_TOOL_NAME, "bad", "src/bad.rs"),
             LlmMessage::tool(READ_TOOL_NAME, "bad", "error", true),
-            read_call("again", "src/one.rs"),
-            LlmMessage::tool(READ_TOOL_NAME, "again", "new", false),
-            read_call("two", "src/two.rs"),
-            LlmMessage::tool(READ_TOOL_NAME, "two", "ok", false),
+            file_call(EDIT_TOOL_NAME, "again", "src/one.rs"),
+            LlmMessage::tool(EDIT_TOOL_NAME, "again", "edited", false),
+            file_call(WRITE_TOOL_NAME, "two", "src/two.rs"),
+            LlmMessage::tool(WRITE_TOOL_NAME, "two", "written", false),
         ];
 
         assert_eq!(
-            recent_successful_read_paths(&messages, 2),
+            recent_successful_file_paths(&messages, 2),
             ["src/one.rs", "src/two.rs"]
         );
     }

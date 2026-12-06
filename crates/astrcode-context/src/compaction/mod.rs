@@ -25,10 +25,15 @@ mod parse;
 mod plan;
 mod post_compact;
 mod prompt;
+pub mod prune;
 
 use parse::{CompactParseError, parse_compact_output};
 use plan::{CompactPromptMode, PreparedCompactInput, visible_message_text};
 pub use post_compact::append_compact_retained_context;
+pub use prune::{
+    MICRO_COMPACT_MIN_SAVINGS_CHARS, MICRO_COMPACT_TRIGGER_RATIO, ToolResultPrunePolicy,
+    ToolResultPruneReport, micro_compact_cutoff, prune_tool_results_before,
+};
 
 use crate::{
     CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions,

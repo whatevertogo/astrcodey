@@ -4,8 +4,12 @@ use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc};
 
 use astrcode_core::{
     config::SessionModelOverride,
-    event::{DurableEvent, DurableEventPayload, ParentSessionRef, SessionStarted},
+    event::{
+        ContextTokenAnchor, DurableEvent, DurableEventPayload, ParentSessionRef,
+        PersistedSystemPrompt, SessionStarted,
+    },
     hooks::LifecycleEvent,
+    llm::{TranscriptMessage, collect_message_blob_ids},
     tool::SessionToolSelection,
     types::*,
 };
@@ -168,6 +172,16 @@ pub(crate) async fn resolve_effective_tool_selection(
     Ok(selection)
 }
 
+/// 子会话从父会话继承已完成上下文前缀时的种子数据（用于 `fork_context` 共享 KV 缓存）。
+pub struct ChildForkSeed {
+    pub source_session_id: SessionId,
+    pub source_cursor: Cursor,
+    pub first_user_message: Option<String>,
+    pub messages: Vec<TranscriptMessage>,
+    pub activated_deferred_tools: Vec<String>,
+    pub input_token_anchor: Option<ContextTokenAnchor>,
+}
+
 /// 创建子会话所需的参数。
 pub struct SpawnChildParams {
     pub working_dir: String,
@@ -179,6 +193,8 @@ pub struct SpawnChildParams {
     pub tool_selection: Option<SessionToolSelection>,
     pub source_extension: Option<String>,
     pub tool_call_id: Option<ToolCallId>,
+    pub initial_system_prompt: Option<PersistedSystemPrompt>,
+    pub fork_seed: Option<ChildForkSeed>,
 }
 
 impl Session {
@@ -253,6 +269,8 @@ impl Session {
             tool_selection,
             source_extension,
             tool_call_id,
+            initial_system_prompt,
+            fork_seed,
         } = params;
         let child_runtime = self.child_runtime(&child_sid);
         let creation = child_runtime.begin_creation();
@@ -264,7 +282,7 @@ impl Session {
             tool_selection: tool_selection.clone(),
             source_extension,
             extra_system_prompt,
-            initial_system_prompt: None,
+            initial_system_prompt,
             runtime: Arc::clone(&child_runtime),
             runtime_services: Arc::clone(&self.runtime_services),
         })
@@ -292,6 +310,56 @@ impl Session {
                 return Err(error);
             },
         };
+
+        if let Some(seed) = fork_seed {
+            if !seed.activated_deferred_tools.is_empty()
+                && let Err(error) = child
+                    .emit_durable(
+                        None,
+                        DurableEventPayload::DeferredToolsActivated {
+                            call_id: None,
+                            tool_names: seed.activated_deferred_tools,
+                        },
+                    )
+                    .await
+            {
+                self.compensate_failed_child_creation(&child, &child_sid, &error, false)
+                    .await;
+                return Err(error);
+            }
+
+            let referenced_blobs = collect_message_blob_ids(&seed.messages);
+            if !referenced_blobs.is_empty()
+                && let Err(error) = self
+                    .runtime
+                    .store()
+                    .copy_session_blobs(&seed.source_session_id, &child_sid, &referenced_blobs)
+                    .await
+            {
+                let session_error = SessionError::from(error);
+                self.compensate_failed_child_creation(&child, &child_sid, &session_error, false)
+                    .await;
+                return Err(session_error);
+            }
+
+            if let Err(error) = child
+                .emit_durable(
+                    None,
+                    DurableEventPayload::SessionForked {
+                        source_session_id: seed.source_session_id,
+                        source_cursor: seed.source_cursor,
+                        first_user_message: seed.first_user_message,
+                        messages: seed.messages,
+                        input_token_anchor: seed.input_token_anchor,
+                    },
+                )
+                .await
+            {
+                self.compensate_failed_child_creation(&child, &child_sid, &error, false)
+                    .await;
+                return Err(error);
+            }
+        }
 
         // 父链接是 child 进入父投影的持久可见边界；初始化失败时不能留下 Running 链接。
         if let Err(error) = child

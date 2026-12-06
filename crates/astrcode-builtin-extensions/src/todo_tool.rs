@@ -5,11 +5,12 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest},
     extension::{
-        Extension, ExtensionCall, ExtensionCapability, ExtensionError, ExtensionManifest,
-        ExtensionPaths, HookMode, PostToolUseContext, PostToolUseHandler, PostToolUseResult,
-        PreparedProviderContribution, PreparedProviderEffect, ProviderContext,
-        ProviderContributionHandler, ProviderContributionId, ProviderSettlementContext, Registrar,
-        ToolContext, ToolHandler, ToolPlanContext,
+        CompactContributions, CompactRetainedContext, Extension, ExtensionCall,
+        ExtensionCapability, ExtensionError, ExtensionManifest, ExtensionPaths, HookMode,
+        PostToolUseContext, PostToolUseHandler, PostToolUseResult, PreCompactContext,
+        PreCompactHandler, PreCompactResult, PreparedProviderContribution, PreparedProviderEffect,
+        ProviderContext, ProviderContributionHandler, ProviderContributionId,
+        ProviderSettlementContext, Registrar, ToolContext, ToolHandler, ToolPlanContext,
     },
     time::format_rfc3339,
     tool::{
@@ -56,6 +57,7 @@ impl Extension for TodoToolExtension {
             .description("Progress todo list extension")
             .capability(ExtensionCapability::ProviderRequest)
             .capability(ExtensionCapability::ToolIntercept)
+            .capability(ExtensionCapability::SessionHistory)
             .build()
     }
 
@@ -67,6 +69,7 @@ impl Extension for TodoToolExtension {
         );
         reg.on_provider_contribution(0, Arc::new(TodoReminderHandler));
         reg.on_post_tool_use(HookMode::Blocking, 0, Arc::new(TodoPostToolUseHandler));
+        reg.on_pre_compact(40, Arc::new(TodoPreCompactHandler));
     }
 }
 
@@ -137,6 +140,45 @@ impl PostToolUseHandler for TodoPostToolUseHandler {
         }
         Ok(PostToolUseResult::Allow)
     }
+}
+
+struct TodoPreCompactHandler;
+
+#[async_trait::async_trait]
+impl PreCompactHandler for TodoPreCompactHandler {
+    async fn handle(&self, ctx: PreCompactContext) -> Result<PreCompactResult, ExtensionError> {
+        let root = todo_root(ctx.paths())?;
+        let items = ProgressListStore::new(root)
+            .load_items()
+            .await
+            .map_err(ExtensionError::Internal)?;
+        if items.is_empty() {
+            return Ok(PreCompactResult::Allow);
+        }
+        Ok(PreCompactResult::Contributions(CompactContributions {
+            instructions: Vec::new(),
+            retained_context: vec![CompactRetainedContext::Note {
+                title: "Session Todo List".into(),
+                body: format_todos_for_compact(&items),
+            }],
+        }))
+    }
+}
+
+fn format_todos_for_compact(items: &[ProgressItem]) -> String {
+    items
+        .iter()
+        .map(|item| {
+            let status = status_label(item.status);
+            let executor = match (&item.executor, item.agent_type.as_deref()) {
+                (TodoExecutor::SubAgent, Some(agent_type)) => format!(" [agent:{agent_type}]"),
+                (TodoExecutor::SubAgent, None) => " [agent]".to_owned(),
+                (TodoExecutor::MainAgent, _) => String::new(),
+            };
+            format!("- [{status}]{executor} {}", item.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn todo_root(paths: &ExtensionPaths) -> Result<PathBuf, ExtensionError> {
@@ -982,5 +1024,28 @@ mod tests {
             properties["content"]["description"].as_str().unwrap(),
             "Imperative form."
         );
+    }
+
+    #[test]
+    fn format_todos_for_compact_preserves_status_and_executor() {
+        let items = vec![
+            item(
+                "Audit compaction",
+                "Auditing compaction",
+                ProgressStatus::Completed,
+            ),
+            ProgressItem {
+                content: "Review security boundary".into(),
+                active_form: "Reviewing security boundary".into(),
+                status: ProgressStatus::InProgress,
+                executor: TodoExecutor::SubAgent,
+                agent_type: Some("reviewer".into()),
+                mode: Some(StepMode::Parallel),
+                metadata: BTreeMap::new(),
+            },
+        ];
+        let rendered = format_todos_for_compact(&items);
+        assert!(rendered.contains("- [completed] Audit compaction"));
+        assert!(rendered.contains("- [in_progress] [agent:reviewer] Review security boundary"));
     }
 }

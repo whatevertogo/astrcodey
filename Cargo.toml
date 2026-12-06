@@ -16,6 +16,7 @@ members = [
     "crates/astrcode-builtin-extensions",
     "crates/astrcode-extension-ask-user",
     "crates/astrcode-extension-coding",
+    "crates/astrcode-extension-lsp",
     "crates/astrcode-extension-mcp",
     "crates/astrcode-extension-memory",
     "crates/astrcode-extension-mode",

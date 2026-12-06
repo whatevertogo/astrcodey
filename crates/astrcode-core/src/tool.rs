@@ -688,6 +688,10 @@ pub struct CreateSessionRequest {
     pub ephemeral: bool,
     /// 触发创建子 session 的工具调用 ID。
     pub tool_call_id: Option<String>,
+    /// 是否继承父 session 已完成的对话前缀（共享 KV cache，用于深度上下文派生）。
+    pub fork_context: bool,
+    /// 可选工作目录覆盖（如独立 Git worktree）；`None` 时继承父 session 工作目录。
+    pub working_dir: Option<String>,
 }
 
 /// 创建成功后返回的句柄。

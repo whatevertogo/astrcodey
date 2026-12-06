@@ -195,7 +195,8 @@ First-party extensions are wired through [`astrcode-bundled-extensions`](crates/
 
 | Extension | Crate | Description |
 |---|---|---|
-| **Coding** | `astrcode-extension-coding` | Nine first-party workspace and supervised shell tools (`read`, `read_tool_result`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `shell_poll`) |
+| **Coding** | `astrcode-extension-coding` | Ten first-party workspace and supervised shell tools (`read`, `read_tool_result`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `shell_poll`, `shell_session`) |
+| **LSP** | `astrcode-extension-lsp` | Semantic code intelligence (`lsp`: definition, references, hover, document/workspace symbols, diagnostics) over stdio LSP servers |
 | **Agent Tools** | `astrcode-builtin-extensions` (`agent_tools`) | Sub-agent delegation, agent discovery |
 | **MCP** | `astrcode-extension-mcp` | MCP protocol client with persistent process pool, background pre-warm, inflight merge |
 | **Skill** | `astrcode-builtin-extensions` (`skill`) | Slash-command skill discovery and dispatch |
@@ -377,7 +378,8 @@ The Cargo workspace under [`crates/`](crates/) contains **23 crates**, plus [`sr
 | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R subprocess worker runtime hosting `astrcode-extension-sdk` `Extension` implementations over stdio |
 | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | Consolidated lightweight pure-SDK built-in extensions (`agent_tools`, `goal`, `skill`, `todo_tool`) |
 | [`astrcode-extension-ask-user`](crates/astrcode-extension-ask-user) | Structured interactive user prompts (`askUser`) with pending state recovery |
-| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Nine first-party tools—read, read_tool_result, write, edit, patch, glob, grep, shell, and shell_poll—using only SDK host capabilities |
+| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | Ten first-party tools—read, read_tool_result, write, edit, patch, glob, grep, shell, shell_poll, and shell_session—using only SDK host capabilities |
+| [`astrcode-extension-lsp`](crates/astrcode-extension-lsp) | Pure-SDK Language Server Protocol client (`lsp`: definition, references, hover, symbols, diagnostics) over stdio |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP client: stdio/HTTP transports, persistent process pool, pre-warm, and health checks |
 | [`astrcode-extension-memory`](crates/astrcode-extension-memory) | Project-scoped markdown memory (disabled by default) |
 | [`astrcode-extension-mode`](crates/astrcode-extension-mode) | Agent running mode switching (Code / Plan), plan artifact persistence, keybinding & status item registration |

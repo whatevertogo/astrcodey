@@ -46,6 +46,13 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
         factory: astrcode_extension_coding::extension,
         validate_config: astrcode_extension_coding::validate_config,
     },
+    #[cfg(feature = "lsp")]
+    BundledExtensionSpec {
+        id: "astrcode-lsp",
+        default_enabled: true,
+        factory: astrcode_extension_lsp::extension,
+        validate_config: astrcode_extension_lsp::validate_config,
+    },
     #[cfg(feature = "agent-tools")]
     BundledExtensionSpec {
         id: "astrcode-agent-tools",
@@ -313,6 +320,20 @@ mod tests {
                 "astrcode-coding",
                 serde_json::json!({ "shellTimeoutSecs": 180 }),
                 serde_json::json!({ "shellTimeoutSecs": 0 }),
+            ),
+            #[cfg(feature = "lsp")]
+            (
+                "astrcode-lsp",
+                serde_json::json!({
+                    "servers": {
+                        "rust": { "command": "rust-analyzer", "args": [], "extensions": ["rs"] }
+                    }
+                }),
+                serde_json::json!({
+                    "servers": {
+                        "rust": { "command": "" }
+                    }
+                }),
             ),
             #[cfg(feature = "memory")]
             (

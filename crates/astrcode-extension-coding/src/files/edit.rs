@@ -86,10 +86,39 @@ impl ToolHandler for EditHandler {
                 serde_json::json!(output.replacements),
             ),
         ]));
-        Ok(ToolResult::success(format!("Edited {}", output.path))
-            .with_metadata(metadata)
-            .into())
+        let content = format_edit_summary(&output);
+        Ok(ToolResult::success(content).with_metadata(metadata).into())
     }
+}
+
+const MAX_INLINE_EDIT_DIFF_CHARS: usize = 4_000;
+
+fn format_edit_summary(output: &astrcode_extension_sdk::host::HostWorkspaceEditOutput) -> String {
+    let mut summary = format!(
+        "Edited {} ({} replacement{}, +{} / -{})",
+        output.path,
+        output.replacements,
+        if output.replacements == 1 { "" } else { "s" },
+        output.change.insertions,
+        output.change.deletions,
+    );
+    if let Some(diff) = output
+        .change
+        .unified_diff
+        .as_deref()
+        .map(str::trim)
+        .filter(|diff| !diff.is_empty())
+    {
+        let excerpt: String = diff.chars().take(MAX_INLINE_EDIT_DIFF_CHARS).collect();
+        let truncated =
+            diff.chars().count() > MAX_INLINE_EDIT_DIFF_CHARS || output.change.diff_truncated;
+        summary.push_str("\n\n");
+        summary.push_str(&excerpt);
+        if truncated {
+            summary.push_str("\n[diff excerpt truncated]");
+        }
+    }
+    summary
 }
 
 fn validate(args: &EditArgs) -> Result<(), ExtensionError> {
@@ -221,5 +250,27 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn edit_summary_includes_replacement_counts_and_diff_excerpt() {
+        let output = astrcode_extension_sdk::host::HostWorkspaceEditOutput {
+            path: "src/lib.rs".into(),
+            operation_count: 1,
+            replacements: 2,
+            change: astrcode_extension_sdk::host::HostWorkspaceTextChange {
+                old_bytes: Some(20),
+                new_bytes: 24,
+                unified_diff: Some(
+                    "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                ),
+                insertions: 1,
+                deletions: 1,
+                diff_truncated: false,
+            },
+        };
+        let rendered = format_edit_summary(&output);
+        assert!(rendered.contains("Edited src/lib.rs (2 replacements, +1 / -1)"));
+        assert!(rendered.contains("-old\n+new"));
     }
 }

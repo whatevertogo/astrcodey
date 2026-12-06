@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, path::Path};
 use astrcode_extension_sdk::{
     WireErrorCode,
     extension::{ExtensionCall, ExtensionError, ToolContext, ToolHandler, ToolPlanContext},
-    host::{HOST_WORKSPACE_MAX_FILE_BYTES, HostWorkspaceReadOutput, HostWorkspaceReadRequest},
+    host::{
+        HOST_WORKSPACE_MAX_FILE_BYTES, HostWorkspaceListRequest, HostWorkspaceReadOutput,
+        HostWorkspaceReadRequest,
+    },
     hostpaths::resolve_path,
     tool::{
         ReadToolInlinePayload, ResourceAccess, ToolDefinition, ToolExecutionResult, ToolOrigin,
@@ -16,6 +19,8 @@ use crate::invalid_input;
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
 const MAX_RETURNED_CHARS: usize = 30_000;
+const DIRECTORY_LIST_DEPTH: usize = 2;
+const DIRECTORY_LIST_LIMIT: usize = 200;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -26,9 +31,20 @@ struct ReadArgs {
     #[serde(default)]
     char_offset: Option<usize>,
     #[serde(default)]
+    start_line: Option<usize>,
+    #[serde(default)]
     offset: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+impl ReadArgs {
+    fn effective_line_offset(&self) -> usize {
+        self.start_line
+            .map(|line| line.saturating_sub(1))
+            .or(self.offset)
+            .unwrap_or(0)
+    }
 }
 
 pub(super) struct ReadHandler;
@@ -69,19 +85,28 @@ async fn read_workspace(
     context: &ToolContext,
     args: &ReadArgs,
 ) -> Result<ToolResult, ExtensionError> {
-    let output = match context
-        .host()
-        .workspace()?
+    let workspace = context.host().workspace()?;
+    let output = match workspace
         .read(HostWorkspaceReadRequest {
             path: args.path.clone(),
             max_bytes: Some(HOST_WORKSPACE_MAX_FILE_BYTES as u64),
-            line_offset: args.offset.unwrap_or(0),
+            line_offset: args.effective_line_offset(),
             line_limit: args.limit,
         })
         .await
     {
         Ok(output) => output,
         Err(error) if error.code_enum() == Some(WireErrorCode::InvalidInput) => {
+            if let Ok(listed) = workspace
+                .list(HostWorkspaceListRequest {
+                    path: args.path.clone(),
+                    depth: DIRECTORY_LIST_DEPTH,
+                    limit: Some(DIRECTORY_LIST_LIMIT),
+                })
+                .await
+            {
+                return Ok(render_directory_listing(listed));
+            }
             return Ok(
                 ToolResult::error(error.message).with_metadata(BTreeMap::from([(
                     "path".into(),
@@ -162,8 +187,9 @@ fn render_text(
             "\n\n[Output truncated. Continue with read using charOffset={next_char_offset}.]"
         ));
     } else if let Some(next_line_offset) = next_line_offset {
+        let next_start_line = next_line_offset.saturating_add(1);
         content.push_str(&format!(
-            "\n\n[More lines are available. Continue with read using offset={next_line_offset} \
+            "\n\n[More lines are available. Continue with read using startLine={next_start_line} \
              and charOffset=0.]"
         ));
     }
@@ -172,8 +198,16 @@ fn render_text(
         ("bytes".into(), serde_json::json!(bytes)),
         ("totalLines".into(), serde_json::json!(total_lines)),
         ("shownLines".into(), serde_json::json!(returned_lines)),
+        (
+            "startLine".into(),
+            serde_json::json!(line_offset.saturating_add(1)),
+        ),
         ("offset".into(), serde_json::json!(line_offset)),
         ("nextOffset".into(), serde_json::json!(next_line_offset)),
+        (
+            "nextStartLine".into(),
+            serde_json::json!(next_line_offset.map(|value| value.saturating_add(1))),
+        ),
         ("charOffset".into(), serde_json::json!(char_offset)),
         ("maxChars".into(), serde_json::json!(max_chars)),
         ("returnedChars".into(), serde_json::json!(returned_chars)),
@@ -188,6 +222,40 @@ fn render_text(
         ),
         ("lineTruncated".into(), serde_json::json!(has_more_lines)),
         ("charTruncated".into(), serde_json::json!(char_more)),
+    ]))
+}
+
+fn render_directory_listing(
+    listed: astrcode_extension_sdk::host::HostWorkspaceListOutput,
+) -> ToolResult {
+    let mut lines = Vec::with_capacity(listed.entries.len() + 2);
+    lines.push(format!(
+        "Directory listing for {} (depth={DIRECTORY_LIST_DEPTH}, {} entries):",
+        listed.path, listed.returned_entries
+    ));
+    for entry in &listed.entries {
+        if entry.kind == "directory" {
+            lines.push(format!("{}/", entry.path));
+        } else if let Some(bytes) = entry.bytes {
+            lines.push(format!("{} ({bytes} B)", entry.path));
+        } else {
+            lines.push(entry.path.clone());
+        }
+    }
+    if listed.truncated {
+        lines.push(
+            "\n[Listing truncated; use `glob` or `read` on a subdirectory to narrow scope.]"
+                .to_owned(),
+        );
+    }
+    ToolResult::success(lines.join("\n")).with_metadata(BTreeMap::from([
+        ("path".into(), serde_json::json!(listed.path)),
+        ("fileType".into(), serde_json::json!("directory")),
+        (
+            "returnedEntries".into(),
+            serde_json::json!(listed.returned_entries),
+        ),
+        ("truncated".into(), serde_json::json!(listed.truncated)),
     ]))
 }
 
@@ -214,6 +282,18 @@ fn validate(args: &ReadArgs) -> Result<(), ExtensionError> {
             "follow the read tool parameter schema",
         ));
     }
+    if args.start_line == Some(0) {
+        return Err(invalid_input(
+            "startLine must be at least 1",
+            "startLine is 1-based to match displayed line numbers; use offset for 0-based indexing",
+        ));
+    }
+    if args.start_line.is_some() && args.offset.is_some() {
+        return Err(invalid_input(
+            "use either startLine or offset, not both",
+            "prefer startLine (1-based) to match displayed line numbers",
+        ));
+    }
     if args.limit == Some(0) {
         return Err(invalid_input(
             "limit must be greater than zero",
@@ -227,10 +307,12 @@ pub(super) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "read".into(),
         description: concat!(
-            "Read a file with line numbers. MUST `read` before `edit`.\n\n",
+            "Read a file with 1-based line numbers, or list a directory (2 levels). MUST `read` \
+             before `edit`.\n\n",
             "When NOT to use:\n- Repo-wide content search → `grep` first\n\n",
             "Tips:\n- Use `read_tool_result` for a persisted result artifact ID\n",
-            "- Copy text without line-number prefixes; paginate large files via parameters."
+            "- Copy text without line-number prefixes; paginate large files via `startLine` \
+             (1-based) and `limit`."
         )
         .into(),
         strict: true,
@@ -238,11 +320,11 @@ pub(super) fn definition() -> ToolDefinition {
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Workspace file path." },
+                "path": { "type": "string", "description": "Workspace file or directory path." },
                 "maxChars": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "Maximum returned characters." },
                 "charOffset": { "type": "integer", "minimum": 0, "description": "Character offset for pagination." },
-                "offset": { "type": "integer", "minimum": 0, "description": "Start line, zero based." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines from offset." }
+                "startLine": { "type": "integer", "minimum": 1, "description": "Start line, 1-based (matches displayed line numbers)." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines to return." }
             },
             "required": ["path"],
             "additionalProperties": false
@@ -273,5 +355,35 @@ mod tests {
         assert!(message.contains("maxBytes"));
         assert!(hint.contains("maxChars"));
         assert!(hint.contains("read_tool_result"));
+    }
+
+    #[test]
+    fn start_line_is_one_based_and_mutually_exclusive_with_offset() {
+        let one_based = ReadArgs {
+            path: "src/lib.rs".into(),
+            max_chars: None,
+            char_offset: None,
+            start_line: Some(10),
+            offset: None,
+            limit: Some(5),
+        };
+        assert!(validate(&one_based).is_ok());
+        assert_eq!(one_based.effective_line_offset(), 9);
+
+        let zero_start = ReadArgs {
+            start_line: Some(0),
+            ..one_based
+        };
+        assert!(validate(&zero_start).is_err());
+
+        let both = ReadArgs {
+            path: "src/lib.rs".into(),
+            max_chars: None,
+            char_offset: None,
+            start_line: Some(1),
+            offset: Some(0),
+            limit: None,
+        };
+        assert!(validate(&both).is_err());
     }
 }

@@ -1608,6 +1608,8 @@ mod tests {
                 tool_selection: None,
                 source_extension: None,
                 tool_call_id: Some(ToolCallId::new("call-compensation")),
+                initial_system_prompt: None,
+                fork_seed: None,
             })
             .await
         {
@@ -1639,6 +1641,8 @@ mod tests {
                 tool_selection: None,
                 source_extension: None,
                 tool_call_id: Some(ToolCallId::new("call-sync-compensation")),
+                initial_system_prompt: None,
+                fork_seed: None,
             })
             .await
         {
@@ -1691,6 +1695,8 @@ mod tests {
                 tool_selection: None,
                 source_extension: None,
                 tool_call_id: Some(ToolCallId::new("call-lifecycle-compensation")),
+                initial_system_prompt: None,
+                fork_seed: None,
             })
             .await
         {
@@ -1924,6 +1930,8 @@ mod tests {
                 tool_selection: None,
                 source_extension: Some("test-extension".into()),
                 tool_call_id: Some(ToolCallId::new("nested-replay")),
+                initial_system_prompt: None,
+                fork_seed: None,
             })
             .await
             .unwrap();
@@ -2139,6 +2147,8 @@ mod tests {
                         tool_selection: None,
                         source_extension: None,
                         tool_call_id: Some(ToolCallId::new("call-aborted-child")),
+                        initial_system_prompt: None,
+                        fork_seed: None,
                     })
                     .await
             })
@@ -2296,6 +2306,8 @@ mod tests {
                     tool_selection: None,
                     source_extension: None,
                     tool_call_id: Some(ToolCallId::new("call-blocked-child")),
+                    initial_system_prompt: None,
+                    fork_seed: None,
                 })
                 .await
         });

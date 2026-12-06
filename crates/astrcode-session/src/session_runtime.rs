@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use astrcode_core::{
     config::ContextSettings,
@@ -207,6 +212,8 @@ pub struct SessionRuntimeState {
     file_observation_store: Arc<dyn FileObservationStore>,
     approvals: ApprovalRuntime,
     compact_circuit_breaker: Mutex<CompactCircuitBreaker>,
+    micro_compact_watermark: Mutex<Option<usize>>,
+    loaded_rule_files: Mutex<HashSet<PathBuf>>,
     creation: Mutex<SessionCreationState>,
     lifecycle_initialized: OnceCell<()>,
 }
@@ -318,6 +325,8 @@ impl SessionRuntimeState {
                 context.compact_circuit_breaker_threshold,
                 Duration::from_secs(context.compact_circuit_breaker_cooldown_secs),
             )),
+            micro_compact_watermark: Mutex::new(None),
+            loaded_rule_files: Mutex::new(HashSet::new()),
             creation: Mutex::new(SessionCreationState::Ready),
             lifecycle_initialized: OnceCell::new(),
         }
@@ -365,6 +374,28 @@ impl SessionRuntimeState {
 
     pub(crate) fn compact_circuit_breaker(&self) -> &Mutex<CompactCircuitBreaker> {
         &self.compact_circuit_breaker
+    }
+
+    pub(crate) fn micro_compact_watermark(&self) -> Option<usize> {
+        *self.micro_compact_watermark.lock()
+    }
+
+    pub(crate) fn advance_micro_compact_watermark(&self, cutoff: usize) {
+        let mut guard = self.micro_compact_watermark.lock();
+        let next = guard.map_or(cutoff, |existing| existing.max(cutoff));
+        *guard = Some(next);
+    }
+
+    pub(crate) fn clear_micro_compact_watermark(&self) {
+        *self.micro_compact_watermark.lock() = None;
+    }
+
+    pub(crate) fn mark_rule_file_loaded(&self, canonical_path: PathBuf) -> bool {
+        self.loaded_rule_files.lock().insert(canonical_path)
+    }
+
+    pub(crate) fn seed_loaded_rule_files(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.loaded_rule_files.lock().extend(paths);
     }
 
     /// Blocks [`Self::wait_for_creation`] until the returned guard commits or fails.

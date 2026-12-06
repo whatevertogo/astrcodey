@@ -118,6 +118,10 @@ impl ToolResultCommit {
         self.artifact_state = ToolResultArtifactState::Inline;
     }
 
+    pub(crate) fn append_content(&mut self, suffix: &str) {
+        self.result.content.push_str(suffix);
+    }
+
     pub(crate) fn block_by_hook(&mut self, reason: String) {
         if self.artifact_state == ToolResultArtifactState::Persisted {
             self.result.metadata.remove("artifactBytes");

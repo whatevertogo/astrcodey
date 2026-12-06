@@ -1,0 +1,14 @@
+[package]
+name = "astrcode-extension-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "First-party LSP code intelligence extension implemented purely through Extension Host capabilities"
+
+[dependencies]
+astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true }

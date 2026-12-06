@@ -4,6 +4,8 @@
 //! - `agent`: 派生子 Agent 执行委派任务
 
 mod agent;
+mod schema;
+mod worktree;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -23,7 +25,7 @@ use astrcode_extension_sdk::{
     },
     wire::session::{
         HostCreateSessionRequest, HostRecycleSessionRequest, HostSubmitTurnOutput,
-        HostSubmitTurnRequest,
+        HostSubmitTurnRequest, SessionToolSelectionDto,
     },
 };
 use serde::Deserialize;
@@ -46,6 +48,7 @@ impl Extension for AgentToolsExtension {
             .description("Subagent delegation extension")
             .capability(ExtensionCapability::SessionControl)
             .capability(ExtensionCapability::SessionHistory)
+            .capability(ExtensionCapability::ProcessSpawn)
             .build()
     }
 
@@ -95,11 +98,16 @@ const AGENT_TOOL_DESCRIPTION: &str =
      enough\n\nTips:\n- One focused subtask per call; pass the objective, scope, constraints, \
      acceptance criteria, and known anchors — do not copy the parent transcript\n- Multiple \
      agents can run concurrently; call `agent` multiple times in one turn for parallel \
-     execution\n- `waitForResult` (default true): when false, the agent runs in the background \
-     and completion arrives as `<background-agent-notification>` with `<output>` in a later turn \
-     (do not poll or re-run the task)";
+     execution\n- `forkContext` (default false): inherit the parent's completed conversation \
+     prefix (shares provider KV cache) for deep follow-up without re-reading context\n- \
+     `isolation`: set to `\"worktree\"` to run a write-capable subagent in its own detached Git \
+     worktree so parallel edits cannot collide\n- `outputSchema`: optional JSON Schema string for \
+     validated JSON output from synchronous subagents\n- `waitForResult` (default true): when \
+     false, the agent runs in the background and completion arrives as \
+     `<background-agent-notification>` with `<output>` in a later turn (do not poll or re-run the \
+     task)";
 
-const AGENT_TOOL_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string","description":"3-5 word task summary."},"prompt":{"type":"string","description":"Focused task packet: objective, scope, constraints, acceptance criteria, and known file/symbol anchors. Omit parent transcript and already-visible generic instructions."},"subagentType":{"type":"string","description":"Agent name from [Agents] section."},"model":{"type":"string","description":"Optional model override ('profile/model' or unambiguous model id). Omit to inherit the parent session model."},"waitForResult":{"type":"boolean","default":true,"description":"true: block until done. false: run in background, continue immediately."}},"required":["prompt","description"]}"#;
+const AGENT_TOOL_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string","description":"3-5 word task summary."},"prompt":{"type":"string","description":"Focused task packet: objective, scope, constraints, acceptance criteria, and known file/symbol anchors. Omit parent transcript and already-visible generic instructions."},"subagentType":{"type":"string","description":"Agent name from [Agents] section."},"model":{"type":"string","description":"Optional model override ('profile/model' or unambiguous model id). Omit to inherit the parent session model."},"waitForResult":{"type":"boolean","default":true,"description":"true: block until done. false: run in background, continue immediately."},"forkContext":{"type":"boolean","default":false,"description":"true: inherit the parent's completed conversation prefix (shares provider KV cache)."},"isolation":{"type":"string","enum":["none","worktree"],"description":"Optional workspace isolation: 'worktree' creates an isolated detached Git worktree for this subagent."},"outputSchema":{"type":"string","description":"Optional JSON-encoded JSON Schema object; validates the subagent's final JSON response (requires waitForResult=true)."}},"required":["prompt","description"],"additionalProperties":false}"#;
 const AGENT_TOOL_NAME: &str = "agent";
 
 fn agent_tool_definition() -> ToolDefinition {
@@ -111,6 +119,14 @@ fn agent_tool_definition() -> ToolDefinition {
         strict: true,
         origin: ToolOrigin::Bundled,
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentIsolation {
+    #[default]
+    None,
+    Worktree,
 }
 
 /// LLM tool call 参数类型。
@@ -125,6 +141,12 @@ struct AgentArgs {
     model: Option<String>,
     #[serde(default = "default_wait_for_result")]
     wait_for_result: bool,
+    #[serde(default)]
+    fork_context: bool,
+    #[serde(default)]
+    isolation: AgentIsolation,
+    #[serde(default)]
+    output_schema: Option<serde_json::Value>,
 }
 
 const fn default_wait_for_result() -> bool {
@@ -137,8 +159,20 @@ struct AgentToolHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for AgentToolHandler {
-    async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        Ok(ToolPlan::host(HostResource::Session))
+    async fn plan(&self, ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+        let uses_worktree = ctx
+            .raw_arguments()
+            .get("isolation")
+            .and_then(serde_json::Value::as_str)
+            == Some("worktree");
+        if uses_worktree {
+            Ok(ToolPlan::new([
+                astrcode_extension_sdk::tool::ResourceAccess::Host(HostResource::Session),
+                astrcode_extension_sdk::tool::ResourceAccess::Host(HostResource::Process),
+            ]))
+        } else {
+            Ok(ToolPlan::host(HostResource::Session))
+        }
     }
 
     async fn execute(
@@ -149,9 +183,31 @@ impl ToolHandler for AgentToolHandler {
             return Err(ExtensionError::NotFound(ctx.tool_name().into()));
         }
 
-        let working_dir = ctx.working_dir().to_string_lossy();
+        let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let agents = self.shared.get_or_discover(Some(&working_dir));
         let args: AgentArgs = ctx.arguments()?;
+
+        let parsed_output_schema = match &args.output_schema {
+            Some(raw) => {
+                if !args.wait_for_result {
+                    return Err(ExtensionError::invalid_input(
+                        "outputSchema requires waitForResult=true",
+                        Some(
+                            "set waitForResult=true when requesting schema-validated structured \
+                             output"
+                                .into(),
+                        ),
+                    ));
+                }
+                Some(schema::parse_output_schema(raw).map_err(|message| {
+                    ExtensionError::invalid_input(
+                        message,
+                        Some("pass a valid JSON Schema object encoded as a JSON string".into()),
+                    )
+                })?)
+            },
+            None => None,
+        };
 
         let matched = match args.subagent_type.as_deref() {
             None => {
@@ -186,27 +242,68 @@ impl ToolHandler for AgentToolHandler {
             .unwrap_or("inherit")
             .to_owned();
 
+        // 可选 Git worktree 隔离。
+        let active_worktree = if args.isolation == AgentIsolation::Worktree {
+            Some(worktree::SubagentWorktree::create(&ctx).await?)
+        } else {
+            None
+        };
+        let child_working_dir = active_worktree
+            .as_ref()
+            .map(|wt| wt.path().to_owned())
+            .unwrap_or_else(|| working_dir.clone());
+
+        let role_prompt = enhance_agent_prompt(&matched.body, &child_working_dir);
+        let preserves_parent_cache =
+            args.fork_context && active_worktree.is_none() && model_preference.is_none();
+        let repair_model_preference = model_preference.clone();
+
+        let mut user_prompt = if preserves_parent_cache {
+            // 保持父会话 frozen system prompt 字节完全一致以命中 KV cache，
+            // 将子 agent 角色规范放到首个 user turn 尾部。
+            format!(
+                "<subagent-role name=\"{}\">\n{role_prompt}\n</subagent-role>\n\n{}",
+                matched.name, args.prompt
+            )
+        } else {
+            args.prompt
+        };
+        if let Some(schema) = &parsed_output_schema {
+            user_prompt = schema::append_output_schema_instructions(&user_prompt, schema);
+        }
+
         let session_control = ctx.host().session_control()?;
 
         // 1. 创建子会话
-        let handle = session_control
+        let handle = match session_control
             .create_child(HostCreateSessionRequest {
                 name: matched.name.clone(),
-                system_prompt: Some(enhance_agent_prompt(&matched.body, &working_dir)),
+                system_prompt: (!preserves_parent_cache).then_some(role_prompt),
                 model_preference,
                 tool_selection: matched
                     .tool_selection
                     .clone()
                     .map(astrcode_extension_sdk::session::tool_selection_to_dto),
                 ephemeral: true,
+                fork_context: args.fork_context,
+                working_dir: active_worktree.as_ref().map(|wt| wt.path().to_owned()),
             })
-            .await?;
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some(wt) = &active_worktree {
+                    wt.cleanup_best_effort(&ctx).await;
+                }
+                return Err(error.into());
+            },
+        };
 
         // 2. 提交 turn
         let submit = session_control
             .submit_turn(HostSubmitTurnRequest {
                 target_session_id: handle.session_id.clone(),
-                user_prompt: args.prompt,
+                user_prompt,
                 wait_for_result: args.wait_for_result,
                 notify_parent_on_complete: if args.wait_for_result {
                     None
@@ -219,16 +316,20 @@ impl ToolHandler for AgentToolHandler {
                 recycle_on_complete: !args.wait_for_result,
             })
             .await;
-        if let Err(ref e) = submit
-            && let Err(recycle_err) = session_control
+        if let Err(ref e) = submit {
+            if let Err(recycle_err) = session_control
                 .recycle(HostRecycleSessionRequest::new(&handle.session_id))
                 .await
-        {
-            tracing::warn!(
-                child_session_id = %handle.session_id,
-                error = %recycle_err,
-                "failed to recycle child session after submit_turn error: {e}"
-            );
+            {
+                tracing::warn!(
+                    child_session_id = %handle.session_id,
+                    error = %recycle_err,
+                    "failed to recycle child session after submit_turn error: {e}"
+                );
+            }
+            if let Some(wt) = &active_worktree {
+                wt.cleanup_best_effort(&ctx).await;
+            }
         }
         let result = submit?;
 
@@ -238,11 +339,13 @@ impl ToolHandler for AgentToolHandler {
             ("agent_name", serde_json::json!(matched.name)),
             ("model", serde_json::json!(model_label)),
             ("wait_for_result", serde_json::json!(args.wait_for_result)),
+            ("fork_context", serde_json::json!(args.fork_context)),
         ]);
 
         match result {
-            HostSubmitTurnOutput::Completed { content } => {
-                // 同步路径：turn 完成后回收 ephemeral 子 session
+            HostSubmitTurnOutput::Completed { mut content } => {
+                // 同步路径：主子 turn 完成后立即回收 ephemeral 子 session（单次子会话完成后
+                // link 已处于 Completed 状态，不可再次 submit_turn）。
                 if let Err(e) = session_control
                     .recycle(HostRecycleSessionRequest::new(&handle.session_id))
                     .await
@@ -253,6 +356,134 @@ impl ToolHandler for AgentToolHandler {
                         "failed to recycle ephemeral child session"
                     );
                 }
+
+                let mut schema_validation_error: Option<String> = None;
+                if let Some(schema) = &parsed_output_schema {
+                    match schema::extract_and_validate_json(&content, schema) {
+                        Ok(valid) => {
+                            metadata.insert("structured_output".into(), valid);
+                        },
+                        Err(first_error) => {
+                            let repair_prompt =
+                                schema::build_repair_prompt(&content, &first_error, schema);
+                            // 派生一次性无工具修复子会话，保持单次子会话状态机不变式。
+                            match session_control
+                                .create_child(HostCreateSessionRequest {
+                                    name: format!("{}-schema-repair", matched.name),
+                                    system_prompt: Some(
+                                        "You reformat a previous assistant response into strict \
+                                         JSON matching the provided JSON Schema. Return ONLY \
+                                         valid JSON without prose or commentary."
+                                            .to_owned(),
+                                    ),
+                                    model_preference: repair_model_preference,
+                                    tool_selection: Some(SessionToolSelectionDto::no_tools()),
+                                    ephemeral: true,
+                                    fork_context: false,
+                                    working_dir: None,
+                                })
+                                .await
+                            {
+                                Ok(repair_handle) => {
+                                    let repair_result = session_control
+                                        .submit_turn(HostSubmitTurnRequest {
+                                            target_session_id: repair_handle.session_id.clone(),
+                                            user_prompt: repair_prompt,
+                                            wait_for_result: true,
+                                            notify_parent_on_complete: None,
+                                            recycle_on_complete: false,
+                                        })
+                                        .await;
+                                    if let Err(e) = session_control
+                                        .recycle(HostRecycleSessionRequest::new(
+                                            &repair_handle.session_id,
+                                        ))
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            child_session_id = %repair_handle.session_id,
+                                            error = %e,
+                                            "failed to recycle schema-repair child session"
+                                        );
+                                    }
+                                    match repair_result {
+                                        Ok(HostSubmitTurnOutput::Completed {
+                                            content: repaired,
+                                        }) => match schema::extract_and_validate_json(
+                                            &repaired, schema,
+                                        ) {
+                                            Ok(valid) => {
+                                                content = repaired;
+                                                metadata.insert("structured_output".into(), valid);
+                                            },
+                                            Err(second_error) => {
+                                                content = repaired;
+                                                schema_validation_error = Some(second_error);
+                                            },
+                                        },
+                                        Ok(HostSubmitTurnOutput::Backgrounded { .. }) => {
+                                            schema_validation_error = Some(first_error);
+                                        },
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                child_session_id = %repair_handle.session_id,
+                                                %error,
+                                                "schema-repair turn failed"
+                                            );
+                                            schema_validation_error = Some(first_error);
+                                        },
+                                    }
+                                },
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        "failed to create schema-repair child session"
+                                    );
+                                    schema_validation_error = Some(first_error);
+                                },
+                            }
+                        },
+                    }
+                }
+
+                if let Some(wt) = active_worktree {
+                    match wt.finalize(&ctx).await {
+                        Ok(outcome) => {
+                            metadata
+                                .insert("worktree_path".into(), serde_json::json!(outcome.path));
+                            metadata.insert(
+                                "worktree_removed_clean".into(),
+                                serde_json::json!(outcome.removed_clean),
+                            );
+                            if !outcome.removed_clean {
+                                content.push_str(&format!(
+                                    "\n\n---\nWorktree retained with changes: {}\nStatus:\n{}",
+                                    outcome.path, outcome.status
+                                ));
+                                if !outcome.diff_stat.is_empty() {
+                                    content
+                                        .push_str(&format!("\nDiff stat:\n{}", outcome.diff_stat));
+                                }
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to finalize subagent git worktree");
+                        },
+                    }
+                }
+
+                if let Some(error) = schema_validation_error {
+                    metadata.insert("schema_validation_error".into(), serde_json::json!(error));
+                    let mut result = ToolResult::success(format!(
+                        "outputSchema validation failed after retry ({error}). Raw subagent \
+                         response:\n\n{content}"
+                    ))
+                    .with_metadata(metadata);
+                    result.is_error = true;
+                    result.error = Some(error);
+                    return Ok(result.into());
+                }
+
                 Ok(ToolResult::success(content).with_metadata(metadata).into())
             },
             HostSubmitTurnOutput::Backgrounded {
@@ -261,10 +492,17 @@ impl ToolHandler for AgentToolHandler {
             } => {
                 metadata.insert("backgrounded".into(), serde_json::json!(true));
                 metadata.insert("task_id".into(), serde_json::json!(task_id));
+                let worktree_line = match &active_worktree {
+                    Some(wt) => {
+                        metadata.insert("worktree_path".into(), serde_json::json!(wt.path()));
+                        format!("\nworktree_path: {}", wt.path())
+                    },
+                    None => String::new(),
+                };
                 Ok(ToolResult::success(format!(
                     "task_id: {task_id}\nstatus: running\nchild_session_id: \
-                     {session_id}\nautomatic_notification: true\n\ndescription: {}\n\nnext_step: \
-                     Completion arrives automatically in a later turn as \
+                     {session_id}{worktree_line}\nautomatic_notification: true\n\ndescription: \
+                     {}\n\nnext_step: Completion arrives automatically in a later turn as \
                      `<background-agent-notification>` with `<output>` — do not poll or re-run \
                      the task.",
                     args.description.trim()

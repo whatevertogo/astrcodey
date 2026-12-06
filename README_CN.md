@@ -195,7 +195,8 @@ allowedChatIds = ["123456789"]
 
 | 扩展 | Crate | 说明 |
 |---|---|---|
-| **Coding** | `astrcode-extension-coding` | 9 个第一方工作区与受监管 shell 工具（`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`） |
+| **Coding** | `astrcode-extension-coding` | 10 个第一方工作区与受监管 shell 工具（`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`、`shell_session`） |
+| **LSP** | `astrcode-extension-lsp` | 纯 SDK 语言服务器代码智能工具（`lsp`：definition、references、hover、documentSymbol、workspaceSymbol、diagnostics） |
 | **Agent Tools** | `astrcode-builtin-extensions`（`agent_tools`） | 子 Agent 委派、Agent 发现 |
 | **MCP** | `astrcode-extension-mcp` | MCP 协议客户端（常驻进程池、后台预热、并发合并） |
 | **Skill** | `astrcode-builtin-extensions`（`skill`） | 斜杠命令技能发现与调度 |
@@ -377,7 +378,8 @@ Cargo workspace 在 [`crates/`](crates/) 下包含 **23 个 crate**，另有 [`s
 | [`astrcode-extensions`](crates/astrcode-extensions) | 宿主侧扩展生命周期、钩子分发、能力门控与磁盘 IPC 加载 |
 | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 子进程 worker 运行时，通过 stdio 承载 `astrcode-extension-sdk` 的 `Extension` 实现 |
 | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 合并 7 个轻量纯 SDK 内置扩展模块（`agent_tools`、`ask_user`、`goal`、`mode`、`session_commands`、`skill`、`todo_tool`） |
-| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | 只通过 SDK Host 能力实现的 9 个第一方工具：read、read_tool_result、write、edit、patch、glob、grep、shell、shell_poll |
+| [`astrcode-extension-coding`](crates/astrcode-extension-coding) | 只通过 SDK Host 能力实现的 10 个第一方工具：read、read_tool_result、write、edit、patch、glob、grep、shell、shell_poll、shell_session |
+| [`astrcode-extension-lsp`](crates/astrcode-extension-lsp) | 纯 SDK LSP 代码智能客户端（`lsp`：定义跳转、引用查找、类型悬停、符号大纲与诊断） |
 | [`astrcode-extension-mcp`](crates/astrcode-extension-mcp) | MCP 客户端：stdio/HTTP 传输、常驻进程池、预热与健康检查 |
 | [`astrcode-extension-memory`](crates/astrcode-extension-memory) | 项目作用域 Markdown 记忆（默认关闭） |
 | [`astrcode-extension-channels`](crates/astrcode-extension-channels) | Telegram 通道桥接（默认关闭） |

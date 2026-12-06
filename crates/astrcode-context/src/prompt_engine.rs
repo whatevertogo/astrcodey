@@ -15,7 +15,7 @@
 //! 采集最新 prompt 并冻结，避免对话中途重写 token 0 击穿 KV cache；fork 继承的 prompt
 //! 则始终保持创建时文本不变。
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, path::PathBuf};
 
 use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata};
 
@@ -23,7 +23,7 @@ mod prompt_files;
 mod provider_messages;
 mod tool_summary;
 
-pub use prompt_files::load_prompt_files;
+pub use prompt_files::{DiscoveredRuleFile, discover_nested_rule_files, load_prompt_files};
 pub(crate) use provider_messages::system_messages_from_prompt;
 
 /// 从宿主环境加载到的 prompt 文件内容。
@@ -32,6 +32,15 @@ pub struct PromptFiles {
     pub identity: Option<String>,
     pub user_rules: Option<String>,
     pub project_rules: Option<String>,
+    pub loaded_rule_paths: Vec<PathBuf>,
+}
+
+/// 轻量级 Git 工作区锚点（会话初始化时冻结，不破坏 KV 缓存）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitWorkspaceContext {
+    pub branch: Option<String>,
+    pub is_dirty: bool,
+    pub recent_commits: Vec<String>,
 }
 
 /// Prompt 渲染所需的结构化输入。
@@ -40,6 +49,8 @@ pub struct SystemPromptInput<'a> {
     pub working_dir: String,
     pub os: String,
     pub shell: String,
+    pub current_date: Option<String>,
+    pub git_context: Option<GitWorkspaceContext>,
     pub gh_cli_available: bool,
     pub identity: Option<String>,
     pub user_rules: Option<String>,
@@ -242,8 +253,33 @@ fn section_body<'a>(
                 "Working directory: {}\nOS: {}\nShell: {}",
                 input.working_dir, input.os, input.shell
             );
+            if let Some(date) = input
+                .current_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|date| !date.is_empty())
+            {
+                body.push_str(&format!("\nDate: {date}"));
+            }
             if input.gh_cli_available {
                 body.push_str("\nGitHub CLI (gh): available");
+            }
+            if let Some(git) = &input.git_context {
+                if let Some(branch) = git
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|branch| !branch.is_empty())
+                {
+                    let status = if git.is_dirty { "dirty" } else { "clean" };
+                    body.push_str(&format!("\nGit branch: {branch} ({status})"));
+                }
+                if !git.recent_commits.is_empty() {
+                    body.push_str("\nRecent commits:");
+                    for commit in &git.recent_commits {
+                        body.push_str(&format!("\n- {commit}"));
+                    }
+                }
             }
             Some(Cow::Owned(body))
         },
@@ -340,6 +376,8 @@ mod tests {
             working_dir: env!("CARGO_MANIFEST_DIR").to_string(),
             os: "windows".into(),
             shell: "powershell".into(),
+            current_date: None,
+            git_context: None,
             gh_cli_available: false,
             identity: None,
             user_rules: None,
@@ -381,6 +419,8 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
+            current_date: None,
+            git_context: None,
             gh_cli_available: false,
             identity: Some("custom identity".into()),
             user_rules: Some("test rules".into()),
@@ -484,6 +524,8 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
+            current_date: None,
+            git_context: None,
             gh_cli_available: false,
             identity: None,
             user_rules: None,
@@ -528,6 +570,8 @@ mod tests {
             working_dir: "/test".into(),
             os: "linux".into(),
             shell: "bash".into(),
+            current_date: None,
+            git_context: None,
             gh_cli_available: false,
             identity: None,
             user_rules: None,
@@ -565,6 +609,8 @@ mod tests {
             working_dir: "/one".into(),
             os: "linux".into(),
             shell: "bash".into(),
+            current_date: None,
+            git_context: None,
             gh_cli_available: false,
             identity: Some("stable identity".into()),
             user_rules: Some("stable user rules".into()),
@@ -613,5 +659,21 @@ mod tests {
                 "subagent scope must not load AGENTS.md rules"
             );
         }
+    }
+
+    #[test]
+    fn environment_renders_date_and_git_workspace_context() {
+        let mut prompt_input = input();
+        prompt_input.current_date = Some("2026-12-07".into());
+        prompt_input.git_context = Some(GitWorkspaceContext {
+            branch: Some("main".into()),
+            is_dirty: true,
+            recent_commits: vec!["ac70941b fix ci".into()],
+        });
+
+        let prompt = build_system_prompt(&prompt_input);
+        assert!(prompt.contains("Date: 2026-12-07"));
+        assert!(prompt.contains("Git branch: main (dirty)"));
+        assert!(prompt.contains("- ac70941b fix ci"));
     }
 }

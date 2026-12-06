@@ -835,6 +835,8 @@ async fn turn_hook_ordering_abort_cleanup_token_retry_and_subagent_spawn() {
             tool_selection: None,
             source_extension: None,
             tool_call_id: None,
+            initial_system_prompt: None,
+            fork_seed: None,
         })
         .await
         .unwrap();

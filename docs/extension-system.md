@@ -252,7 +252,8 @@ builder 的默认值没有 session、workspace、capability 或可用 backend，
 
 | 扩展 ID | Crate | 默认 | 说明 |
 |---------|-------|------|------|
-| `astrcode-coding` | `astrcode-extension-coding` | 启用 | `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll` |
+| `astrcode-coding` | `astrcode-extension-coding` | 启用 | `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`、`shell_session` |
+| `astrcode-lsp` | `astrcode-extension-lsp` | 启用 | `lsp`（语义定义/引用/悬停/符号/诊断） |
 | `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 委派与发现 |
 | `astrcode-mcp` | `astrcode-extension-mcp` | 启用 | MCP 客户端（stdio/HTTP） |
 | `astrcode-skill` | `astrcode-builtin-extensions`（`skill`） | 启用 | 斜杠命令 Skill 发现与调度 |

@@ -218,6 +218,8 @@ async fn child_tool_selection_stays_within_parent_boundary_and_survives_reopen()
             }),
             source_extension: None,
             tool_call_id: Some(ToolCallId::new("call-1")),
+            initial_system_prompt: None,
+            fork_seed: None,
         })
         .await
         .unwrap();
@@ -308,6 +310,8 @@ async fn parent_and_spawned_child_each_emit_session_start_once() {
             tool_selection: None,
             source_extension: None,
             tool_call_id: Some(ToolCallId::new("call-lifecycle")),
+            initial_system_prompt: None,
+            fork_seed: None,
         })
         .await
         .unwrap();

@@ -42,7 +42,7 @@ pub use session_event_sink::{
     SessionEventObserver, SessionEventPublicationGuard, SessionEventPublishError, SessionEventSink,
 };
 pub use session_extension_ports::SessionExtensionPorts;
-pub use session_lifecycle::SpawnChildParams;
+pub use session_lifecycle::{ChildForkSeed, SpawnChildParams};
 pub use session_resource_store::SessionResourceStore;
 pub use session_runtime::{
     SessionCreationFailed, SessionCreationGuard, SessionRuntimeState,

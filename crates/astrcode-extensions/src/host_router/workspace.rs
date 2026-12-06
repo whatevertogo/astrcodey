@@ -1045,19 +1045,113 @@ fn glob_with_access(
     matching_paths.sort();
     let total_matches = (!walk_truncated).then_some(matching_paths.len());
     let has_more = offset.saturating_add(max_matches) < matching_paths.len();
-    let paths = matching_paths
-        .into_iter()
-        .skip(offset)
-        .take(max_matches)
-        .collect();
+    let search_root_rel = relative_path_string(&canonical_root, &search_root);
+    let mut paths: Vec<String> = if matching_paths.len() > max_matches {
+        order_paths_balanced(matching_paths, &search_root_rel)
+            .into_iter()
+            .skip(offset)
+            .take(max_matches)
+            .collect()
+    } else {
+        matching_paths
+            .into_iter()
+            .skip(offset)
+            .take(max_matches)
+            .collect()
+    };
+    paths.sort();
     Ok(HostWorkspaceGlobOutput {
         pattern: pattern.to_owned(),
-        root: relative_path_string(&canonical_root, &search_root),
+        root: search_root_rel,
         paths,
         total_matches,
         has_more,
         scan_truncated: walk_truncated,
     })
+}
+
+/// Orders sorted paths round-robin across distinguishing directory buckets so truncated pages
+/// show workspace breadth rather than exhausting the budget inside one deep subdirectory.
+fn order_paths_balanced(paths: Vec<String>, search_root_rel: &str) -> Vec<String> {
+    if paths.len() <= 1 {
+        return paths;
+    }
+    let root_prefix = if search_root_rel == "." || search_root_rel.is_empty() {
+        ""
+    } else {
+        search_root_rel
+    };
+    fn relative_segments<'a>(path: &'a str, root_prefix: &str) -> Vec<&'a str> {
+        let stripped = if !root_prefix.is_empty() {
+            path.strip_prefix(root_prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(path)
+        } else {
+            path
+        };
+        stripped
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect()
+    }
+
+    // Walk down shared single-prefix directory segments (e.g. `crates/<crate>/...`) so workspaces
+    // where all matches live under one root directory still distribute fairly across subtrees.
+    let mut bucket_depth = 0usize;
+    let max_depth = paths
+        .iter()
+        .map(|path| relative_segments(path, root_prefix).len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    while bucket_depth < max_depth {
+        let mut distinct = std::collections::BTreeSet::new();
+        for path in &paths {
+            let segs = relative_segments(path, root_prefix);
+            let key = segs.get(bucket_depth).copied().unwrap_or("");
+            distinct.insert(key);
+            if distinct.len() > 1 {
+                break;
+            }
+        }
+        if distinct.len() > 1 {
+            break;
+        }
+        bucket_depth += 1;
+    }
+
+    let mut buckets: std::collections::BTreeMap<String, std::collections::VecDeque<String>> =
+        std::collections::BTreeMap::new();
+    for path in paths {
+        let segs = relative_segments(&path, root_prefix);
+        let key = if segs.len() > bucket_depth + 1 {
+            segs[..=bucket_depth].join("/")
+        } else {
+            String::new()
+        };
+        buckets.entry(key).or_default().push_back(path);
+    }
+
+    if buckets.len() <= 1 {
+        return buckets
+            .into_values()
+            .flat_map(std::collections::VecDeque::into_iter)
+            .collect();
+    }
+
+    let mut queues: Vec<std::collections::VecDeque<String>> = buckets.into_values().collect();
+    let total: usize = queues.iter().map(std::collections::VecDeque::len).sum();
+    let mut ordered = Vec::with_capacity(total);
+    let mut remaining = total;
+    while remaining > 0 {
+        for queue in &mut queues {
+            if let Some(path) = queue.pop_front() {
+                ordered.push(path);
+                remaining -= 1;
+            }
+        }
+    }
+    ordered
 }
 
 fn workspace_search_walker(
@@ -1270,11 +1364,12 @@ fn edit_with_access(
             return Err(error);
         }
         if !operation.replace_all && matches > 1 {
+            let line_summary = format_match_line_numbers(&edited_lf, &old_text);
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
                 format!(
-                    "old_text matched {matches} times in {relative_path}; set replace_all=true or \
-                     provide more context"
+                    "old_text matched {matches} times in {relative_path} ({line_summary}); set \
+                     replace_all=true or provide more context"
                 ),
             ));
         }
@@ -1304,6 +1399,31 @@ fn edit_with_access(
             &edited,
         ),
     })
+}
+
+fn format_match_line_numbers(content_lf: &str, needle_lf: &str) -> String {
+    const MAX_REPORTED_LINES: usize = 10;
+    let mut line_numbers = Vec::new();
+    let mut total = 0usize;
+    let mut line = 1usize;
+    let mut prev_pos = 0usize;
+    for (match_pos, _) in content_lf.match_indices(needle_lf) {
+        line += content_lf[prev_pos..match_pos]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        prev_pos = match_pos;
+        total += 1;
+        if line_numbers.len() < MAX_REPORTED_LINES {
+            line_numbers.push(line.to_string());
+        }
+    }
+    let joined = line_numbers.join(", ");
+    if total > MAX_REPORTED_LINES {
+        format!("lines {joined}, ... (+{} more)", total - MAX_REPORTED_LINES)
+    } else {
+        format!("lines {joined}")
+    }
 }
 
 fn missing_old_text_hint(
@@ -2724,6 +2844,90 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&existing).unwrap(),
             "external change\n"
+        );
+    }
+
+    #[test]
+    fn edit_multi_match_reports_exact_one_based_line_numbers() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().to_str().expect("utf-8 workspace");
+        std::fs::write(
+            workspace.path().join("dup.rs"),
+            "fn a() {\n    let x = 1;\n}\nfn b() {\n    let x = 1;\n}\nfn c() {\n    let x = \
+             1;\n}\n",
+        )
+        .expect("write dup.rs");
+
+        let error = edit(
+            root,
+            HostWorkspaceEditRequest {
+                path: "dup.rs".into(),
+                old_text: Some("let x = 1;".into()),
+                new_text: Some("let x = 2;".into()),
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            HostOperation::WorkspaceEdit.wire_name(),
+            None,
+        )
+        .expect_err("ambiguous match should fail with line numbers");
+        assert!(
+            error.message.contains("lines 2, 5, 8"),
+            "unexpected error message: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn glob_samples_balanced_across_subtrees_with_disjoint_pagination() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().to_str().expect("utf-8 workspace");
+        for dir in ["crates/alpha", "crates/beta", "crates/gamma"] {
+            std::fs::create_dir_all(workspace.path().join(dir)).expect("create crate dir");
+            for idx in 1..=4 {
+                std::fs::write(workspace.path().join(format!("{dir}/f{idx}.rs")), "")
+                    .expect("write rs file");
+            }
+        }
+
+        let page1 = glob(
+            root,
+            HostWorkspaceGlobRequest {
+                max_matches: Some(6),
+                ..glob_request("**/*.rs")
+            },
+            HostOperation::WorkspaceGlob.wire_name(),
+        )
+        .expect("page 1");
+        assert_eq!(page1.total_matches, Some(12));
+        assert!(page1.has_more);
+        assert_eq!(page1.paths.len(), 6);
+        assert!(page1.paths.iter().any(|p| p.starts_with("crates/alpha/")));
+        assert!(page1.paths.iter().any(|p| p.starts_with("crates/beta/")));
+        assert!(page1.paths.iter().any(|p| p.starts_with("crates/gamma/")));
+
+        let page2 = glob(
+            root,
+            HostWorkspaceGlobRequest {
+                offset: 6,
+                max_matches: Some(6),
+                ..glob_request("**/*.rs")
+            },
+            HostOperation::WorkspaceGlob.wire_name(),
+        )
+        .expect("page 2");
+        assert!(!page2.has_more);
+        assert_eq!(page2.paths.len(), 6);
+        let combined: std::collections::BTreeSet<_> = page1
+            .paths
+            .iter()
+            .chain(page2.paths.iter())
+            .cloned()
+            .collect();
+        assert_eq!(
+            combined.len(),
+            12,
+            "pages must form a disjoint complete partition"
         );
     }
 }

@@ -47,6 +47,8 @@ pub(super) async fn create_session(
         source_extension: Some(ctx.extension_id.clone()),
         ephemeral: wire_request.ephemeral,
         tool_call_id: ctx.tool_call_id.clone(),
+        fork_context: wire_request.fork_context,
+        working_dir: wire_request.working_dir,
     };
     let handle = ops
         .create_session(&parent, request)

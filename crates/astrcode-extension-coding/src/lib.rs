@@ -265,7 +265,8 @@ mod tests {
                 "glob",
                 "grep",
                 "shell",
-                "shell_poll"
+                "shell_poll",
+                "shell_session"
             ]
         );
         for tool in tools {

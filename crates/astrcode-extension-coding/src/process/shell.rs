@@ -29,7 +29,7 @@ const HEAD_RESPONSE_OUTPUT_BYTES: usize = 256 * 1024;
 const TAIL_RESPONSE_OUTPUT_BYTES: usize = MAX_RESPONSE_OUTPUT_BYTES - HEAD_RESPONSE_OUTPUT_BYTES;
 
 #[derive(Default)]
-struct BoundedOutput {
+pub(super) struct BoundedOutput {
     head: String,
     tail: String,
     dropped_bytes: usize,
@@ -46,12 +46,12 @@ struct ProcessPresentation {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PipelineSemantics {
-    enforced: bool,
+pub(super) struct PipelineSemantics {
+    pub(super) enforced: bool,
 }
 
 impl BoundedOutput {
-    fn push(&mut self, chunk: &str) {
+    pub(super) fn push(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
@@ -92,7 +92,7 @@ impl BoundedOutput {
         self.head.is_empty() && self.tail.is_empty()
     }
 
-    fn into_string(mut self) -> String {
+    pub(super) fn into_string(mut self) -> String {
         if self.dropped_bytes == 0 {
             self.head.push_str(&self.tail);
             return self.head;
@@ -462,7 +462,10 @@ fn validate_poll(args: &ShellPollArgs) -> Result<(), ExtensionError> {
     Ok(())
 }
 
-fn prepare_shell_command(shell: &ShellInfo, command: &str) -> (String, PipelineSemantics) {
+pub(super) fn prepare_shell_command(
+    shell: &ShellInfo,
+    command: &str,
+) -> (String, PipelineSemantics) {
     let command = preprocess_shell_command(command, shell);
     let has_pipeline = has_pipeline_operator(shell, &command);
     let pipefail = supports_pipefail(shell);
@@ -769,7 +772,9 @@ pub(super) fn definition() -> ToolDefinition {
                 "- timeout is an optional 1-600s execution deadline, independent of yieldTimeMs \
                  and polling. Without timeout or configured shellTimeoutSecs, the process runs \
                  until exit or session cleanup.\n",
-                "- Set cwd instead of using cd. Shell state does not persist between calls.\n",
+                "- Set cwd instead of using cd. Shell state does not persist between calls; use \
+                 `shell_session` when you need persistent cwd, env vars, or activated \
+                 virtualenvs.\n",
                 "- Terminal results have no usable shellId; stop polling after exit, timeout, \
                  kill or cancellation.\n",
                 "- Non-zero exit codes are errors."

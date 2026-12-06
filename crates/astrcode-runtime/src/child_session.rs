@@ -542,7 +542,22 @@ impl ChildSessionCoordinator {
             .await
             .map_err(SessionApiError::internal)?;
 
-        let working_dir = parent_model.identity.working_dir.clone();
+        let working_dir = match request
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+        {
+            Some(dir) => {
+                if !std::path::Path::new(dir).is_dir() {
+                    return Err(SessionApiError::InvalidInput(format!(
+                        "child working_dir does not exist or is not a directory: {dir}"
+                    )));
+                }
+                dir.to_owned()
+            },
+            None => parent_model.identity.working_dir.clone(),
+        };
         let (model_id, model_override) = match request
             .model_preference
             .as_deref()
@@ -562,6 +577,44 @@ impl ChildSessionCoordinator {
                 parent_model.identity.model_override.clone(),
             ),
         };
+        let (initial_system_prompt, fork_seed) = if request.fork_context {
+            let fork_messages = completed_fork_prefix(&parent_model.model_context.messages);
+            let same_env = working_dir == parent_model.identity.working_dir
+                && model_id == parent_model.identity.model_id;
+            let inherited_prompt = same_env.then(|| astrcode_core::event::PersistedSystemPrompt {
+                text: parent_model.system_prompt.text.clone(),
+                fingerprint: parent_model.system_prompt.fingerprint.clone(),
+                extra_system_prompt: parent_model.system_prompt.extra.clone(),
+                source: if fork_messages.is_empty() {
+                    astrcode_core::event::SystemPromptSource::Native
+                } else {
+                    astrcode_core::event::SystemPromptSource::Inherited
+                },
+            });
+            let input_token_anchor = if same_env
+                && fork_messages.len() == parent_model.model_context.messages.len()
+                && parent_model.model_context.usage_deferred_tool_count
+                    == parent_model.model_context.activated_deferred_tools.len()
+            {
+                parent_model.model_context.usage.clone()
+            } else {
+                None
+            };
+            let seed = (!fork_messages.is_empty()).then(|| astrcode_session::ChildForkSeed {
+                source_session_id: parent_session_id.clone(),
+                source_cursor: parent_model.cursor(),
+                first_user_message: parent_model.first_user_message().map(str::to_owned),
+                messages: fork_messages,
+                activated_deferred_tools: parent_model
+                    .model_context
+                    .activated_deferred_tools
+                    .clone(),
+                input_token_anchor,
+            });
+            (inherited_prompt, seed)
+        } else {
+            (None, None)
+        };
         let task = self
             .session_manager
             .spawn_creation_task(async move {
@@ -576,6 +629,8 @@ impl ChildSessionCoordinator {
                         tool_selection: request.tool_selection,
                         source_extension: request.source_extension,
                         tool_call_id: request.tool_call_id.map(Into::into),
+                        initial_system_prompt,
+                        fork_seed,
                     })
                     .await;
                 drop(parent_operation);
@@ -1745,6 +1800,78 @@ impl ChildSessionCoordinator {
     }
 }
 
+/// 提取父会话中已完整结算的消息前缀供 `forkContext` 子会话继承。
+///
+/// 子会话通常在父会话的 `agent` tool call 执行期间被派生，此时父 transcript 尾部包含尚未产生
+/// 全部 `ToolResult` 的 `Assistant(ToolCall)` 批次。本函数剥离尾部未闭合的工具调用批次，
+/// 避免把悬空 `tool_use` 送给 provider 导致协议拒绝，同时保留此前完整前缀以命中 KV cache。
+fn completed_fork_prefix(
+    entries: &[astrcode_session_projection::SequencedLlmMessage],
+) -> Vec<astrcode_core::llm::TranscriptMessage> {
+    use astrcode_core::llm::{LlmContent, LlmRole, TranscriptMessage};
+
+    let mut end = entries.len();
+    while end > 0 {
+        // 收集尾部连续的 ToolResult 消息及其对应的 tool_call_id。
+        let mut trailing_tools_start = end;
+        let mut resolved_call_ids: HashSet<&str> = HashSet::new();
+        while trailing_tools_start > 0
+            && entries[trailing_tools_start - 1].message.role == LlmRole::Tool
+        {
+            trailing_tools_start -= 1;
+            for block in &entries[trailing_tools_start].message.content {
+                if let LlmContent::ToolResult { tool_call_id, .. } = block {
+                    resolved_call_ids.insert(tool_call_id.as_str());
+                }
+            }
+        }
+
+        if trailing_tools_start == 0 {
+            // 全是孤立 Tool 消息，截断。
+            end = 0;
+            break;
+        }
+
+        let prev = &entries[trailing_tools_start - 1].message;
+        if prev.role == LlmRole::Assistant {
+            let tool_call_ids: Vec<&str> = prev
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    LlmContent::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !tool_call_ids.is_empty() {
+                let all_resolved = tool_call_ids
+                    .iter()
+                    .all(|id| resolved_call_ids.contains(id));
+                if !all_resolved {
+                    // 存在未完成的并行工具调用，整批剥离并继续检查之前边界。
+                    end = trailing_tools_start - 1;
+                    continue;
+                }
+            } else if trailing_tools_start < end {
+                // 孤立 ToolResult 没有对应的 ToolCall，剥离尾部 ToolResult。
+                end = trailing_tools_start;
+                continue;
+            }
+        } else if trailing_tools_start < end {
+            end = trailing_tools_start;
+            continue;
+        }
+        break;
+    }
+
+    entries[..end]
+        .iter()
+        .map(|entry| TranscriptMessage {
+            message: (*entry.message).clone(),
+            origin: entry.origin,
+        })
+        .collect()
+}
+
 /// 谱系遍历错误映射到鉴权 API 错误:环是元数据损坏(internal),parent 解析错误原样透传。
 fn parent_chain_walk_api_error(error: ParentChainWalkError<SessionApiError>) -> SessionApiError {
     match error {
@@ -1775,7 +1902,68 @@ pub(crate) fn map_session_storage_error(error: SessionManagerError) -> SessionAp
 
 #[cfg(test)]
 mod tests {
+    use astrcode_core::llm::{LlmContent, LlmMessage, LlmRole};
+    use astrcode_session_projection::SequencedLlmMessage;
+
     use super::*;
+
+    fn shared(message: LlmMessage) -> SequencedLlmMessage {
+        SequencedLlmMessage {
+            updated_seq: 1,
+            message: Arc::new(message),
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn completed_fork_prefix_strips_in_flight_tool_batch_and_keeps_completed_history() {
+        let entries = vec![
+            shared(LlmMessage::user("inspect repo")),
+            shared(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![LlmContent::ToolCall {
+                    provider_call_id: None,
+                    call_id: "read-1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({ "path": "Cargo.toml" }),
+                    raw_arguments: None,
+                }],
+                name: None,
+                reasoning_content: None,
+            }),
+            shared(LlmMessage::tool("read", "read-1", "[workspace]", false)),
+            shared(LlmMessage::assistant("ready to delegate")),
+            shared(LlmMessage::user("delegate deep check")),
+            shared(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![
+                    LlmContent::ToolCall {
+                        provider_call_id: None,
+                        call_id: "agent-1".into(),
+                        name: "agent".into(),
+                        arguments: serde_json::json!({}),
+                        raw_arguments: None,
+                    },
+                    LlmContent::ToolCall {
+                        provider_call_id: None,
+                        call_id: "agent-2".into(),
+                        name: "agent".into(),
+                        arguments: serde_json::json!({}),
+                        raw_arguments: None,
+                    },
+                ],
+                name: None,
+                reasoning_content: None,
+            }),
+            // Only agent-1 has settled; agent-2 is still in flight.
+            shared(LlmMessage::tool("agent", "agent-1", "done", false)),
+        ];
+
+        let prefix = completed_fork_prefix(&entries);
+        assert_eq!(prefix.len(), 5);
+        assert_eq!(prefix[0].message.role, LlmRole::User);
+        assert_eq!(prefix[4].message.role, LlmRole::User);
+    }
 
     #[test]
     fn terminal_payload_keeps_child_identity_and_outcome() {

@@ -236,6 +236,7 @@ dependencies = [
  "astrcode-extension-ask-user",
  "astrcode-extension-channels",
  "astrcode-extension-coding",
+ "astrcode-extension-lsp",
  "astrcode-extension-mcp",
  "astrcode-extension-memory",
  "astrcode-extension-mode",
@@ -281,6 +282,7 @@ dependencies = [
  "astrcode-core",
  "criterion",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -397,6 +399,19 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "astrcode-extension-lsp"
+version = "0.3.21"
+dependencies = [
+ "astrcode-extension-sdk",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -648,6 +663,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "globset",
+ "jiff",
  "parking_lot",
  "serde",
  "serde_json",

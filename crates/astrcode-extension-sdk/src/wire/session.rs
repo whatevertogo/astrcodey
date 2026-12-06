@@ -78,6 +78,14 @@ pub struct HostCreateSessionRequest {
     pub tool_selection: Option<SessionToolSelectionDto>,
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fork_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl HostCreateSessionRequest {
@@ -88,6 +96,8 @@ impl HostCreateSessionRequest {
             model_preference: None,
             tool_selection: None,
             ephemeral: false,
+            fork_context: false,
+            working_dir: None,
         }
     }
 }
@@ -365,6 +375,8 @@ mod tests {
             model_preference: Some("small".into()),
             tool_selection: Some(SessionToolSelectionDto::no_tools()),
             ephemeral: true,
+            fork_context: true,
+            working_dir: Some("/tmp/worktree".into()),
         };
         assert_strict_round_trip(&create);
         assert_strict_round_trip(&HostCreateSessionOutput {

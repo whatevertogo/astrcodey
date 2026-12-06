@@ -3765,3 +3765,273 @@ async fn fork_session_copies_referenced_blobs_independently_of_source() {
         tool_blob_bytes
     );
 }
+
+#[tokio::test]
+async fn create_session_with_fork_context_inherits_parent_prompt_and_completed_prefix() {
+    use astrcode_core::{
+        event::{SystemPromptSource, ToolCallOutcome},
+        tool::ToolResult,
+        types::{ToolCallId, new_message_id},
+    };
+
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+    let ops = build_test_ops(Arc::clone(&store), "unused");
+
+    let parent = ops
+        .create_root_session(CreateRootSessionRequest {
+            working_dir: ".".into(),
+            source_extension: None,
+            system_prompt: None,
+            model_preference: None,
+            tool_selection: None,
+        })
+        .await
+        .expect("create parent root");
+    let parent_id = SessionId::new(&parent.session_id);
+    let parent_before = store.session_read_model(&parent_id).await.unwrap();
+
+    // Seed one completed exchange + one in-flight agent tool call (must be stripped in fork).
+    let turn_1 = new_turn_id();
+    let call_done = ToolCallId::from("call-read-1");
+    let call_inflight = ToolCallId::from("call-agent-inflight");
+    store
+        .append_events_and_sync(vec![
+            DurableEvent::session(
+                parent_id.clone(),
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: "analyze module layout".into(),
+                    attachments: Vec::new(),
+                    accepted_seq: None,
+                },
+            ),
+            DurableEvent::turn(
+                parent_id.clone(),
+                turn_1.clone(),
+                DurableEventPayload::ToolCallRequested {
+                    call_id: call_done.clone(),
+                    provider_call_id: "p-1".into(),
+                    tool_name: "read".into(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                },
+            ),
+            DurableEvent::turn(
+                parent_id.clone(),
+                turn_1.clone(),
+                DurableEventPayload::ToolCallSettled {
+                    call_id: call_done,
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success("[workspace]"),
+                },
+            ),
+            DurableEvent::turn(
+                parent_id.clone(),
+                turn_1,
+                DurableEventPayload::ToolCallRequested {
+                    call_id: call_inflight,
+                    provider_call_id: "p-2".into(),
+                    tool_name: "agent".into(),
+                    arguments: r#"{"description":"subtask"}"#.into(),
+                },
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let child = ops
+        .create_session(
+            parent_id.as_str(),
+            CreateSessionRequest {
+                name: "forked-explore".into(),
+                source_extension: Some("astrcode-agent-tools".into()),
+                ephemeral: true,
+                fork_context: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn fork_context child");
+    let child_id = SessionId::new(&child.session_id);
+    let child_model = store.session_read_model(&child_id).await.unwrap();
+
+    assert_eq!(
+        child_model.identity.parent.as_ref().map(|p| &p.session_id),
+        Some(&parent_id)
+    );
+    assert_eq!(
+        child_model.system_prompt.text,
+        parent_before.system_prompt.text
+    );
+    assert_eq!(
+        child_model.system_prompt.fingerprint,
+        parent_before.system_prompt.fingerprint
+    );
+    assert_eq!(
+        child_model.system_prompt.source,
+        SystemPromptSource::Inherited
+    );
+    // Completed User + Assistant(read) + Tool(read) preserved; trailing in-flight ToolCall
+    // stripped.
+    assert_eq!(child_model.model_context.messages.len(), 3);
+}
+
+#[tokio::test]
+async fn agent_tool_e2e_worktree_isolation_fork_context_and_output_schema() {
+    use std::{collections::BTreeMap, path::Path};
+
+    use astrcode_core::tool::{
+        ToolCapabilities, ToolExecutionContext, ToolPlanningContext, access::ResourceLease,
+    };
+    use astrcode_extensions::testing::extension_runner_with_extensions;
+    use serde_json::json;
+
+    let text_round = |text: &str| {
+        vec![
+            LlmEvent::ContentDelta { delta: text.into() },
+            LlmEvent::Done {
+                finish_reason: "stop".into(),
+            },
+        ]
+    };
+
+    // 1. Initialize a real temporary Git repository.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir.path())
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "smoke@astrcode.test"]);
+    run_git(&["config", "user.name", "AstrCode Smoke"]);
+    std::fs::write(repo_dir.path().join("README.md"), "hello worktree\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "initial commit"]);
+
+    // 2. Wire real ServerSessionOperations with ScriptedLlm: Round 1 (worktree clean child): plain
+    //    text reply Round 2 (outputSchema attempt 1): invalid JSON -> triggers 1 repair turn Round
+    //    3 (outputSchema repair turn): valid JSON matching schema Round 4 (forkContext child):
+    //    plain text reply
+    let llm: Arc<dyn LlmProvider> = Arc::new(ScriptedLlm::new(vec![
+        text_round("clean worktree check done"),
+        text_round("not valid json yet"),
+        text_round(r#"{"status":"ok","count":3}"#),
+        text_round("forked context check done"),
+    ]));
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+    let server_ops = build_test_ops_with_llm(Arc::clone(&store), llm);
+    let ops: Arc<dyn SessionOperations> = server_ops.clone();
+
+    let agent_ext = astrcode_bundled_extensions::bundled_extensions(&BTreeMap::new())
+        .into_iter()
+        .find(|ext| ext.manifest().id() == "astrcode-agent-tools")
+        .unwrap();
+    let runner = extension_runner_with_extensions(Duration::from_secs(15), None, vec![agent_ext])
+        .await
+        .unwrap();
+    runner.bind_session_ops(Arc::clone(&ops));
+
+    let working_dir = repo_dir.path().to_string_lossy().into_owned();
+    let parent = ops
+        .create_root_session(CreateRootSessionRequest {
+            working_dir: working_dir.clone(),
+            source_extension: None,
+            system_prompt: None,
+            model_preference: None,
+            tool_selection: None,
+        })
+        .await
+        .unwrap();
+    let parent_id = SessionId::new(&parent.session_id);
+
+    store
+        .append_events_and_sync(vec![DurableEvent::session(
+            parent_id.clone(),
+            DurableEventPayload::UserMessage {
+                message_id: astrcode_core::types::new_message_id(),
+                text: "parent context marker".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        )])
+        .await
+        .unwrap();
+
+    let call_agent = |args: serde_json::Value| {
+        let runner = Arc::clone(&runner);
+        let parent_id = parent_id.clone();
+        let working_dir = working_dir.clone();
+        async move {
+            let tool = runner
+                .tool_catalog_snapshot_typed(&working_dir)
+                .await
+                .tools
+                .into_iter()
+                .find(|tool| tool.definition().name == "agent")
+                .unwrap();
+            let call_id = Some(uuid::Uuid::new_v4().to_string());
+            let planning =
+                ToolPlanningContext::new(parent_id.clone(), &working_dir, call_id.clone());
+            let plan = tool.plan(&args, &planning).await.unwrap();
+            let exec = ToolExecutionContext::new(
+                parent_id,
+                working_dir,
+                call_id,
+                None,
+                ToolCapabilities::default(),
+            )
+            .with_resource_lease(ResourceLease::from_plan(&plan));
+            tool.execute(args, &exec).await.unwrap().into_parts().0
+        }
+    };
+
+    // (a) isolation="worktree" with clean child -> auto-removes worktree.
+    let wt_result = call_agent(json!({
+        "description": "clean worktree check",
+        "prompt": "inspect repo cleanly",
+        "subagentType": "explore",
+        "isolation": "worktree"
+    }))
+    .await;
+    assert!(!wt_result.is_error, "{wt_result:?}");
+    assert_eq!(wt_result.metadata["worktree_removed_clean"], true);
+    let wt_path = wt_result.metadata["worktree_path"].as_str().unwrap();
+    assert!(
+        !Path::new(wt_path).exists(),
+        "clean worktree should be auto-removed: {wt_path}"
+    );
+
+    // (b) outputSchema with invalid first reply -> automatic 1-turn repair succeeds.
+    let schema_result = call_agent(json!({
+        "description": "structured report",
+        "prompt": "return structured status",
+        "subagentType": "explore",
+        "outputSchema": r#"{"type":"object","required":["status","count"],"properties":{"status":{"type":"string"},"count":{"type":"integer"}},"additionalProperties":false}"#
+    }))
+    .await;
+    assert!(!schema_result.is_error, "{schema_result:?}");
+    assert_eq!(schema_result.metadata["structured_output"]["status"], "ok");
+    assert_eq!(schema_result.metadata["structured_output"]["count"], 3);
+
+    // (c) forkContext=true inherits parent transcript & completes cleanly.
+    let fork_result = call_agent(json!({
+        "description": "forked check",
+        "prompt": "follow up on parent context",
+        "subagentType": "explore",
+        "forkContext": true
+    }))
+    .await;
+    assert!(!fork_result.is_error, "{fork_result:?}");
+    assert_eq!(fork_result.metadata["fork_context"], true);
+    assert!(fork_result.content.contains("forked context check done"));
+
+    assert!(runner.shutdown().await.is_empty());
+}

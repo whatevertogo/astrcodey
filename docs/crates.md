@@ -44,7 +44,8 @@ AstrCode 当前 workspace 有 26 个成员：`crates/` 下 25 个 crate，加上
 | `astrcode-extension-worker` | L4 | `crates/astrcode-extension-worker` | lib | s5r worker 运行时：`run_stdio`、handler dispatch、远程 `HostClient` |
 | `astrcode-builtin-extensions` | L4 | `crates/astrcode-builtin-extensions` | lib | 4 个轻量纯 SDK 内置扩展模块（`agent_tools`、`goal`、`skill`、`todo_tool`） |
 | `astrcode-extension-ask-user` | L4 | `crates/astrcode-extension-ask-user` | lib | `askUser` 结构化交互提问与挂起恢复扩展 |
-| `astrcode-extension-coding` | L4 | `crates/astrcode-extension-coding` | lib | 只经 SDK Host 能力实现的文件、搜索与受监管 shell 工具 |
+| `astrcode-extension-coding` | L4 | `crates/astrcode-extension-coding` | lib | 只经 SDK Host 能力实现的文件、搜索与受监管/持久 shell 工具 |
+| `astrcode-extension-lsp` | L4 | `crates/astrcode-extension-lsp` | lib | 只经 SDK Host 能力实现的 LSP 语义代码导航与诊断工具（`lsp`） |
 | `astrcode-extension-mcp` | L4 | `crates/astrcode-extension-mcp` | lib | MCP server 发现、预热、工具搜索和工具调用 |
 | `astrcode-extension-memory` | L4 | `crates/astrcode-extension-memory` | lib | 用户/项目记忆、记忆索引、召回、保存/删除工具 |
 | `astrcode-extension-mode` | L4 | `crates/astrcode-extension-mode` | lib | Code / Plan 运行模式切换、Plan 工件与权限门控扩展 |

@@ -212,8 +212,20 @@ impl CompactionPipeline<'_> {
             custom_instructions: contributions.instructions,
         };
         // compact 的摘要输入、durable rewrite 均为按值契约,compaction 路径一次性 deref clone。
-        let source_messages: Vec<LlmMessage> = source_snapshot
-            .messages
+        // 若 session 已有 sticky micro-compact watermark，对 compact 前缀应用同一确定性剪枝，
+        // 保持与主对话完全一致的前缀字节，最大化 provider KV cache 命中。
+        let effective_messages = match self.session.runtime().micro_compact_watermark() {
+            Some(watermark) => {
+                astrcode_context::compaction::prune_tool_results_before(
+                    &source_snapshot.messages,
+                    watermark,
+                    &astrcode_context::compaction::ToolResultPrunePolicy::default(),
+                )
+                .messages
+            },
+            None => source_snapshot.messages.clone(),
+        };
+        let source_messages: Vec<LlmMessage> = effective_messages
             .iter()
             .map(|message| (**message).clone())
             .collect();
@@ -295,6 +307,7 @@ impl CompactionPipeline<'_> {
                 source_snapshot: Some(Box::new(source_snapshot)),
             };
         }
+        self.session.runtime().clear_micro_compact_watermark();
 
         let post_compact_message_count =
             compaction.summary_messages.len() + compaction.retained_messages.len();
