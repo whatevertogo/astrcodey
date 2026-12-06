@@ -13,6 +13,7 @@ use std::sync::{
 use astrcode_extension_sdk::extension::internal::extension_config;
 use astrcode_extension_sdk::{
     builder::manifest,
+    config::take_object_map,
     extension::{
         Extension, ExtensionCapability, ExtensionConfig, ExtensionConfigUpdate, ExtensionError,
         ExtensionManifest, ExtensionStartContext, Registrar, WorkbenchAsset, WorkbenchView,
@@ -128,10 +129,7 @@ fn apply_config_patch(
         validate_shell_timeout(timeout)?;
     }
 
-    let mut root = match std::mem::take(current) {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
+    let mut root = take_object_map(current);
 
     if request.clear_shell_timeout_secs || matches!(request.shell_timeout_secs, Some(None)) {
         root.remove("shellTimeoutSecs");

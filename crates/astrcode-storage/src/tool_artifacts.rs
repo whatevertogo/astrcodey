@@ -10,10 +10,18 @@ use astrcode_core::tool::ToolResultArtifactSlice;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::{ToolResultArtifactInput, ToolResultArtifactRef, durable_write::sync_directory};
+use crate::{
+    ToolResultArtifactInput, ToolResultArtifactRef,
+    durable_write::sync_directory,
+    zstd_file::{ZSTD_COMPRESSION_LEVEL, is_zstd_path, open_zstd_reader},
+};
 
 /// 同一工具结果文件名碰撞时的最大尝试后缀数（磁盘与内存实现共享）。
 pub(crate) const MAX_ARTIFACT_NAME_COLLISIONS: usize = 1000;
+/// 工具结果超过该字节阈值时采用 zstd 压缩落盘（`.txt.zst`）；小文件保持明文 `.txt` 以便 O(1) seek。
+pub(crate) const TOOL_RESULT_COMPRESS_THRESHOLD_BYTES: usize = 16 * 1024;
+/// 单个压缩工具结果解压上限（防 zip bomb）。
+const MAX_DECOMPRESSED_TOOL_RESULT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn validate_tool_result_artifact_id(artifact_id: &str) -> Result<(), &'static str> {
     let mut components = Path::new(artifact_id).components();
@@ -24,10 +32,11 @@ pub(crate) fn validate_tool_result_artifact_id(artifact_id: &str) -> Result<(), 
     {
         return Err("artifact id must be one non-empty file-name component");
     }
-    let Some(stem) = artifact_id
-        .strip_prefix("result-")
-        .and_then(|value| value.strip_suffix(".txt"))
-    else {
+    let Some(stem) = artifact_id.strip_prefix("result-").and_then(|value| {
+        value
+            .strip_suffix(".txt.zst")
+            .or_else(|| value.strip_suffix(".txt"))
+    }) else {
         return Err("artifact id has an invalid format");
     };
     let (digest, suffix) = stem
@@ -46,16 +55,27 @@ pub(crate) fn validate_tool_result_artifact_id(artifact_id: &str) -> Result<(), 
     Ok(())
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn tool_result_artifact_id(tool_name: &str, call_id: &str, suffix: usize) -> String {
+    tool_result_artifact_id_for_format(tool_name, call_id, suffix, false)
+}
+
+fn tool_result_artifact_id_for_format(
+    tool_name: &str,
+    call_id: &str,
+    suffix: usize,
+    compressed: bool,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(tool_name.as_bytes());
     hasher.update([0]);
     hasher.update(call_id.as_bytes());
     let digest = astrcode_core::types::encode_lower_hex(&hasher.finalize());
+    let ext = if compressed { "txt.zst" } else { "txt" };
     if suffix == 0 {
-        format!("result-{digest}.txt")
+        format!("result-{digest}.{ext}")
     } else {
-        format!("result-{digest}-{suffix}.txt")
+        format!("result-{digest}-{suffix}.{ext}")
     }
 }
 
@@ -64,33 +84,46 @@ pub(crate) fn write_tool_result_file(
     input: &ToolResultArtifactInput,
 ) -> std::io::Result<ToolResultArtifactRef> {
     std::fs::create_dir_all(dir)?;
+    let content_bytes = input.content.as_bytes();
+    let compressed = content_bytes.len() >= TOOL_RESULT_COMPRESS_THRESHOLD_BYTES;
+
     let mut temporary = NamedTempFile::new_in(dir)?;
-    temporary.write_all(input.content.as_bytes())?;
+    if compressed {
+        let mut encoder =
+            zstd::stream::write::Encoder::new(temporary.as_file_mut(), ZSTD_COMPRESSION_LEVEL)?;
+        encoder.write_all(content_bytes)?;
+        encoder.finish()?;
+    } else {
+        temporary.write_all(content_bytes)?;
+    }
     temporary.as_file().sync_all()?;
 
     for suffix in 0..MAX_ARTIFACT_NAME_COLLISIONS {
-        let file_name = tool_result_artifact_id(&input.tool_name, &input.call_id, suffix);
+        let file_name = tool_result_artifact_id_for_format(
+            &input.tool_name,
+            &input.call_id,
+            suffix,
+            compressed,
+        );
         let path = dir.join(&file_name);
         match temporary.persist_noclobber(&path) {
             Ok(_file) => {
                 sync_artifact_directories(dir)?;
                 return Ok(ToolResultArtifactRef {
-                    bytes: input.content.len(),
+                    bytes: content_bytes.len(),
                     artifact_id: file_name,
                 });
             },
             Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
                 temporary = error.file;
-                if fs::metadata(&path)?.len() == input.content.len() as u64
-                    && fs::read(&path)? == input.content.as_bytes()
-                {
+                if existing_artifact_matches(&path, content_bytes, compressed)? {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .open(&path)?
                         .sync_all()?;
                     sync_artifact_directories(dir)?;
                     return Ok(ToolResultArtifactRef {
-                        bytes: input.content.len(),
+                        bytes: content_bytes.len(),
                         artifact_id: file_name,
                     });
                 }
@@ -102,6 +135,28 @@ pub(crate) fn write_tool_result_file(
         ErrorKind::AlreadyExists,
         "too many tool result artifact filename collisions",
     ))
+}
+
+fn existing_artifact_matches(
+    path: &Path,
+    expected: &[u8],
+    compressed: bool,
+) -> std::io::Result<bool> {
+    if !compressed {
+        return Ok(
+            fs::metadata(path)?.len() == expected.len() as u64 && fs::read(path)? == expected
+        );
+    }
+    let mut reader = match open_zstd_reader(path, expected.len() as u64) {
+        Ok(reader) => reader,
+        Err(_) => return Ok(false),
+    };
+    let mut decoded = Vec::with_capacity(expected.len().min(64 * 1024));
+    match reader.read_to_end(&mut decoded) {
+        Ok(_) => Ok(decoded == expected),
+        Err(error) if error.kind() == ErrorKind::InvalidData => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn sync_artifact_directories(dir: &Path) -> std::io::Result<()> {
@@ -143,6 +198,10 @@ pub(crate) fn read_tool_result_file(
     byte_offset: usize,
     max_bytes: usize,
 ) -> std::io::Result<ToolResultArtifactSlice> {
+    if is_zstd_path(path) {
+        return read_compressed_tool_result_file(path, artifact_id, byte_offset, max_bytes);
+    }
+
     let mut file = File::open(path)?;
     let bytes = usize::try_from(file.metadata()?.len()).map_err(|_| {
         std::io::Error::new(ErrorKind::InvalidData, "tool result artifact is too large")
@@ -155,14 +214,93 @@ pub(crate) fn read_tool_result_file(
             file.seek(SeekFrom::Start(byte_offset as u64))?;
         }
         file.read_exact(&mut buffer)?;
-        if byte_offset > 0 && buffer[0] & 0b1100_0000 == 0b1000_0000 {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "byte_offset is not on a UTF-8 boundary",
-            ));
-        }
+        validate_slice_start_boundary(byte_offset, &buffer)?;
+    }
+    build_tool_result_slice(artifact_id, bytes, byte_offset, buffer)
+}
+
+/// 流式解压 `.txt.zst` 并按 `byte_offset..byte_offset+max_bytes` 切片，内存占用仅 O(max_bytes)。
+fn read_compressed_tool_result_file(
+    path: &Path,
+    artifact_id: &str,
+    byte_offset: usize,
+    max_bytes: usize,
+) -> std::io::Result<ToolResultArtifactSlice> {
+    if max_bytes < 4 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "max_bytes must be at least 4",
+        ));
     }
 
+    let mut reader = open_zstd_reader(path, MAX_DECOMPRESSED_TOOL_RESULT_BYTES)?;
+    let mut scratch = [0u8; 16 * 1024];
+    let mut total_bytes = 0usize;
+
+    // 1. 跳过前 byte_offset 个解压字节。
+    while total_bytes < byte_offset {
+        let want = (byte_offset - total_bytes).min(scratch.len());
+        let read = reader.read(&mut scratch[..want])?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "byte_offset exceeds the artifact length",
+            ));
+        }
+        total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
+        })?;
+    }
+
+    // 2. 捕获最多 max_bytes 个目标窗口字节。
+    let mut buffer = Vec::with_capacity(max_bytes.min(64 * 1024));
+    while buffer.len() < max_bytes {
+        let want = (max_bytes - buffer.len()).min(scratch.len());
+        let read = reader.read(&mut scratch[..want])?;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&scratch[..read]);
+        total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
+        })?;
+    }
+    validate_slice_start_boundary(byte_offset, &buffer)?;
+
+    // 3. 流式排空剩余字节以得到精确总长度，并触发 zstd 帧校验与 zip-bomb 上限检查。
+    loop {
+        let read = reader.read(&mut scratch)?;
+        if read == 0 {
+            break;
+        }
+        total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
+        })?;
+    }
+
+    build_tool_result_slice(artifact_id, total_bytes, byte_offset, buffer)
+}
+
+fn validate_slice_start_boundary(byte_offset: usize, buffer: &[u8]) -> std::io::Result<()> {
+    if byte_offset > 0
+        && buffer
+            .first()
+            .is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000)
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "byte_offset is not on a UTF-8 boundary",
+        ));
+    }
+    Ok(())
+}
+
+fn build_tool_result_slice(
+    artifact_id: &str,
+    total_bytes: usize,
+    byte_offset: usize,
+    buffer: Vec<u8>,
+) -> std::io::Result<ToolResultArtifactSlice> {
     let content = match String::from_utf8(buffer) {
         Ok(content) => content,
         Err(error) if error.utf8_error().error_len().is_none() => {
@@ -190,11 +328,11 @@ pub(crate) fn read_tool_result_file(
     let next_byte_offset = byte_offset + valid_bytes;
     Ok(ToolResultArtifactSlice {
         artifact_id: artifact_id.to_owned(),
-        bytes,
+        bytes: total_bytes,
         byte_offset,
         returned_bytes: valid_bytes,
-        next_byte_offset: (next_byte_offset < bytes).then_some(next_byte_offset),
-        has_more: next_byte_offset < bytes,
+        next_byte_offset: (next_byte_offset < total_bytes).then_some(next_byte_offset),
+        has_more: next_byte_offset < total_bytes,
         content,
     })
 }
@@ -303,5 +441,69 @@ mod tests {
         assert!(slice.has_more);
 
         assert!(slice_tool_result_content("call.txt", "a界", 2, 4).is_err());
+    }
+
+    #[test]
+    fn large_tool_results_compress_to_zstd_dedup_and_stream_slice_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "log entry: 界 repeated payload line 0123456789\n";
+        let large_text = line.repeat((TOOL_RESULT_COMPRESS_THRESHOLD_BYTES / line.len()) + 32);
+        let input = ToolResultArtifactInput {
+            call_id: "call-big".into(),
+            tool_name: "shell".into(),
+            content: large_text.clone(),
+        };
+
+        let first = write_tool_result_file(dir.path(), &input).unwrap();
+        assert!(first.artifact_id.ends_with(".txt.zst"));
+        assert!(validate_tool_result_artifact_id(&first.artifact_id).is_ok());
+        assert_eq!(first.bytes, large_text.len());
+
+        let disk_len = fs::metadata(dir.path().join(&first.artifact_id))
+            .unwrap()
+            .len() as usize;
+        assert!(
+            disk_len < large_text.len() / 5,
+            "expected strong zstd compression on repetitive text ({disk_len} vs {})",
+            large_text.len()
+        );
+
+        // Retrying the identical large payload reuses the same compressed artifact.
+        let retry = write_tool_result_file(dir.path(), &input).unwrap();
+        assert_eq!(retry, first);
+
+        // Distinct large payload with same (tool, call) gets suffix -1.txt.zst.
+        let collision = write_tool_result_file(
+            dir.path(),
+            &ToolResultArtifactInput {
+                content: format!("{large_text}tail"),
+                ..input
+            },
+        )
+        .unwrap();
+        assert_ne!(collision.artifact_id, first.artifact_id);
+        assert!(collision.artifact_id.ends_with("-1.txt.zst"));
+
+        // Stream-slice the full compressed file in small pages and verify exact reconstruction.
+        let zst_path = dir.path().join(&first.artifact_id);
+        let mut rebuilt = String::new();
+        let mut offset = 0usize;
+        loop {
+            let page = read_tool_result_file(&zst_path, &first.artifact_id, offset, 2048).unwrap();
+            assert_eq!(page.bytes, large_text.len());
+            rebuilt.push_str(&page.content);
+            match page.next_byte_offset {
+                Some(next) => offset = next,
+                None => {
+                    assert!(!page.has_more);
+                    break;
+                },
+            }
+        }
+        assert_eq!(rebuilt, large_text);
+
+        // Reject mid-UTF-8-char offset inside compressed artifact.
+        let cjk_offset = large_text.find('界').unwrap();
+        assert!(read_tool_result_file(&zst_path, &first.artifact_id, cjk_offset + 1, 64).is_err());
     }
 }

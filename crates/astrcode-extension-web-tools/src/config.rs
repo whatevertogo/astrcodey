@@ -1,7 +1,7 @@
 use astrcode_extension_sdk::{
     config::{
-        apply_optional_string_field, apply_secret_field, mutate_object_section, non_empty_trimmed,
-        resolve_secret_value,
+        apply_secret_pair, apply_value_field, mutate_object_section, redact_secret_in_object,
+        take_object_map,
     },
     extension::{ExtensionConfig, ExtensionConfigUpdate, ExtensionError},
 };
@@ -34,16 +34,22 @@ pub(crate) enum SearchProvider {
     Serper,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SearchConfig {
     #[serde(default)]
     pub(crate) provider: SearchProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deepseek_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deepseek_api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) brave_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) brave_api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) serper_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) serper_api_key_env: Option<String>,
     #[serde(default = "default_max_results")]
     pub(crate) default_max_results: usize,
@@ -195,27 +201,6 @@ fn invalid_fetch_config(message: impl Into<String>) -> ExtensionError {
     )
 }
 
-pub(crate) fn resolve_api_key(inline: Option<&str>, env_name: Option<&str>) -> Option<String> {
-    resolve_secret_value(inline, env_name)
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WebSearchConfigView {
-    provider: SearchProvider,
-    has_deepseek_api_key: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deepseek_api_key_env: Option<String>,
-    has_brave_api_key: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    brave_api_key_env: Option<String>,
-    has_serper_api_key: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    serper_api_key_env: Option<String>,
-    default_max_results: usize,
-    request_timeout_secs: u64,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateWebSearchConfigPatch {
@@ -251,38 +236,32 @@ pub(crate) fn config_view(raw: &Value, _enabled: bool) -> Value {
         .and_then(|value| SearchConfig::deserialize(value).ok())
         .unwrap_or_default();
 
-    let deepseek_api_key_env = non_empty_trimmed(search.deepseek_api_key_env.as_deref());
-    let brave_api_key_env = non_empty_trimmed(search.brave_api_key_env.as_deref());
-    let serper_api_key_env = non_empty_trimmed(search.serper_api_key_env.as_deref());
-
-    let view = WebSearchConfigView {
-        provider: search.provider,
-        has_deepseek_api_key: resolve_api_key(
-            search.deepseek_api_key.as_deref(),
-            Some(
-                deepseek_api_key_env
-                    .as_deref()
-                    .unwrap_or(DEEPSEEK_DEFAULT_API_KEY_ENV),
-            ),
-        )
-        .is_some(),
-        deepseek_api_key_env,
-        has_brave_api_key: resolve_api_key(
-            search.brave_api_key.as_deref(),
-            brave_api_key_env.as_deref(),
-        )
-        .is_some(),
-        brave_api_key_env,
-        has_serper_api_key: resolve_api_key(
-            search.serper_api_key.as_deref(),
-            serper_api_key_env.as_deref(),
-        )
-        .is_some(),
-        serper_api_key_env,
-        default_max_results: search.default_max_results,
-        request_timeout_secs: search.request_timeout_secs,
+    let mut map = match serde_json::to_value(&search) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
     };
-    serde_json::to_value(view).unwrap_or_else(|_| Value::Object(Map::new()))
+    redact_secret_in_object(
+        &mut map,
+        "deepseekApiKey",
+        "deepseekApiKeyEnv",
+        "hasDeepseekApiKey",
+        Some(DEEPSEEK_DEFAULT_API_KEY_ENV),
+    );
+    redact_secret_in_object(
+        &mut map,
+        "braveApiKey",
+        "braveApiKeyEnv",
+        "hasBraveApiKey",
+        None,
+    );
+    redact_secret_in_object(
+        &mut map,
+        "serperApiKey",
+        "serperApiKeyEnv",
+        "hasSerperApiKey",
+        None,
+    );
+    Value::Object(map)
 }
 
 pub(crate) fn apply_config_update(
@@ -308,68 +287,43 @@ pub(crate) fn apply_config_update(
         ));
     }
 
-    let mut web_tools_obj = match std::mem::take(current) {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
+    let mut web_tools_obj = take_object_map(current);
 
     mutate_object_section(
         &mut web_tools_obj,
         "search",
         |search| -> Result<(), ExtensionError> {
-            if let Some(provider) = request.provider {
-                let serialized = serde_json::to_value(provider).map_err(|error| {
-                    invalid_search_config(format!("invalid search provider: {error}"))
-                })?;
-                search.insert("provider".to_owned(), serialized);
-            }
-
-            apply_secret_field(
+            apply_value_field(search, "provider", request.provider).map_err(|error| {
+                invalid_search_config(format!("invalid search provider: {error}"))
+            })?;
+            apply_secret_pair(
                 search,
                 "deepseekApiKey",
+                "deepseekApiKeyEnv",
                 request.deepseek_api_key.as_deref(),
                 request.clear_deepseek_api_key,
-            );
-            apply_optional_string_field(
-                search,
-                "deepseekApiKeyEnv",
                 request.deepseek_api_key_env.as_deref(),
             );
-            apply_secret_field(
+            apply_secret_pair(
                 search,
                 "braveApiKey",
+                "braveApiKeyEnv",
                 request.brave_api_key.as_deref(),
                 request.clear_brave_api_key,
-            );
-            apply_optional_string_field(
-                search,
-                "braveApiKeyEnv",
                 request.brave_api_key_env.as_deref(),
             );
-            apply_secret_field(
+            apply_secret_pair(
                 search,
                 "serperApiKey",
+                "serperApiKeyEnv",
                 request.serper_api_key.as_deref(),
                 request.clear_serper_api_key,
-            );
-            apply_optional_string_field(
-                search,
-                "serperApiKeyEnv",
                 request.serper_api_key_env.as_deref(),
             );
-
-            if let Some(max_results) = request.default_max_results {
-                search.insert(
-                    "defaultMaxResults".to_owned(),
-                    serde_json::json!(max_results),
-                );
-            }
-            if let Some(timeout_secs) = request.request_timeout_secs {
-                search.insert(
-                    "requestTimeoutSecs".to_owned(),
-                    serde_json::json!(timeout_secs),
-                );
-            }
+            apply_value_field(search, "defaultMaxResults", request.default_max_results)
+                .map_err(|error| invalid_search_config(error.to_string()))?;
+            apply_value_field(search, "requestTimeoutSecs", request.request_timeout_secs)
+                .map_err(|error| invalid_search_config(error.to_string()))?;
             Ok(())
         },
     )?;
@@ -387,42 +341,7 @@ pub(crate) fn apply_config_update(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, OnceLock};
-
     use super::*;
-
-    fn api_key_env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    #[test]
-    fn resolve_api_key_prefers_inline_value() {
-        assert_eq!(
-            resolve_api_key(Some("inline-key"), Some("MISSING_ENV")),
-            Some("inline-key".into())
-        );
-    }
-
-    #[test]
-    fn resolve_api_key_supports_env_prefix_in_inline_and_env_name() {
-        let _guard = api_key_env_lock().lock().unwrap();
-        let env_var = "ASTRCODE_WEB_TOOLS_TEST_API_KEY";
-        // SAFETY: tests touching this unique env var serialize on `api_key_env_lock`.
-        unsafe { std::env::set_var(env_var, "env-secret-key") };
-
-        assert_eq!(
-            resolve_api_key(Some(&format!("env:{env_var}")), None),
-            Some("env-secret-key".into())
-        );
-        assert_eq!(
-            resolve_api_key(None, Some(&format!("env:{env_var}"))),
-            Some("env-secret-key".into())
-        );
-
-        // SAFETY: tests touching this unique env var serialize on `api_key_env_lock`.
-        unsafe { std::env::remove_var(env_var) };
-    }
 
     #[test]
     fn empty_config_uses_defaults() {
