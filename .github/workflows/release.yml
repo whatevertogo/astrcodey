@@ -12,31 +12,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release (leave empty to bump the version)"
-        required: false
-        type: string
-      bump:
-        description: "Version bump type"
+        description: "Existing release tag to build and publish (e.g. v0.4.0)"
         required: true
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
-        default: patch
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: nightly-2026-07-27
 
 jobs:
-  # ── 版本号计算与 bump ─────────────────────────────────────────────
+  # ── Tag & metadata verification ───────────────────────────────────
 
   prepare:
-    name: Prepare version
+    name: Verify release tag
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -45,70 +35,30 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version-file: .node-version
+      - uses: dtolnay/rust-toolchain@master
 
-      - name: Determine version
+      - name: Resolve and validate release tag
         id: version
         env:
-          RELEASE_TAG: ${{ inputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -z "${RELEASE_TAG}" ]]; then
-            # Manual release: bump the current workspace version.
-            CURRENT=$(grep -A5 '^\[workspace\.package\]' Cargo.toml | grep -m1 '^version = ' | sed 's/.*"\(.*\)"/\1/')
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-            case "${{ inputs.bump }}" in
-              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-              patch) PATCH=$((PATCH + 1)) ;;
-            esac
-            VERSION="${MAJOR}.${MINOR}.${PATCH}"
-            TAG="v${VERSION}"
-          elif [[ "${{ github.event_name }}" == "workflow_call" || -n "${RELEASE_TAG}" ]]; then
-            # The caller or manual recovery path supplies an existing tag.
-            TAG="${RELEASE_TAG}"
-            VERSION="${TAG#v}"
+          set -euo pipefail
+          if [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
           else
-            # Tag push: use the pushed tag directly.
             TAG="${GITHUB_REF_NAME}"
-            VERSION="${TAG#v}"
           fi
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: ${TAG}" >&2
+            echo "error: invalid release tag '${TAG}' (expected vX.Y.Z)" >&2
             exit 1
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version: ${VERSION} (tag: ${TAG})"
+          VERSION="${TAG#v}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release version: ${VERSION} (tag: ${TAG})"
 
-      - name: Bump crate versions and tag
-        if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          TAG="${{ steps.version.outputs.tag }}"
-
-          bash scripts/bump-release-version.sh "${VERSION}"
-          cargo check --workspace --exclude astrcode-desktop
-
-          # 提交并打 tag
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "chore: bump version to ${VERSION}" || echo "No changes to commit"
-          git tag -a "${TAG}" -m "${TAG}"
-          git push origin HEAD:${{ github.ref_name }}
-          git push origin "${TAG}"
-
-      - name: Verify tagged release version
-        if: github.event_name != 'workflow_dispatch' || inputs.tag != ''
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          grep -q "^version = \"${VERSION}\"" Cargo.toml
-          grep -q "\"version\": \"${VERSION}\"" src-tauri/tauri.conf.json
-          grep -q "\"version\": \"${VERSION}\"" frontend/package.json
-          grep -q "\"version\": \"${VERSION}\"" npm/astrcode/package.json
+      - name: Verify synchronized release metadata and lockfiles
+        run: bash scripts/bump-release-version.sh --check "${{ steps.version.outputs.version }}"
 
   # ── CLI binary builds ─────────────────────────────────────────────
 
@@ -117,7 +67,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     needs: [prepare]
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -158,7 +108,6 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
@@ -171,7 +120,7 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'
         run: tar czf ${{ matrix.artifact }}.tar.gz -C target/${{ matrix.target }}/release ${{ matrix.binary }}
@@ -211,7 +160,6 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
@@ -255,7 +203,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version-file: .node-version
           registry-url: "https://registry.npmjs.org"
       - uses: actions/download-artifact@v8
         with:
@@ -267,21 +215,32 @@ jobs:
       - name: Publish platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          set -euo pipefail
           for pkg_dir in npm-dist/@whatevertogo/*/; do
-            if [ -f "$pkg_dir/package.json" ] && [ "$(basename "$pkg_dir")" != "astrcode" ]; then
-              echo "Publishing $(basename $pkg_dir)..."
-              cd "$pkg_dir"
-              npm publish --access public
-              cd -
+            pkg_short="$(basename "${pkg_dir}")"
+            if [[ -f "${pkg_dir}/package.json" && "${pkg_short}" != "astrcode" ]]; then
+              pkg_name="@whatevertogo/${pkg_short}"
+              if npm view "${pkg_name}@${VERSION}" version >/dev/null 2>&1; then
+                echo "Skipping ${pkg_name}@${VERSION} (already published)"
+                continue
+              fi
+              echo "Publishing ${pkg_name}@${VERSION}..."
+              (cd "${pkg_dir}" && npm publish --access public)
             fi
           done
       - name: Publish main package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          cd npm-dist/@whatevertogo/astrcode
-          npm publish --access public
+          set -euo pipefail
+          if npm view "@whatevertogo/astrcode@${VERSION}" version >/dev/null 2>&1; then
+            echo "Skipping @whatevertogo/astrcode@${VERSION} (already published)"
+            exit 0
+          fi
+          (cd npm-dist/@whatevertogo/astrcode && npm publish --access public)
 
   # ── GitHub Release ────────────────────────────────────────────────
 
@@ -296,6 +255,9 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.tag }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -304,58 +266,22 @@ jobs:
           mkdir release-assets
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release-assets/ \;
           ls -la release-assets/
-      - name: Generate changelog
-        id: changelog
+      - name: Generate release notes with git-cliff
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          PREVIOUS=$(git tag --sort=-creatordate | grep -v "^${TAG}$" | grep '^v' | head -1)
+          set -euo pipefail
+          NOTES=$(git-cliff --config cliff.toml --current --strip header)
           {
-            echo "## ${TAG}"
-            echo ""
-            echo "Released: $(date -u +%Y-%m-%d)"
-            echo ""
-
-            if [ -n "$PREVIOUS" ]; then
-              RANGE="${PREVIOUS}..HEAD"
+            if [[ -n "${NOTES}" ]]; then
+              printf '%s\n\n' "${NOTES}"
             else
-              RANGE="HEAD"
+              printf '## [%s] - %s\n\nMaintenance release.\n\n' "${VERSION}" "$(date -u +%Y-%m-%d)"
             fi
-
-            FEATURES=$(git log "$RANGE" --pretty=format:"%s (%h)" --no-merges 2>/dev/null | grep -iE '^feat' || true)
-            if [ -n "$FEATURES" ]; then
-              echo "### ✨ Features"
-              echo ""
-              echo "$FEATURES" | sed 's/^/- /'
-              echo ""
-            fi
-
-            FIXES=$(git log "$RANGE" --pretty=format:"%s (%h)" --no-merges 2>/dev/null | grep -iE '^fix' || true)
-            if [ -n "$FIXES" ]; then
-              echo "### 🐛 Bug Fixes"
-              echo ""
-              echo "$FIXES" | sed 's/^/- /'
-              echo ""
-            fi
-
-            REFACTORS=$(git log "$RANGE" --pretty=format:"%s (%h)" --no-merges 2>/dev/null | grep -iE '^refactor' || true)
-            if [ -n "$REFACTORS" ]; then
-              echo "### 🔧 Refactors"
-              echo ""
-              echo "$REFACTORS" | sed 's/^/- /'
-              echo ""
-            fi
-
-            OTHER=$(git log "$RANGE" --pretty=format:"%s (%h)" --no-merges 2>/dev/null | grep -viE '^(feat|fix|refactor|chore|docs|ci|test|style)' || true)
-            if [ -n "$OTHER" ]; then
-              echo "### 📝 Other"
-              echo ""
-              echo "$OTHER" | sed 's/^/- /'
-              echo ""
-            fi
-
             echo "---"
             echo ""
-            echo "**Install:** \`npm install -g @whatevertogo/astrcode@${{ needs.prepare.outputs.version }}\`"
+            echo "**Install:** \`npm install -g @whatevertogo/astrcode@${VERSION}\`"
           } > release-notes.md
           cat release-notes.md
       - name: Create GitHub Release

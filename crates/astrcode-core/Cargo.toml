@@ -2,7 +2,9 @@
 name = "astrcode-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Core shared types and traits for the astrcode AI coding agent platform"
 
 [features]

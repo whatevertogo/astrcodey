@@ -79,7 +79,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: nightly-2026-07-27
 
 jobs:
   internal-benchmarks:
@@ -89,8 +88,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: internal-bench-release
@@ -98,7 +95,7 @@ jobs:
 
       # Build in a separate step so compilation never overlaps with benchmark timings.
       - name: Build astrcode-eval (release)
-        run: cargo build --release -p astrcode-eval
+        run: cargo build --release --locked -p astrcode-eval
 
       - name: Run backend internal benchmark suite
         id: run_bench

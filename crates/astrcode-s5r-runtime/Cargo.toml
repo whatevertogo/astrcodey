@@ -2,7 +2,9 @@
 name = "astrcode-s5r-runtime"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "S5R subprocess extension runtime: peer state machine, I/O driver, and conformance harness"
 
 [features]

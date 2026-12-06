@@ -334,7 +334,7 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 
 ## Distribution
 
-Every version tag publishes pre-built binaries for Linux, macOS, and Windows (`x86_64` + `aarch64`) to GitHub Releases and [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode). Use the `Release` GitHub Actions workflow for manual releases so Cargo, npm, and Tauri versions stay synchronized; the weekly workflow cuts a patch release only when new commits have landed. See [Release Guide](docs/release.md).
+Every release tag publishes pre-built binaries for Linux, macOS, and Windows (`x86_64` + `aarch64`) to GitHub Releases and [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode), built with the pinned stable Rust toolchain and `--locked`. Releases follow a Release PR workflow: `Prepare Release PR` verifies green CI on `main`, computes the SemVer bump, syncs Cargo/npm/frontend metadata, and updates `CHANGELOG.md` via `git-cliff`; merging the PR automatically tags and triggers the `Release` workflow. See [Release Guide](docs/release.md).
 
 ## Acknowledgments
 

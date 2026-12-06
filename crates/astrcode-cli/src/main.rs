@@ -37,9 +37,15 @@ fn cli_approval_bootstrap_opts(yolo: bool, manual: bool) -> BootstrapOptions {
     }
 }
 
+const CLI_VERSION: &str = env!("ASTRCODE_VERSION_DISPLAY");
+
 /// CLI 顶层参数结构。
 #[derive(Parser)]
-#[command(name = "astrcode", version, about = "AI coding agent platform")]
+#[command(
+    name = "astrcode",
+    version = CLI_VERSION,
+    about = "AI coding agent platform"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -170,9 +176,23 @@ async fn main() -> ExitCode {
             }
         },
         Commands::Version => {
-            println!("astrcode v{}", env!("CARGO_PKG_VERSION"));
+            println!("astrcode {CLI_VERSION}");
         },
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn cli_version_flag_and_subcommand_share_format() {
+        let rendered = Cli::command().render_version();
+        assert_eq!(rendered.trim_end(), format!("astrcode {CLI_VERSION}"));
+        assert!(CLI_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+    }
 }

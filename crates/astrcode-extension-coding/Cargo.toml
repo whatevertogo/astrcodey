@@ -2,7 +2,9 @@
 name = "astrcode-extension-coding"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "First-party coding tools implemented entirely through Extension Host capabilities"
 
 [dependencies]

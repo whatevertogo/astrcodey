@@ -334,7 +334,7 @@ Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`
 
 ## 发行
 
-每次推送版本标签会自动构建 Linux、macOS、Windows（`x86_64` + `aarch64`）预编译二进制并发布至 GitHub Releases 与 [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode)。手动发版请通过 GitHub Actions 的 `Release` workflow 执行，确保 Cargo、npm 与 Tauri 版本元数据一致；每周定时 workflow 仅在存在新提交时自动发布 patch 版本。详见[发布指南](docs/release.md)。
+每次发布标签会自动使用固定 stable Rust 工具链与 `--locked` 构建 Linux、macOS、Windows（`x86_64` + `aarch64`）预编译二进制与桌面安装包，并发布至 GitHub Releases 与 [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode)。发版采用 Release PR 模式：`Prepare Release PR` 工作流在确认 `main` CI 全绿后按提交语义计算版本号、同步 Cargo/npm/前端元数据并通过 `git-cliff` 更新 `CHANGELOG.md`，审核合并后自动打 tag 并触发 `Release` 发布。详见[发布指南](docs/release.md)。
 
 ## 致谢
 

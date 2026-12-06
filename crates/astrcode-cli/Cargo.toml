@@ -2,7 +2,9 @@
 name = "astrcode-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "CLI entry point: tui, exec, and server commands"
 default-run = "astrcode"
 

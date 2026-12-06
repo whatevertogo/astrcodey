@@ -136,6 +136,11 @@ cd sdks/python
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
+## 版本与许可证
+
+- **独立版本线**：`astrcode-s5r` 遵循与 S5R 3.0 线缆协议绑定的独立 SemVer（当前 `0.1.x`），不随 AstrCode 主应用（CLI/桌面端）的每次发版同步递增，避免主应用 UI 或内部重构迫使外部 Python 扩展升级依赖。版本号唯一事实来源为 [`pyproject.toml`](pyproject.toml)（`s5r.__version__` 通过 `importlib.metadata` 或源码树 `pyproject.toml` 读取）。
+- **许可证**：本 SDK 有意采用 `MIT` 许可证（区别于主仓 `AGPL-3.0-only`），便于第三方扩展作者按自身许可条款开发独立 S5R 子进程扩展。
+
 ## Conformance 验收
 
 Rust 侧的线缆验收二进制可以直接对本 SDK 的 worker 运行(initialize/activate、unary、

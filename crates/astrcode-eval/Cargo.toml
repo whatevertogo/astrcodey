@@ -2,7 +2,9 @@
 name = "astrcode-eval"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Agent task evaluation framework: benchmark runner, scoring judge, metrics collection, and report generation"
 
 [[bin]]

@@ -47,10 +47,7 @@ impl ComposerState {
     }
 
     pub(crate) fn remove_last_attachment(&mut self) -> bool {
-        if self.attachments.pop().is_some() {
-            return true;
-        }
-        false
+        self.attachments.pop().is_some()
     }
 
     pub(crate) fn take_attachments(&mut self) -> Vec<MessageAttachment> {

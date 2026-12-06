@@ -17,6 +17,10 @@ Quick start::
     worker.run_stdio()
 """
 
+from importlib import metadata as _metadata
+from pathlib import Path as _Path
+import re as _re
+
 from .service import ServiceKey, DependencyKind
 from .context import (
     WorkerServiceContext,
@@ -84,7 +88,24 @@ from .results import (
 from .schema import parse_docstring, schema_from_callable
 from .worker import Worker
 
-__version__ = "0.1.0"
+def _load_version() -> str:
+    """Resolve package version from installed metadata or source pyproject.toml."""
+    try:
+        return _metadata.version("astrcode-s5r")
+    except _metadata.PackageNotFoundError:
+        pyproject = _Path(__file__).resolve().parents[2] / "pyproject.toml"
+        if pyproject.is_file():
+            text = pyproject.read_text(encoding="utf-8")
+            match = _re.search(
+                r'(?ms)^\[project\].*?^version\s*=\s*"([^"]+)"',
+                text,
+            )
+            if match:
+                return match.group(1)
+        return "0.0.0+unknown"
+
+
+__version__ = _load_version()
 
 __all__ = [
     "CAP_HANDLER_INVOKE",

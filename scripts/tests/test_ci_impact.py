@@ -154,6 +154,8 @@ class WorkspaceImpactGraphTests(unittest.TestCase):
             self.root,
             [
                 "README.md",
+                "CHANGELOG.md",
+                "cliff.toml",
                 "docs/architecture.md",
                 ".gitattributes",
                 ".github/workflows/weekly-release.yml",

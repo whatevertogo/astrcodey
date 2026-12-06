@@ -2,7 +2,9 @@
 name = "astrcode-extensions"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Extension/hook system: lifecycle events, hook modes, extension loading and dispatch"
 
 [dependencies]

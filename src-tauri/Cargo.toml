@@ -2,8 +2,9 @@
 name = "astrcode-desktop"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 astrcode-infra = { path = "../crates/astrcode-infra", features = ["log"] }

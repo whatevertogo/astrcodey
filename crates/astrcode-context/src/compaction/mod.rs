@@ -317,13 +317,9 @@ fn can_split_after<M: Borrow<LlmMessage>>(messages: &[M], split_after: usize) ->
             return false;
         }
     }
-    if messages
+    !messages
         .get(split_after + 1)
         .is_some_and(|next| next.borrow().role == LlmRole::Tool)
-    {
-        return false;
-    }
-    true
 }
 
 fn can_compact_before<M: Borrow<LlmMessage>>(messages: &[M], keep_start: usize) -> bool {

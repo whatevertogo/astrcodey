@@ -2,7 +2,9 @@
 name = "astrcode-session"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Session runtime: Session handle, turn execution, and event bus"
 
 [dependencies]

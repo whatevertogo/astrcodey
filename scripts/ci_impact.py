@@ -724,7 +724,7 @@ def compute_impact(
         # Documentation / markdown / license / git metadata outside crates & frontend
         if (
             path_str.startswith(("docs/", "npm/", "eval-tasks/", "docker/", ".agents/"))
-            or path_str in (".gitattributes", ".gitignore", "LICENSE")
+            or path_str in (".gitattributes", ".gitignore", "LICENSE", "cliff.toml")
             or (
                 "/" not in path_str
                 and path_str.endswith(".md")
