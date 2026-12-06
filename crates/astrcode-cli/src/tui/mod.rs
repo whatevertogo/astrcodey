@@ -801,7 +801,7 @@ fn build_panel(app: &App, theme: &Theme) -> Panel {
     use ratatui::text::{Line, Span};
     use render::layout_visual_text;
 
-    let width = viewport::content_width();
+    let width = app.content_width.max(1);
 
     let attachment_lines: Vec<Line<'static>> = app
         .composer
@@ -1325,6 +1325,7 @@ mod render_perf_tests {
 
         // 1. 500-frame viewport draw + cell diff with 1,000-entry session picker active.
         let mut app = App::new();
+        app.content_width = (WIDTH as usize).saturating_sub(4);
         app.active_session_id = Some("bench-tui-session-12345678".to_owned());
         app.working_dir = "/workspace/astrcodey/crates/astrcode-cli".to_owned();
         app.model_name = "claude-sonnet-4-6".to_owned();
