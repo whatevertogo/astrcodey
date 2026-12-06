@@ -29,9 +29,13 @@ use crate::{bootstrap::ServerApp, http::error_response};
 
 /// Upper bound for a single ACP JSON-RPC WebSocket message.
 ///
-/// Matches the prompt text budget plus headroom for JSON-RPC envelope fields.
-const MAX_ACP_WS_MESSAGE_BYTES: usize =
-    astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES + 64 * 1024;
+/// Matches the HTTP prompt body budget (text + base64 image/resource attachments +
+/// JSON-RPC envelope headroom) so `promptCapabilities.{image,embeddedContext}` payloads
+/// work identically over WebSocket.
+const MAX_ACP_WS_MESSAGE_BYTES: usize = astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
+    + astrcode_core::message_attachment::MAX_ATTACHMENTS
+        * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
+    + 64 * 1024;
 
 pub(in crate::http) async fn upgrade_acp_websocket(
     State(state): State<HttpState>,

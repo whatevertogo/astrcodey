@@ -446,18 +446,38 @@ impl TurnScheduler {
         session_id: SessionId,
         input: UserInput,
     ) -> Result<(TurnId, oneshot::Receiver<TurnCompletion>), TurnScheduleError> {
+        let operation = self.begin_session_operation(&session_id).await?;
+        self.start_tracked_with_completion_in_operation(operation, input)
+            .await
+    }
+
+    /// 在调用方已持有 [`SessionOperationGuard`] 时启动由 scheduler 持有 completion watcher 的
+    /// turn。
+    pub(crate) async fn start_tracked_with_completion_in_operation(
+        &self,
+        operation: SessionOperationGuard,
+        input: UserInput,
+    ) -> Result<(TurnId, oneshot::Receiver<TurnCompletion>), TurnScheduleError> {
+        let admission = self.admit_owned()?;
+        let session_id = operation.session_id().clone();
+        let reserved = self.reserve_new_execution(&operation, input).await?;
+        drop(operation);
+        let StartedExecution { turn_id, handle } = self
+            .start_reserved_execution(reserved)
+            .await
+            .map_err(|failure| failure.error)?;
         let (completion_tx, completion_rx) = oneshot::channel();
-        let turn_id = self
-            .start_tracked(
-                session_id,
-                input,
-                CompletionWatch {
-                    source: "tracked",
-                    completion_tx: Some(completion_tx),
-                    output_tx: None,
-                },
-            )
-            .await?;
+        self.watch_owned_turn(
+            admission,
+            session_id,
+            turn_id.clone(),
+            handle,
+            CompletionWatch {
+                source: "tracked",
+                completion_tx: Some(completion_tx),
+                output_tx: None,
+            },
+        );
         Ok((turn_id, completion_rx))
     }
 

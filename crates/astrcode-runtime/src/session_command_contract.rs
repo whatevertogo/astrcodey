@@ -89,6 +89,19 @@ pub enum PromptSubmission {
     Handled { message: String },
 }
 
+/// 跟踪式输入提交结果（供 ACP 等需等待单轮完成信号的协议使用）。
+#[derive(Debug)]
+pub enum TrackedPromptSubmission {
+    Started {
+        turn_id: TurnId,
+        completion: tokio::sync::oneshot::Receiver<crate::turn_scheduler::TurnCompletion>,
+    },
+    Handled {
+        message: String,
+        is_error: bool,
+    },
+}
+
 #[derive(Debug)]
 pub enum CommandInvocation {
     Display { content: String, is_error: bool },

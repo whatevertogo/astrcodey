@@ -540,7 +540,7 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 
 - `bootstrap`：桥接 `astrcode-runtime` 引导与网关级 `ServerApp` 门面，暴露 `SessionCommandService` 与 `RuntimeEventBus`。
 - `protocol_mapping`：将内核模型/命令面映射为 HTTP DTO。
-- `acp`：Agent Client Protocol 网关核心（`serve_acp_connection` 供 stdio 与 WebSocket 复用，`run_acp_server` 供独立 stdio 使用）与通知流转换。
+- `acp`：Agent Client Protocol v1 网关核心（`serve_acp_connection` 供 stdio 与 WebSocket 复用，`run_acp_server` 供独立 stdio 使用），覆盖会话生命周期（`new`/`list`/`load`/`resume`/`close`/`delete`）、模式/模型配置、多模态 prompt、工具审批桥接、历史回放与富 `SessionUpdate` 事件映射。
 - `http`：Axum HTTP server、认证、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、WebSocket ACP（`GET /api/acp`）、REST routes 与 conversation projection。
 - `test_support`：`testing` feature 下的测试辅助。
 
