@@ -171,6 +171,7 @@ jobs:
           ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
         run: |
           set -euo pipefail
+          mkdir -p target
           EXTRA_ARGS=()
           if [ "${ENFORCE_BUDGETS}" != "false" ]; then
             EXTRA_ARGS+=(--enforce-budgets)
@@ -179,7 +180,7 @@ jobs:
           STATUS=0
           for attempt in 1 2; do
             set +e
-            npm --prefix frontend run profile:conversation -- "${EXTRA_ARGS[@]}" > target/frontend-bench-summary.json
+            npm --prefix frontend run --silent profile:conversation -- "${EXTRA_ARGS[@]}" > target/frontend-bench-summary.json
             STATUS=$?
             set -e
             if [ "${STATUS}" -eq 0 ] || [ "${ENFORCE_BUDGETS}" = "false" ]; then
