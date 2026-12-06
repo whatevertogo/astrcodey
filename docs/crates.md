@@ -6,14 +6,14 @@
 
 ## 总览
 
-AstrCode 当前 workspace 有 26 个成员：`crates/` 下 25 个 crate，加上 `src-tauri` 的桌面壳 `astrcode-desktop`。
+AstrCode 当前 workspace 有 27 个成员：`crates/` 下 26 个 crate，加上 `src-tauri` 的桌面壳 `astrcode-desktop`。
 
 整体按 `scripts/check-deps.py` 强制校验的 8 层严格单向依赖组织（上层只能依赖严格更低的层，仅允许显式声明的同层叶子边界）：
 
 1. **L1 Foundation（基础设施与根领域契约）**：`astrcode-infra`（`paths` 目录原语与可选 `log` feature 初始化）、`astrcode-core`（领域契约、完整配置解析与 `provider_catalog`、`hooks` 与 `runtime_ports`、`transport`、`command`；同层仅允许 `astrcode-core -> astrcode-infra`）。
 2. **L2 Primitives（基础原语与纯投影）**：`astrcode-session-projection`（纯 durable-event reducer 与 session read model）。
 3. **L3 Services（基础服务与扩展作者契约）**：`astrcode-ai`、`astrcode-context`、`astrcode-storage`、`astrcode-extension-sdk`（纯扩展作者与宿主域 API）、`astrcode-s5r-runtime`（S5R 3.0 子进程线缆帧、握手 manifest/协议消息、hook/plan DTO、Peer 状态机与多路复用 I/O driver；同层仅允许 `astrcode-s5r-runtime -> astrcode-extension-sdk`）。
-4. **L4 Domain Engines, Wire Contracts & Concrete Extensions（领域引擎、线协议与具体扩展）**：`astrcode-protocol`、`astrcode-session`（与 `astrcode-extension-sdk` 解耦，仅面向 `astrcode-core::runtime_ports` 执行）、`astrcode-extensions`、`astrcode-extension-worker`、`astrcode-builtin-extensions`（合并 4 个轻量纯 SDK 内置扩展模块：`agent_tools`、`goal`、`skill`、`todo_tool`），以及 `astrcode-extension-ask-user`、`astrcode-extension-coding`、`astrcode-extension-mcp`、`astrcode-extension-memory`、`astrcode-extension-mode`、`astrcode-extension-channels`、`astrcode-extension-web-tools`。
+4. **L4 Domain Engines, Wire Contracts & Concrete Extensions（领域引擎、线协议与具体扩展）**：`astrcode-protocol`、`astrcode-session`（与 `astrcode-extension-sdk` 解耦，仅面向 `astrcode-core::runtime_ports` 执行）、`astrcode-extensions`、`astrcode-extension-worker`、`astrcode-builtin-extensions`（合并 4 个轻量纯 SDK 内置扩展模块：`agent_tools`、`goal`、`skill`、`todo_tool`），以及 `astrcode-extension-ask-user`、`astrcode-extension-coding`、`astrcode-extension-lsp`、`astrcode-extension-mcp`、`astrcode-extension-memory`、`astrcode-extension-mode`、`astrcode-extension-channels`、`astrcode-extension-web-tools`。
 5. **L5 Bundled Extensions（内置扩展组合根）**：`astrcode-bundled-extensions`。
 6. **L6 Runtime Kernel（无传输层应用内核）**：`astrcode-runtime`（`bootstrap`、`config_manager`、`session_manager`、`turn_scheduler`、`child_session`、`session_operations`、`session_command_service`、`runtime_event_bus`）。
 7. **L7 Server Gateway（协议网关）**：`astrcode-server`（Axum HTTP/SSE、ACP 网关）。
@@ -35,7 +35,7 @@ AstrCode 当前 workspace 有 26 个成员：`crates/` 下 25 个 crate，加上
 | `astrcode-session-projection` | L2 | `crates/astrcode-session-projection` | lib | session read model、summary 和纯事件 reducer |
 | `astrcode-ai` | L3 | `crates/astrcode-ai` | lib | OpenAI/Anthropic provider、strict tool schema 编译、流式解码、重试 |
 | `astrcode-context` | L3 | `crates/astrcode-context` | lib | prompt 组装、上下文裁剪、token 预算、compact |
-| `astrcode-storage` | L3 | `crates/astrcode-storage` | lib | JSONL EventLog、session 仓库、配置与 artifact 存储 |
+| `astrcode-storage` | L3 | `crates/astrcode-storage` | lib | JSONL v3 EventLog、SQLite WAL 会话索引、zstd 冷数据、session 仓库、配置与 artifact 存储 |
 | `astrcode-extension-sdk` | L3 | `crates/astrcode-extension-sdk` | lib | 纯扩展作者与宿主域 API、Host operation 契约 |
 | `astrcode-s5r-runtime` | L3 | `crates/astrcode-s5r-runtime` | lib + bin | S5R 3.0 子进程线缆帧、握手/协议消息、hook/plan DTO、Peer 状态机、多路复用 I/O driver 与 conformance |
 | `astrcode-protocol` | L4 | `crates/astrcode-protocol` | lib | HTTP/SSE DTO、会话链接与共享 wire 类型 |
@@ -47,16 +47,16 @@ AstrCode 当前 workspace 有 26 个成员：`crates/` 下 25 个 crate，加上
 | `astrcode-extension-coding` | L4 | `crates/astrcode-extension-coding` | lib | 只经 SDK Host 能力实现的文件、搜索与受监管/持久 shell 工具 |
 | `astrcode-extension-lsp` | L4 | `crates/astrcode-extension-lsp` | lib | 只经 SDK Host 能力实现的 LSP 语义代码导航与诊断工具（`lsp`） |
 | `astrcode-extension-mcp` | L4 | `crates/astrcode-extension-mcp` | lib | MCP server 发现、预热、工具搜索和工具调用 |
-| `astrcode-extension-memory` | L4 | `crates/astrcode-extension-memory` | lib | 用户/项目记忆、记忆索引、召回、保存/删除工具 |
+| `astrcode-extension-memory` | L4 | `crates/astrcode-extension-memory` | lib | 多用户 SQLite 记忆底座、多视图混合检索、双路线 Embedding、`memory.*@1` 服务与 Workbench 控制台 |
 | `astrcode-extension-mode` | L4 | `crates/astrcode-extension-mode` | lib | Code / Plan 运行模式切换、Plan 工件与权限门控扩展 |
-| `astrcode-extension-channels` | L4 | `crates/astrcode-extension-channels` | lib | Telegram channel 入口扩展 |
+| `astrcode-extension-channels` | L4 | `crates/astrcode-extension-channels` | lib | Telegram、QQ（OneBot v11）与 QQ 官方机器人通道桥接及 Workbench 管理面板 |
 | `astrcode-extension-web-tools` | L4 | `crates/astrcode-extension-web-tools` | lib | `web-search` 和 `fetch-url` 网络工具 |
 | `astrcode-bundled-extensions` | L5 | `crates/astrcode-bundled-extensions` | lib | 第一方内置扩展组合根 |
 | `astrcode-runtime` | L6 | `crates/astrcode-runtime` | lib | 无传输层应用内核：`bootstrap`、`config_manager`、`session_manager`、`turn_scheduler`、`runtime_event_bus` |
 | `astrcode-server` | L7 | `crates/astrcode-server` | lib + bin | Axum HTTP/SSE 与 ACP 协议网关 |
 | `astrcode-cli` | L8 | `crates/astrcode-cli` | bin | `astrcode` CLI：进程内直连 TUI、exec、server、acp 子命令 |
 | `astrcode-desktop` | L8 | `src-tauri` | bin | Tauri v2 桌面壳、sidecar HTTP server 管理 |
-| `astrcode-eval` | L8 | `crates/astrcode-eval` | lib + bin | 独立 `astrcode-eval` 评测运行器、case、judge、metrics、report |
+| `astrcode-eval` | L8 | `crates/astrcode-eval` | lib + bin | 独立 `astrcode-eval` 评测运行器、SWE-bench 适配与零网络内部性能基准（`internal_bench`） |
 
 ## `astrcode-infra`
 
@@ -136,17 +136,16 @@ AstrCode 当前 workspace 有 26 个成员：`crates/` 下 25 个 crate，加上
 
 路径：`crates/astrcode-storage`
 
-职责：实现持久化层：append-only JSONL EventLog、session repository、配置存储和大工具结果 artifact；持有唯一的可变 session projection，并通过 copy-on-write `Arc` 共享不可变读快照；read model 的纯投影逻辑由 `astrcode-session-projection` 提供。
+职责：实现持久化层：append-only JSONL v3 EventLog、可重建的 SQLite WAL + FTS5 会话派生索引、session repository、会话级外置 Blob / zstd 冷数据、配置存储和大工具结果 artifact；持有唯一的可变 session projection，并通过 copy-on-write `Arc` 共享不可变读快照；read model 的纯投影逻辑由 `astrcode-session-projection` 提供。
 
 主要模块：
 
-- `event_log`：JSONL EventLog 读写，维护事件 seq 和 append-only 持久化。
-- `session_repo`：文件系统 session repository，负责 session 目录、列表、fork/recycle/delete/restore，
-  以及版本化的 durable event-consumer checkpoint。consumer state 使用同步后原子替换，保存
-  quarantine/skip 单调总数和最近 128 条有界审计。
+- `event_log`：JSONL v3 EventLog 读写，维护单调递增 `seq`、稀疏偏移索引与尾部损坏校验恢复。
+- `session_repo`：文件系统 session repository，负责 session 目录、列表、单写者租约（`owner_lease`）、fork/recycle/delete/restore，
+  以及版本化的 durable event-consumer checkpoint。`session_repo/session_index` 在 `<projects_base>/.astrcode-session-index.sqlite3` 维护 WAL + FTS5 派生摘要与全文检索索引（损坏或版本变更时自动回退并从 JSONL 重建）。
+- `session_blobs`、`tool_artifacts`、`zstd_file`：会话外置二进制/图片 Blob、大工具结果切片引用，以及回收站冷日志与冷产物的 zstd 压缩读写（带解压上限防护）。
 - `config_store`：配置文件原子读写。
-- `tool_artifacts`：大工具结果文件名、写入、切片和摘要引用。
-- `traits`：独立调用方使用 journal、事件读取、状态读取、路径和 artifact 窄端口；
+- `traits`：独立调用方使用 journal、事件读取、状态读取、路径、Blob 和 artifact 窄端口；
   `SessionStore` 组合完整 repository 所需的生命周期和 compact snapshot 能力。
 - `in_memory`：`testing` feature 下的内存存储，供测试使用。
 
@@ -181,10 +180,10 @@ AstrCode 当前 workspace 有 26 个成员：`crates/` 下 25 个 crate，加上
 
 主要模块：
 
-- `prompt_engine`：具体的 system prompt 组装、规则文件加载和 provider message 分组。稳定 section 与动态 section 分开输出，格式异常的自定义 prompt 会完整回退为单条 system message。
+- `prompt_engine`：具体的 system prompt 组装、规则文件加载（支持 `AGENTS.md` → `CLAUDE.md` 回退与工作区子目录嵌套规则发现）和 provider message 分组。稳定 section 与动态 section 分开输出，格式异常的自定义 prompt 会完整回退为单条 system message。
 - `context_assembler`：根据模型限制和 `ContextSettings` 裁剪历史消息，生成 LLM 请求上下文。
 - `token_budget`：token 粗估和预算门控。
-- `compaction`：compact 主流程。包含 XML contract 解析、摘要格式、确定性 fallback、merge、post-compact 上下文恢复等。
+- `compaction`：三层 compact 主流程。包含 `compaction/prune`（无 LLM 工具结果头尾剪枝微压缩）、缓存前缀复用的全量/增量 LLM 摘要、XML contract 解析、确定性 fallback、PTL 降级重试与 post-compact 保留上下文拼接。
 - `post_compact_enricher`：compact 后自动找回最近 read 过但已被压缩移出的文件上下文。
 
 依赖边界：依赖 `astrcode-core`；不持有 provider，不直接执行 LLM 请求。compact 的 LLM 调用通过闭包注入，保持上下文层无状态。
@@ -332,8 +331,8 @@ pipeline 不再接收第二份 `turn_id`。前端同样不复制 conversation ph
 
 Feature：
 
-- `default` 包含 `agent-tools`、`coding`、`mcp`、`skill`、`todo-tool`、`mode`、`ask-user`、`goal`、`memory`、`channels`、`web-tools`。
-- 其中 4 个轻量纯 SDK 扩展对应的 feature 按需开启 `astrcode-builtin-extensions/<feature>`，其余 7 个 feature 按需引入各自的 `astrcode-extension-*` crate，便于裁剪二进制。
+- `default` 包含 `agent-tools`、`coding`、`lsp`、`mcp`、`skill`、`todo-tool`、`mode`、`ask-user`、`goal`、`memory`、`channels`、`web-tools`。
+- 其中 4 个轻量纯 SDK 扩展对应的 feature 按需开启 `astrcode-builtin-extensions/<feature>`，其余 8 个 feature 按需引入各自的 `astrcode-extension-*` crate，便于裁剪二进制。
 
 依赖边界：依赖 `astrcode-builtin-extensions`、各 `astrcode-extension-*` crate 以及 `astrcode-extensions`/`astrcode-extension-sdk`。这是生产依赖图中唯一允许直接依赖具体第一方扩展的组合根。
 
@@ -345,7 +344,7 @@ Feature：
 
 职责：合并承载 4 个不引入重型外部 I/O 栈的第一方轻量纯 SDK 内置扩展。每个子模块对应一个独立的 `Extension` 实例与同名 Cargo feature（默认全部启用），保持各自的扩展 ID、能力声明与隔离状态目录不变：
 
-- `agent_tools`（扩展 ID：`astrcode-agent-tools`，feature：`agent-tools`）：提供 `agent` 工具，声明 `SessionControl` 与 `SmallModel`，支持同步等待（`waitForResult=true`）或后台运行（`false`）派生 ephemeral 子 session，并在 `PromptBuild` 阶段注入工作区与用户目录中发现的 Agent 列表。
+- `agent_tools`（扩展 ID：`astrcode-agent-tools`，feature：`agent-tools`）：提供 `agent` 工具，声明 `SessionControl` 与 `SmallModel`，支持同步等待（`waitForResult=true`）或后台运行（`false`）派生子 session，支持 `forkContext`（继承父会话冻结提示词与前缀）、`isolation="worktree"`（自动创建与回收干净 git worktree）及 `outputSchema`（JSON Schema 校验与一次性无工具修复轮），并在 `PromptBuild` 阶段注入工作区与用户目录中发现的 Agent 列表。
 - `goal`（扩展 ID：`astrcode-goal`，feature：`goal`）：提供 Codex-style 会话目标状态机（`getGoal`、`createGoal`、`updateGoal` 工具与 `/goal` 命令），声明 `SessionHistory`、`ProviderRequest`、`TurnContinuationControl`，持久化于 `<session>/extension_data/astrcode-goal/goal/goal-state.json`，支持非缓存 token 预算统计与 `ContinueAfterStop` 自动续跑。
 - `skill`（扩展 ID：`astrcode-skill`，feature：`skill`）：声明 `WorkspaceRead`，发现 `SKILL.md` 并缓存索引，在 `PromptBuild` 注入简短 skill 索引，按需通过 `Skill` 工具或动态注册的 skill slash command 加载完整技能正文。
 - `todo_tool`（扩展 ID：`astrcode-todo-tool`，feature：`todo-tool`）：声明 `ProviderRequest`、`ToolIntercept`，提供 `todoWrite` session-local 进度列表（`<session>/extension_data/astrcode-todo-tool/todos/progress.json`），执行单 `in_progress` 与验证提醒规则，并在长时间未更新时经 `BeforeProviderRequest` 追加提醒。
@@ -374,11 +373,30 @@ Feature：
 
 路径：`crates/astrcode-extension-coding`
 
-职责：作为普通第一方扩展提供 `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell` 和 `shell_poll`。schema、展示语义和工具级编排属于本 crate；路径约束、原子文件操作、artifact ID 解析、受监管进程、增量输出与生命周期所有权属于 Host。交互式 PTY 不在产品能力中：迁移前评估的 portable-pty 无法让 Host 在 spawn 前跨平台建立可证明的进程树所有权，因此最终没有保留该依赖或降级实现。
+职责：作为普通第一方扩展提供 10 个工作区与受监管进程工具：`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll` 与会话级持久 `shell_session`（复用 `HostProcessLifetime::Session`），并在 `compact.rs` 中经 `PreCompact` 保留活跃文件与进程上下文。schema、展示语义和工具级编排属于本 crate；路径约束、原子文件操作、artifact ID 解析、受监管进程、增量输出与生命周期所有权属于 Host。交互式 PTY 不在产品能力中：迁移前评估的 portable-pty 无法让 Host 在 spawn 前跨平台建立可证明的进程树所有权，因此最终没有保留该依赖或降级实现。
 
 关键边界：只依赖 `astrcode-extension-sdk`，不直接访问 filesystem、artifact storage 或 process API。每个工具都先返回 `ToolPlan`，再由 session 完成权限与 lease，执行时 Host 对具体 operation 二次校验 lease。工具参数不包含 `maxOutputTokens` 一类平台调优字段；Host 有界增量读取与 session 统一 inline/artifact 预算对所有扩展提供相同结果控制。持久化结果通过 `ToolResultClient` 和 session-scoped opaque `artifactId` 读取，不伪装成 workspace path。
 
-测试线索：SDK registration 测试覆盖工具集合、严格 schema、能力声明和 plan；宿主集成测试覆盖 workspace/process 的真实 Host 路由。
+测试线索：SDK registration 测试覆盖工具集合、严格 schema、能力声明和 plan；宿主集成测试（如 `crates/astrcode-runtime/tests/coding_shell_test.rs`）覆盖 workspace/process 与 `shell_session` 的真实 Host 路由。
+
+## `astrcode-extension-lsp`
+
+路径：`crates/astrcode-extension-lsp`
+
+职责：纯 SDK 语言服务器协议（LSP）客户端扩展（扩展 ID：`astrcode-lsp`），提供统一的 `lsp` 代码智能工具（定义跳转 `goToDefinition`、引用查找 `findReferences`、悬停类型 `hover`、文档与工作区符号 `documentSymbol` / `workspaceSymbol`、push/pull 诊断回退 `diagnostics`）。
+
+主要模块：
+
+- `framing`：标准 `Content-Length` JSON-RPC 2.0 stdio 帧编解码。
+- `client`：`LspServerPool` 与单连接多路复用会话，自动应答服务端反向请求（如 `workspace/configuration`、`client/registerCapability`）避免死锁，并在 `SessionShutdown` 清理子进程。
+- `servers`：内置多语言默认启动规格（如 `rust-analyzer`、`typescript-language-server`、`pyright-langserver`、`gopls`、`clangd`）与 `extensions.astrcode-lsp.servers` 自定义覆盖、路径/URI 转换。
+- `lib.rs`：扩展入口、配置校验与 `lsp` 工具注册。
+
+能力声明：`WorkspaceRead`、`ProcessSpawn`。
+
+依赖边界：workspace 内只依赖 `astrcode-extension-sdk`，子进程通过宿主 `ProcessSpawn` 能力受监管启动。
+
+测试线索：内置帧编解码、URI 转换、配置校验单测，以及 mock stdio LSP server 与本地真实语言服务器端到端测试。
 
 ## `astrcode-extension-mcp`
 
@@ -414,61 +432,46 @@ Feature：
 
 路径：`crates/astrcode-extension-memory`
 
-职责：持久化记忆扩展。它把用户偏好、项目事实和 turn 后召回从核心 agent loop 中移出，通过 extension hook 和小模型能力实现记忆保存、提取、索引和注入。
+职责：多用户、可复用的持久化个人与编程 Agent 记忆底座（扩展 ID：`astrcode.memory`，默认关闭）。基于单文件 SQLite 权威存储与内存多视图索引实现混合召回、自动巩固、版本化下游插件服务与自托管 Workbench 控制台。
 
 主要模块：
 
-- `config`：memory 扩展配置。
-- `store`：用户/项目 memory 文件和索引存储池。
-- `index`：`memory_index.json`，支持 BM25/子串搜索和相似条目 upsert。
-- `pipeline`：批量提取、更新 MEMORY.md 的 pipeline。
-- `prompts`：记忆提取/召回 prompt。
-- `scope`：用户记忆和项目记忆 scope 解析。
-- `handlers`：`memory_save`、`memory_delete`、`memory_list`、prompt build、session start 等 handler。
-- `turn_recall`：TurnEnd 项目事实召回、BeforeRequest 注入、session prefs cache。
+- `config`：记忆扩展配置解析、热更新与脱敏视图。
+- `db`、`model`：单文件 SQLite 存储（`~/.astrcode/extension_data/astrcode.memory/memory.db`）与一等领域对象（Soul、带快照/回滚的安全隔离 Profile、Semantic 槽位、带原文溯源指针的 Episodic 时间线、Reflective 经验与跨会话 Memo）。
+- `memory_index`、`tokenizer`：内存多视图混合检索索引（代码感知 BM25、紧凑 `u32` CJK2 二元分词、按模型隔离的向量空间、双时序图 PPR），以及“不要记住”意图识别。
+- `embedding`：可插拔双路线 Embedding（OpenAI 兼容 / Ollama 远程 API 与纯 Rust 本地 `potion-i8`）。
+- `engine`、`consolidation`、`profile`、`workers`：核心读写与混合召回引擎、后台巩固/去重任务与受管 worker 生命周期。
+- `service`：向下游群聊/个人扩展暴露可复用的版本化插件服务族（`memory.*@1`，如 `memory.session.bind@1`、`memory.recall@1`、`memory.record.upsert@1` 等）。
+- `handlers`：注册 `memory_save`、`memory_delete`、`memory_search`、`memory_trace_raw`、`memory_soul_update`、`memory_memo` 工具，以及 `SessionStart`、`PromptBuild`、实时召回 `ProviderContribution`、`TurnEnd`、`PreCompact` / `PostCompact` 钩子。
+- `http_api` 与 `ui/`：鉴权 HTTP 管理接口与内置 6 页签 Workbench 记忆控制台 + 召回调试器。
 
-关键行为：
+能力声明：`Model`、`SessionHistory`、`SessionInspect`、`EmitCustomEvents`、`ProviderRequest`、`NetworkClient`、`AuthenticatedHttp`。
 
-- 用户记忆：`~/.astrcode/extension_data/astrcode.memory/`，偏向跨项目用户偏好。
-- 项目记忆：`~/.astrcode/extension_data/astrcode.memory/projects/<key>/`。
-- `SessionStart` 和 `memory_save` 后可触发批量提取并更新 `MEMORY.md`。
-- `PromptBuild` 注入用户偏好，按 session 缓存。
-- `TurnEnd` 对当轮对话召回项目事实，下一 turn 首次 LLM 请求注入。
-- 工具：`memory_save`、`memory_delete`、`memory_list`。
-- 事件：`memory.created`(`memory_save` 新增成功时发射)、`memory.deleted`(`memory_delete` 删除条目时发射)。
+依赖边界：workspace 内只依赖 `astrcode-extension-sdk`。
 
-能力声明：`SmallModel`、`SessionInspect`、`EmitEvents`、`ProviderRequest`。启动时如果没有
-small model 会失败；跨 session 的历史读取通过 `SessionInspect` client 完成。
-
-依赖边界：只依赖 `astrcode-extension-sdk`。
-
-测试线索：各子模块有单元测试，重点覆盖索引、store、pipeline、handler 和 recall。当前
-authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
-`~/.astrcode/projects/<key>/extension_data/astrcode.memory/` 统一迁到上面的 extension-owned
-目录；这是明确的不兼容变更，不做旧目录双读或自动迁移。
+测试线索：各子模块包含单元测试，覆盖 SQLite schema/迁移、多视图索引混合打分、双路线 Embedding、Profile 回滚、`memory.*@1` 服务契约与 HTTP 接口。
 
 ## `astrcode-extension-channels`
 
 路径：`crates/astrcode-extension-channels`
 
-职责：外部 channel 入口扩展，目前实现 Telegram bot polling。它把外部聊天消息映射为 AstrCode root session 的 turn，并把回复发回聊天。
+职责：外部聊天平台通道桥接扩展（扩展 ID：`astrcode-channels`，默认关闭）。目前同时支持 Telegram Bot API、QQ（OneBot v11）与 QQ 官方机器人（`qqOfficial`），将外部会话消息按统一消息来源（UMO）路由为 AstrCode root session 的 turn 并回传分片回复。
 
-主要内容：
+主要模块：
 
-- 扩展 id：`astrcode-channels`。
-- 配置类型：`ChannelsConfig`，当前包含 `telegram` 子配置。
-- Telegram 配置：启用开关、bot token 或 env 引用、allowlist、allow all、命令注册、streaming 预留、工作目录、超时、最大回复长度。
-- `ChannelRuntime`：保存配置、chat 到 session 的映射、session operations 和 Telegram API。
-- `poll_telegram`：long polling `getUpdates`，处理 shutdown token。
-- `TelegramApi` trait 和 `HttpTelegramApi` 实现。
-- inbound 处理：鉴权 chat id，处理 `/start`/`/help`，创建或复用 chat session，提交 turn，拆分回复。
+- `config`：`ChannelsConfig` 嵌套配置校验、环境变量密钥解析与热更新（含 `telegram`、`qq`、`qqOfficial` 三段配置）。
+- `origin`、`router`、`session_store`：统一来源标识（UMO）规范化、来源白名单/群聊提及唤醒门控、UMO 到会话的持久化绑定路由，以及可选接入 `memory.session.bind@1` 服务。
+- `telegram`：Telegram Bot API `getUpdates` 长轮询、typing 状态与消息收发实现。
+- `qq`：OneBot v11 WebSocket 连接中心（`OneBotConnectionHub`）、协议解析与收发实现。
+- `qq_official`：QQ 官方机器人网关鉴权、事件加解密与 API 传输实现。
+- `chunking`、`status`：按平台字数上限智能切分长回复，以及通道运行计数、连接健康度与未授权拦截审计。
+- `http_api` 与内置 Workbench 视图：暴露 `/status`、`/sessions`、`/sessions/unbind`、`/rejected` 等鉴权管理路由与通道状态面板。
 
-能力声明：`InputDelivery`、`NetworkClient`。
+能力声明：`InputDelivery`、`NetworkClient`、`AuthenticatedHttp`（并声明对 `memory.session.bind@1` 的可选服务依赖）。
 
-依赖边界：只依赖 `astrcode-extension-sdk`。网络访问和 root session 输入投递分别由
-`NetworkClient` 和 `InputDelivery` 授权。
+依赖边界：workspace 内只依赖 `astrcode-extension-sdk`。
 
-测试线索：单元/异步测试覆盖 nested config、拒绝 flat config、token env 引用、命令、回复拆分、session 复用、未授权 chat 拒绝等。
+测试线索：单元与异步集成测试覆盖三类平台配置校验、密钥脱敏、UMO 路由与解绑、未授权拦截记录、群聊唤醒规则与长消息分片。
 
 ## `astrcode-extension-web-tools`
 
@@ -579,13 +582,14 @@ authoring API 重构把数据根目录从旧的 `~/.astrcode/memory/` 与
 
 主要模块：
 
-- `main.rs`：`astrcode-eval` 独立命令行入口，定义通用评测与 SWE-bench 容器评测参数。
+- `main.rs`：`astrcode-eval` 独立命令行入口，定义通用任务评测、SWE-bench 容器评测与 `--internal-bench` 内部性能基准参数。
 - `case`、`setup`：`EvalCase`、judge 配置、数据集加载与评测工作区准备。
 - `runner`、`client`：`EvalRunner` 并发调度与面向被测 HTTP 服务的 `EvalClient`。
-- `swebench`、`swebench_instance`：SWE-bench 数据集接入（JSON/JSONL/Parquet）与 Docker 隔离容器逐例求解器。
-- `judge`、`metrics`、`report`、`adapter`：评分判定、事件日志指标采集、JSON/Markdown 报告与 `BenchmarkAdapter` 抽象。
+- `swebench_instance`、`adapter`：SWE-bench 数据集接入（JSON/JSONL/Parquet）、`BenchmarkAdapter` 抽象与 Docker 隔离容器逐例求解器。
+- `internal_bench`：零网络内部性能与可扩展性评测套件（子进程隔离、真实 Peak RSS 采集、六条核心用户路径基准、复杂度/零拷贝不变量门禁与 17 机型跨机缩放 `report.html` 生成）。
+- `judge`、`metrics`、`report`：评分判定、事件日志指标采集与 JSON/Markdown 结构化报告。
 
-依赖边界：仅依赖 `astrcode-infra`（启用 `log` feature）、`astrcode-core` 和 `astrcode-protocol`；它是纯外部协议消费者，不依赖 runtime/server，也不定义或复制服务端 DTO。
+依赖边界：外部任务评测通过 `astrcode-protocol` 作为纯 HTTP 协议消费者运行；`internal_bench` 额外直连下层领域与存储引擎（`astrcode-core`、`astrcode-session-projection`、`astrcode-context`、`astrcode-storage`、`astrcode-session`）做确定性微基准，仍不依赖 `astrcode-runtime`、`astrcode-server` 或扩展层。
 
 使用 `cargo run -p astrcode-eval -- --swe <dataset>` 读取本地或远程 Parquet 时，请先激活 Python 虚拟环境并运行 `python -m pip install pyarrow`。运行评测或该模块测试时保持虚拟环境激活。读取器通过 PATH 查找 Unix 的 `python3` 或 Windows 的 `python`；JSON 和 JSONL 输入由 Rust 直接读取。
 
