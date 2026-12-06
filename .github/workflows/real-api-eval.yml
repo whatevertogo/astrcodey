@@ -1,0 +1,202 @@
+name: Real-API Eval (Nightly Smoke)
+
+# Security model adapted from DeepSeek Harness (`.github/workflows/e2e.yml`, MIT License):
+# - NEVER change `pull_request` to `pull_request_target` (prevents untrusted fork PRs from
+#   accessing repository secrets).
+# - Skip untrusted PRs (forks and Dependabot PRs) at the job level where secrets are withheld.
+# - Pin `ASTRCODE_EVAL_BASE_URL` explicitly in config so stray repo `.env` files cannot redirect
+#   outbound requests; inject `ASTRCODE_EVAL_API_KEY` only into the eval execution step.
+# - Preflight hard-fails on `workflow_dispatch` (and when `vars.ASTRCODE_EVAL_REQUIRED == 'true'`)
+#   if the API key secret is absent, preventing silent false-green passes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "Comma-separated eval-tasks tags to run"
+        type: string
+        default: "smoke"
+      model:
+        description: "Model ID to evaluate"
+        type: string
+        default: "deepseek-chat"
+      base_url:
+        description: "Pinned LLM API base URL"
+        type: string
+        default: "https://api.deepseek.com"
+      wire_format:
+        description: "Provider wire format"
+        type: choice
+        default: "openai_chat_completions"
+        options:
+          - openai_chat_completions
+          - openai_responses
+          - anthropic_messages
+      concurrency:
+        description: "Max concurrent eval cases"
+        type: string
+        default: "2"
+  schedule:
+    # 00:17 UTC nightly (08:17 Asia/Shanghai), off the top-of-hour cron stampede.
+    - cron: "17 0 * * *"
+  pull_request:
+    branches: [main]
+    paths:
+      - eval-tasks/**
+      - crates/astrcode-session/**
+      - crates/astrcode-context/**
+      - crates/astrcode-extension-coding/**
+      - crates/astrcode-eval/**
+      - .github/workflows/real-api-eval.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: nightly-2026-07-27
+
+jobs:
+  real-api-eval:
+    name: Real-API Eval (${{ inputs.tags || 'smoke' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: >-
+      github.event_name != 'pull_request'
+      || !(github.event.pull_request.head.repo.fork || github.event.pull_request.user.login == 'dependabot[bot]')
+    steps:
+      - name: Preflight secret check
+        id: preflight
+        shell: bash
+        env:
+          HAS_API_KEY: ${{ secrets.ASTRCODE_EVAL_API_KEY != '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVAL_REQUIRED: ${{ vars.ASTRCODE_EVAL_REQUIRED || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_API_KEY}" = "true" ]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] || [ "${EVAL_REQUIRED}" = "true" ]; then
+            echo "::error::Missing required repository secret ASTRCODE_EVAL_API_KEY (preflight hard-fail prevents false green)." >&2
+            exit 1
+          fi
+          echo "::notice::Skipping real-API eval because ASTRCODE_EVAL_API_KEY secret is not configured yet. Add ASTRCODE_EVAL_API_KEY (and optionally vars.ASTRCODE_EVAL_REQUIRED=true) in repository settings to enforce."
+          echo "ready=false" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v7
+        if: steps.preflight.outputs.ready == 'true'
+
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.preflight.outputs.ready == 'true'
+        with:
+          key: real-api-eval
+          cache-on-failure: true
+
+      - name: Build astrcode and astrcode-eval
+        if: steps.preflight.outputs.ready == 'true'
+        run: cargo build --release -p astrcode-cli -p astrcode-eval
+
+      - name: Run real-API eval suite
+        id: run_eval
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        env:
+          ASTRCODE_EVAL_API_KEY: ${{ secrets.ASTRCODE_EVAL_API_KEY }}
+          EVAL_TAGS: ${{ inputs.tags || 'smoke' }}
+          EVAL_MODEL: ${{ inputs.model || vars.ASTRCODE_EVAL_MODEL || 'deepseek-chat' }}
+          EVAL_BASE_URL: ${{ inputs.base_url || vars.ASTRCODE_EVAL_BASE_URL || 'https://api.deepseek.com' }}
+          EVAL_WIRE_FORMAT: ${{ inputs.wire_format || vars.ASTRCODE_EVAL_WIRE_FORMAT || 'openai_chat_completions' }}
+          EVAL_CONCURRENCY: ${{ inputs.concurrency || '2' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/real-api-eval
+          EVAL_HOME="${RUNNER_TEMP}/astrcode-eval-home"
+          EVAL_DATA_DIR="${EVAL_HOME}/.astrcode"
+          mkdir -p "${EVAL_DATA_DIR}"
+
+          AUTH_SCHEME="bearer"
+          if [ "${EVAL_WIRE_FORMAT}" = "anthropic_messages" ]; then
+            AUTH_SCHEME="x_api_key"
+          fi
+
+          cat > "${EVAL_DATA_DIR}/config.toml" <<EOF
+          version = "1"
+          activeProfile = "eval"
+          activeModel = "${EVAL_MODEL}"
+
+          [runtime]
+          approvalMode = "yolo"
+
+          [[profiles]]
+          name = "eval"
+          providerKind = "eval"
+          baseUrl = "${EVAL_BASE_URL}"
+          apiKey = "env:ASTRCODE_EVAL_API_KEY"
+          wireFormat = "${EVAL_WIRE_FORMAT}"
+          authScheme = "${AUTH_SCHEME}"
+
+          [[profiles.models]]
+          id = "${EVAL_MODEL}"
+          maxTokens = 8192
+          contextLimit = 128000
+          EOF
+
+          # Launch isolated server bound strictly to loopback using the ephemeral home root.
+          ASTRCODE_HOME_DIR="${EVAL_HOME}" target/release/astrcode server --addr 127.0.0.1:0 > target/real-api-eval/server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 60); do
+            if [ -f "${EVAL_DATA_DIR}/run.json" ]; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [ ! -f "${EVAL_DATA_DIR}/run.json" ]; then
+            echo "::error::Embedded astrcode server failed to write run.json" >&2
+            cat target/real-api-eval/server.log >&2 || true
+            exit 1
+          fi
+
+          set +e
+          target/release/astrcode-eval \
+            --cases eval-tasks \
+            --tags "${EVAL_TAGS}" \
+            --concurrency "${EVAL_CONCURRENCY}" \
+            --storage "${EVAL_DATA_DIR}" \
+            --format markdown \
+            --output target/real-api-eval/report.md
+          STATUS=$?
+          set -e
+
+          if [ -s target/real-api-eval/report.md ]; then
+            cat target/real-api-eval/report.md
+            {
+              echo "## Real-API Eval (${EVAL_MODEL} / tags: ${EVAL_TAGS})"
+              echo ""
+              cat target/real-api-eval/report.md
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${STATUS}"
+
+      - name: Upload eval report artifact
+        if: ${{ (success() || failure()) && steps.preflight.outputs.ready == 'true' && steps.run_eval.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-api-eval-report-${{ inputs.tags || 'smoke' }}
+          path: |
+            target/real-api-eval/report.md
+            target/real-api-eval/server.log
+          retention-days: 30
+          if-no-files-found: warn

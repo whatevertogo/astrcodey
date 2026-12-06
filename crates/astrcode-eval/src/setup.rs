@@ -53,7 +53,7 @@ pub async fn setup_workspace(setup: &Setup, cases_base_dir: &Path) -> Result<Pat
     }
 }
 
-fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), EvalError> {
+pub(crate) fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), EvalError> {
     for entry in walkdir::WalkDir::new(src) {
         let entry = entry.map_err(|e| EvalError::Setup(e.to_string()))?;
         let relative = entry

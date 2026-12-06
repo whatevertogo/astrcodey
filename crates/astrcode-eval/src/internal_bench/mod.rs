@@ -344,6 +344,19 @@ mod tests {
             ("agent child catalog", 1.5, budgets::AGENT_CHILD_CATALOG),
             ("terminal-io 1 MiB", 5.4, budgets::TERMINAL_SPILL_1MIB),
             ("terminal-io 5 MiB", 16.8, budgets::TERMINAL_SPILL_5MIB),
+            ("blob-io 1 MiB", 3.8, budgets::BLOB_ROUNDTRIP_1MIB),
+            ("blob-io 4 MiB", 14.5, budgets::BLOB_ROUNDTRIP_4MIB),
+            ("blob-io fork 8x1 MiB", 22.1, budgets::BLOB_FORK_COPY_8X1MIB),
+            (
+                "stream-reconnect 50k replay",
+                25.4,
+                budgets::STREAM_REPLAY_50K,
+            ),
+            (
+                "stream-reconnect 50k reduce",
+                14.8,
+                budgets::STREAM_REDUCE_50K,
+            ),
         ];
 
         for (name, observed_ci_ms, expected_ref_ms) in recorded_vs_expected {

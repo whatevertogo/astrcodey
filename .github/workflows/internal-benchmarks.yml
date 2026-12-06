@@ -13,8 +13,12 @@ on:
       - crates/astrcode-storage/**
       - crates/astrcode-session/**
       - crates/astrcode-eval/**
+      - crates/astrcode-cli/src/tui/**
       - frontend/src/store/delta/**
+      - frontend/src/store/conversationHistory.ts
+      - frontend/src/components/Chat/**
       - frontend/scripts/conversation-performance.mjs
+      - frontend/scripts/ui-render-performance.mjs
       - .github/workflows/internal-benchmarks.yml
   pull_request:
     branches: [main]
@@ -28,8 +32,12 @@ on:
       - crates/astrcode-storage/**
       - crates/astrcode-session/**
       - crates/astrcode-eval/**
+      - crates/astrcode-cli/src/tui/**
       - frontend/src/store/delta/**
+      - frontend/src/store/conversationHistory.ts
+      - frontend/src/components/Chat/**
       - frontend/scripts/conversation-performance.mjs
+      - frontend/scripts/ui-render-performance.mjs
       - .github/workflows/internal-benchmarks.yml
   schedule:
     # Weekly Sunday UTC 02:17 (off the top-of-hour cron stampede)
@@ -59,6 +67,10 @@ on:
         description: "Fail the job when any endpoint exceeds its calibrated CI budget"
         type: boolean
         default: true
+      cpu_pin:
+        description: "Optional Linux taskset CPU list (e.g. '0,1' for 2-core parity comparison)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -87,8 +99,46 @@ jobs:
           cache-on-failure: true
 
       # Build in a separate step so compilation never overlaps with benchmark timings.
-      - name: Build astrcode-eval (release)
-        run: cargo build --release -p astrcode-eval
+      - name: Build astrcode-eval and TUI benchmark target (release)
+        run: |
+          cargo build --release -p astrcode-eval
+          cargo test --release --no-run -p astrcode-cli tui_render_perf_gate
+
+      - name: Run TUI render performance gate (ratatui TestBackend)
+        shell: bash
+        env:
+          ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
+        run: |
+          set -euo pipefail
+          ENFORCE_VAL="1"
+          if [ "${ENFORCE_BUDGETS}" = "false" ]; then
+            ENFORCE_VAL="0"
+          fi
+
+          STATUS=0
+          for attempt in 1 2; do
+            set +e
+            ASTRCODE_TUI_BENCH_ENFORCE="${ENFORCE_VAL}" \
+              cargo test --release -p astrcode-cli tui_render_perf_gate -- --nocapture \
+              > target/tui-bench-output.txt 2>&1
+            STATUS=$?
+            set -e
+            if [ "${STATUS}" -eq 0 ] || [ "${ENFORCE_VAL}" = "0" ]; then
+              break
+            fi
+            if [ "${attempt}" -eq 1 ]; then
+              echo "::warning::TUI render benchmark failed on attempt 1; re-running once with unchanged budgets." >&2
+            fi
+          done
+
+          cat target/tui-bench-output.txt
+          {
+            echo "## TUI Render Benchmarks (ratatui TestBackend)"
+            echo ""
+            grep '^|' target/tui-bench-output.txt || true
+            echo ""
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${STATUS}"
 
       - name: Run backend internal benchmark suite
         id: run_bench
@@ -97,11 +147,25 @@ jobs:
           BENCH_SUITE: ${{ inputs.suite || 'all' }}
           BENCH_SCALE: ${{ inputs.scale || 'standard' }}
           ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
+          CPU_PIN: ${{ inputs.cpu_pin || '' }}
         run: |
           set -euo pipefail
           ENFORCE_ARGS=()
           if [ "${ENFORCE_BUDGETS}" != "false" ]; then
             ENFORCE_ARGS+=(--bench-enforce-budgets)
+          fi
+
+          CMD_PREFIX=()
+          PIN_LABEL=""
+          PIN_SUFFIX=""
+          if [ -n "${CPU_PIN}" ]; then
+            if [[ ! "${CPU_PIN}" =~ ^[0-9,-]+$ ]]; then
+              echo "::error::Invalid cpu_pin '${CPU_PIN}'; expected a taskset CPU list like '0,1'." >&2
+              exit 1
+            fi
+            CMD_PREFIX=(taskset -c "${CPU_PIN}")
+            PIN_LABEL=" / cpus=${CPU_PIN}"
+            PIN_SUFFIX="-pinned"
           fi
 
           # DSH flake policy: if a shared runner causes a budget failure, re-run the suite
@@ -111,7 +175,7 @@ jobs:
           for attempt in 1 2; do
             ATTEMPT="${attempt}"
             set +e
-            target/release/astrcode-eval \
+            "${CMD_PREFIX[@]}" target/release/astrcode-eval \
               --internal-bench \
               --bench-suite "${BENCH_SUITE}" \
               --bench-scale "${BENCH_SCALE}" \
@@ -131,11 +195,11 @@ jobs:
           if [ -s target/astrcode-bench-summary.md ]; then
             cat target/astrcode-bench-summary.md
             {
-              echo "## Backend Internal Benchmarks (${BENCH_SUITE} / ${BENCH_SCALE}, attempt ${ATTEMPT})"
+              echo "## Backend Internal Benchmarks (${BENCH_SUITE} / ${BENCH_SCALE}${PIN_LABEL}, attempt ${ATTEMPT})"
               echo ""
               cat target/astrcode-bench-summary.md
               echo ""
-              echo "> Download the \`internal-benchmark-report-${BENCH_SUITE}-${BENCH_SCALE}\` artifact to open the interactive 17-machine \`report.html\`."
+              echo "> Download the \`internal-benchmark-report-${BENCH_SUITE}-${BENCH_SCALE}${PIN_SUFFIX}\` artifact to open the interactive 17-machine \`report.html\`."
             } >> "${GITHUB_STEP_SUMMARY}"
           fi
           exit "${STATUS}"
@@ -144,7 +208,7 @@ jobs:
         if: ${{ (success() || failure()) && steps.run_bench.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
-          name: internal-benchmark-report-${{ inputs.suite || 'all' }}-${{ inputs.scale || 'standard' }}
+          name: internal-benchmark-report-${{ inputs.suite || 'all' }}-${{ inputs.scale || 'standard' }}${{ inputs.cpu_pin != '' && '-pinned' || '' }}
           path: |
             target/astrcode-bench/report.html
             target/astrcode-bench/results.jsonl
@@ -198,6 +262,44 @@ jobs:
               echo ""
               echo '```json'
               cat target/frontend-bench-summary.json
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${STATUS}"
+
+      - name: Run frontend 1,920-tool-row paging & React render benchmark
+        shell: bash
+        env:
+          ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          EXTRA_ARGS=()
+          if [ "${ENFORCE_BUDGETS}" != "false" ]; then
+            EXTRA_ARGS+=(--enforce-budgets)
+          fi
+
+          STATUS=0
+          for attempt in 1 2; do
+            set +e
+            npm --prefix frontend run --silent profile:ui-render -- "${EXTRA_ARGS[@]}" > target/frontend-ui-render-summary.json
+            STATUS=$?
+            set -e
+            if [ "${STATUS}" -eq 0 ] || [ "${ENFORCE_BUDGETS}" = "false" ]; then
+              break
+            fi
+            if [ "${attempt}" -eq 1 ]; then
+              echo "::warning::Frontend UI render benchmark failed on attempt 1; re-running once with unchanged budgets." >&2
+            fi
+          done
+
+          if [ -s target/frontend-ui-render-summary.json ]; then
+            cat target/frontend-ui-render-summary.json
+            {
+              echo "## Frontend 1,920-Tool-Row Paging & React Render Benchmarks"
+              echo ""
+              echo '```json'
+              cat target/frontend-ui-render-summary.json
               echo '```'
             } >> "${GITHUB_STEP_SUMMARY}"
           fi

@@ -47,8 +47,7 @@ use astrcode_core::{
     user_input::UserInput,
 };
 use astrcode_session::{
-    Session, SessionCreateParams, SessionExtensionPorts, SessionRuntimeServices,
-    SessionRuntimeState,
+    Session, SessionExtensionPorts, SessionRuntimeServices, SessionRuntimeState,
 };
 use astrcode_session_projection::{SessionReadModelProjection, SessionSummaryProjection, replay};
 use astrcode_storage::{
@@ -99,9 +98,9 @@ pub(crate) mod budgets {
     pub(crate) const CORPUS_FORK_P99_STANDARD: f64 = 20.0;
     pub(crate) const CORPUS_FORK_P99_FULL: f64 = 200.0;
 
-    // agent-continuation (EPYC 9V74: 180.9 / 48.5 / 0.5 / 1.5 ms)
+    // agent-continuation (EPYC 9V74/7763; tool-heavy-live resumes 800 prior turns + 20x8 live)
     pub(crate) const AGENT_REQUEST_PREP: f64 = 180.0;
-    pub(crate) const AGENT_LIVE_20_TURNS: f64 = 80.0;
+    pub(crate) const AGENT_LIVE_20_TURNS: f64 = 240.0;
     pub(crate) const AGENT_SINGLE_TURN_COMPACT: f64 = 5.0;
     pub(crate) const AGENT_CHILD_CATALOG: f64 = 15.0;
 
@@ -109,14 +108,14 @@ pub(crate) mod budgets {
     pub(crate) const TERMINAL_SPILL_1MIB: f64 = 20.0;
     pub(crate) const TERMINAL_SPILL_5MIB: f64 = 40.0;
 
-    // blob-io (1 MiB / 4 MiB content-addressed write+dedup+read, 8x1 MiB fork copy)
-    pub(crate) const BLOB_ROUNDTRIP_1MIB: f64 = 40.0;
-    pub(crate) const BLOB_ROUNDTRIP_4MIB: f64 = 120.0;
-    pub(crate) const BLOB_FORK_COPY_8X1MIB: f64 = 200.0;
+    // blob-io (EPYC 7763 observed: 3.8 / 14.5 / 22.1 ms)
+    pub(crate) const BLOB_ROUNDTRIP_1MIB: f64 = 12.0;
+    pub(crate) const BLOB_ROUNDTRIP_4MIB: f64 = 35.0;
+    pub(crate) const BLOB_FORK_COPY_8X1MIB: f64 = 60.0;
 
-    // stream-reconnect (50,000 durable events batch replay & incremental reduce)
-    pub(crate) const STREAM_REPLAY_50K: f64 = 120.0;
-    pub(crate) const STREAM_REDUCE_50K: f64 = 120.0;
+    // stream-reconnect (EPYC 7763 observed: 25.4 / 14.8 ms)
+    pub(crate) const STREAM_REPLAY_50K: f64 = 45.0;
+    pub(crate) const STREAM_REDUCE_50K: f64 = 35.0;
 
     pub(crate) fn limit(expected_ms: f64) -> u64 {
         ci_time_budget(expected_ms)
@@ -1008,9 +1007,11 @@ const AGENT_REQUEST_HISTORY_CASE: BenchmarkCase = BenchmarkCase {
 
 const AGENT_LIVE_CONTINUATION_CASE: BenchmarkCase = BenchmarkCase {
     id: "agent-continuation/tool-heavy-live",
-    measures: "Run 20 live continuation turns x 8 parallel tool calls (160 tool executions) \
-               through Session + TurnLoop + FileSystemSessionRepository.",
-    affects: "End-to-end local harness overhead per agent turn under heavy tool calling.",
+    measures: "Cold-open an 800-turn x 4-tool x 2 KiB session from disk and run 20 live \
+               continuation turns x 8 parallel tool calls (160 tool executions) through Session + \
+               TurnLoop + FileSystemSessionRepository.",
+    affects: "End-to-end local harness overhead resuming and continuing a long coding session \
+              under heavy tool calling.",
 };
 
 const AGENT_SINGLE_TURN_COMPACT_CASE: BenchmarkCase = BenchmarkCase {
@@ -1094,6 +1095,8 @@ impl ToolCatalogProvider for BenchToolCatalog {
 struct BenchContinuationLlm {
     tools_per_turn: usize,
     turn_counter: AtomicUsize,
+    request_count: AtomicUsize,
+    min_request_messages: AtomicUsize,
 }
 
 impl BenchContinuationLlm {
@@ -1101,6 +1104,8 @@ impl BenchContinuationLlm {
         Self {
             tools_per_turn,
             turn_counter: AtomicUsize::new(0),
+            request_count: AtomicUsize::new(0),
+            min_request_messages: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -1111,6 +1116,9 @@ impl LlmProvider for BenchContinuationLlm {
         &self,
         request: LlmRequest,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+        self.request_count.fetch_add(1, Ordering::Relaxed);
+        self.min_request_messages
+            .fetch_min(request.messages.len(), Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let last_role = request.messages.last().map(|m| m.role);
         if matches!(last_role, Some(LlmRole::Tool)) {
@@ -1157,7 +1165,7 @@ impl LlmProvider for BenchContinuationLlm {
 
     fn model_limits(&self) -> ModelLimits {
         ModelLimits {
-            max_input_tokens: 200_000,
+            max_input_tokens: 2_000_000,
             max_output_tokens: 8_192,
         }
     }
@@ -1173,7 +1181,7 @@ fn bench_effective_config(tools_per_turn: usize) -> EffectiveConfig {
             api_key: String::new(),
             model_id: BENCH_MODEL_ID.to_owned(),
             max_tokens: 8_192,
-            context_limit: 200_000,
+            context_limit: 2_000_000,
             connect_timeout_secs: 5,
             read_timeout_secs: 5,
             max_retries: 0,
@@ -1340,80 +1348,124 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
         Some(budgets::limit(budgets::AGENT_REQUEST_PREP)),
     );
 
-    // 2. Live 20-turn x 8-parallel-tool continuation through real Session + TurnLoop + Storage.
-    let live_sample = measure_async(3, 0.20, |attempt| async move {
-        let tempdir = tempfile::tempdir()?;
-        let store: Arc<dyn SessionStore> = Arc::new(
-            FileSystemSessionRepository::with_storage_root(tempdir.path().to_path_buf()),
-        );
-        let session_id = SessionId::new(format!("bench-live-cont-{attempt}"));
-        let runtime = Arc::new(SessionRuntimeState::new(
-            session_id.clone(),
-            Arc::clone(&store),
-        ));
-        let llm: Arc<dyn LlmProvider> = Arc::new(BenchContinuationLlm::new(TOOLS_PER_LIVE_TURN));
-        let tool_catalog: Arc<dyn ToolCatalogProvider> = Arc::new(BenchToolCatalog {
-            tools: vec![Arc::new(BenchEchoTool)],
-        });
-        let noop = Arc::new(NoopRuntimePorts);
-        let services = Arc::new(SessionRuntimeServices::new(
-            llm,
-            bench_effective_config(TOOLS_PER_LIVE_TURN),
-            SessionExtensionPorts::from_immutable_ports(
-                tool_catalog,
-                noop.clone(),
-                noop.clone(),
-                noop,
-            ),
-        ));
-        let session = Session::create_with_params(SessionCreateParams {
-            working_dir: tempdir.path().to_string_lossy().into_owned(),
-            model_id: BENCH_MODEL_ID.to_owned(),
-            model_override: None,
-            parent_session_id: None,
-            tool_selection: None,
-            source_extension: None,
-            extra_system_prompt: None,
-            initial_system_prompt: None,
-            runtime,
-            runtime_services: services,
-        })
-        .await
-        .map_err(|e| EvalError::Other(format!("create live bench session: {e}")))?;
-
-        for turn in 0..CONTINUATION_TURNS {
-            let handle = session
-                .submit(
-                    UserInput::text_only(format!("Continue step batch {turn}")),
-                    new_turn_id(),
-                    None,
-                )
-                .await
-                .map_err(|e| EvalError::Other(format!("submit live turn {turn}: {e}")))?;
-            let result = handle
-                .wait()
-                .await
-                .ok_or_else(|| EvalError::Other(format!("live turn {turn} task panicked")))?;
-            if !matches!(result.finalization.reason, TurnEndReason::Completed { .. }) {
-                return Err(EvalError::Other(format!(
-                    "live turn {turn} did not complete cleanly: {:?}",
-                    result.finalization.reason
-                )));
+    // 2. Cold-open an 800-turn x 4-tool x 2 KiB session and run 20 live continuation turns x 8
+    //    parallel tools through real Session + TurnLoop + Storage (1:1 parity with DSH
+    //    `benchmarks/agent-continuation` tool-heavy-live).
+    const LIVE_ATTEMPTS: usize = 3;
+    let live_workspace = tempfile::tempdir()?;
+    let live_working_dir = live_workspace.path().to_string_lossy().into_owned();
+    let live_seed_dir = tempfile::tempdir()?;
+    let live_sid = SessionId::new("bench-live-cont-800");
+    {
+        let repo =
+            FileSystemSessionRepository::with_storage_root(live_seed_dir.path().to_path_buf());
+        let tool_payload = synthetic_text_payload(TOOL_RESULT_CHARS, "live-hist-tool");
+        repo.create_session(session_started_event(&live_sid, &live_working_dir, None))
+            .await
+            .map_err(|e| storage_err("create live-cont seed session", e))?;
+        let mut events = Vec::with_capacity(CORPUS_SEED_BATCH_EVENTS + 32);
+        for turn_index in 0..HISTORY_TURNS {
+            events.extend(build_turn_events(
+                &live_sid,
+                turn_index,
+                TOOLS_PER_HISTORICAL_TURN,
+                &tool_payload,
+                None,
+            ));
+            if events.len() >= CORPUS_SEED_BATCH_EVENTS {
+                append_events_chunked(&repo, std::mem::take(&mut events), CORPUS_SEED_BATCH_EVENTS)
+                    .await?;
             }
         }
-        let model = session
-            .read_model()
-            .await
-            .map_err(|e| EvalError::Other(format!("read live model: {e}")))?;
-        if model.model_context.messages.len() < CONTINUATION_TURNS * (2 + TOOLS_PER_LIVE_TURN) {
-            return Err(EvalError::Other(format!(
-                "live session recorded too few messages: {}",
-                model.model_context.messages.len()
-            )));
+        if !events.is_empty() {
+            append_events_chunked(&repo, events, CORPUS_SEED_BATCH_EVENTS).await?;
         }
-        Ok(())
+        repo.sync_durable_events(&live_sid)
+            .await
+            .map_err(|e| storage_err("sync live-cont seed session", e))?;
+    }
+    let mut live_attempt_dirs = Vec::with_capacity(LIVE_ATTEMPTS);
+    for _ in 0..LIVE_ATTEMPTS {
+        let attempt_dir = tempfile::tempdir()?;
+        crate::setup::copy_dir_recursive(live_seed_dir.path(), attempt_dir.path())?;
+        remove_sqlite_index_files(attempt_dir.path())?;
+        live_attempt_dirs.push(attempt_dir);
+    }
+    drop(live_seed_dir);
+
+    let min_historical_messages = HISTORY_TURNS * (2 + TOOLS_PER_HISTORICAL_TURN);
+    let live_sample = measure_async(LIVE_ATTEMPTS, 0.20, |attempt| {
+        let attempt_root = live_attempt_dirs[attempt].path().to_path_buf();
+        let session_id = live_sid.clone();
+        async move {
+            let store: Arc<dyn SessionStore> =
+                Arc::new(FileSystemSessionRepository::with_storage_root(attempt_root));
+            let runtime = Arc::new(SessionRuntimeState::new(session_id, Arc::clone(&store)));
+            let llm = Arc::new(BenchContinuationLlm::new(TOOLS_PER_LIVE_TURN));
+            let llm_provider: Arc<dyn LlmProvider> = Arc::clone(&llm) as Arc<dyn LlmProvider>;
+            let tool_catalog: Arc<dyn ToolCatalogProvider> = Arc::new(BenchToolCatalog {
+                tools: vec![Arc::new(BenchEchoTool)],
+            });
+            let noop = Arc::new(NoopRuntimePorts);
+            let services = Arc::new(SessionRuntimeServices::new(
+                llm_provider,
+                bench_effective_config(TOOLS_PER_LIVE_TURN),
+                SessionExtensionPorts::from_immutable_ports(
+                    tool_catalog,
+                    noop.clone(),
+                    noop.clone(),
+                    noop,
+                ),
+            ));
+            let session = Session::open(runtime, services)
+                .await
+                .map_err(|e| EvalError::Other(format!("cold-open live bench session: {e}")))?;
+
+            for turn in 0..CONTINUATION_TURNS {
+                let handle = session
+                    .submit(
+                        UserInput::text_only(format!("Continue step batch {turn}")),
+                        new_turn_id(),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| EvalError::Other(format!("submit live turn {turn}: {e}")))?;
+                let result = handle
+                    .wait()
+                    .await
+                    .ok_or_else(|| EvalError::Other(format!("live turn {turn} task panicked")))?;
+                if !matches!(result.finalization.reason, TurnEndReason::Completed { .. }) {
+                    return Err(EvalError::Other(format!(
+                        "live turn {turn} did not complete cleanly: {:?}",
+                        result.finalization.reason
+                    )));
+                }
+            }
+            let model = session
+                .read_model()
+                .await
+                .map_err(|e| EvalError::Other(format!("read live model: {e}")))?;
+            let expected_min_messages =
+                min_historical_messages + CONTINUATION_TURNS * (2 + TOOLS_PER_LIVE_TURN);
+            let requests = llm.request_count.load(Ordering::Relaxed);
+            let min_req_msgs = llm.min_request_messages.load(Ordering::Relaxed);
+            if model.model_context.messages.len() < expected_min_messages
+                || requests != CONTINUATION_TURNS * 2
+                || min_req_msgs < min_historical_messages
+            {
+                return Err(EvalError::Other(format!(
+                    "invariant failed: live 800-turn continuation mismatch (messages={}, \
+                     expected>={expected_min_messages}, llm_calls={requests}, \
+                     min_req_msgs={min_req_msgs})",
+                    model.model_context.messages.len()
+                )));
+            }
+            Ok(())
+        }
     })
     .await?;
+    drop(live_attempt_dirs);
+    drop(live_workspace);
     recorder.record_timing(
         AGENT_LIVE_CONTINUATION_CASE,
         "continue_20_turns",
