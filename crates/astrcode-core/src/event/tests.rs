@@ -125,8 +125,9 @@ fn event_lifecycles_have_distinct_envelopes_and_wire_shapes() {
     for version in [
         None,
         Some(serde_json::json!(1)),
-        Some(serde_json::json!(3)),
-        Some(serde_json::json!("2")),
+        Some(serde_json::json!(2)),
+        Some(serde_json::json!(EVENT_FORMAT_VERSION + 1)),
+        Some(serde_json::json!("3")),
     ] {
         let mut invalid = record.clone();
         if let Some(version) = version {

@@ -77,7 +77,9 @@ pub struct StoredEvent {
 }
 
 /// Version of the durable record and its payload tags.
-pub const EVENT_FORMAT_VERSION: u32 = 2;
+///
+/// - v3: externalizes image/binary attachments and image tool results into `<session>/blobs/`.
+pub const EVENT_FORMAT_VERSION: u32 = 3;
 
 impl Serialize for StoredEvent {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

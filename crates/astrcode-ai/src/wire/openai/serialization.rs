@@ -147,10 +147,10 @@ fn set_reasoning_content(obj: &mut serde_json::Value, reasoning_content: &Option
 }
 
 fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
-    let has_image = content
+    let has_non_text = content
         .iter()
-        .any(|p| matches!(p, LlmContent::Image { .. }));
-    if !has_image {
+        .any(|p| matches!(p, LlmContent::Image { .. } | LlmContent::Attachment { .. }));
+    if !has_non_text {
         let text = LlmContent::join_text(content, "");
         return serde_json::json!(text);
     }
@@ -162,10 +162,20 @@ fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
                     Some(serde_json::json!({"type": "text", "text": text}))
                 },
                 LlmContent::Image {
-                    base64, media_type, ..
+                    source: astrcode_core::blob::InlineOrBlob::Inline(base64),
+                    media_type,
+                    ..
                 } => Some(serde_json::json!({
                     "type": "image_url",
                     "image_url": {"url": format!("data:{};base64,{}", media_type, base64)}
+                })),
+                LlmContent::Image {
+                    source: astrcode_core::blob::InlineOrBlob::Blob(blob),
+                    ..
+                }
+                | LlmContent::Attachment { blob, .. } => Some(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[unhydrated blob: {}]", blob.blob_id)
                 })),
                 _ => None,
             })
@@ -247,11 +257,25 @@ fn responses_message_content(content: &[LlmContent], input: bool) -> serde_json:
                     Some(serde_json::json!({"type": kind, "text": text}))
                 },
                 LlmContent::Image {
-                    base64, media_type, ..
+                    source: astrcode_core::blob::InlineOrBlob::Inline(base64),
+                    media_type,
+                    ..
                 } if input => Some(serde_json::json!({
                     "type": "input_image",
                     "image_url": format!("data:{};base64,{}", media_type, base64)
                 })),
+                LlmContent::Image {
+                    source: astrcode_core::blob::InlineOrBlob::Blob(blob),
+                    ..
+                }
+                | LlmContent::Attachment { blob, .. }
+                    if input =>
+                {
+                    Some(serde_json::json!({
+                        "type": "input_text",
+                        "text": format!("[unhydrated blob: {}]", blob.blob_id)
+                    }))
+                },
                 _ => None,
             })
             .collect(),

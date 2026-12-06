@@ -23,7 +23,7 @@ pub(super) fn is_subagent_dir(dir: &Path) -> bool {
 fn is_session_metadata_dir(name: &str) -> bool {
     matches!(
         name,
-        ".recycled" | "subagents" | "snapshots" | "compact-snapshots" | "tool-results"
+        ".recycled" | "subagents" | "snapshots" | "compact-snapshots" | "tool-results" | "blobs"
     )
 }
 

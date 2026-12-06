@@ -3069,11 +3069,7 @@ mod tests {
                     LlmContent::Text {
                         text: "describe".into(),
                     },
-                    LlmContent::Image {
-                        base64: "AAE=".into(),
-                        media_type: "image/png".into(),
-                        filename: Some("input.png".into()),
-                    },
+                    LlmContent::image_base64("AAE=", "image/png", Some("input.png".into())),
                 ],
                 name: None,
                 reasoning_content: None,

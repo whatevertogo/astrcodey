@@ -14,7 +14,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{message_attachment::MessageAttachment, tool::ToolDefinition};
+use crate::{
+    blob::{InlineOrBlob, SessionBlobRef},
+    message_attachment::MessageAttachment,
+    tool::ToolDefinition,
+};
 
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -62,13 +66,21 @@ pub enum ThinkingBlock {
 pub enum LlmContent {
     /// 纯文本内容。
     Text { text: String },
-    /// Base64 编码的图片。
+    /// 图片内容（内联 Base64 或外置 `<session>/blobs/` 引用；送模前在 provider 边界水合）。
     Image {
-        /// Base64 编码的图片数据。
-        base64: String,
-        /// 图片的 MIME 类型（如 "image/png"）。
+        /// 载荷来源：送模时为 `InlineOrBlob::Inline(base64)`，持久化和读模型中可为
+        /// `InlineOrBlob::Blob`。
+        source: InlineOrBlob,
+        /// 图片的 MIME 类型（如 `"image/png"`）。
         media_type: String,
         /// 原始文件名；旧持久化记录可能缺失。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
+    /// 外置到 `<session>/blobs/` 的非图片附件引用（如大文本或二进制文件；送模前水合为文本块）。
+    Attachment {
+        blob: SessionBlobRef,
+        media_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
     },
@@ -121,6 +133,19 @@ impl From<ThinkingBlock> for LlmContent {
 }
 
 impl LlmContent {
+    /// 构造内联 Base64 图片块。
+    pub fn image_base64(
+        base64: impl Into<String>,
+        media_type: impl Into<String>,
+        filename: Option<String>,
+    ) -> Self {
+        Self::Image {
+            source: InlineOrBlob::Inline(base64.into()),
+            media_type: media_type.into(),
+            filename,
+        }
+    }
+
     /// 返回纯文本内容；非文本块返回 `None`。
     pub fn as_text(&self) -> Option<&str> {
         match self {
@@ -152,6 +177,7 @@ impl LlmContent {
         match self {
             LlmContent::Text { text } => text.clone(),
             LlmContent::Image { .. } => "[image]".into(),
+            LlmContent::Attachment { .. } => "[attachment]".into(),
             LlmContent::ToolCall { name, .. } => format!("tool call: {name}"),
             LlmContent::ToolResult { content, .. } => content.clone(),
             LlmContent::Thinking { .. }
@@ -228,26 +254,32 @@ impl LlmMessage {
         }
     }
 
-    /// 由文本与附件组装用户消息（图片走 [`LlmContent::Image`]，
-    /// 非图片附件用 XML 分隔符包装为文本块）。
+    /// 由文本与附件组装用户消息（图片统一走 [`LlmContent::Image`]，非图片内联附件用 XML
+    /// 分隔符包装为文本块，外置非图片附件走 [`LlmContent::Attachment`]）。
     pub fn user_with_attachments(text: &str, attachments: &[MessageAttachment]) -> Self {
         let mut content = Vec::new();
         for att in attachments {
             if att.is_image() {
                 content.push(LlmContent::Image {
-                    base64: att.content.clone(),
+                    source: att.data.clone(),
                     media_type: att.media_type.clone(),
                     filename: Some(att.filename.clone()),
                 });
             } else {
-                content.push(LlmContent::Text {
-                    text: format!(
-                        "<attachment filename=\"{}\" media_type=\"{}\">\n{}\n</attachment>",
-                        xml_escape_attr(&att.filename),
-                        xml_escape_attr(&att.media_type),
-                        att.content
-                    ),
-                });
+                match &att.data {
+                    InlineOrBlob::Inline(body) => {
+                        content.push(LlmContent::Text {
+                            text: format_text_attachment(&att.filename, &att.media_type, body),
+                        });
+                    },
+                    InlineOrBlob::Blob(blob) => {
+                        content.push(LlmContent::Attachment {
+                            blob: blob.clone(),
+                            media_type: att.media_type.clone(),
+                            filename: Some(att.filename.clone()),
+                        });
+                    },
+                }
             }
         }
         if !text.is_empty() {
@@ -337,6 +369,7 @@ impl LlmMessage {
         if self.content.iter().any(|content| match content {
             LlmContent::Text { text } => !text.trim().is_empty(),
             LlmContent::Image { .. }
+            | LlmContent::Attachment { .. }
             | LlmContent::ToolCall { .. }
             | LlmContent::ToolResult { .. } => true,
             LlmContent::Thinking {
@@ -354,6 +387,16 @@ impl LlmMessage {
     }
 }
 
+/// 将非图片附件文本按统一 XML 分隔符包装为模型输入块。
+pub fn format_text_attachment(filename: &str, media_type: &str, content: &str) -> String {
+    format!(
+        "<attachment filename=\"{}\" media_type=\"{}\">\n{}\n</attachment>",
+        xml_escape_attr(filename),
+        xml_escape_attr(media_type),
+        content
+    )
+}
+
 fn xml_escape_attr(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
 }
@@ -366,19 +409,57 @@ pub fn attachments_from_user_message(message: &LlmMessage) -> Vec<MessageAttachm
         .enumerate()
         .filter_map(|(index, content)| match content {
             LlmContent::Image {
-                base64,
+                source,
                 media_type,
                 filename,
             } => Some(MessageAttachment {
                 filename: filename
                     .clone()
                     .unwrap_or_else(|| format!("image-{}.png", index + 1)),
-                content: base64.clone(),
                 media_type: media_type.clone(),
+                data: source.clone(),
             }),
+            LlmContent::Attachment {
+                blob,
+                media_type,
+                filename,
+            } => Some(MessageAttachment::from_blob(
+                filename
+                    .clone()
+                    .unwrap_or_else(|| format!("attachment-{}", index + 1)),
+                media_type.clone(),
+                blob.clone(),
+            )),
             _ => None,
         })
         .collect()
+}
+
+/// 收集一批持久化 transcript 消息中引用的全部 session blob ID（去重、有序）。
+pub fn collect_message_blob_ids(messages: &[TranscriptMessage]) -> Vec<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in messages {
+        for block in &entry.message.content {
+            match block {
+                LlmContent::Image {
+                    source: InlineOrBlob::Blob(blob),
+                    ..
+                }
+                | LlmContent::Attachment { blob, .. } => {
+                    ids.insert(blob.blob_id.clone());
+                },
+                LlmContent::ToolResult { content, .. } => {
+                    if let Some((blob, _)) =
+                        crate::tool::read_image::ReadToolInlinePayload::parse_image_blob(content)
+                    {
+                        ids.insert(blob.blob_id);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    ids.into_iter().collect()
 }
 
 const TURN_ABORTED_GUIDANCE: &str = concat!(
@@ -1366,11 +1447,7 @@ mod tests {
             LlmContent::Text {
                 text: String::new(),
             },
-            LlmContent::Image {
-                base64: "image".into(),
-                media_type: "image/png".into(),
-                filename: None,
-            },
+            LlmContent::image_base64("image", "image/png", None),
             LlmContent::Text {
                 text: "last".into(),
             },
@@ -1569,6 +1646,79 @@ mod tests {
     }
 
     #[test]
+    fn externalized_image_and_attachment_round_trip_and_collect_blob_ids() {
+        let img_blob = SessionBlobRef {
+            blob_id: format!("sha256-{}", "1".repeat(64)),
+            byte_len: 128,
+        };
+        let doc_blob = SessionBlobRef {
+            blob_id: format!("sha256-{}", "2".repeat(64)),
+            byte_len: 2048,
+        };
+        let tool_blob = SessionBlobRef {
+            blob_id: format!("sha256-{}", "3".repeat(64)),
+            byte_len: 512,
+        };
+
+        let attachments = vec![
+            MessageAttachment::from_blob("photo.png", "image/png", img_blob.clone()),
+            MessageAttachment::from_blob("report.pdf", "application/pdf", doc_blob.clone()),
+        ];
+        let user_msg = LlmMessage::user_with_attachments("check these", &attachments);
+        assert!(matches!(
+            &user_msg.content[0],
+            LlmContent::Image {
+                source: InlineOrBlob::Blob(blob),
+                media_type,
+                filename,
+            } if blob == &img_blob
+                && media_type == "image/png"
+                && filename.as_deref() == Some("photo.png")
+        ));
+        assert!(matches!(
+            &user_msg.content[1],
+            LlmContent::Attachment {
+                blob,
+                media_type,
+                filename,
+            } if blob == &doc_blob
+                && media_type == "application/pdf"
+                && filename.as_deref() == Some("report.pdf")
+        ));
+        assert_eq!(attachments_from_user_message(&user_msg), attachments);
+
+        let serialized = serde_json::to_string(&user_msg).expect("serialize message");
+        let deserialized: LlmMessage =
+            serde_json::from_str(&serialized).expect("deserialize message");
+        assert_eq!(deserialized, user_msg);
+
+        let tool_msg = LlmMessage::tool(
+            "read",
+            "call-1",
+            crate::tool::read_image::ReadToolInlinePayload::image_blob(
+                "image/webp",
+                tool_blob.clone(),
+            )
+            .to_content_string()
+            .expect("serialize tool blob"),
+            false,
+        );
+        let inline_only = LlmMessage::user_with_attachments(
+            "inline",
+            &[MessageAttachment::image_png("inline.png", "AAAA")],
+        );
+        let collected = collect_message_blob_ids(&[
+            TranscriptMessage::plain(user_msg),
+            TranscriptMessage::plain(tool_msg),
+            TranscriptMessage::plain(inline_only),
+        ]);
+        assert_eq!(
+            collected,
+            vec![img_blob.blob_id, doc_blob.blob_id, tool_blob.blob_id]
+        );
+    }
+
+    #[test]
     fn provider_visibility_attachment_framing_and_error_helpers_preserve_semantics() {
         let visible = provider_visible_messages(vec![
             LlmMessage::user("hello"),
@@ -1578,11 +1728,7 @@ mod tests {
 
         let message = LlmMessage::user_with_attachments(
             "",
-            &[MessageAttachment {
-                filename: "note.txt".into(),
-                content: "body".into(),
-                media_type: "text/plain".into(),
-            }],
+            &[MessageAttachment::inline("note.txt", "body", "text/plain")],
         );
         let text = message
             .content

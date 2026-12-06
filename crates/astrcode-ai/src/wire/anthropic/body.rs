@@ -289,8 +289,17 @@ impl AnthropicMapper {
             .filter_map(|item| match item {
                 LlmContent::Text { text } => Some(Self::text(text)),
                 LlmContent::Image {
-                    base64, media_type, ..
+                    source: astrcode_core::blob::InlineOrBlob::Inline(base64),
+                    media_type,
+                    ..
                 } => Some(Self::image(base64, media_type)),
+                LlmContent::Image {
+                    source: astrcode_core::blob::InlineOrBlob::Blob(blob),
+                    ..
+                }
+                | LlmContent::Attachment { blob, .. } => {
+                    Some(Self::text(&format!("[unhydrated blob: {}]", blob.blob_id)))
+                },
                 LlmContent::ToolResult {
                     tool_call_id,
                     content,

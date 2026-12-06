@@ -11,6 +11,7 @@ pub(crate) mod permission;
 pub(crate) mod projection_context;
 pub(crate) mod runtime_stability;
 mod session;
+pub(crate) mod session_blobs;
 mod session_error;
 mod session_event_sink;
 mod session_extension_ports;

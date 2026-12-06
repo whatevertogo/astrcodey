@@ -5,6 +5,8 @@ use std::fmt;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 
+use crate::blob::{InlineOrBlob, SessionBlobRef, validate_blob_id};
+
 /// 单条附件内容上限（原始字节；与 TUI / 前端一致）。
 ///
 /// 图片在线缆上以 Base64 传输，校验与 HTTP body 上限按
@@ -14,19 +16,26 @@ pub const MAX_ATTACHMENT_CONTENT_BYTES: usize = 10 * 1024 * 1024;
 /// 单条附件在线缆上的内容上限：Base64 每 3 字节编码为 4 个字符。
 pub const MAX_ATTACHMENT_WIRE_CONTENT_BYTES: usize = MAX_ATTACHMENT_CONTENT_BYTES.div_ceil(3) * 4;
 
+/// 纯文本附件直接内联进 JSONL 的字节上限；超过此阈值或属于图片/非纯文本附件时外置到
+/// `<session>/blobs/`。
+pub const ATTACHMENT_INLINE_LIMIT_BYTES: usize = 32 * 1024;
+
 /// 单次 prompt 附件数量上限。
 pub const MAX_ATTACHMENTS: usize = 4;
 
 /// 用户消息或 `SubmitPrompt` 附带的资源。
+///
+/// - 入站/线缆形态携带 [`InlineOrBlob::Inline`]；
+/// - 落盘到 durable 事件前，图片、非纯文本及大文本附件会被外置为 [`InlineOrBlob::Blob`]。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageAttachment {
     /// 文件名（含扩展名）。
     pub filename: String,
-    /// 载荷：图片/二进制为 Base64；纯文本文件为 UTF-8 文本。
-    pub content: String,
     /// MIME 类型（如 `image/png`、`text/plain`）。
     pub media_type: String,
+    /// 附件载荷：内联字符串或 `<session>/blobs/` 内容寻址引用。
+    pub data: InlineOrBlob,
 }
 
 /// 附件校验失败原因。
@@ -35,6 +44,7 @@ pub enum AttachmentValidationError {
     TooMany { max: usize },
     ContentTooLarge { index: usize, max_bytes: usize },
     InvalidImageEncoding { index: usize },
+    InvalidBlobReference { index: usize, reason: &'static str },
 }
 
 impl fmt::Display for AttachmentValidationError {
@@ -47,6 +57,9 @@ impl fmt::Display for AttachmentValidationError {
             ),
             Self::InvalidImageEncoding { index } => {
                 write!(f, "attachment {index} is not valid Base64 image content")
+            },
+            Self::InvalidBlobReference { index, reason } => {
+                write!(f, "attachment {index} has invalid blob reference: {reason}")
             },
         }
     }
@@ -64,29 +77,43 @@ pub fn validate_attachments(
         });
     }
     for (index, attachment) in attachments.iter().enumerate() {
-        if !attachment.is_image() {
-            if attachment.content.len() > MAX_ATTACHMENT_CONTENT_BYTES {
-                return Err(AttachmentValidationError::ContentTooLarge {
-                    index,
-                    max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
-                });
-            }
-            continue;
-        }
-        if attachment.content.len() > MAX_ATTACHMENT_WIRE_CONTENT_BYTES {
-            return Err(AttachmentValidationError::ContentTooLarge {
-                index,
-                max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
-            });
-        }
-        let decoded = BASE64_STANDARD
-            .decode(&attachment.content)
-            .map_err(|_| AttachmentValidationError::InvalidImageEncoding { index })?;
-        if decoded.len() > MAX_ATTACHMENT_CONTENT_BYTES {
-            return Err(AttachmentValidationError::ContentTooLarge {
-                index,
-                max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
-            });
+        match &attachment.data {
+            InlineOrBlob::Blob(blob_ref) => {
+                if let Err(reason) = validate_blob_id(&blob_ref.blob_id) {
+                    return Err(AttachmentValidationError::InvalidBlobReference { index, reason });
+                }
+                if blob_ref.byte_len > MAX_ATTACHMENT_CONTENT_BYTES as u64 {
+                    return Err(AttachmentValidationError::ContentTooLarge {
+                        index,
+                        max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
+                    });
+                }
+            },
+            InlineOrBlob::Inline(content) if !attachment.is_image() => {
+                if content.len() > MAX_ATTACHMENT_CONTENT_BYTES {
+                    return Err(AttachmentValidationError::ContentTooLarge {
+                        index,
+                        max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
+                    });
+                }
+            },
+            InlineOrBlob::Inline(content) => {
+                if content.len() > MAX_ATTACHMENT_WIRE_CONTENT_BYTES {
+                    return Err(AttachmentValidationError::ContentTooLarge {
+                        index,
+                        max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
+                    });
+                }
+                let decoded = BASE64_STANDARD
+                    .decode(content)
+                    .map_err(|_| AttachmentValidationError::InvalidImageEncoding { index })?;
+                if decoded.len() > MAX_ATTACHMENT_CONTENT_BYTES {
+                    return Err(AttachmentValidationError::ContentTooLarge {
+                        index,
+                        max_bytes: MAX_ATTACHMENT_CONTENT_BYTES,
+                    });
+                }
+            },
         }
     }
     Ok(())
@@ -94,15 +121,82 @@ pub fn validate_attachments(
 
 impl MessageAttachment {
     pub fn image_png(filename: impl Into<String>, base64: impl Into<String>) -> Self {
+        Self::inline(filename, base64, "image/png")
+    }
+
+    pub fn inline(
+        filename: impl Into<String>,
+        content: impl Into<String>,
+        media_type: impl Into<String>,
+    ) -> Self {
         Self {
             filename: filename.into(),
-            content: base64.into(),
-            media_type: "image/png".into(),
+            media_type: media_type.into(),
+            data: InlineOrBlob::Inline(content.into()),
         }
     }
 
-    pub(crate) fn is_image(&self) -> bool {
+    pub fn from_blob(
+        filename: impl Into<String>,
+        media_type: impl Into<String>,
+        blob_ref: SessionBlobRef,
+    ) -> Self {
+        Self {
+            filename: filename.into(),
+            media_type: media_type.into(),
+            data: InlineOrBlob::Blob(blob_ref),
+        }
+    }
+
+    pub fn inline_content(&self) -> Option<&str> {
+        self.data.as_inline()
+    }
+
+    pub fn blob_ref(&self) -> Option<&SessionBlobRef> {
+        self.data.as_blob()
+    }
+
+    pub fn is_externalized(&self) -> bool {
+        self.data.is_blob()
+    }
+
+    pub fn is_image(&self) -> bool {
         self.media_type.starts_with("image/")
+    }
+
+    pub fn is_text_media_type(&self) -> bool {
+        self.media_type.starts_with("text/")
+            || matches!(
+                self.media_type.as_str(),
+                "application/json"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "application/toml"
+                    | "application/yaml"
+                    | "application/x-yaml"
+            )
+    }
+
+    /// 零磁盘 I/O 估算水合为线缆字符串（图片 Base64 / 非图片 UTF-8）后的字节数。
+    pub fn estimated_hydrated_bytes(&self) -> usize {
+        if self.is_image() {
+            self.data.estimated_base64_len()
+        } else {
+            self.data.estimated_raw_bytes()
+        }
+    }
+
+    /// 是否应在 durable 落盘前外置到 `<session>/blobs/`。
+    pub fn should_externalize(&self) -> bool {
+        match &self.data {
+            InlineOrBlob::Inline(content) => {
+                !content.is_empty()
+                    && (self.is_image()
+                        || !self.is_text_media_type()
+                        || content.len() > ATTACHMENT_INLINE_LIMIT_BYTES)
+            },
+            InlineOrBlob::Blob(_) => false,
+        }
     }
 }
 
@@ -121,11 +215,11 @@ mod tests {
 
     #[test]
     fn rejects_oversized_content() {
-        let attachment = MessageAttachment {
-            filename: "big.bin".into(),
-            content: "x".repeat(MAX_ATTACHMENT_CONTENT_BYTES + 1),
-            media_type: "application/octet-stream".into(),
-        };
+        let attachment = MessageAttachment::inline(
+            "big.bin",
+            "x".repeat(MAX_ATTACHMENT_CONTENT_BYTES + 1),
+            "application/octet-stream",
+        );
         assert!(matches!(
             validate_attachments(&[attachment]),
             Err(AttachmentValidationError::ContentTooLarge {
@@ -137,21 +231,16 @@ mod tests {
 
     #[test]
     fn accepts_base64_image_at_raw_content_limit() {
-        let attachment = MessageAttachment {
-            filename: "limit.png".into(),
-            content: BASE64_STANDARD.encode(vec![0_u8; MAX_ATTACHMENT_CONTENT_BYTES]),
-            media_type: "image/png".into(),
-        };
+        let attachment = MessageAttachment::image_png(
+            "limit.png",
+            BASE64_STANDARD.encode(vec![0_u8; MAX_ATTACHMENT_CONTENT_BYTES]),
+        );
         assert!(validate_attachments(&[attachment]).is_ok());
     }
 
     #[test]
     fn rejects_image_with_invalid_base64_payload() {
-        let attachment = MessageAttachment {
-            filename: "broken.png".into(),
-            content: "not base64 !".into(),
-            media_type: "image/png".into(),
-        };
+        let attachment = MessageAttachment::image_png("broken.png", "not base64 !");
         assert!(matches!(
             validate_attachments(&[attachment]),
             Err(AttachmentValidationError::InvalidImageEncoding { index: 0 })
@@ -160,11 +249,10 @@ mod tests {
 
     #[test]
     fn rejects_image_decoded_above_raw_content_limit() {
-        let attachment = MessageAttachment {
-            filename: "padded.png".into(),
-            content: "A".repeat(MAX_ATTACHMENT_WIRE_CONTENT_BYTES),
-            media_type: "image/png".into(),
-        };
+        let attachment = MessageAttachment::image_png(
+            "padded.png",
+            "A".repeat(MAX_ATTACHMENT_WIRE_CONTENT_BYTES),
+        );
         assert!(matches!(
             validate_attachments(&[attachment]),
             Err(AttachmentValidationError::ContentTooLarge {
@@ -176,11 +264,10 @@ mod tests {
 
     #[test]
     fn rejects_base64_image_above_wire_content_limit() {
-        let attachment = MessageAttachment {
-            filename: "too-big.png".into(),
-            content: "A".repeat(MAX_ATTACHMENT_WIRE_CONTENT_BYTES + 4),
-            media_type: "image/png".into(),
-        };
+        let attachment = MessageAttachment::image_png(
+            "too-big.png",
+            "A".repeat(MAX_ATTACHMENT_WIRE_CONTENT_BYTES + 4),
+        );
         assert!(matches!(
             validate_attachments(&[attachment]),
             Err(AttachmentValidationError::ContentTooLarge {
@@ -188,5 +275,44 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn validates_blob_ref_attachments_and_externalization_policy() {
+        let valid_blob = SessionBlobRef {
+            blob_id: format!("sha256-{}", "a".repeat(64)),
+            byte_len: 1024,
+        };
+        let externalized =
+            MessageAttachment::from_blob("photo.png", "image/png", valid_blob.clone());
+        assert!(validate_attachments(std::slice::from_ref(&externalized)).is_ok());
+        assert!(!externalized.should_externalize());
+        assert!(externalized.is_externalized());
+        assert_eq!(externalized.blob_ref(), Some(&valid_blob));
+        assert_eq!(externalized.inline_content(), None);
+
+        let bad_id = MessageAttachment::from_blob(
+            "bad.png",
+            "image/png",
+            SessionBlobRef {
+                blob_id: "../escape".into(),
+                byte_len: 10,
+            },
+        );
+        assert!(matches!(
+            validate_attachments(&[bad_id]),
+            Err(AttachmentValidationError::InvalidBlobReference { index: 0, .. })
+        ));
+
+        let small_text = MessageAttachment::inline("note.txt", "hello", "text/plain");
+        assert!(!small_text.should_externalize());
+        let big_text = MessageAttachment::inline(
+            "big.txt",
+            "x".repeat(ATTACHMENT_INLINE_LIMIT_BYTES + 1),
+            "text/plain",
+        );
+        assert!(big_text.should_externalize());
+        assert!(MessageAttachment::image_png("a.png", "AAAA").should_externalize());
+        assert!(MessageAttachment::inline("a.pdf", "pdf", "application/pdf").should_externalize());
     }
 }

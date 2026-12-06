@@ -42,7 +42,9 @@ pub(crate) fn has_compressible_messages(messages: &[LlmMessage]) -> bool {
         LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
             message.content.iter().any(|content| match content {
                 LlmContent::Text { text } => !text.trim().is_empty(),
-                LlmContent::Image { .. } | LlmContent::ToolCall { .. } => true,
+                LlmContent::Image { .. }
+                | LlmContent::Attachment { .. }
+                | LlmContent::ToolCall { .. } => true,
                 LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
                 LlmContent::Thinking { .. }
                 | LlmContent::RedactedThinking { .. }
@@ -90,6 +92,10 @@ pub(crate) fn visible_message_text(message: &LlmMessage) -> String {
         .filter_map(|content| match content {
             LlmContent::Text { text } => Some(text.clone()),
             LlmContent::Image { .. } => Some("[image]".to_string()),
+            LlmContent::Attachment { filename, .. } => Some(match filename {
+                Some(name) if !name.is_empty() => format!("[attachment: {name}]"),
+                _ => "[attachment]".to_string(),
+            }),
             LlmContent::ToolCall {
                 name, arguments, ..
             } => Some(format!("requested tool {name} with {arguments}")),

@@ -444,6 +444,25 @@ impl SessionEventJournal for BlockingChildCreateStore {
 }
 
 #[async_trait::async_trait]
+impl astrcode_storage::SessionBlobStore for BlockingChildCreateStore {
+    async fn write_session_blob(
+        &self,
+        session_id: &SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<astrcode_core::blob::SessionBlobRef, StorageError> {
+        self.inner.write_session_blob(session_id, bytes).await
+    }
+
+    async fn read_session_blob(
+        &self,
+        session_id: &SessionId,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.read_session_blob(session_id, blob_id).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionStore for BlockingChildCreateStore {
     async fn event_consumer_state(
         &self,
@@ -3632,5 +3651,117 @@ async fn shutdown_drains_active_background_and_sync_child_terminals() {
             .agent_sessions
             .iter()
             .all(|link| link.status == AgentSessionStatus::Failed)
+    );
+}
+
+#[tokio::test]
+async fn fork_session_copies_referenced_blobs_independently_of_source() {
+    use astrcode_core::{
+        event::ToolCallOutcome,
+        message_attachment::MessageAttachment,
+        tool::{ToolResult, read_image::ReadToolInlinePayload},
+        types::{ToolCallId, new_message_id},
+    };
+
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+    let ops = build_test_ops(Arc::clone(&store), "unused");
+
+    let source = ops
+        .create_root_session(CreateRootSessionRequest {
+            working_dir: ".".into(),
+            source_extension: None,
+            system_prompt: None,
+            model_preference: None,
+            tool_selection: None,
+        })
+        .await
+        .expect("create source root");
+    let source_id = SessionId::new(&source.session_id);
+
+    let user_blob_bytes = b"\x89PNG\r\n\x1a\nfork-user-blob".to_vec();
+    let user_blob_ref = store
+        .write_session_blob(&source_id, user_blob_bytes.clone())
+        .await
+        .unwrap();
+    let tool_blob_bytes = b"\x89PNG\r\n\x1a\nfork-tool-blob".to_vec();
+    let tool_blob_ref = store
+        .write_session_blob(&source_id, tool_blob_bytes.clone())
+        .await
+        .unwrap();
+    let tool_image_content = ReadToolInlinePayload::image_blob("image/png", tool_blob_ref.clone())
+        .to_content_string()
+        .unwrap();
+
+    let call_id = ToolCallId::from("call-fork-img");
+    let turn_id = new_turn_id();
+    store
+        .append_events_and_sync(vec![
+            DurableEvent::session(
+                source_id.clone(),
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: "see image".into(),
+                    attachments: vec![MessageAttachment::from_blob(
+                        "source.png",
+                        "image/png",
+                        user_blob_ref.clone(),
+                    )],
+                    accepted_seq: None,
+                },
+            ),
+            DurableEvent::turn(
+                source_id.clone(),
+                turn_id.clone(),
+                DurableEventPayload::ToolCallRequested {
+                    call_id: call_id.clone(),
+                    provider_call_id: "prov-1".into(),
+                    tool_name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            DurableEvent::turn(
+                source_id.clone(),
+                turn_id,
+                DurableEventPayload::ToolCallSettled {
+                    call_id,
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success(tool_image_content),
+                },
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let forked = ops
+        .fork_session(ForkSessionRequest {
+            source_session_id: source.session_id.clone(),
+            at_cursor: None,
+            source_extension: None,
+        })
+        .await
+        .expect("fork session with externalized blobs");
+    let fork_id = SessionId::new(&forked.session_id);
+
+    // Deleting the source session must NOT break blob reads on the forked session.
+    store.delete_session(&source_id).await.unwrap();
+    assert!(matches!(
+        store
+            .read_session_blob(&source_id, &user_blob_ref.blob_id)
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert_eq!(
+        store
+            .read_session_blob(&fork_id, &user_blob_ref.blob_id)
+            .await
+            .unwrap(),
+        user_blob_bytes
+    );
+    assert_eq!(
+        store
+            .read_session_blob(&fork_id, &tool_blob_ref.blob_id)
+            .await
+            .unwrap(),
+        tool_blob_bytes
     );
 }

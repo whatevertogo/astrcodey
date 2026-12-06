@@ -61,6 +61,7 @@ impl ToolCalls {
         self.apply_post_tool_use(call, &mut outcome).await?;
 
         if let ToolExecutionOutcome::Completed(result) = &mut outcome {
+            crate::session_blobs::externalize_image_tool_result(&self.session, result).await?;
             self.persist_large_tool_result(&call.name, &call.call_id, result)
                 .await?;
         }

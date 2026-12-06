@@ -236,6 +236,24 @@ impl SessionManager {
             return Err(error.into());
         }
 
+        let referenced_blobs = astrcode_core::llm::collect_message_blob_ids(&messages);
+        if !referenced_blobs.is_empty()
+            && let Err(error) = self
+                .event_store
+                .copy_session_blobs(&source_id, &new_sid, &referenced_blobs)
+                .await
+        {
+            let session_error = SessionError::from(error);
+            self.compensate_failed_fork_creation(
+                &source_id,
+                &session,
+                &session_error,
+                FailedForkCreationStage::Persisted,
+            )
+            .await;
+            return Err(session_error.into());
+        }
+
         if let Err(error) = session
             .emit_durable(
                 None,

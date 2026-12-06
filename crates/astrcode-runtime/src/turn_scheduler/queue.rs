@@ -45,6 +45,10 @@ impl TurnScheduler {
             });
         }
         let session = self.session_manager.open(session_id.clone()).await?;
+        let input = session
+            .externalize_user_input(input)
+            .await
+            .map_err(TurnScheduleError::EventEmit)?;
         session
             .emit_durable(None, DurableEventPayload::UserInputAccepted { input })
             .await

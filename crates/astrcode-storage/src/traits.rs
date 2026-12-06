@@ -1,6 +1,7 @@
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use astrcode_core::{
+    blob::SessionBlobRef,
     event::{DurableEvent, DurableEventPayload, StoredEvent},
     tool::ToolResultArtifactSlice,
     types::{Cursor, SessionId, ToolCallId},
@@ -40,6 +41,17 @@ pub trait EventReader: Send + Sync {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let mut events = self.replay_from(session_id, cursor).await?;
+        events.truncate(max_events);
+        Ok(events)
+    }
+
+    /// Replays up to `max_events` events from `seq == 0` within the confirmed watermark.
+    async fn replay_from_start_limited(
+        &self,
+        session_id: &SessionId,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let mut events = self.replay_events(session_id).await?;
         events.truncate(max_events);
         Ok(events)
     }
@@ -252,6 +264,40 @@ pub trait ToolResultArtifactStore: Send + Sync {
     }
 }
 
+#[async_trait::async_trait]
+pub trait SessionBlobStore: Send + Sync {
+    async fn write_session_blob(
+        &self,
+        session_id: &SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<SessionBlobRef, StorageError>;
+
+    async fn read_session_blob(
+        &self,
+        session_id: &SessionId,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, StorageError>;
+
+    async fn copy_session_blobs(
+        &self,
+        source_session_id: &SessionId,
+        target_session_id: &SessionId,
+        blob_ids: &[String],
+    ) -> Result<(), StorageError> {
+        for blob_id in blob_ids {
+            let bytes = self.read_session_blob(source_session_id, blob_id).await?;
+            let written = self.write_session_blob(target_session_id, bytes).await?;
+            if written.blob_id != *blob_id {
+                return Err(StorageError::CorruptLog(format!(
+                    "copied session blob `{blob_id}` produced mismatched digest `{}`",
+                    written.blob_id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Durable session event 的存储写端口。
 #[async_trait::async_trait]
 pub trait SessionEventJournal: Send + Sync {
@@ -325,7 +371,12 @@ pub trait SessionEventJournal: Send + Sync {
 /// repository 门面使用，不再为它们各建一个单实现 trait。
 #[async_trait::async_trait]
 pub trait SessionStore:
-    EventReader + SessionEventJournal + SessionReader + SessionPathResolver + ToolResultArtifactStore
+    EventReader
+    + SessionEventJournal
+    + SessionReader
+    + SessionPathResolver
+    + ToolResultArtifactStore
+    + SessionBlobStore
 {
     async fn event_consumer_state(
         &self,

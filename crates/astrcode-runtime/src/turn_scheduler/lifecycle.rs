@@ -600,6 +600,10 @@ impl TurnScheduler {
         session: &Session,
         input: UserInput,
     ) -> Result<(), TurnScheduleError> {
+        let input = session
+            .externalize_user_input(input)
+            .await
+            .map_err(TurnScheduleError::EventEmit)?;
         session
             .emit_durable(
                 Some(turn_id),

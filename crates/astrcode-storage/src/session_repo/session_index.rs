@@ -9,6 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use astrcode_core::{
@@ -286,9 +287,20 @@ fn push_search_snippet(buffer: &mut String, piece: &str) {
     buffer.push_str(snippet);
 }
 
+/// 稳态 SQLite 冷查询结果：命中索引直接返回，库重建/损坏后触发一次全量磁盘对账，
+/// 不可用则回退内存过滤。
+pub(super) enum FastColdQueryOutcome {
+    Hit(ColdQueryResult),
+    NeedsReconcile,
+    Unavailable,
+}
+
 pub(super) struct SessionIndex {
     db_path: PathBuf,
     conn: Mutex<Option<Connection>>,
+    /// 单调递增的库代数：每当数据库文件被新建、因 schema 升级重建或损坏自愈时递增，
+    /// 供 `FileSystemSessionRepository::query_session_catalog` 零扫描检测是否需要重新与磁盘对账。
+    generation: AtomicU64,
 }
 
 impl SessionIndex {
@@ -296,7 +308,12 @@ impl SessionIndex {
         Self {
             db_path: projects_base.join(FILE_NAME),
             conn: Mutex::new(None),
+            generation: AtomicU64::new(1),
         }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -460,9 +477,9 @@ impl SessionIndex {
         });
     }
 
-    /// 会话目录被回收或还原时同步更新索引中的目录前缀与 `is_recycled` 状态。
-    pub(super) fn move_subtree(&self, from_dir: &Path, to_dir: &Path, is_recycled: bool) {
-        let _ = self.with_conn("move session subtree", |conn| {
+    /// 会话目录被回收或还原时同步更新索引中的目录前缀与 `is_recycled` 状态，返回受影响行数。
+    pub(super) fn move_subtree(&self, from_dir: &Path, to_dir: &Path, is_recycled: bool) -> usize {
+        self.with_conn("move session subtree", |conn| {
             let tx = conn.transaction()?;
             let updates = {
                 let mut stmt = tx.prepare_cached("SELECT session_id, session_dir FROM sessions")?;
@@ -482,6 +499,7 @@ impl SessionIndex {
                 }
                 matched
             };
+            let updated_count = updates.len();
             if !updates.is_empty() {
                 let mut update_stmt = tx.prepare_cached(
                     "UPDATE sessions SET session_dir = ?2, is_recycled = ?3 WHERE session_id = ?1",
@@ -492,8 +510,9 @@ impl SessionIndex {
                 }
             }
             tx.commit()?;
-            Ok(())
-        });
+            Ok(updated_count)
+        })
+        .unwrap_or(0)
     }
 
     /// 单次持锁完成过期行清理、缺口检测并在稳态下直接执行冷查询，避免二次阻塞调度。
@@ -550,6 +569,30 @@ impl SessionIndex {
         })
     }
 
+    /// 稳态快速冷查询：校验 SQLite 库代数未发生变化后直接执行索引查询，零目录扫描、零冷文件打开。
+    pub(super) fn query_cold_summaries_if_current(
+        &self,
+        expected_generation: u64,
+        query: &SessionQuery,
+        exclude_ids: &HashSet<SessionId>,
+        fetch_limit: Option<usize>,
+    ) -> FastColdQueryOutcome {
+        match self.with_conn("fast query session summaries", |conn| {
+            if self.generation() != expected_generation {
+                return Ok(FastColdQueryOutcome::NeedsReconcile);
+            }
+            Ok(FastColdQueryOutcome::Hit(run_cold_query(
+                conn,
+                query,
+                exclude_ids,
+                fetch_limit,
+            )?))
+        }) {
+            Some(outcome) => outcome,
+            None => FastColdQueryOutcome::Unavailable,
+        }
+    }
+
     /// 使用 SQLite + FTS5 执行结构化筛选与全文检索，排除指定热会话（由调用方按内存快照合并）。
     pub(super) fn query_cold_summaries(
         &self,
@@ -571,7 +614,12 @@ impl SessionIndex {
         for attempt in 0..2 {
             if slot.is_none() {
                 match open_or_recreate(&self.db_path) {
-                    Ok(conn) => *slot = Some(conn),
+                    Ok((conn, freshly_initialized)) => {
+                        if freshly_initialized {
+                            self.generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                        *slot = Some(conn);
+                    },
                     Err(error) => {
                         tracing::warn!(
                             path = %self.db_path.display(),
@@ -593,6 +641,7 @@ impl SessionIndex {
                         %error,
                         "rebuilding corrupted session sqlite index"
                     );
+                    self.generation.fetch_add(1, Ordering::AcqRel);
                     *slot = None;
                     remove_db_files(&self.db_path);
                 },
@@ -751,9 +800,9 @@ fn split_search_tokens(text: Option<&str>) -> (Option<String>, Vec<String>) {
     (fts_match, short_terms)
 }
 
-fn open_or_recreate(db_path: &Path) -> rusqlite::Result<Connection> {
+fn open_or_recreate(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
     match open_and_initialize(db_path) {
-        Ok(conn) => Ok(conn),
+        Ok(result) => Ok(result),
         Err(error) if is_recoverable_corruption(&error) => {
             tracing::warn!(
                 path = %db_path.display(),
@@ -761,13 +810,14 @@ fn open_or_recreate(db_path: &Path) -> rusqlite::Result<Connection> {
                 "corrupted or incompatible session sqlite index detected on open; recreating"
             );
             remove_db_files(db_path);
-            open_and_initialize(db_path)
+            let (conn, _) = open_and_initialize(db_path)?;
+            Ok((conn, true))
         },
         Err(error) => Err(error),
     }
 }
 
-fn open_and_initialize(db_path: &Path) -> rusqlite::Result<Connection> {
+fn open_and_initialize(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
     if let Some(parent) = db_path.parent()
         && !parent.exists()
     {
@@ -778,7 +828,7 @@ fn open_and_initialize(db_path: &Path) -> rusqlite::Result<Connection> {
     if current_version == SCHEMA_VERSION {
         // 已初始化的库会持久化 WAL 模式与完整表结构；跳过写锁 DDL/FTS 全表计数以保持冷打开低延迟。
         // 若表结构被外部破坏，首次实际查询的 is_recoverable_corruption 分支会自动删除并重建。
-        return Ok(conn);
+        return Ok((conn, false));
     }
 
     let conn = if current_version != 0 {
@@ -797,7 +847,7 @@ fn open_and_initialize(db_path: &Path) -> rusqlite::Result<Connection> {
     let _: Option<i64> = conn
         .query_row("SELECT 1 FROM sessions_fts LIMIT 1", [], |row| row.get(0))
         .optional()?;
-    Ok(conn)
+    Ok((conn, true))
 }
 
 fn open_configured_connection(db_path: &Path) -> rusqlite::Result<Connection> {

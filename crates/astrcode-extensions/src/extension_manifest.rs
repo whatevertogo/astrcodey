@@ -520,8 +520,7 @@ mod tests {
                 "requires_idle": true,
                 "argument_completions": false,
                 "priority": 7,
-                "availability": "all_transports",
-                "execution": {"kind": "extension"}
+                "availability": "all_transports"
             }],
             "hooks": [{"on": "turn_end", "mode": "non_blocking"}],
             "custom_events": [{

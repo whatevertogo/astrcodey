@@ -9,6 +9,7 @@ mod event_consumer;
 mod event_log;
 #[cfg(feature = "testing")]
 pub mod in_memory;
+pub(crate) mod session_blobs;
 pub mod session_repo;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -22,8 +23,8 @@ mod test_support;
 pub use error::StorageError;
 pub use event_consumer::*;
 pub use traits::{
-    EventReader, SessionEventJournal, SessionPathResolver, SessionReader, SessionStore,
-    ToolResultArtifactStore,
+    EventReader, SessionBlobStore, SessionEventJournal, SessionPathResolver, SessionReader,
+    SessionStore, ToolResultArtifactStore,
 };
 pub use types::{
     CompactSnapshotInput, SessionCatalog, SessionQuery, ToolResultArtifactInput,

@@ -20,6 +20,7 @@ use astrcode_protocol::http::{
 };
 use astrcode_runtime::{RuntimeEventBus, RuntimeNotification};
 use astrcode_session_projection::AgentSessionStatus;
+use astrcode_storage::SessionBlobStore;
 use axum::{
     extract::{Path, Query, State},
     response::{
@@ -36,7 +37,9 @@ use uuid::Uuid;
 
 use super::{
     HttpState,
-    projection::{live::event_to_deltas, replay::event_to_replay_deltas},
+    projection::{
+        blocks::hydrate_event_for_http, live::event_to_deltas, replay::event_to_replay_deltas,
+    },
     session_read_error_response,
 };
 
@@ -48,6 +51,7 @@ type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
 struct LiveStreamState {
     /// 保活网关广播发送端，确保活跃 SSE 连接生命周期内全局通知流不被提前关闭。
     _event_bus: Arc<RuntimeEventBus>,
+    blob_store: Option<Arc<dyn SessionBlobStore>>,
     event_rx: broadcast::Receiver<Arc<Event>>,
     notification_rx: broadcast::Receiver<RuntimeNotification>,
     session_id: SessionId,
@@ -141,6 +145,16 @@ pub(in crate::http) async fn session_stream(
             (Vec::new(), None, true)
         },
     };
+    let event_store = Arc::clone(http_state.app.runtime().event_store());
+    let blob_store: Arc<dyn SessionBlobStore> = event_store;
+    let mut missed_events = missed_events;
+    for event in &mut missed_events {
+        if let Some(hydrated) =
+            hydrate_event_for_http(&session_id, blob_store.as_ref(), event).await
+        {
+            *event = hydrated;
+        }
+    }
     let replay_max_seq = missed_events
         .iter()
         .filter_map(|event| event.seq)
@@ -167,6 +181,7 @@ pub(in crate::http) async fn session_stream(
     let live_stream = stream::unfold(
         LiveStreamState {
             _event_bus: event_bus,
+            blob_store: Some(blob_store),
             event_rx,
             notification_rx,
             session_id,
@@ -186,7 +201,7 @@ pub(in crate::http) async fn session_stream(
 
             if !state.drained {
                 state.drained = true;
-                drain_stale_live_events(&mut state);
+                drain_stale_live_events(&mut state).await;
             }
             if let Some(item) = state.pending.pop_front() {
                 return Some((item, state));
@@ -199,7 +214,7 @@ pub(in crate::http) async fn session_stream(
                 match recv_live_input(&mut state).await {
                     Some(input) => {
                         let mut items: std::collections::VecDeque<_> =
-                            live_input_to_sse_items(&mut state, input).into();
+                            live_input_to_sse_items(&mut state, input).await.into();
 
                         if items.is_empty() {
                             continue;
@@ -264,7 +279,7 @@ async fn recv_live_input(state: &mut LiveStreamState) -> Option<LiveInput> {
 }
 
 /// 首次切到实时流时过滤已回放的事件，以及这些事件已结算的临时输出。
-fn drain_stale_live_events(state: &mut LiveStreamState) {
+async fn drain_stale_live_events(state: &mut LiveStreamState) {
     let Some(replay_max) = state.replay_max_seq else {
         return;
     };
@@ -334,7 +349,7 @@ fn drain_stale_live_events(state: &mut LiveStreamState) {
         }
     }
     for input in buffered {
-        let items = live_input_to_sse_items(state, input);
+        let items = live_input_to_sse_items(state, input).await;
         state.pending.extend(items);
     }
 }
@@ -349,9 +364,9 @@ fn queue_lagged_rehydrate_and_close(state: &mut LiveStreamState) {
     state.closing = true;
 }
 
-fn live_input_to_sse_items(state: &mut LiveStreamState, input: LiveInput) -> Vec<SseItem> {
+async fn live_input_to_sse_items(state: &mut LiveStreamState, input: LiveInput) -> Vec<SseItem> {
     match input {
-        LiveInput::Event(event) => event_to_sse_items(state, event),
+        LiveInput::Event(event) => event_to_sse_items(state, event).await,
         LiveInput::Notification(notification) => notification_to_sse_items(state, *notification),
         LiveInput::Lagged => {
             state.closing = true;
@@ -364,7 +379,7 @@ fn live_input_to_sse_items(state: &mut LiveStreamState, input: LiveInput) -> Vec
     }
 }
 
-fn event_to_sse_items(state: &mut LiveStreamState, event: Arc<Event>) -> Vec<SseItem> {
+async fn event_to_sse_items(state: &mut LiveStreamState, event: Arc<Event>) -> Vec<SseItem> {
     match event.as_ref() {
         event if event.session_id == state.session_id => {
             if already_replayed(state.replay_max_seq, event.seq)
@@ -377,11 +392,19 @@ fn event_to_sse_items(state: &mut LiveStreamState, event: Arc<Event>) -> Vec<Sse
             }
             state.child_sessions.update_from_parent_event(event);
 
+            let hydrated = match &state.blob_store {
+                Some(store) => {
+                    hydrate_event_for_http(&state.session_id, store.as_ref(), event).await
+                },
+                None => None,
+            };
+            let effective_event = hydrated.as_ref().unwrap_or(event);
+
             conversation_event_items(
                 &state.session_id,
                 &mut state.cursor,
-                event.seq,
-                event_to_deltas(event, state.has_messages),
+                effective_event.seq,
+                event_to_deltas(effective_event, state.has_messages),
             )
         },
         event => {
@@ -545,6 +568,7 @@ mod tests {
     ) -> LiveStreamState {
         LiveStreamState {
             _event_bus: Arc::new(RuntimeEventBus::new()),
+            blob_store: None,
             event_rx,
             notification_rx,
             session_id,
@@ -579,7 +603,7 @@ mod tests {
 
         let mut state = test_live_state(session_id, event_rx, notification_rx, None);
         let input = recv_live_input(&mut state).await.expect("lagged signal");
-        let items = live_input_to_sse_items(&mut state, input);
+        let items = live_input_to_sse_items(&mut state, input).await;
 
         assert!(state.closing);
         assert_eq!(items.len(), 1);
@@ -599,7 +623,7 @@ mod tests {
         }
 
         let mut state = test_live_state(session_id, event_rx, notification_rx, Some(5));
-        drain_stale_live_events(&mut state);
+        drain_stale_live_events(&mut state).await;
 
         assert!(state.closing);
         assert_eq!(state.pending.len(), 1);

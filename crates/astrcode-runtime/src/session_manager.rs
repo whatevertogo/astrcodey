@@ -1299,6 +1299,25 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl astrcode_storage::SessionBlobStore for FailingAppendStore {
+        async fn write_session_blob(
+            &self,
+            session_id: &SessionId,
+            bytes: Vec<u8>,
+        ) -> Result<astrcode_core::blob::SessionBlobRef, StorageError> {
+            self.inner.write_session_blob(session_id, bytes).await
+        }
+
+        async fn read_session_blob(
+            &self,
+            session_id: &SessionId,
+            blob_id: &str,
+        ) -> Result<Vec<u8>, StorageError> {
+            self.inner.read_session_blob(session_id, blob_id).await
+        }
+    }
+
+    #[async_trait::async_trait]
     impl SessionStore for FailingAppendStore {
         async fn event_consumer_state(
             &self,

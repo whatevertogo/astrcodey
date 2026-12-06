@@ -464,6 +464,7 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
     ];
 
     request_compact_summary(
+        None,
         llm.clone(),
         CompactLlmRequest {
             messages: messages.clone(),
@@ -477,6 +478,7 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
     .await
     .unwrap();
     request_compact_summary(
+        None,
         llm.clone(),
         CompactLlmRequest {
             messages,

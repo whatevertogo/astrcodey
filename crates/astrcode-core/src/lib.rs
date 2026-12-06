@@ -20,6 +20,7 @@
 //! 下游 crate 应使用完整模块路径导入，如 `use astrcode_core::event::EventPayload`，
 //! 而非依赖 crate root 的 glob re-export。
 
+pub mod blob;
 pub mod command;
 pub mod compaction;
 pub mod config;

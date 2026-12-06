@@ -542,7 +542,7 @@ async fn incompatible_logs_are_classified_before_tail_recovery() {
     let current = serde_json::to_value(StoredEvent::new(0, started_event(&session_id))).unwrap();
     let incomplete_tail = b"\xf0\x9f";
 
-    for version in [None, Some(1), Some(EVENT_FORMAT_VERSION + 1)] {
+    for version in [None, Some(1), Some(2), Some(EVENT_FORMAT_VERSION + 1)] {
         let mut record = current.clone();
         match version {
             None => {

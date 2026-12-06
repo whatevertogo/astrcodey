@@ -19,7 +19,7 @@ use super::{
     FileSystemSessionRepository, SessionMeta, corrupt_projection,
     dir_scan::is_subagent_dir,
     log_stamp::LogStamp,
-    session_index::{ColdQueryPlan, IndexedSessionUpsert},
+    session_index::{ColdQueryPlan, FastColdQueryOutcome, IndexedSessionUpsert},
     validate_storage_session_id,
 };
 use crate::{
@@ -69,6 +69,18 @@ impl EventReader for FileSystemSessionRepository {
         let seq = parse_cursor(cursor)?;
         meta.log
             .replay_after_limited_at(watermark, seq, max_events)
+            .await
+    }
+
+    async fn replay_from_start_limited(
+        &self,
+        session_id: &SessionId,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let meta = self.get_or_open_meta(session_id).await?;
+        let watermark = meta.confirmed_watermark(session_id)?;
+        meta.log
+            .replay_from_start_limited_at(watermark, max_events)
             .await
     }
 
@@ -140,7 +152,7 @@ impl EventReader for FileSystemSessionRepository {
         session_id: &SessionId,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        match self.replay_from_start_limited(session_id, max_events).await {
+        match EventReader::replay_from_start_limited(self, session_id, max_events).await {
             Ok(events) => Ok(events),
             Err(StorageError::NotFound(_)) => {
                 self.recycled_events_range(session_id, None, Some(max_events))
@@ -245,6 +257,52 @@ impl SessionReader for FileSystemSessionRepository {
         query: &SessionQuery,
     ) -> Result<SessionCatalog, StorageError> {
         let root_only = !query.includes_subagents();
+
+        // 稳态快速路径：完成一次全量磁盘对账后，直接由 SQLite + FTS5
+        // 执行分页/检索并叠加内存热会话， 避免每次查询都遍历全部项目目录并逐个打开冷
+        // `.jsonl` 文件读取 `LogStamp`。
+        let synced = self.catalog_sync.read().synced_diagnostics(root_only);
+        if let Some((expected_gen, unsupported_log_count, corrupt_log_count)) = synced {
+            let open_metas: Vec<Arc<SessionMeta>> = self
+                .sessions
+                .read()
+                .values()
+                .filter(|meta| !root_only || !is_subagent_dir(&meta.dir))
+                .cloned()
+                .collect();
+            let (exclude_ids, hot_matches) = collect_hot_matches(&open_metas, query);
+            let fetch_limit = cold_fetch_limit(query, hot_matches.len());
+            let index = Arc::clone(&self.index);
+            let query_for_fast = query.clone();
+            let exclude_for_fast = exclude_ids.clone();
+            let outcome = spawn_blocking_storage("session index fast query", move || {
+                Ok(index.query_cold_summaries_if_current(
+                    expected_gen,
+                    &query_for_fast,
+                    &exclude_for_fast,
+                    fetch_limit,
+                ))
+            })
+            .await?;
+
+            if let FastColdQueryOutcome::Hit(cold_result) = outcome {
+                let total_count = cold_result.total_count.saturating_add(hot_matches.len());
+                let mut merged = cold_result.summaries;
+                if query.limit != Some(0) {
+                    merged.extend(hot_matches);
+                }
+                return Ok(query.paginate_catalog(
+                    merged,
+                    total_count,
+                    unsupported_log_count,
+                    corrupt_log_count,
+                ));
+            }
+        }
+
+        #[cfg(test)]
+        self.catalog_reconcile_runs.fetch_add(1, Ordering::Relaxed);
+
         let locations = if root_only {
             self.list_root_session_locations().await?
         } else {
@@ -267,31 +325,14 @@ impl SessionReader for FileSystemSessionRepository {
                 .filter_map(|id| sessions.get(id).cloned())
                 .collect()
         };
-        let mut exclude_ids = HashSet::with_capacity(open_metas.len());
-        let mut hot_matches = Vec::new();
-        for meta in open_metas {
-            let model = meta.visibility.snapshot();
-            let summary = model.to_summary();
-            exclude_ids.insert(summary.session_id.clone());
-            if query.matches_read_model(&summary, &model, !is_subagent_dir(&meta.dir)) {
-                hot_matches.push(summary);
-            }
-        }
+        let (exclude_ids, hot_matches) = collect_hot_matches(&open_metas, query);
 
         let cold_ids = valid_active_ids
             .iter()
             .filter(|id| !exclude_ids.contains(*id))
             .cloned()
             .collect::<Vec<_>>();
-        let fetch_limit = query.limit.map(|limit| {
-            if limit == 0 {
-                0
-            } else {
-                limit
-                    .saturating_add(query.offset)
-                    .saturating_add(hot_matches.len())
-            }
-        });
+        let fetch_limit = cold_fetch_limit(query, hot_matches.len());
 
         let index = Arc::clone(&self.index);
         let query_for_plan = query.clone();
@@ -363,6 +404,13 @@ impl SessionReader for FileSystemSessionRepository {
         let Some(cold_result) = cold_result else {
             return Ok(fallback_filter_catalog(catalog, &locations, query));
         };
+        let synced_gen = self.index.generation();
+        self.catalog_sync.write().record_synced(
+            root_only,
+            synced_gen,
+            unsupported_log_count,
+            corrupt_log_count,
+        );
         let total_count = cold_result.total_count.saturating_add(hot_matches.len());
         let mut merged = cold_result.summaries;
         if query.limit != Some(0) {
@@ -398,18 +446,6 @@ enum ColdSummaryOutcome {
 }
 
 impl FileSystemSessionRepository {
-    async fn replay_from_start_limited(
-        &self,
-        session_id: &SessionId,
-        max_events: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        let meta = self.get_or_open_meta(session_id).await?;
-        let watermark = meta.confirmed_watermark(session_id)?;
-        meta.log
-            .replay_from_start_limited_at(watermark, max_events)
-            .await
-    }
-
     async fn recycled_events_range(
         &self,
         session_id: &SessionId,
@@ -640,6 +676,35 @@ impl FileSystemSessionRepository {
         catalog.has_more = false;
         Ok(catalog)
     }
+}
+
+fn collect_hot_matches(
+    open_metas: &[Arc<SessionMeta>],
+    query: &SessionQuery,
+) -> (HashSet<SessionId>, Vec<SessionSummary>) {
+    let mut exclude_ids = HashSet::with_capacity(open_metas.len());
+    let mut hot_matches = Vec::new();
+    for meta in open_metas {
+        let model = meta.visibility.snapshot();
+        let summary = model.to_summary();
+        exclude_ids.insert(summary.session_id.clone());
+        if query.matches_read_model(&summary, &model, !is_subagent_dir(&meta.dir)) {
+            hot_matches.push(summary);
+        }
+    }
+    (exclude_ids, hot_matches)
+}
+
+fn cold_fetch_limit(query: &SessionQuery, hot_match_count: usize) -> Option<usize> {
+    query.limit.map(|limit| {
+        if limit == 0 {
+            0
+        } else {
+            limit
+                .saturating_add(query.offset)
+                .saturating_add(hot_match_count)
+        }
+    })
 }
 
 fn fallback_filter_catalog(

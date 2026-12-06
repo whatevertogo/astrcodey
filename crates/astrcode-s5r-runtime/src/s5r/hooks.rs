@@ -243,7 +243,7 @@ impl From<&MessageAttachment> for MessageAttachmentDto {
     fn from(attachment: &MessageAttachment) -> Self {
         Self {
             filename: attachment.filename.clone(),
-            content: attachment.content.clone(),
+            content: attachment.inline_content().unwrap_or_default().to_owned(),
             media_type: attachment.media_type.clone(),
         }
     }
@@ -251,11 +251,7 @@ impl From<&MessageAttachment> for MessageAttachmentDto {
 
 impl From<MessageAttachmentDto> for MessageAttachment {
     fn from(dto: MessageAttachmentDto) -> Self {
-        Self {
-            filename: dto.filename,
-            content: dto.content,
-            media_type: dto.media_type,
-        }
+        Self::inline(dto.filename, dto.content, dto.media_type)
     }
 }
 

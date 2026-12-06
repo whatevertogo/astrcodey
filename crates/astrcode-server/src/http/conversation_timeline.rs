@@ -1,8 +1,11 @@
 //! Read-optimized conversation history boundary.
 //!
 //! HTTP depends on [`ConversationTimelineReader`], not on the event-log layout.
-//! The current implementation derives bounded pages from durable events; a
-//! materialized backend can replace it without changing the wire contract.
+//! Durable JSONL remains the single source of truth; [`sqlite::SqliteConversationTimeline`]
+//! maintains a disposable, rebuildable SQLite WAL materialized read model strictly consuming
+//! `<= confirmed_watermark`, with [`EventLogConversationTimeline`] kept as fallback.
+
+pub(in crate::http) mod sqlite;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -11,6 +14,8 @@ use std::{
 
 use astrcode_core::{
     event::{DurableEventPayload, StoredEvent, ToolCallOutcome},
+    llm::{LlmRole, attachments_from_user_message},
+    message_attachment::MessageAttachment,
     tool::ToolResult,
     types::{SessionId, ToolCallId},
 };
@@ -18,8 +23,8 @@ use astrcode_protocol::http::{ConversationBlockDto, ToolCallStatusDto};
 use astrcode_storage::{SessionStore, StorageError};
 
 use super::projection::blocks::{
-    durable_block_from_payload, persisted_transcript_blocks, tool_call_status,
-    tool_terminal_metadata,
+    durable_block_from_payload, hydrate_attachments_to_dtos, persisted_transcript_blocks,
+    tool_call_status, tool_terminal_metadata,
 };
 
 const CURSOR_PREFIX: &str = "timeline-v1:";
@@ -81,6 +86,9 @@ pub(in crate::http) trait ConversationTimelineReader: Send + Sync {
         before: Option<&TimelineCursor>,
         budget: PageBudget,
     ) -> Result<ConversationTimelinePage, ConversationTimelineError>;
+
+    /// Eagerly drop any cached materialized rows for a deleted session.
+    async fn invalidate_session(&self, _session_id: &SessionId) {}
 }
 
 pub(in crate::http) struct EventLogConversationTimeline {
@@ -181,6 +189,7 @@ impl ConversationTimelineReader for EventLogConversationTimeline {
             earliest_scanned_seq.map(TimelinePosition::Event)
         };
 
+        hydrate_timeline_entries(session_id, self.events.as_ref(), &mut items).await;
         Ok(ConversationTimelinePage {
             items: items.into_iter().map(|entry| entry.block).collect(),
             older_cursor: has_older
@@ -218,23 +227,27 @@ impl EventLogConversationTimeline {
         if item_index > fork_items.len() {
             return Err(ConversationTimelineError::InvalidCursor);
         }
+        let fork_attachments = fork_user_attachments_by_id(messages);
         let mut entries = fork_items
             .into_iter()
             .take(item_index)
             .enumerate()
             .map(|(item_index, block)| {
-                TimelineEntry::new(
+                let raw_attachments = fork_attachments.get(block_id(&block)).cloned();
+                TimelineEntry::with_attachments(
                     TimelinePosition::ForkItem {
                         event_seq,
                         item_index,
                     },
                     block,
+                    raw_attachments,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.join_tool_settlements_after(session_id, event_seq, &mut entries, budget.max_items)
             .await?;
-        let (items, first_position, dropped_items) = bounded_suffix(entries, budget);
+        let (mut items, first_position, dropped_items) = bounded_suffix(entries, budget);
+        hydrate_timeline_entries(session_id, self.events.as_ref(), &mut items).await;
         Ok(ConversationTimelinePage {
             items: items.into_iter().map(|entry| entry.block).collect(),
             older_cursor: dropped_items
@@ -294,18 +307,21 @@ struct TimelineEntry {
     position: TimelinePosition,
     block: ConversationBlockDto,
     encoded_bytes: usize,
+    raw_attachments: Option<Vec<MessageAttachment>>,
 }
 
 impl TimelineEntry {
-    fn new(
+    fn with_attachments(
         position: TimelinePosition,
         block: ConversationBlockDto,
+        raw_attachments: Option<Vec<MessageAttachment>>,
     ) -> Result<Self, serde_json::Error> {
-        let encoded_bytes = encoded_block_bytes(&block)?;
+        let encoded_bytes = encoded_entry_bytes(&block, raw_attachments.as_deref())?;
         Ok(Self {
             position,
             block,
             encoded_bytes,
+            raw_attachments,
         })
     }
 
@@ -314,10 +330,29 @@ impl TimelineEntry {
         settlements: &mut HashMap<ToolCallId, (ToolCallOutcome, ToolResult)>,
     ) -> Result<(), serde_json::Error> {
         if apply_tool_settlement(&mut self.block, settlements) {
-            self.encoded_bytes = encoded_block_bytes(&self.block)?;
+            self.encoded_bytes = encoded_entry_bytes(&self.block, self.raw_attachments.as_deref())?;
         }
         Ok(())
     }
+}
+
+/// 估算外置附件水合后的额外字节数，避免单页同时水合多张大图撑爆 `PageBudget`。
+fn externalized_attachments_hydrated_bytes(raw_attachments: Option<&[MessageAttachment]>) -> usize {
+    raw_attachments
+        .into_iter()
+        .flatten()
+        .filter(|att| att.is_externalized())
+        .fold(0usize, |total, att| {
+            total.saturating_add(att.estimated_hydrated_bytes())
+        })
+}
+
+fn encoded_entry_bytes(
+    block: &ConversationBlockDto,
+    raw_attachments: Option<&[MessageAttachment]>,
+) -> Result<usize, serde_json::Error> {
+    let encoded_bytes = encoded_block_bytes(block)?;
+    Ok(encoded_bytes.saturating_add(externalized_attachments_hydrated_bytes(raw_attachments)))
 }
 
 struct ByteCountWriter(usize);
@@ -361,16 +396,16 @@ fn project_events(
     let mut seen_ids = HashSet::new();
     for stored in events.into_iter().rev() {
         let seq = stored.seq;
-        let mut block = match stored.event.payload {
+        match stored.event.payload {
             DurableEventPayload::ToolCallSettled {
                 call_id,
                 outcome,
                 result,
             } => {
                 settlements.insert(call_id, (outcome, result));
-                continue;
             },
             DurableEventPayload::SessionForked { messages, .. } => {
+                let fork_attachments = fork_user_attachments_by_id(&messages);
                 for (item_index, mut block) in persisted_transcript_blocks(&messages, seq)
                     .into_iter()
                     .enumerate()
@@ -379,35 +414,78 @@ fn project_events(
                     apply_tool_settlement(&mut block, settlements);
                     let id = block_id(&block);
                     if !seen_ids.contains(id) {
+                        let raw_attachments = fork_attachments.get(id).cloned();
                         seen_ids.insert(id.to_owned());
-                        entries.push(TimelineEntry::new(
+                        entries.push(TimelineEntry::with_attachments(
                             TimelinePosition::ForkItem {
                                 event_seq: seq,
                                 item_index,
                             },
                             block,
+                            raw_attachments,
                         )?);
                     }
                 }
-                continue;
             },
             payload => {
-                let Some(block) = durable_block_from_payload(&payload, &stored.event.id, Some(seq))
+                let raw_attachments = match &payload {
+                    DurableEventPayload::UserMessage { attachments, .. }
+                        if attachments.iter().any(|att| att.is_externalized()) =>
+                    {
+                        Some(attachments.clone())
+                    },
+                    _ => None,
+                };
+                let Some(mut block) =
+                    durable_block_from_payload(&payload, &stored.event.id, Some(seq))
                 else {
                     continue;
                 };
-                block
+                apply_tool_settlement(&mut block, settlements);
+                let id = block_id(&block);
+                if !seen_ids.contains(id) {
+                    seen_ids.insert(id.to_owned());
+                    entries.push(TimelineEntry::with_attachments(
+                        TimelinePosition::Event(seq),
+                        block,
+                        raw_attachments,
+                    )?);
+                }
             },
-        };
-        apply_tool_settlement(&mut block, settlements);
-        let id = block_id(&block);
-        if !seen_ids.contains(id) {
-            seen_ids.insert(id.to_owned());
-            entries.push(TimelineEntry::new(TimelinePosition::Event(seq), block)?);
         }
     }
     entries.reverse();
     Ok(entries)
+}
+
+fn fork_user_attachments_by_id(
+    messages: &[astrcode_core::llm::TranscriptMessage],
+) -> HashMap<String, Vec<MessageAttachment>> {
+    let mut map = HashMap::new();
+    for (index, entry) in messages.iter().enumerate() {
+        if entry.message.role != LlmRole::User {
+            continue;
+        }
+        let attachments = attachments_from_user_message(&entry.message);
+        if attachments.iter().any(|att| att.is_externalized()) {
+            map.insert(format!("snapshot-message-{index}"), attachments);
+        }
+    }
+    map
+}
+
+async fn hydrate_timeline_entries(
+    session_id: &SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    entries: &mut [TimelineEntry],
+) {
+    for entry in entries {
+        if let Some(raw) = entry.raw_attachments.take()
+            && let ConversationBlockDto::User { attachments, .. } = &mut entry.block
+        {
+            *attachments = hydrate_attachments_to_dtos(session_id, store, &raw).await;
+        }
+    }
 }
 
 fn apply_tool_settlement(
@@ -540,7 +618,7 @@ mod tests {
     fn page_budget_is_a_hard_boundary_and_cursor_positions_round_trip() {
         let entries = (1..=3)
             .map(|seq| {
-                TimelineEntry::new(
+                TimelineEntry::with_attachments(
                     TimelinePosition::Event(seq),
                     ConversationBlockDto::Assistant {
                         id: format!("assistant-{seq}"),
@@ -549,6 +627,7 @@ mod tests {
                         storage_seq: Some(seq),
                         status: ConversationBlockStatusDto::Complete,
                     },
+                    None,
                 )
                 .unwrap()
             })
