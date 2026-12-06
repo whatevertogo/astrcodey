@@ -7,9 +7,48 @@ use std::{
 
 use astrcode_eval::{
     EvalConfig, EvalReport, EvalSource, SweBenchInstanceConfig, SweBenchStreamingHarnessConfig,
+    internal_bench::{
+        BenchScale, BenchSuiteSelection, InternalBenchConfig, run_internal_benchmarks,
+    },
     run_eval,
 };
 use clap::{Parser, ValueEnum};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BenchSuiteArg {
+    All,
+    SessionOpen,
+    SessionCorpus,
+    AgentContinuation,
+    TerminalIo,
+}
+
+impl From<BenchSuiteArg> for BenchSuiteSelection {
+    fn from(value: BenchSuiteArg) -> Self {
+        match value {
+            BenchSuiteArg::All => Self::All,
+            BenchSuiteArg::SessionOpen => Self::SessionOpen,
+            BenchSuiteArg::SessionCorpus => Self::SessionCorpus,
+            BenchSuiteArg::AgentContinuation => Self::AgentContinuation,
+            BenchSuiteArg::TerminalIo => Self::TerminalIo,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BenchScaleArg {
+    Standard,
+    Full,
+}
+
+impl From<BenchScaleArg> for BenchScale {
+    fn from(value: BenchScaleArg) -> Self {
+        match value {
+            BenchScaleArg::Standard => Self::Standard,
+            BenchScaleArg::Full => Self::Full,
+        }
+    }
+}
 
 #[derive(Clone, Debug, ValueEnum)]
 enum EvalOutputFormat {
@@ -116,6 +155,31 @@ struct EvalCli {
     /// 用于执行 `-m swebench.harness.run_evaluation` 的 Python 命令。
     #[arg(long, default_value = "python")]
     swe_harness_python: String,
+    /// 运行借鉴自 DeepSeek Harness (dsh, MIT) 的内部性能与可扩展性基准套件（零网络、合成数据）。
+    #[arg(long)]
+    internal_bench: bool,
+    /// 指定内部基准子套件（默认运行全部 4 个用户路径套件）。
+    #[arg(long, value_enum, default_value = "all", requires = "internal_bench")]
+    bench_suite: BenchSuiteArg,
+    /// 内部基准 `session-corpus` 语料规模：`standard`（120 会话快速门禁）或 `full`（1,000
+    /// 会话完整分布）。
+    #[arg(
+        long,
+        value_enum,
+        default_value = "standard",
+        requires = "internal_bench"
+    )]
+    bench_scale: BenchScaleArg,
+    /// 内部基准产物输出目录（写入 `results.jsonl`、`environment.json` 与交互式 `report.html`）。
+    #[arg(
+        long,
+        default_value = "target/astrcode-bench",
+        requires = "internal_bench"
+    )]
+    bench_report_dir: PathBuf,
+    /// 内部基准若存在超出预算的端点则返回非零退出码（用于 CI 性能门禁）。
+    #[arg(long, requires = "internal_bench")]
+    bench_enforce_budgets: bool,
 }
 
 fn swe_to_source(raw: String) -> EvalSource {
@@ -188,6 +252,38 @@ async fn run_swe_harness(predictions_path: &Path, config: SweHarnessConfig) -> R
 async fn main() -> ExitCode {
     let cli = EvalCli::parse();
     let _guard = astrcode_infra::log::init();
+
+    if cli.internal_bench {
+        let bench_config = InternalBenchConfig {
+            suite: cli.bench_suite.into(),
+            scale: cli.bench_scale.into(),
+            report_dir: cli.bench_report_dir,
+            enforce_budgets: cli.bench_enforce_budgets,
+        };
+        return match run_internal_benchmarks(bench_config).await {
+            Ok(result) => {
+                println!("{}", result.summary);
+                eprintln!(
+                    "Benchmark report written to {}",
+                    result.artifacts.report_path.display()
+                );
+                if !result.budget_violations.is_empty() {
+                    eprintln!("Budget violations ({}):", result.budget_violations.len());
+                    for violation in &result.budget_violations {
+                        eprintln!("  - {violation}");
+                    }
+                    if cli.bench_enforce_budgets {
+                        return ExitCode::from(1);
+                    }
+                }
+                ExitCode::SUCCESS
+            },
+            Err(error) => {
+                eprintln!("Internal benchmark error: {error}");
+                ExitCode::from(1)
+            },
+        };
+    }
 
     let streaming_harness =
         cli.swe_instance_streaming_harness

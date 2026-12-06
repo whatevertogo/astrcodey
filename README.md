@@ -512,8 +512,19 @@ Stable sections (Identity, System, Task Guidelines) come first to leverage promp
 | **Server** | `cargo run -- server [--addr 0.0.0.0:3847]` | HTTP/SSE server with JSON-RPC, session management, real-time event streaming |
 | **ACP** | `cargo run -- acp` | ACP stdio adapter for IDE/editor integration |
 | **Eval** | `cargo run -p astrcode-eval --` | Standalone evaluation benchmark and SWE-bench runner |
+| **Internal Bench** | `cargo run --release -p astrcode-eval -- --internal-bench` | Deterministic internal performance & scalability benchmarks adapted from DeepSeek Harness (`dsh`, MIT) |
 | **Web** | `cd frontend && npm run dev` | Browser-based chat interface connected to the server via SSE |
 | **Desktop** | `cd frontend && npm run tauri:dev` | Tauri desktop app (auto-launches server as sidecar) |
+
+### Internal Performance Benchmarks
+
+AstrCode includes a zero-network internal performance benchmark suite inside `astrcode-eval` whose methodology, 17-machine interactive scaling report (`report.html`), 22-quantile empirical session length distribution, and four backend user-path workloads (`session-open`, `session-corpus`, `agent-continuation`, `terminal-io`) are adapted from **[DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness)** (`benchmarks/`, MIT License):
+
+```bash
+cargo run --release -p astrcode-eval -- --internal-bench
+```
+
+Artifacts (`results.jsonl`, `environment.json`, and self-contained `report.html`) are written to `target/astrcode-bench/`. See [Internal Performance Benchmarks](docs/internal-benchmarks.md) for track details, `--bench-scale full`, and CI budget enforcement (`--bench-enforce-budgets`).
 
 ### TUI Reference
 
@@ -556,6 +567,7 @@ Extensions can register additional slash commands and keybindings at runtime.
 | [Extension System](docs/extension-system.md) | Built-in vs disk IPC extensions, host capabilities |
 | [Extension Author Guide](docs/extension-author-guide.md) | Disk s5r extension development guide |
 | [Crate Guide](docs/crates.md) | Per-crate responsibilities, module map, and dependency boundaries |
+| [Internal Performance Benchmarks](docs/internal-benchmarks.md) | Zero-network user-path benchmark tracks, machine-profile scaling report, and DeepSeek Harness attribution |
 | [Design: LLM Message Sharing](docs/llm-message-sharing-design.md) | Zero-copy `LlmMessage` sharing across projection, context, and provider requests |
 | [Design: Provider Request Rewrite Chain](docs/provider-request-rewrite-chain-design.md) | Unified chained primitive for provider request rewrites |
 | [Architecture: Unified Extension Tool Runtime](docs/architecture/unified-extension-tool-runtime.md) | Unified extension tool runtime boundaries and migration notes |
@@ -578,6 +590,7 @@ This project drew inspiration and design patterns from several open-source proje
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — tool execution pipeline, system prompt design, compact design
 - **[OpenCode](https://github.com/anomalyco/opencode)** — the frontend-backend separation (HTTP/SSE + JSON-RPC) references OpenCode's architecture.
 - **[Codex CLI](https://github.com/openai/codex)** — TUI layout and terminal UI design borrow from Codex's approach to rendering agent interactions in the terminal.
+- **[DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness)** — AstrCode's internal performance benchmark suite (`astrcode-eval --internal-bench`), including the 17-machine scaling model, interactive HTML report, 22-quantile empirical session corpus distribution, and four backend user-path workloads, is adapted from DeepSeek Harness's MIT-licensed `benchmarks/` suite.
 
 ## License
 

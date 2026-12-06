@@ -366,7 +366,12 @@ impl FileSystemSessionRepository {
     ///
     /// 会话按 `working_dir` 动态分发到对应的项目目录，不再绑定启动时的 cwd。
     pub fn new() -> Self {
-        Self::with_projects_base(astrcode_dir().join("projects"))
+        Self::with_storage_root(astrcode_dir())
+    }
+
+    /// 在指定 AstrCode 数据根目录下创建文件系统会话仓库（使用 `<storage_root>/projects`）。
+    pub fn with_storage_root(storage_root: PathBuf) -> Self {
+        Self::with_projects_base(storage_root.join("projects"))
     }
 
     pub(crate) fn with_projects_base(projects_base: PathBuf) -> Self {

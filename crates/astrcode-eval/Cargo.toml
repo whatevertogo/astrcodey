@@ -12,9 +12,14 @@ path = "src/main.rs"
 [dependencies]
 astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
 astrcode-core = { path = "../astrcode-core" }
+astrcode-session-projection = { path = "../astrcode-session-projection" }
+astrcode-context = { path = "../astrcode-context" }
 astrcode-protocol = { path = "../astrcode-protocol" }
 astrcode-storage = { path = "../astrcode-storage" }
+astrcode-session = { path = "../astrcode-session" }
+async-trait = { workspace = true }
 clap = { workspace = true }
+jiff = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "process", "rt-multi-thread", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,6 +31,16 @@ tempfile = { workspace = true }
 walkdir = { workspace = true }
 futures-util = { workspace = true }
 sha2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }

@@ -7,6 +7,7 @@ mod adapter;
 pub mod case;
 mod client;
 mod git;
+pub mod internal_bench;
 pub mod judge;
 pub mod metrics;
 pub mod report;

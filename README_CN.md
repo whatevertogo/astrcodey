@@ -511,8 +511,19 @@ Identity → System → Task Guidelines → Communication → Environment
 | **Server** | `cargo run -- server [--addr 0.0.0.0:3847]` | HTTP/SSE 服务器，支持 JSON-RPC、会话管理、实时事件流 |
 | **ACP** | `cargo run -- acp` | ACP stdio 适配器，用于 IDE/编辑器集成 |
 | **Eval** | `cargo run -p astrcode-eval --` | 独立评测基准与 SWE-bench 运行器 |
+| **Internal Bench** | `cargo run --release -p astrcode-eval -- --internal-bench` | 借鉴自 DeepSeek Harness（`dsh`，MIT）的零网络内部性能与可扩展性评测套件 |
 | **Web** | `cd frontend && npm run dev` | 浏览器聊天界面，通过 SSE 连接后端 |
 | **Desktop** | `cd frontend && npm run tauri:dev` | Tauri 桌面应用（自动启动 server 作为 sidecar） |
+
+### 内部性能评测
+
+AstrCode 在 `astrcode-eval` 中内置了一套零网络的内部性能与可扩展性评测套件，其评测方法论、17 种机型跨机缩放模型与交互式 HTML 报告（`report.html`）、基于 1,650 个真实本地会话统计的 22 分位经验语料分布，以及四条核心后端用户路径工作负载（`session-open`、`session-corpus`、`agent-continuation`、`terminal-io`）直接借鉴并移植自 **[DeepSeek Harness（`deepseek-ai/deepseek-harness`）](https://github.com/deepseek-ai/deepseek-harness)** 的内部评测套件（`benchmarks/`，MIT License）：
+
+```bash
+cargo run --release -p astrcode-eval -- --internal-bench
+```
+
+运行结果（`results.jsonl`、`environment.json` 以及独立可交互的 `report.html`）默认输出到 `target/astrcode-bench/`。各子套件说明、完整 1,000 会话规模（`--bench-scale full`）及 CI 预算门禁（`--bench-enforce-budgets`）详见[内部性能评测文档](docs/internal-benchmarks.md)。
 
 ### TUI 参考
 
@@ -555,6 +566,7 @@ Identity → System → Task Guidelines → Communication → Environment
 | [扩展系统](docs/extension-system.md) | 内置与磁盘 IPC 扩展、宿主能力 |
 | [扩展作者指南](docs/extension-author-guide.md) | 磁盘 s5r 扩展开发入门 |
 | [Crate 指南](docs/crates.md) | 各 crate 职责、模块与依赖边界 |
+| [内部性能评测](docs/internal-benchmarks.md) | 零网络用户路径性能基准、跨机缩放 HTML 报告与 DeepSeek Harness 借鉴说明 |
 | [设计:LlmMessage 共享化](docs/llm-message-sharing-design.md) | 模型历史零拷贝共享(projection/context/provider 请求) |
 | [设计:Provider 请求改写链](docs/provider-request-rewrite-chain-design.md) | 统一的链式请求改写原语 |
 | [架构:统一 Extension 工具运行时](docs/architecture/unified-extension-tool-runtime.md) | 统一扩展工具运行时边界与迁移记录 |
@@ -577,6 +589,7 @@ Identity → System → Task Guidelines → Communication → Environment
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — 工具执行管线、系统提示词设计
 - **[OpenCode](https://github.com/anomalyco/opencode)** — 前后端分离（HTTP/SSE + JSON-RPC）参考了 OpenCode 的架构。
 - **[Codex CLI](https://github.com/openai/codex)** — TUI 布局和终端 UI 设计借鉴了 Codex 在终端中渲染 Agent 交互的方式。
+- **[DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness)** — 本项目的内部性能评测套件（`astrcode-eval --internal-bench`），包括 17 机型跨机缩放模型、交互式 HTML 报告、22 分位会话语料分布与四条后端用户路径基准，借鉴并移植自 DeepSeek Harness（MIT License）的 `benchmarks/` 内部评测实现。
 
 ## License
 

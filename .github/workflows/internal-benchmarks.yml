@@ -1,0 +1,134 @@
+name: Internal Benchmarks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/astrcode-infra/**
+      - crates/astrcode-core/**
+      - crates/astrcode-session-projection/**
+      - crates/astrcode-context/**
+      - crates/astrcode-storage/**
+      - crates/astrcode-session/**
+      - crates/astrcode-eval/**
+      - .github/workflows/internal-benchmarks.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/astrcode-infra/**
+      - crates/astrcode-core/**
+      - crates/astrcode-session-projection/**
+      - crates/astrcode-context/**
+      - crates/astrcode-storage/**
+      - crates/astrcode-session/**
+      - crates/astrcode-eval/**
+      - .github/workflows/internal-benchmarks.yml
+  schedule:
+    # Weekly Sunday UTC 02:00 (Beijing 10:00) to track runner and toolchain drift
+    - cron: "0 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite to run"
+        type: choice
+        default: all
+        options:
+          - all
+          - session-open
+          - session-corpus
+          - agent-continuation
+          - terminal-io
+      scale:
+        description: "session-corpus workload scale"
+        type: choice
+        default: standard
+        options:
+          - standard
+          - full
+      enforce_budgets:
+        description: "Fail the job when any endpoint exceeds its calibrated CI budget"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: nightly-2026-07-27
+
+jobs:
+  internal-benchmarks:
+    name: Internal Performance Benchmarks (${{ inputs.scale || 'standard' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: internal-bench-release
+          cache-on-failure: true
+
+      # Build in a separate step so compilation never overlaps with benchmark timings.
+      - name: Build astrcode-eval (release)
+        run: cargo build --release -p astrcode-eval
+
+      - name: Run internal benchmark suite
+        id: run_bench
+        shell: bash
+        env:
+          BENCH_SUITE: ${{ inputs.suite || 'all' }}
+          BENCH_SCALE: ${{ inputs.scale || 'standard' }}
+          ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
+        run: |
+          set -euo pipefail
+          ENFORCE_ARGS=()
+          if [ "${ENFORCE_BUDGETS}" != "false" ]; then
+            ENFORCE_ARGS+=(--bench-enforce-budgets)
+          fi
+
+          set +e
+          target/release/astrcode-eval \
+            --internal-bench \
+            --bench-suite "${BENCH_SUITE}" \
+            --bench-scale "${BENCH_SCALE}" \
+            --bench-report-dir target/astrcode-bench \
+            "${ENFORCE_ARGS[@]}" \
+            > target/astrcode-bench-summary.md
+          STATUS=$?
+          set -e
+
+          if [ -s target/astrcode-bench-summary.md ]; then
+            cat target/astrcode-bench-summary.md
+            {
+              echo "## Internal Performance Benchmarks (${BENCH_SUITE} / ${BENCH_SCALE})"
+              echo ""
+              cat target/astrcode-bench-summary.md
+              echo ""
+              echo "> Download the \`internal-benchmark-report-${BENCH_SUITE}-${BENCH_SCALE}\` artifact to open the interactive 17-machine \`report.html\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${STATUS}"
+
+      - name: Upload benchmark report artifacts
+        if: ${{ (success() || failure()) && steps.run_bench.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: internal-benchmark-report-${{ inputs.suite || 'all' }}-${{ inputs.scale || 'standard' }}
+          path: |
+            target/astrcode-bench/report.html
+            target/astrcode-bench/results.jsonl
+            target/astrcode-bench/environment.json
+          retention-days: 30
+          if-no-files-found: error

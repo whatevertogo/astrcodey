@@ -327,12 +327,18 @@ dependencies = [
 name = "astrcode-eval"
 version = "0.3.21"
 dependencies = [
+ "astrcode-context",
  "astrcode-core",
  "astrcode-infra",
  "astrcode-protocol",
+ "astrcode-session",
+ "astrcode-session-projection",
  "astrcode-storage",
+ "async-trait",
  "clap",
  "futures-util",
+ "jiff",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -343,6 +349,7 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
