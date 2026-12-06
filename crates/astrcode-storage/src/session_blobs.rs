@@ -42,10 +42,24 @@ pub(crate) fn write_session_blob_file(
     let blob_id = blob_id_for_bytes(bytes);
     let byte_len = u64::try_from(bytes.len())
         .map_err(|_| StorageError::InvalidEvent("session blob size exceeds u64 range".into()))?;
-
-    fs::create_dir_all(dir)?;
     let path = dir.join(&blob_id);
 
+    // Fast path: if the content-addressed file already exists, verify integrity instead of
+    // writing and discarding a duplicate temporary file; repair atomically if truncated/corrupt.
+    match fs::metadata(&path) {
+        Ok(meta) => {
+            if meta.len() == byte_len && existing_blob_digest_matches(&path, &blob_id) {
+                return Ok(SessionBlobRef { blob_id, byte_len });
+            }
+            replace_durable_file(&path, bytes)?;
+            sync_blob_directories(dir)?;
+            return Ok(SessionBlobRef { blob_id, byte_len });
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => return Err(StorageError::Io(error)),
+    }
+
+    fs::create_dir_all(dir)?;
     let mut temporary = NamedTempFile::new_in(dir)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
@@ -56,25 +70,29 @@ pub(crate) fn write_session_blob_file(
         },
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
             drop(error.file);
-            // Re-verify existing file matches digest; repair if truncated/corrupt.
-            let existing_valid = fs::metadata(&path)
-                .ok()
-                .is_some_and(|meta| meta.len() == byte_len)
-                && fs::read(&path)
-                    .ok()
-                    .is_some_and(|existing| blob_id_for_bytes(&existing) == blob_id);
-            if existing_valid {
-                fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
-                sync_blob_directories(dir)?;
-            } else {
+            // Concurrent writer raced us: verify integrity, repair if corrupt, and sync dir.
+            if !existing_blob_matches(&path, &blob_id, byte_len) {
                 replace_durable_file(&path, bytes)?;
-                sync_blob_directories(dir)?;
             }
+            sync_blob_directories(dir)?;
         },
         Err(error) => return Err(StorageError::Io(error.error)),
     }
 
     Ok(SessionBlobRef { blob_id, byte_len })
+}
+
+fn existing_blob_matches(path: &Path, expected_blob_id: &str, expected_byte_len: u64) -> bool {
+    fs::metadata(path)
+        .ok()
+        .is_some_and(|meta| meta.len() == expected_byte_len)
+        && existing_blob_digest_matches(path, expected_blob_id)
+}
+
+fn existing_blob_digest_matches(path: &Path, expected_blob_id: &str) -> bool {
+    fs::read(path)
+        .ok()
+        .is_some_and(|existing| blob_id_for_bytes(&existing) == expected_blob_id)
 }
 
 /// Read and verify one content-addressed blob from `<canonical_session_dir>/blobs/<blob_id>`.

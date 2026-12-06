@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use astrcode_core::{
@@ -26,15 +26,15 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use super::{
     ConversationTimelineError, ConversationTimelinePage, ConversationTimelineReader, EVENT_CHUNK,
     EventLogConversationTimeline, PageBudget, TimelineCursor, TimelineEntry, TimelinePosition,
-    block_id, durable_block_from_payload, encoded_entry_bytes, fork_user_attachments_by_id,
-    hydrate_timeline_entries, persisted_transcript_blocks, tool_call_status,
-    tool_terminal_metadata,
+    block_id, durable_block_from_payload, externalized_attachments_hydrated_bytes,
+    fork_user_attachments_by_id, hydrate_timeline_entries, persisted_transcript_blocks,
+    tool_call_status, tool_terminal_metadata,
 };
 
 // testing 特性下 HTTP 路由使用内存 SQLite；文件模式由生产构建与单元测试使用。
 #[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
 const FILE_NAME: &str = ".astrcode-conversation-timeline.sqlite3";
-const TIMELINE_SCHEMA_VERSION: i32 = 1;
+const TIMELINE_SCHEMA_VERSION: i32 = 2;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const EVENT_ITEM_INDEX: i64 = -1;
 
@@ -51,7 +51,6 @@ CREATE TABLE IF NOT EXISTS timeline_items (
     event_seq            INTEGER NOT NULL,
     item_index           INTEGER NOT NULL,
     block_id             TEXT NOT NULL,
-    is_user              INTEGER NOT NULL,
     encoded_bytes        INTEGER NOT NULL,
     block_json           TEXT NOT NULL,
     raw_attachments_json TEXT,
@@ -84,10 +83,30 @@ struct SqliteTimelineDb {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfirmedSessionHead {
+    confirmed_seq: u64,
+    session_created_ns: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectedSessionState {
     projected_seq: u64,
     session_created_ns: String,
     event_format_version: u32,
+}
+
+impl ProjectedSessionState {
+    fn matches_head(&self, head: &ConfirmedSessionHead) -> bool {
+        self.event_format_version == EVENT_FORMAT_VERSION
+            && self.session_created_ns == head.session_created_ns
+            && self.projected_seq == head.confirmed_seq
+    }
+
+    fn can_increment_to(&self, head: &ConfirmedSessionHead) -> bool {
+        self.event_format_version == EVENT_FORMAT_VERSION
+            && self.session_created_ns == head.session_created_ns
+            && self.projected_seq < head.confirmed_seq
+    }
 }
 
 enum ApplyChunkError {
@@ -222,30 +241,7 @@ impl SqliteTimelineDb {
         session_id: &SessionId,
     ) -> Result<Option<ProjectedSessionState>, DbOpError> {
         self.with_conn("read timeline session state", |conn| {
-            let row: Option<(i64, String, i64)> = conn
-                .query_row(
-                    "SELECT projected_seq, session_created_ns, event_format_version
-                     FROM timeline_sessions
-                     WHERE session_id = ?1",
-                    params![session_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(ApplyChunkError::Sqlite)?;
-            let Some((projected_seq, session_created_ns, event_format_version)) = row else {
-                return Ok(None);
-            };
-            let (Ok(projected_seq), Ok(event_format_version)) = (
-                u64::try_from(projected_seq),
-                u32::try_from(event_format_version),
-            ) else {
-                return Ok(None);
-            };
-            Ok(Some(ProjectedSessionState {
-                projected_seq,
-                session_created_ns,
-                event_format_version,
-            }))
+            read_session_state(conn, session_id.as_str())
         })
     }
 
@@ -318,29 +314,18 @@ impl SqliteTimelineDb {
         })
     }
 
-    fn query_page(
+    fn query_page_if_current(
         &self,
         session_id: &SessionId,
-        expected_created_ns: &str,
+        head: &ConfirmedSessionHead,
         before: Option<TimelinePosition>,
         budget: PageBudget,
     ) -> Result<QueryPageResult, DbOpError> {
         self.with_conn("query timeline page", |conn| {
-            let meta: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT session_created_ns, event_format_version
-                     FROM timeline_sessions
-                     WHERE session_id = ?1",
-                    params![session_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(ApplyChunkError::Sqlite)?;
-            let Some((created_ns, format_version)) = meta else {
-                return Ok(QueryPageResult::NeedsResync);
-            };
-            if created_ns != expected_created_ns
-                || format_version != i64::from(EVENT_FORMAT_VERSION)
+            let state = read_session_state(conn, session_id.as_str())?;
+            if !state
+                .as_ref()
+                .is_some_and(|existing| existing.matches_head(head))
             {
                 return Ok(QueryPageResult::NeedsResync);
             }
@@ -442,8 +427,8 @@ pub(in crate::http) struct SqliteConversationTimeline {
     events: Arc<dyn SessionStore>,
     fallback: EventLogConversationTimeline,
     db: Arc<SqliteTimelineDb>,
-    /// 按 session 串行化增量追平与重建，防止并发分页请求重复回扫 JSONL。
-    sync_lanes: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// 按 session 串行化增量追平与重建；使用 `Weak` 引用使空闲 lane 自动回收，避免长期运行膨胀。
+    sync_lanes: Mutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl SqliteConversationTimeline {
@@ -492,80 +477,124 @@ impl SqliteConversationTimeline {
     }
 
     fn sync_lane(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
-        self.sync_lanes
-            .lock()
-            .entry(session_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        let mut lanes = self.sync_lanes.lock();
+        if let Some(existing) = lanes.get(session_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        lanes.retain(|_, weak| weak.strong_count() > 0);
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        lanes.insert(session_id.clone(), Arc::downgrade(&lane));
+        lane
     }
 
-    /// 将指定会话的 SQLite 物化视图追平至存储层已确认水印（`<= confirmed_watermark`）。
-    ///
-    /// 返回 `(confirmed_seq, session_created_ns)`；若 SQLite 不可用则返回
-    /// `Err(DbOpError::Unavailable)`。
-    async fn sync_session(
+    async fn load_confirmed_head(
         &self,
         session_id: &SessionId,
-    ) -> Result<(u64, String), SyncSessionError> {
+    ) -> Result<ConfirmedSessionHead, StorageError> {
         // 严格只消费 <= confirmed_watermark：存在未决 durability 错误时立即拒绝投影。
         self.events
             .ensure_no_uncertain_durability(session_id)
-            .await
-            .map_err(SyncSessionError::Storage)?;
+            .await?;
         let model = match self.events.session_read_model(session_id).await {
             Ok(model) => model,
             Err(StorageError::NotFound(missing)) => {
                 self.invalidate_session(session_id).await;
-                return Err(SyncSessionError::Storage(StorageError::NotFound(missing)));
+                return Err(StorageError::NotFound(missing));
             },
-            Err(error) => return Err(SyncSessionError::Storage(error)),
+            Err(error) => return Err(error),
         };
-        let confirmed_seq = model.stats.last_seq;
-        let session_created_ns = model.stats.created_at.as_nanosecond().to_string();
+        Ok(ConfirmedSessionHead {
+            confirmed_seq: model.stats.last_seq,
+            session_created_ns: model.stats.created_at.as_nanosecond().to_string(),
+        })
+    }
 
+    async fn try_query_current_page(
+        &self,
+        session_id: &SessionId,
+        head: &ConfirmedSessionHead,
+        before_pos: Option<TimelinePosition>,
+        budget: PageBudget,
+    ) -> Result<PageHit, ConversationTimelineError> {
+        let db = Arc::clone(&self.db);
+        let sid = session_id.clone();
+        let head = head.clone();
+        let query_result = tokio::task::spawn_blocking(move || {
+            db.query_page_if_current(&sid, &head, before_pos, budget)
+        })
+        .await;
+
+        match query_result {
+            Ok(Ok(QueryPageResult::Ready {
+                entries,
+                dropped_items,
+                align_to_turn_start,
+            })) => Ok(PageHit::Ready(
+                finalize_timeline_page(
+                    session_id,
+                    self.events.as_ref(),
+                    entries,
+                    dropped_items,
+                    align_to_turn_start,
+                )
+                .await,
+            )),
+            Ok(Ok(QueryPageResult::NeedsResync)) => Ok(PageHit::NeedsSync),
+            Ok(Ok(QueryPageResult::InvalidCursor)) => Err(ConversationTimelineError::InvalidCursor),
+            Ok(Err(error)) => match error.into_timeline_error() {
+                Some(timeline_error) => Err(timeline_error),
+                None => Ok(PageHit::Unavailable),
+            },
+            Err(_) => Ok(PageHit::Unavailable),
+        }
+    }
+
+    /// 将指定会话的 SQLite 物化视图追平至存储层已确认水印（`<= confirmed_watermark`）。
+    ///
+    /// 返回 `Ok(true)` 表示已追平，`Ok(false)` 表示 SQLite 不可用需回退至 JSONL。
+    async fn sync_session(
+        &self,
+        session_id: &SessionId,
+        head: &ConfirmedSessionHead,
+    ) -> Result<bool, ConversationTimelineError> {
         let lane = self.sync_lane(session_id);
         let _permit = lane.lock().await;
 
         let db = Arc::clone(&self.db);
         let sid_for_state = session_id.clone();
-        let existing = tokio::task::spawn_blocking(move || db.session_state(&sid_for_state))
-            .await
-            .map_err(|_| SyncSessionError::Db(DbOpError::Unavailable))?
-            .map_err(SyncSessionError::Db)?;
+        let existing =
+            match tokio::task::spawn_blocking(move || db.session_state(&sid_for_state)).await {
+                Ok(Ok(state)) => state,
+                Ok(Err(error)) => {
+                    return match error.into_timeline_error() {
+                        Some(timeline_error) => Err(timeline_error),
+                        None => Ok(false),
+                    };
+                },
+                Err(_) => return Ok(false),
+            };
 
         let mut next_cursor: Option<u64> = match existing {
-            Some(state)
-                if state.event_format_version == EVENT_FORMAT_VERSION
-                    && state.session_created_ns == session_created_ns
-                    && state.projected_seq == confirmed_seq =>
-            {
-                return Ok((confirmed_seq, session_created_ns));
-            },
-            Some(state)
-                if state.event_format_version == EVENT_FORMAT_VERSION
-                    && state.session_created_ns == session_created_ns
-                    && state.projected_seq < confirmed_seq =>
-            {
-                Some(state.projected_seq)
-            },
+            Some(state) if state.matches_head(head) => return Ok(true),
+            Some(state) if state.can_increment_to(head) => Some(state.projected_seq),
             _ => None,
         };
 
         let mut reset_on_first_chunk = next_cursor.is_none();
         loop {
             let mut chunk = match next_cursor {
-                None => self
-                    .events
-                    .replay_from_start_limited(session_id, EVENT_CHUNK)
-                    .await
-                    .map_err(SyncSessionError::Storage)?,
-                Some(after_seq) => self
-                    .events
-                    .replay_from_limited(session_id, &after_seq.to_string(), EVENT_CHUNK)
-                    .await
-                    .map_err(SyncSessionError::Storage)?,
+                None => {
+                    self.events
+                        .replay_from_start_limited(session_id, EVENT_CHUNK)
+                        .await?
+                },
+                Some(after_seq) => {
+                    self.events
+                        .replay_from_limited(session_id, &after_seq.to_string(), EVENT_CHUNK)
+                        .await?
+                },
             };
-            chunk.retain(|event| event.seq <= confirmed_seq);
+            chunk.retain(|event| event.seq <= head.confirmed_seq);
             if chunk.is_empty() {
                 break;
             }
@@ -573,30 +602,51 @@ impl SqliteConversationTimeline {
             let reset_this_chunk = std::mem::take(&mut reset_on_first_chunk);
             let db = Arc::clone(&self.db);
             let sid = session_id.clone();
-            let created_ns = session_created_ns.clone();
-            let applied = tokio::task::spawn_blocking(move || {
+            let created_ns = head.session_created_ns.clone();
+            let applied = match tokio::task::spawn_blocking(move || {
                 db.apply_event_chunk(&sid, &created_ns, reset_this_chunk, &chunk)
             })
             .await
-            .map_err(|_| SyncSessionError::Db(DbOpError::Unavailable))?
-            .map_err(SyncSessionError::Db)?;
+            {
+                Ok(Ok(seq)) => seq,
+                Ok(Err(error)) => {
+                    return match error.into_timeline_error() {
+                        Some(timeline_error) => Err(timeline_error),
+                        None => Ok(false),
+                    };
+                },
+                Err(_) => return Ok(false),
+            };
 
             let Some(last_seq) = applied.or(chunk_last_seq) else {
                 break;
             };
             next_cursor = Some(last_seq);
-            if last_seq >= confirmed_seq {
+            if last_seq >= head.confirmed_seq {
                 break;
             }
         }
 
-        Ok((confirmed_seq, session_created_ns))
+        Ok(true)
     }
 }
 
-enum SyncSessionError {
-    Storage(StorageError),
-    Db(DbOpError),
+impl DbOpError {
+    /// 将可传播的领域/序列化错误映射为 `ConversationTimelineError`；
+    /// `Unavailable` 返回 `None`，交由调用方触发 JSONL 无感回退。
+    fn into_timeline_error(self) -> Option<ConversationTimelineError> {
+        match self {
+            Self::MissingToolDeclaration => Some(ConversationTimelineError::MissingToolDeclaration),
+            Self::Encode(error) => Some(ConversationTimelineError::Encode(error)),
+            Self::Unavailable => None,
+        }
+    }
+}
+
+enum PageHit {
+    Ready(ConversationTimelinePage),
+    NeedsSync,
+    Unavailable,
 }
 
 #[async_trait::async_trait]
@@ -608,87 +658,38 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
         budget: PageBudget,
     ) -> Result<ConversationTimelinePage, ConversationTimelineError> {
         let before_pos = before.map(|cursor| cursor.position);
+        let head = self.load_confirmed_head(session_id).await?;
 
-        for attempt in 0..2 {
-            let session_created_ns = match self.sync_session(session_id).await {
-                Ok((_, created_ns)) => created_ns,
-                Err(SyncSessionError::Storage(error)) => {
-                    return Err(ConversationTimelineError::Storage(error));
-                },
-                Err(SyncSessionError::Db(DbOpError::MissingToolDeclaration)) => {
-                    return Err(ConversationTimelineError::MissingToolDeclaration);
-                },
-                Err(SyncSessionError::Db(DbOpError::Encode(error))) => {
-                    return Err(ConversationTimelineError::Encode(error));
-                },
-                Err(SyncSessionError::Db(DbOpError::Unavailable)) => {
-                    return self.fallback.page_before(session_id, before, budget).await;
-                },
-            };
-
-            let db = Arc::clone(&self.db);
-            let sid = session_id.clone();
-            let query_result = tokio::task::spawn_blocking(move || {
-                db.query_page(&sid, &session_created_ns, before_pos, budget)
-            })
-            .await;
-
-            match query_result {
-                Ok(Ok(QueryPageResult::Ready {
-                    mut entries,
-                    dropped_items,
-                    align_to_turn_start,
-                })) => {
-                    let turn_start = if align_to_turn_start {
-                        entries
-                            .iter()
-                            .position(|entry| {
-                                matches!(entry.block, ConversationBlockDto::User { .. })
-                            })
-                            .filter(|index| *index > 0)
-                    } else {
-                        None
-                    };
-                    if let Some(turn_start) = turn_start {
-                        entries.drain(..turn_start);
-                    }
-                    let has_older = dropped_items || turn_start.is_some();
-                    let older_cursor = has_older
-                        .then(|| {
-                            entries
-                                .first()
-                                .map(|entry| TimelineCursor::from_position(entry.position))
-                        })
-                        .flatten();
-                    hydrate_timeline_entries(session_id, self.events.as_ref(), &mut entries).await;
-                    return Ok(ConversationTimelinePage {
-                        items: entries.into_iter().map(|entry| entry.block).collect(),
-                        older_cursor,
-                        has_older,
-                    });
-                },
-                Ok(Ok(QueryPageResult::NeedsResync)) if attempt == 0 => {
-                    continue;
-                },
-                Ok(Ok(QueryPageResult::InvalidCursor)) => {
-                    return Err(ConversationTimelineError::InvalidCursor);
-                },
-                Ok(Err(DbOpError::Encode(error))) => {
-                    return Err(ConversationTimelineError::Encode(error));
-                },
-                Ok(Err(DbOpError::MissingToolDeclaration)) => {
-                    return Err(ConversationTimelineError::MissingToolDeclaration);
-                },
-                Ok(Ok(QueryPageResult::NeedsResync)) | Ok(Err(DbOpError::Unavailable)) | Err(_) => {
-                    return self.fallback.page_before(session_id, before, budget).await;
-                },
-            }
+        // 稳态快速路径：单次 spawn_blocking 内同时校验水印并读页，无需获取 sync_lane。
+        match self
+            .try_query_current_page(session_id, &head, before_pos, budget)
+            .await?
+        {
+            PageHit::Ready(page) => return Ok(page),
+            PageHit::Unavailable => {
+                return self.fallback.page_before(session_id, before, budget).await;
+            },
+            PageHit::NeedsSync => {},
         }
 
-        self.fallback.page_before(session_id, before, budget).await
+        // 冷会话或有新确认事件：按 session 串行追平后再读页。
+        if !self.sync_session(session_id, &head).await? {
+            return self.fallback.page_before(session_id, before, budget).await;
+        }
+
+        match self
+            .try_query_current_page(session_id, &head, before_pos, budget)
+            .await?
+        {
+            PageHit::Ready(page) => Ok(page),
+            PageHit::NeedsSync | PageHit::Unavailable => {
+                self.fallback.page_before(session_id, before, budget).await
+            },
+        }
     }
 
     async fn invalidate_session(&self, session_id: &SessionId) {
+        self.sync_lanes.lock().remove(session_id);
         let db = Arc::clone(&self.db);
         let sid = session_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -696,6 +697,70 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
         })
         .await;
     }
+}
+
+async fn finalize_timeline_page(
+    session_id: &SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    mut entries: Vec<TimelineEntry>,
+    dropped_items: bool,
+    align_to_turn_start: bool,
+) -> ConversationTimelinePage {
+    let turn_start = if align_to_turn_start {
+        entries
+            .iter()
+            .position(|entry| matches!(entry.block, ConversationBlockDto::User { .. }))
+            .filter(|index| *index > 0)
+    } else {
+        None
+    };
+    if let Some(turn_start) = turn_start {
+        entries.drain(..turn_start);
+    }
+    let has_older = dropped_items || turn_start.is_some();
+    let older_cursor = has_older
+        .then(|| {
+            entries
+                .first()
+                .map(|entry| TimelineCursor::from_position(entry.position))
+        })
+        .flatten();
+    hydrate_timeline_entries(session_id, store, &mut entries).await;
+    ConversationTimelinePage {
+        items: entries.into_iter().map(|entry| entry.block).collect(),
+        older_cursor,
+        has_older,
+    }
+}
+
+fn read_session_state(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<ProjectedSessionState>, ApplyChunkError> {
+    let row: Option<(i64, String, i64)> = conn
+        .query_row(
+            "SELECT projected_seq, session_created_ns, event_format_version
+             FROM timeline_sessions
+             WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(ApplyChunkError::Sqlite)?;
+    let Some((projected_seq, session_created_ns, event_format_version)) = row else {
+        return Ok(None);
+    };
+    let (Ok(projected_seq), Ok(event_format_version)) = (
+        u64::try_from(projected_seq),
+        u32::try_from(event_format_version),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(ProjectedSessionState {
+        projected_seq,
+        session_created_ns,
+        event_format_version,
+    }))
 }
 
 fn delete_session_tx(tx: &rusqlite::Transaction<'_>, session_id: &str) -> rusqlite::Result<()> {
@@ -729,17 +794,17 @@ fn project_stored_event(
             outcome,
             result,
         } => {
-            let existing: Option<(String, Option<String>)> = tx
+            let block_json: Option<String> = tx
                 .query_row(
-                    "SELECT block_json, raw_attachments_json
+                    "SELECT block_json
                      FROM timeline_items
                      WHERE session_id = ?1 AND block_id = ?2",
                     params![session_id, call_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )
                 .optional()
                 .map_err(ApplyChunkError::Sqlite)?;
-            let Some((block_json, raw_attachments_json)) = existing else {
+            let Some(block_json) = block_json else {
                 return Err(ApplyChunkError::MissingToolDeclaration);
             };
             let mut block: ConversationBlockDto =
@@ -757,15 +822,8 @@ fn project_stored_event(
             } else {
                 return Err(ApplyChunkError::MissingToolDeclaration);
             }
-            let raw_attachments = raw_attachments_json
-                .as_deref()
-                .map(serde_json::from_str::<Vec<MessageAttachment>>)
-                .transpose()
-                .map_err(ApplyChunkError::Encode)?;
-            let updated_bytes = encoded_entry_bytes(&block, raw_attachments.as_deref())
-                .map_err(ApplyChunkError::Encode)?;
             let updated_json = serde_json::to_string(&block).map_err(ApplyChunkError::Encode)?;
-            let bytes_i64 = i64::try_from(updated_bytes).unwrap_or(i64::MAX);
+            let bytes_i64 = i64::try_from(updated_json.len()).unwrap_or(i64::MAX);
             tx.execute(
                 "UPDATE timeline_items
                  SET encoded_bytes = ?3, block_json = ?4
@@ -830,15 +888,15 @@ fn upsert_timeline_item(
     raw_attachments: Option<&[MessageAttachment]>,
 ) -> Result<(), ApplyChunkError> {
     let id = block_id(block);
-    let encoded_bytes =
-        encoded_entry_bytes(block, raw_attachments).map_err(ApplyChunkError::Encode)?;
-    let bytes_i64 = i64::try_from(encoded_bytes).unwrap_or(i64::MAX);
     let block_json = serde_json::to_string(block).map_err(ApplyChunkError::Encode)?;
+    let encoded_bytes = block_json
+        .len()
+        .saturating_add(externalized_attachments_hydrated_bytes(raw_attachments));
+    let bytes_i64 = i64::try_from(encoded_bytes).unwrap_or(i64::MAX);
     let raw_json = raw_attachments
         .map(serde_json::to_string)
         .transpose()
         .map_err(ApplyChunkError::Encode)?;
-    let is_user = i64::from(matches!(block, ConversationBlockDto::User { .. }));
 
     // 若同 block_id 已在更早位置存在（例如多次 compaction 产生的 compact-current），
     // 删除旧位置并在当前位置写入，保持与 EventLogConversationTimeline 倒序去重完全一致。
@@ -849,11 +907,11 @@ fn upsert_timeline_item(
     .map_err(ApplyChunkError::Sqlite)?;
     tx.execute(
         "INSERT INTO timeline_items (
-             session_id, event_seq, item_index, block_id, is_user,
+             session_id, event_seq, item_index, block_id,
              encoded_bytes, block_json, raw_attachments_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            session_id, event_seq, item_index, id, is_user, bytes_i64, block_json, raw_json,
+            session_id, event_seq, item_index, id, bytes_i64, block_json, raw_json,
         ],
     )
     .map_err(ApplyChunkError::Sqlite)?;
@@ -1768,9 +1826,19 @@ mod tests {
             0,
             "steady-state SQLite pagination must not read JSONL"
         );
+        assert!(
+            sqlite
+                .sync_lanes
+                .lock()
+                .get(&session_id)
+                .and_then(Weak::upgrade)
+                .is_none(),
+            "idle sync lane must drop its strong reference after sync completes"
+        );
         drop(sqlite);
 
-        // Reopening SQLite on the same DB file also serves pages with zero JSONL reads.
+        // Reopening SQLite on the same DB file also serves pages with zero JSONL reads and
+        // stays entirely on the steady-state fast path without allocating a sync lane.
         let reopened = SqliteConversationTimeline::open_in_projects_dir(dir.path(), store.clone());
         let reopened_pages = collect_all_pages(&reopened, &session_id, budget).await;
         assert_eq!(reopened_pages.len(), first_pages.len());
@@ -1778,6 +1846,10 @@ mod tests {
             store.replay_calls(),
             0,
             "reopened SQLite timeline must reuse persisted watermark without JSONL rescan"
+        );
+        assert!(
+            reopened.sync_lanes.lock().is_empty(),
+            "steady-state fast path must not allocate a per-session sync lane"
         );
 
         // Appending 1 new event performs only 1 incremental chunk read, not a full backfill.

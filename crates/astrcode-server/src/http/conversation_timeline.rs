@@ -336,20 +336,23 @@ impl TimelineEntry {
     }
 }
 
+/// 估算外置附件水合后的额外字节数，避免单页同时水合多张大图撑爆 `PageBudget`。
+fn externalized_attachments_hydrated_bytes(raw_attachments: Option<&[MessageAttachment]>) -> usize {
+    raw_attachments
+        .into_iter()
+        .flatten()
+        .filter(|att| att.is_externalized())
+        .fold(0usize, |total, att| {
+            total.saturating_add(att.estimated_hydrated_bytes())
+        })
+}
+
 fn encoded_entry_bytes(
     block: &ConversationBlockDto,
     raw_attachments: Option<&[MessageAttachment]>,
 ) -> Result<usize, serde_json::Error> {
-    let mut encoded_bytes = encoded_block_bytes(block)?;
-    // 计入外置附件水合后的预估字节数，避免单页同时水合多张大图撑爆 PageBudget。
-    if let Some(attachments) = raw_attachments {
-        for att in attachments {
-            if att.is_externalized() {
-                encoded_bytes = encoded_bytes.saturating_add(att.estimated_hydrated_bytes());
-            }
-        }
-    }
-    Ok(encoded_bytes)
+    let encoded_bytes = encoded_block_bytes(block)?;
+    Ok(encoded_bytes.saturating_add(externalized_attachments_hydrated_bytes(raw_attachments)))
 }
 
 struct ByteCountWriter(usize);

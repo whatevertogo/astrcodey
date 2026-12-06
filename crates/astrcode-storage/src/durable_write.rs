@@ -1,7 +1,7 @@
 //! 落盘写原语:临时文件 + fsync + 原子 rename + 目录 fsync。
 //!
 //! 委托给 `astrcode_core::hostpaths` 唯一原子写实现，供需要崩溃一致性的持久化写共用
-//! (consumer state、config store、storage domains)。
+//! (consumer state、config store 等)。
 
 use std::path::Path;
 

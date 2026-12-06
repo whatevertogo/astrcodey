@@ -455,32 +455,41 @@ fn visible_ui_text(message: &LlmMessage) -> String {
         .collect()
 }
 
+async fn hydrate_attachment_content(
+    session_id: &astrcode_core::types::SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    attachment: &astrcode_core::message_attachment::MessageAttachment,
+) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+    let blob_ref = attachment.blob_ref()?;
+    Some(
+        match store.read_session_blob(session_id, &blob_ref.blob_id).await {
+            Ok(bytes) if attachment.is_image() => BASE64_STANDARD.encode(&bytes),
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    blob_id = %blob_ref.blob_id,
+                    %error,
+                    "failed to hydrate session attachment blob for HTTP response"
+                );
+                String::new()
+            },
+        },
+    )
+}
+
 pub(in crate::http) async fn hydrate_attachments_to_dtos(
     session_id: &astrcode_core::types::SessionId,
     store: &dyn astrcode_storage::SessionBlobStore,
     attachments: &[astrcode_core::message_attachment::MessageAttachment],
 ) -> Vec<astrcode_protocol::http::PromptAttachmentDto> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-
     let mut dtos = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        let content = match &attachment.data {
-            astrcode_core::blob::InlineOrBlob::Blob(blob_ref) => {
-                match store.read_session_blob(session_id, &blob_ref.blob_id).await {
-                    Ok(bytes) if attachment.is_image() => BASE64_STANDARD.encode(&bytes),
-                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                    Err(error) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            blob_id = %blob_ref.blob_id,
-                            %error,
-                            "failed to hydrate session attachment blob for HTTP response"
-                        );
-                        String::new()
-                    },
-                }
-            },
-            astrcode_core::blob::InlineOrBlob::Inline(inline) => inline.clone(),
+        let content = match hydrate_attachment_content(session_id, store, attachment).await {
+            Some(hydrated) => hydrated,
+            None => attachment.inline_content().unwrap_or_default().to_owned(),
         };
         dtos.push(astrcode_protocol::http::PromptAttachmentDto {
             filename: attachment.filename.clone(),
@@ -508,8 +517,11 @@ pub(in crate::http) async fn hydrate_event_for_http(
     if let EventPayload::Durable(DurableEventPayload::UserMessage { attachments, .. }) =
         &mut cloned.payload
     {
-        let hydrated = hydrate_attachments_to_dtos(session_id, store, attachments).await;
-        *attachments = hydrated.into_iter().map(Into::into).collect();
+        for attachment in attachments {
+            if let Some(content) = hydrate_attachment_content(session_id, store, attachment).await {
+                attachment.data = astrcode_core::blob::InlineOrBlob::Inline(content);
+            }
+        }
     }
     Some(cloned)
 }
