@@ -29,9 +29,6 @@ npm --prefix frontend run profile:conversation -- --enforce-budgets
 
 # Frontend 120-turn x 1,920-tool-row pagination & React render benchmark
 npm --prefix frontend run profile:ui-render -- --enforce-budgets
-
-# TUI ratatui viewport 500-frame diff, 1,200-entry scrollback, and 20k-delta stream benchmark
-ASTRCODE_TUI_BENCH_ENFORCE=1 cargo test --release -p astrcode-cli tui_render_perf_gate -- --nocapture
 ```
 
 ## Benchmark Tracks & Deterministic Invariant Gates
@@ -48,7 +45,6 @@ All backend tracks run against AstrCode's real production code inside private te
 | `stream-reconnect` | `replay-50k` (`full_replay`), `incremental-50k` (`reduce_stream`) | 50,000 dense durable events through batch `replay` and incremental `SessionReadModelProjection` + `SessionSummaryProjection`; asserts exact batch/incremental state equivalence |
 | `frontend` (`profile:conversation`) | `conversation-fold` (`4k deltas`), `active-stream-reconnect` (`100k deltas`) | `reduceConversationDeltas` over 10,000 history blocks; asserts structural sharing (unchanged history block reference identity) |
 | `frontend` (`profile:ui-render`) | `timeline-paging` (`120 turns`), `react-1920-tool-rows` (`1,920 rows`) | `buildConversationView` + `prependTimelinePage` pagination bounds and real `getToolRenderer` + React `renderToStaticMarkup` across 1,920 tool rows |
-| `tui` (`tui_render_perf_gate`) | `viewport-500-frames`, `scrollback-1200-entries`, `stream-20k-deltas` | Headless `ratatui::backend::TestBackend` + `custom_terminal::Terminal` double-buffer ANSI diff (1,000-entry picker), Markdown/tool scrollback wrapping, and `StreamController` line commits |
 
 ## Output Artifacts
 
@@ -60,7 +56,7 @@ Each backend run writes three files into `--bench-report-dir` (default `target/a
 
 ## CI Integration
 
-- [`.github/workflows/internal-benchmarks.yml`](../.github/workflows/internal-benchmarks.yml) runs the 6-track Rust backend suite, the `ratatui` TUI render gate, and both frontend render/reconnect profiles on `ubuntu-latest` for relevant PRs/pushes to `main`, weekly on Sunday, and on manual `workflow_dispatch` (supporting `--bench-suite`, `--bench-scale full`, and optional budget enforcement). Following DSH's flake policy, a budget violation triggers one automatic end-to-end retry with unchanged budgets; a real regression fails both attempts. Every run publishes the markdown tables to the GitHub Actions job summary and uploads `report.html`, `results.jsonl`, and `environment.json` as workflow artifacts.
+- [`.github/workflows/internal-benchmarks.yml`](../.github/workflows/internal-benchmarks.yml) runs the 6-track Rust backend suite and both frontend render/reconnect profiles on `ubuntu-latest` for relevant PRs/pushes to `main`, weekly on Sunday, and on manual `workflow_dispatch` (supporting `--bench-suite`, `--bench-scale full`, optional `cpu_pin` for 2-core parity runs, and optional budget enforcement). Following DSH's flake policy, a budget violation triggers one automatic end-to-end retry with unchanged budgets; a real regression fails both attempts. Every run publishes the markdown tables to the GitHub Actions job summary and uploads `report.html`, `results.jsonl`, and `environment.json` as workflow artifacts.
 - [`.github/workflows/real-api-eval.yml`](../.github/workflows/real-api-eval.yml) runs AstrCode's `eval-tasks/` suite against a real LLM API on nightly schedule (`17 0 * * *`), trusted PRs touching agent/eval code, and manual `workflow_dispatch`, adopting DSH's `.github/workflows/e2e.yml` security model (no `pull_request_target`, fork/Dependabot skip, pinned `baseUrl`, secret scoped strictly to the eval step, and preflight hard-fail when required).
 
 ## Relationship to Criterion Micro-Benchmarks

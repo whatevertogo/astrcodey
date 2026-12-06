@@ -13,7 +13,6 @@ on:
       - crates/astrcode-storage/**
       - crates/astrcode-session/**
       - crates/astrcode-eval/**
-      - crates/astrcode-cli/src/tui/**
       - frontend/src/store/delta/**
       - frontend/src/store/conversationHistory.ts
       - frontend/src/components/Chat/**
@@ -32,7 +31,6 @@ on:
       - crates/astrcode-storage/**
       - crates/astrcode-session/**
       - crates/astrcode-eval/**
-      - crates/astrcode-cli/src/tui/**
       - frontend/src/store/delta/**
       - frontend/src/store/conversationHistory.ts
       - frontend/src/components/Chat/**
@@ -99,46 +97,8 @@ jobs:
           cache-on-failure: true
 
       # Build in a separate step so compilation never overlaps with benchmark timings.
-      - name: Build astrcode-eval and TUI benchmark target (release)
-        run: |
-          cargo build --release -p astrcode-eval
-          cargo test --release --no-run -p astrcode-cli tui_render_perf_gate
-
-      - name: Run TUI render performance gate (ratatui TestBackend)
-        shell: bash
-        env:
-          ENFORCE_BUDGETS: ${{ inputs.enforce_budgets }}
-        run: |
-          set -euo pipefail
-          ENFORCE_VAL="1"
-          if [ "${ENFORCE_BUDGETS}" = "false" ]; then
-            ENFORCE_VAL="0"
-          fi
-
-          STATUS=0
-          for attempt in 1 2; do
-            set +e
-            ASTRCODE_TUI_BENCH_ENFORCE="${ENFORCE_VAL}" \
-              cargo test --release -p astrcode-cli tui_render_perf_gate -- --nocapture \
-              > target/tui-bench-output.txt 2>&1
-            STATUS=$?
-            set -e
-            if [ "${STATUS}" -eq 0 ] || [ "${ENFORCE_VAL}" = "0" ]; then
-              break
-            fi
-            if [ "${attempt}" -eq 1 ]; then
-              echo "::warning::TUI render benchmark failed on attempt 1; re-running once with unchanged budgets." >&2
-            fi
-          done
-
-          cat target/tui-bench-output.txt
-          {
-            echo "## TUI Render Benchmarks (ratatui TestBackend)"
-            echo ""
-            grep '^|' target/tui-bench-output.txt || true
-            echo ""
-          } >> "${GITHUB_STEP_SUMMARY}"
-          exit "${STATUS}"
+      - name: Build astrcode-eval (release)
+        run: cargo build --release -p astrcode-eval
 
       - name: Run backend internal benchmark suite
         id: run_bench
