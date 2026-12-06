@@ -2,8 +2,10 @@
 
 use astrcode_extension_sdk::{
     config::{
-        apply_optional_string_field, apply_secret_field, apply_string_list_field,
-        mutate_object_section, non_empty_trimmed, resolve_secret_value,
+        apply_optional_string_field, apply_optional_values, apply_secret_pair,
+        apply_string_list_field, apply_trimmed_string_field, apply_value_field,
+        mutate_object_section, non_empty_trimmed, redact_secret_in_object, resolve_secret_value,
+        take_object_map,
     },
     extension::{ExtensionConfig, ExtensionConfigUpdate, ExtensionError},
 };
@@ -29,9 +31,9 @@ pub(crate) struct ChannelsConfig {
 pub(crate) struct TelegramChannelConfig {
     #[serde(default)]
     pub(crate) enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bot_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bot_token_env: Option<String>,
     #[serde(default)]
     pub(crate) allowed_chat_ids: Vec<String>,
@@ -113,11 +115,11 @@ pub(crate) struct QqChannelConfig {
     pub(crate) listen_port: u16,
     #[serde(default = "default_ws_path")]
     pub(crate) ws_path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ws_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) access_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) access_token_env: Option<String>,
     #[serde(default)]
     pub(crate) allowed_user_ids: Vec<String>,
@@ -207,13 +209,13 @@ pub(crate) struct QqOfficialChannelConfig {
     pub(crate) instance_id: String,
     #[serde(default)]
     pub(crate) mode: QqOfficialTransportMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) app_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) app_id_env: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client_secret: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client_secret_env: Option<String>,
     #[serde(default)]
     pub(crate) sandbox: bool,
@@ -631,101 +633,6 @@ fn configured_secret_env<'a>(inline: Option<&'a str>, env_var: Option<&'a str>) 
 
 // ── Extension Config Web API (view projection & partial patch) ──
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ChannelsConfigView {
-    enabled: bool,
-    telegram: TelegramChannelConfigView,
-    qq: QqChannelConfigView,
-    qq_official: QqOfficialChannelConfigView,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TelegramChannelConfigView {
-    enabled: bool,
-    has_bot_token: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bot_token_env: Option<String>,
-    allowed_chat_ids: Vec<String>,
-    allowed_origins: Vec<String>,
-    allow_all_chats: bool,
-    group_require_mention: bool,
-    wake_prefixes: Vec<String>,
-    register_commands: bool,
-    streaming: bool,
-    send_typing: bool,
-    request_timeout_secs: u64,
-    poll_timeout_secs: u64,
-    max_reply_chars: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct QqChannelConfigView {
-    enabled: bool,
-    instance_id: String,
-    mode: QqTransportMode,
-    listen_host: String,
-    listen_port: u16,
-    ws_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ws_url: Option<String>,
-    has_access_token: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    access_token_env: Option<String>,
-    allowed_user_ids: Vec<String>,
-    allowed_group_ids: Vec<String>,
-    allowed_origins: Vec<String>,
-    allow_all_private: bool,
-    allow_all_groups: bool,
-    group_require_mention: bool,
-    wake_prefixes: Vec<String>,
-    reply_with_quote: bool,
-    reply_with_at_in_group: bool,
-    action_timeout_secs: u64,
-    reconnect_interval_secs: u64,
-    max_reply_chars: usize,
-    chunk_delay_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct QqOfficialChannelConfigView {
-    enabled: bool,
-    instance_id: String,
-    mode: QqOfficialTransportMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    app_id: Option<String>,
-    has_app_id: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    app_id_env: Option<String>,
-    has_client_secret: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    client_secret_env: Option<String>,
-    sandbox: bool,
-    listen_host: String,
-    listen_port: u16,
-    webhook_path: String,
-    enable_group_c2c: bool,
-    enable_public_guild: bool,
-    enable_private_guild: bool,
-    enable_guild_dm: bool,
-    allowed_user_ids: Vec<String>,
-    allowed_group_ids: Vec<String>,
-    allowed_channel_ids: Vec<String>,
-    allowed_origins: Vec<String>,
-    allow_all_private: bool,
-    allow_all_groups: bool,
-    allow_all_guilds: bool,
-    group_require_mention: bool,
-    wake_prefixes: Vec<String>,
-    request_timeout_secs: u64,
-    reconnect_interval_secs: u64,
-    max_reply_chars: usize,
-    chunk_delay_ms: u64,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateChannelsConfigPatch {
@@ -889,19 +796,55 @@ struct UpdateQqOfficialChannelPatch {
 }
 
 pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
-    let parsed = if raw.is_null() {
+    let mut parsed = if raw.is_null() {
         ChannelsConfig::default()
     } else {
         ChannelsConfig::deserialize(raw).unwrap_or_default()
     };
+    parsed.qq.instance_id = non_empty_or(&parsed.qq.instance_id, default_instance_id);
+    parsed.qq.listen_host = non_empty_or(&parsed.qq.listen_host, default_listen_host);
+    parsed.qq.ws_path = non_empty_or(&parsed.qq.ws_path, default_ws_path);
+    parsed.qq.ws_url = non_empty_trimmed(parsed.qq.ws_url.as_deref());
 
-    let view = ChannelsConfigView {
-        enabled,
-        telegram: telegram_config_view(&parsed.telegram),
-        qq: qq_config_view(&parsed.qq),
-        qq_official: qq_official_config_view(&parsed.qq_official),
+    parsed.qq_official.instance_id =
+        non_empty_or(&parsed.qq_official.instance_id, default_instance_id);
+    parsed.qq_official.listen_host =
+        non_empty_or(&parsed.qq_official.listen_host, default_listen_host);
+    parsed.qq_official.webhook_path = non_empty_or(
+        &parsed.qq_official.webhook_path,
+        default_qq_official_webhook_path,
+    );
+    parsed.qq_official.app_id = non_empty_trimmed(parsed.qq_official.app_id.as_deref());
+    parsed.qq_official.app_id_env = non_empty_trimmed(parsed.qq_official.app_id_env.as_deref());
+
+    let mut root = match serde_json::to_value(&parsed) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
     };
-    serde_json::to_value(view).unwrap_or_else(|_| Value::Object(Map::new()))
+    root.insert("enabled".to_owned(), Value::Bool(enabled));
+
+    if let Some(Value::Object(telegram)) = root.get_mut("telegram") {
+        redact_secret_in_object(telegram, "botToken", "botTokenEnv", "hasBotToken", None);
+    }
+    if let Some(Value::Object(qq)) = root.get_mut("qq") {
+        redact_secret_in_object(qq, "accessToken", "accessTokenEnv", "hasAccessToken", None);
+    }
+    if let Some(Value::Object(qq_official)) = root.get_mut("qqOfficial") {
+        let has_app_id = resolve_secret_value(
+            parsed.qq_official.app_id.as_deref(),
+            parsed.qq_official.app_id_env.as_deref(),
+        )
+        .is_some();
+        qq_official.insert("hasAppId".to_owned(), Value::Bool(has_app_id));
+        redact_secret_in_object(
+            qq_official,
+            "clientSecret",
+            "clientSecretEnv",
+            "hasClientSecret",
+            None,
+        );
+    }
+    Value::Object(root)
 }
 
 pub(crate) fn apply_config_update(
@@ -913,15 +856,12 @@ pub(crate) fn apply_config_update(
         .map_err(|error| invalid_channel_config(error.to_string()))?;
 
     if request.telegram.is_some() || request.qq.is_some() || request.qq_official.is_some() {
-        let mut channels_obj = match std::mem::take(current) {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
+        let mut channels_obj = take_object_map(current);
 
         if let Some(telegram) = request.telegram {
             mutate_object_section(&mut channels_obj, "telegram", |section| {
-                apply_telegram_patch(section, telegram);
-            });
+                apply_telegram_patch(section, telegram)
+            })?;
         }
         if let Some(qq) = request.qq {
             mutate_object_section(&mut channels_obj, "qq", |section| {
@@ -958,163 +898,95 @@ pub(crate) fn apply_config_update(
     })
 }
 
-fn telegram_config_view(cfg: &TelegramChannelConfig) -> TelegramChannelConfigView {
-    let bot_token_env = non_empty_trimmed(cfg.bot_token_env.as_deref());
-    let has_bot_token =
-        resolve_secret_value(cfg.bot_token.as_deref(), bot_token_env.as_deref()).is_some();
-    TelegramChannelConfigView {
-        enabled: cfg.enabled,
-        has_bot_token,
-        bot_token_env,
-        allowed_chat_ids: cfg.allowed_chat_ids.clone(),
-        allowed_origins: cfg.allowed_origins.clone(),
-        allow_all_chats: cfg.allow_all_chats,
-        group_require_mention: cfg.group_require_mention,
-        wake_prefixes: cfg.wake_prefixes.clone(),
-        register_commands: cfg.register_commands,
-        streaming: cfg.streaming,
-        send_typing: cfg.send_typing,
-        request_timeout_secs: cfg.request_timeout_secs,
-        poll_timeout_secs: cfg.poll_timeout_secs,
-        max_reply_chars: cfg.max_reply_chars,
-    }
-}
-
-fn qq_config_view(cfg: &QqChannelConfig) -> QqChannelConfigView {
-    let access_token_env = non_empty_trimmed(cfg.access_token_env.as_deref());
-    let has_access_token =
-        resolve_secret_value(cfg.access_token.as_deref(), access_token_env.as_deref()).is_some();
-    QqChannelConfigView {
-        enabled: cfg.enabled,
-        instance_id: non_empty_or(&cfg.instance_id, default_instance_id),
-        mode: cfg.mode,
-        listen_host: non_empty_or(&cfg.listen_host, default_listen_host),
-        listen_port: cfg.listen_port,
-        ws_path: non_empty_or(&cfg.ws_path, default_ws_path),
-        ws_url: non_empty_trimmed(cfg.ws_url.as_deref()),
-        has_access_token,
-        access_token_env,
-        allowed_user_ids: cfg.allowed_user_ids.clone(),
-        allowed_group_ids: cfg.allowed_group_ids.clone(),
-        allowed_origins: cfg.allowed_origins.clone(),
-        allow_all_private: cfg.allow_all_private,
-        allow_all_groups: cfg.allow_all_groups,
-        group_require_mention: cfg.group_require_mention,
-        wake_prefixes: cfg.wake_prefixes.clone(),
-        reply_with_quote: cfg.reply_with_quote,
-        reply_with_at_in_group: cfg.reply_with_at_in_group,
-        action_timeout_secs: cfg.action_timeout_secs,
-        reconnect_interval_secs: cfg.reconnect_interval_secs,
-        max_reply_chars: cfg.max_reply_chars,
-        chunk_delay_ms: cfg.chunk_delay_ms,
-    }
-}
-
-fn qq_official_config_view(cfg: &QqOfficialChannelConfig) -> QqOfficialChannelConfigView {
-    let app_id = non_empty_trimmed(cfg.app_id.as_deref());
-    let app_id_env = non_empty_trimmed(cfg.app_id_env.as_deref());
-    let client_secret_env = non_empty_trimmed(cfg.client_secret_env.as_deref());
-    let has_app_id = resolve_secret_value(app_id.as_deref(), app_id_env.as_deref()).is_some();
-    let has_client_secret =
-        resolve_secret_value(cfg.client_secret.as_deref(), client_secret_env.as_deref()).is_some();
-    QqOfficialChannelConfigView {
-        enabled: cfg.enabled,
-        instance_id: non_empty_or(&cfg.instance_id, default_instance_id),
-        mode: cfg.mode,
-        app_id,
-        has_app_id,
-        app_id_env,
-        has_client_secret,
-        client_secret_env,
-        sandbox: cfg.sandbox,
-        listen_host: non_empty_or(&cfg.listen_host, default_listen_host),
-        listen_port: cfg.listen_port,
-        webhook_path: non_empty_or(&cfg.webhook_path, default_qq_official_webhook_path),
-        enable_group_c2c: cfg.enable_group_c2c,
-        enable_public_guild: cfg.enable_public_guild,
-        enable_private_guild: cfg.enable_private_guild,
-        enable_guild_dm: cfg.enable_guild_dm,
-        allowed_user_ids: cfg.allowed_user_ids.clone(),
-        allowed_group_ids: cfg.allowed_group_ids.clone(),
-        allowed_channel_ids: cfg.allowed_channel_ids.clone(),
-        allowed_origins: cfg.allowed_origins.clone(),
-        allow_all_private: cfg.allow_all_private,
-        allow_all_groups: cfg.allow_all_groups,
-        allow_all_guilds: cfg.allow_all_guilds,
-        group_require_mention: cfg.group_require_mention,
-        wake_prefixes: cfg.wake_prefixes.clone(),
-        request_timeout_secs: cfg.request_timeout_secs,
-        reconnect_interval_secs: cfg.reconnect_interval_secs,
-        max_reply_chars: cfg.max_reply_chars,
-        chunk_delay_ms: cfg.chunk_delay_ms,
-    }
-}
-
 fn non_empty_or(value: &str, default: fn() -> String) -> String {
     non_empty_trimmed(Some(value)).unwrap_or_else(default)
 }
 
-fn apply_telegram_patch(section: &mut Map<String, Value>, req: UpdateTelegramChannelPatch) {
-    set_optional_bool(section, "enabled", req.enabled);
-    apply_secret_field(
+fn apply_telegram_patch(
+    section: &mut Map<String, Value>,
+    req: UpdateTelegramChannelPatch,
+) -> Result<(), ExtensionError> {
+    apply_secret_pair(
         section,
         "botToken",
+        "botTokenEnv",
         req.bot_token.as_deref(),
         req.clear_bot_token,
+        req.bot_token_env.as_deref(),
     );
-    apply_optional_string_field(section, "botTokenEnv", req.bot_token_env.as_deref());
     apply_string_list_field(section, "allowedChatIds", req.allowed_chat_ids);
     apply_string_list_field(section, "allowedOrigins", req.allowed_origins);
-    set_optional_bool(section, "allowAllChats", req.allow_all_chats);
-    set_optional_bool(section, "groupRequireMention", req.group_require_mention);
     apply_string_list_field(section, "wakePrefixes", req.wake_prefixes);
-    set_optional_bool(section, "registerCommands", req.register_commands);
-    set_optional_bool(section, "streaming", req.streaming);
-    set_optional_bool(section, "sendTyping", req.send_typing);
-    set_optional_u64(section, "requestTimeoutSecs", req.request_timeout_secs);
-    set_optional_u64(section, "pollTimeoutSecs", req.poll_timeout_secs);
-    set_optional_usize(section, "maxReplyChars", req.max_reply_chars);
+    apply_optional_values(
+        section,
+        [
+            ("enabled", req.enabled.map(Into::into)),
+            ("allowAllChats", req.allow_all_chats.map(Into::into)),
+            (
+                "groupRequireMention",
+                req.group_require_mention.map(Into::into),
+            ),
+            ("registerCommands", req.register_commands.map(Into::into)),
+            ("streaming", req.streaming.map(Into::into)),
+            ("sendTyping", req.send_typing.map(Into::into)),
+            (
+                "requestTimeoutSecs",
+                req.request_timeout_secs.map(Into::into),
+            ),
+            ("pollTimeoutSecs", req.poll_timeout_secs.map(Into::into)),
+            ("maxReplyChars", req.max_reply_chars.map(Into::into)),
+        ],
+    );
+    Ok(())
 }
 
 fn apply_qq_patch(
     section: &mut Map<String, Value>,
     req: UpdateQqChannelPatch,
 ) -> Result<(), ExtensionError> {
-    set_optional_bool(section, "enabled", req.enabled);
-    set_trimmed_string(section, "instanceId", req.instance_id.as_deref());
-    if let Some(mode) = req.mode {
-        let serialized = serde_json::to_value(mode)
-            .map_err(|error| invalid_channel_config(format!("invalid qq mode: {error}")))?;
-        section.insert("mode".to_owned(), serialized);
-    }
-    set_trimmed_string(section, "listenHost", req.listen_host.as_deref());
-    set_optional_u16(section, "listenPort", req.listen_port);
-    set_trimmed_string(section, "wsPath", req.ws_path.as_deref());
+    apply_value_field(section, "mode", req.mode)
+        .map_err(|error| invalid_channel_config(format!("invalid qq mode: {error}")))?;
+    apply_trimmed_string_field(section, "instanceId", req.instance_id.as_deref());
+    apply_trimmed_string_field(section, "listenHost", req.listen_host.as_deref());
+    apply_trimmed_string_field(section, "wsPath", req.ws_path.as_deref());
     apply_optional_string_field(section, "wsUrl", req.ws_url.as_deref());
-    apply_secret_field(
+    apply_secret_pair(
         section,
         "accessToken",
+        "accessTokenEnv",
         req.access_token.as_deref(),
         req.clear_access_token,
+        req.access_token_env.as_deref(),
     );
-    apply_optional_string_field(section, "accessTokenEnv", req.access_token_env.as_deref());
     apply_string_list_field(section, "allowedUserIds", req.allowed_user_ids);
     apply_string_list_field(section, "allowedGroupIds", req.allowed_group_ids);
     apply_string_list_field(section, "allowedOrigins", req.allowed_origins);
-    set_optional_bool(section, "allowAllPrivate", req.allow_all_private);
-    set_optional_bool(section, "allowAllGroups", req.allow_all_groups);
-    set_optional_bool(section, "groupRequireMention", req.group_require_mention);
     apply_string_list_field(section, "wakePrefixes", req.wake_prefixes);
-    set_optional_bool(section, "replyWithQuote", req.reply_with_quote);
-    set_optional_bool(section, "replyWithAtInGroup", req.reply_with_at_in_group);
-    set_optional_u64(section, "actionTimeoutSecs", req.action_timeout_secs);
-    set_optional_u64(
+    apply_optional_values(
         section,
-        "reconnectIntervalSecs",
-        req.reconnect_interval_secs,
+        [
+            ("enabled", req.enabled.map(Into::into)),
+            ("listenPort", req.listen_port.map(Into::into)),
+            ("allowAllPrivate", req.allow_all_private.map(Into::into)),
+            ("allowAllGroups", req.allow_all_groups.map(Into::into)),
+            (
+                "groupRequireMention",
+                req.group_require_mention.map(Into::into),
+            ),
+            ("replyWithQuote", req.reply_with_quote.map(Into::into)),
+            (
+                "replyWithAtInGroup",
+                req.reply_with_at_in_group.map(Into::into),
+            ),
+            ("actionTimeoutSecs", req.action_timeout_secs.map(Into::into)),
+            (
+                "reconnectIntervalSecs",
+                req.reconnect_interval_secs.map(Into::into),
+            ),
+            ("maxReplyChars", req.max_reply_chars.map(Into::into)),
+            ("chunkDelayMs", req.chunk_delay_ms.map(Into::into)),
+        ],
     );
-    set_optional_usize(section, "maxReplyChars", req.max_reply_chars);
-    set_optional_u64(section, "chunkDelayMs", req.chunk_delay_ms);
     Ok(())
 }
 
@@ -1122,78 +994,59 @@ fn apply_qq_official_patch(
     section: &mut Map<String, Value>,
     req: UpdateQqOfficialChannelPatch,
 ) -> Result<(), ExtensionError> {
-    set_optional_bool(section, "enabled", req.enabled);
-    set_trimmed_string(section, "instanceId", req.instance_id.as_deref());
-    if let Some(mode) = req.mode {
-        let serialized = serde_json::to_value(mode)
-            .map_err(|error| invalid_channel_config(format!("invalid qqOfficial mode: {error}")))?;
-        section.insert("mode".to_owned(), serialized);
-    }
+    apply_value_field(section, "mode", req.mode)
+        .map_err(|error| invalid_channel_config(format!("invalid qqOfficial mode: {error}")))?;
+    apply_trimmed_string_field(section, "instanceId", req.instance_id.as_deref());
     apply_optional_string_field(section, "appId", req.app_id.as_deref());
     apply_optional_string_field(section, "appIdEnv", req.app_id_env.as_deref());
-    apply_secret_field(
+    apply_secret_pair(
         section,
         "clientSecret",
+        "clientSecretEnv",
         req.client_secret.as_deref(),
         req.clear_client_secret,
+        req.client_secret_env.as_deref(),
     );
-    apply_optional_string_field(section, "clientSecretEnv", req.client_secret_env.as_deref());
-    set_optional_bool(section, "sandbox", req.sandbox);
-    set_trimmed_string(section, "listenHost", req.listen_host.as_deref());
-    set_optional_u16(section, "listenPort", req.listen_port);
-    set_trimmed_string(section, "webhookPath", req.webhook_path.as_deref());
-    set_optional_bool(section, "enableGroupC2c", req.enable_group_c2c);
-    set_optional_bool(section, "enablePublicGuild", req.enable_public_guild);
-    set_optional_bool(section, "enablePrivateGuild", req.enable_private_guild);
-    set_optional_bool(section, "enableGuildDm", req.enable_guild_dm);
+    apply_trimmed_string_field(section, "listenHost", req.listen_host.as_deref());
+    apply_trimmed_string_field(section, "webhookPath", req.webhook_path.as_deref());
     apply_string_list_field(section, "allowedUserIds", req.allowed_user_ids);
     apply_string_list_field(section, "allowedGroupIds", req.allowed_group_ids);
     apply_string_list_field(section, "allowedChannelIds", req.allowed_channel_ids);
     apply_string_list_field(section, "allowedOrigins", req.allowed_origins);
-    set_optional_bool(section, "allowAllPrivate", req.allow_all_private);
-    set_optional_bool(section, "allowAllGroups", req.allow_all_groups);
-    set_optional_bool(section, "allowAllGuilds", req.allow_all_guilds);
-    set_optional_bool(section, "groupRequireMention", req.group_require_mention);
     apply_string_list_field(section, "wakePrefixes", req.wake_prefixes);
-    set_optional_u64(section, "requestTimeoutSecs", req.request_timeout_secs);
-    set_optional_u64(
+    apply_optional_values(
         section,
-        "reconnectIntervalSecs",
-        req.reconnect_interval_secs,
+        [
+            ("enabled", req.enabled.map(Into::into)),
+            ("sandbox", req.sandbox.map(Into::into)),
+            ("listenPort", req.listen_port.map(Into::into)),
+            ("enableGroupC2c", req.enable_group_c2c.map(Into::into)),
+            ("enablePublicGuild", req.enable_public_guild.map(Into::into)),
+            (
+                "enablePrivateGuild",
+                req.enable_private_guild.map(Into::into),
+            ),
+            ("enableGuildDm", req.enable_guild_dm.map(Into::into)),
+            ("allowAllPrivate", req.allow_all_private.map(Into::into)),
+            ("allowAllGroups", req.allow_all_groups.map(Into::into)),
+            ("allowAllGuilds", req.allow_all_guilds.map(Into::into)),
+            (
+                "groupRequireMention",
+                req.group_require_mention.map(Into::into),
+            ),
+            (
+                "requestTimeoutSecs",
+                req.request_timeout_secs.map(Into::into),
+            ),
+            (
+                "reconnectIntervalSecs",
+                req.reconnect_interval_secs.map(Into::into),
+            ),
+            ("maxReplyChars", req.max_reply_chars.map(Into::into)),
+            ("chunkDelayMs", req.chunk_delay_ms.map(Into::into)),
+        ],
     );
-    set_optional_usize(section, "maxReplyChars", req.max_reply_chars);
-    set_optional_u64(section, "chunkDelayMs", req.chunk_delay_ms);
     Ok(())
-}
-
-fn set_optional_bool(map: &mut Map<String, Value>, key: &str, value: Option<bool>) {
-    if let Some(flag) = value {
-        map.insert(key.to_owned(), Value::Bool(flag));
-    }
-}
-
-fn set_optional_u64(map: &mut Map<String, Value>, key: &str, value: Option<u64>) {
-    if let Some(num) = value {
-        map.insert(key.to_owned(), serde_json::json!(num));
-    }
-}
-
-fn set_optional_u16(map: &mut Map<String, Value>, key: &str, value: Option<u16>) {
-    if let Some(num) = value {
-        map.insert(key.to_owned(), serde_json::json!(num));
-    }
-}
-
-fn set_optional_usize(map: &mut Map<String, Value>, key: &str, value: Option<usize>) {
-    if let Some(num) = value {
-        map.insert(key.to_owned(), serde_json::json!(num));
-    }
-}
-
-fn set_trimmed_string(map: &mut Map<String, Value>, key: &str, value: Option<&str>) {
-    if let Some(raw) = value {
-        map.insert(key.to_owned(), Value::String(raw.trim().to_owned()));
-    }
 }
 
 #[cfg(test)]

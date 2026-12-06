@@ -3,8 +3,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use astrcode_extension_sdk::host::{
-    HostNetworkRedirectPolicy, HostNetworkRequest, HostNetworkResponse, NetworkClient,
+use astrcode_extension_sdk::{
+    config::resolve_secret_value,
+    host::{HostNetworkRedirectPolicy, HostNetworkRequest, HostNetworkResponse, NetworkClient},
 };
 use scraper::{Html, Selector};
 use serde::Deserialize;
@@ -13,7 +14,7 @@ use url::Url;
 use crate::{
     config::{
         DEEPSEEK_DEFAULT_API_KEY_ENV, DEFAULT_USER_AGENT, MAX_SEARCH_RESULTS, SearchConfig,
-        SearchProvider, resolve_api_key,
+        SearchProvider,
     },
     host_timeout_ms,
 };
@@ -171,7 +172,7 @@ enum EffectiveSearchProvider {
 
 fn effective_provider(config: &SearchConfig) -> EffectiveSearchProvider {
     match config.provider {
-        SearchProvider::Brave => resolve_api_key(
+        SearchProvider::Brave => resolve_secret_value(
             config.brave_api_key.as_deref(),
             config.brave_api_key_env.as_deref(),
         )
@@ -179,7 +180,7 @@ fn effective_provider(config: &SearchConfig) -> EffectiveSearchProvider {
             EffectiveSearchProvider::DuckDuckGo,
             EffectiveSearchProvider::Brave,
         ),
-        SearchProvider::Serper => resolve_api_key(
+        SearchProvider::Serper => resolve_secret_value(
             config.serper_api_key.as_deref(),
             config.serper_api_key_env.as_deref(),
         )
@@ -201,7 +202,7 @@ async fn search_deepseek(
     if query.chars().count() > DEEPSEEK_MAX_QUERY_CHARS {
         return Err(SearchError::DeepSeekQueryTooLong);
     }
-    let key = resolve_api_key(
+    let key = resolve_secret_value(
         config.deepseek_api_key.as_deref(),
         Some(
             config

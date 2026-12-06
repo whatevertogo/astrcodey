@@ -1,7 +1,10 @@
 //! Memory extension configuration from `extensions.astrcode.memory`.
 
 use astrcode_extension_sdk::{
-    config::resolve_secret_value,
+    config::{
+        apply_optional_string_field, apply_optional_values, apply_secret_pair, apply_value_field,
+        mutate_object_section, non_empty_trimmed, redact_secret_preview, resolve_secret_value,
+    },
     extension::{ExtensionConfig, ExtensionConfigUpdate, ExtensionError},
 };
 use serde::{Deserialize, Serialize};
@@ -38,25 +41,14 @@ impl Default for ModelOverrideConfig {
 
 impl ModelOverrideConfig {
     pub(crate) fn normalized(mut self) -> Self {
-        self.profile_name = self
-            .profile_name
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        self.model_id = self
-            .model_id
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        self.profile_name = non_empty_trimmed(self.profile_name.as_deref());
+        self.model_id = non_empty_trimmed(self.model_id.as_deref());
         self
     }
 
     pub(crate) fn is_configured(&self) -> bool {
-        self.profile_name
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .model_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        non_empty_trimmed(self.profile_name.as_deref()).is_some()
+            || non_empty_trimmed(self.model_id.as_deref()).is_some()
     }
 }
 
@@ -391,86 +383,6 @@ fn invalid_memory_config(message: impl Into<String>) -> ExtensionError {
     )
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EmbeddingConfigView {
-    mode: EmbeddingMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_base_url: Option<String>,
-    api_key_configured: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_key_preview: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_key_env: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_model: Option<String>,
-    api_chunk_chars: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_model_dir: Option<String>,
-    local_download_base_url: String,
-}
-
-impl From<&EmbeddingConfig> for EmbeddingConfigView {
-    fn from(cfg: &EmbeddingConfig) -> Self {
-        let preview = cfg
-            .api_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(redact_secret);
-        let configured = cfg.resolved_api_key().is_some();
-        Self {
-            mode: cfg.mode,
-            api_base_url: cfg.api_base_url.clone(),
-            api_key_configured: configured,
-            api_key_preview: preview,
-            api_key_env: cfg.api_key_env.clone(),
-            api_model: cfg.api_model.clone(),
-            api_chunk_chars: cfg.api_chunk_chars,
-            local_model_dir: cfg.local_model_dir.clone(),
-            local_download_base_url: cfg.local_download_base_url.clone(),
-        }
-    }
-}
-
-fn redact_secret(secret: &str) -> String {
-    let trimmed = secret.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 6 {
-        return "******".to_owned();
-    }
-    let head: String = chars[..3].iter().collect();
-    let tail: String = chars[chars.len() - 3..].iter().collect();
-    format!("{head}***{tail}")
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MemoryConfigView {
-    enabled: bool,
-    max_contexts: usize,
-    auto_extract: bool,
-    auto_extract_after_save: bool,
-    max_changed_sessions: usize,
-    min_conversation_chars: usize,
-    max_context_age_days: u64,
-    inject_project_memories_per_turn: bool,
-    max_injected_project_memories: usize,
-    min_project_memory_score: f64,
-    max_injected_memory_chars: usize,
-    min_recall_query_chars: usize,
-    consolidation_model: ModelOverrideConfig,
-    profile_model: ModelOverrideConfig,
-    embedding: EmbeddingConfigView,
-    profile_budget_chars: usize,
-    auto_recall_max_items: usize,
-    auto_recall_max_chars: usize,
-    consolidation_turn_threshold: usize,
-    consolidation_idle_secs: u64,
-    include_channel_sessions: bool,
-    export_markdown_view: bool,
-    service_access_policy: Vec<ServiceNamespaceRule>,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateModelOverridePatch {
@@ -558,90 +470,64 @@ struct UpdateMemoryConfigPatch {
 
 pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
     let settings = MemoryConfig::deserialize(raw).unwrap_or_default();
-    let view = MemoryConfigView {
-        enabled,
-        max_contexts: settings.max_contexts,
-        auto_extract: settings.auto_extract,
-        auto_extract_after_save: settings.auto_extract_after_save,
-        max_changed_sessions: settings.max_changed_sessions,
-        min_conversation_chars: settings.min_conversation_chars,
-        max_context_age_days: settings.max_context_age_days,
-        inject_project_memories_per_turn: settings.inject_project_memories_per_turn,
-        max_injected_project_memories: settings.max_injected_project_memories,
-        min_project_memory_score: settings.min_project_memory_score,
-        max_injected_memory_chars: settings.max_injected_memory_chars,
-        min_recall_query_chars: settings.min_recall_query_chars,
-        consolidation_model: settings.consolidation_model,
-        profile_model: settings.profile_model,
-        embedding: EmbeddingConfigView::from(&settings.embedding),
-        profile_budget_chars: settings.profile_budget_chars,
-        auto_recall_max_items: settings.auto_recall_max_items,
-        auto_recall_max_chars: settings.auto_recall_max_chars,
-        consolidation_turn_threshold: settings.consolidation_turn_threshold,
-        consolidation_idle_secs: settings.consolidation_idle_secs,
-        include_channel_sessions: settings.include_channel_sessions,
-        export_markdown_view: settings.export_markdown_view,
-        service_access_policy: settings.service_access_policy,
+    let mut map = match serde_json::to_value(&settings) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
     };
-    serde_json::to_value(view).unwrap_or_else(|_| Value::Object(Map::new()))
+    map.insert("enabled".to_owned(), Value::Bool(enabled));
+    if let Some(Value::Object(embedding)) = map.get_mut("embedding") {
+        let preview = embedding
+            .remove("apiKey")
+            .and_then(|value| non_empty_trimmed(value.as_str()))
+            .map(|secret| redact_secret_preview(&secret));
+        embedding.insert(
+            "apiKeyConfigured".to_owned(),
+            Value::Bool(settings.embedding.resolved_api_key().is_some()),
+        );
+        if let Some(preview) = preview {
+            embedding.insert("apiKeyPreview".to_owned(), Value::String(preview));
+        }
+    }
+    Value::Object(map)
 }
 
 fn apply_model_override_patch(
-    target: &mut ModelOverrideConfig,
+    section: &mut Map<String, Value>,
     patch: UpdateModelOverridePatch,
-) -> Value {
-    if let Some(profile) = patch.profile_name {
-        let trimmed = profile.trim();
-        target.profile_name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(model_id) = patch.model_id {
-        let trimmed = model_id.trim();
-        target.model_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(fallback) = patch.fallback_to_session_model {
-        target.fallback_to_session_model = fallback;
-    }
-    serde_json::to_value(&*target).unwrap_or_else(|_| Value::Object(Map::new()))
+) -> Result<(), ExtensionError> {
+    apply_optional_string_field(section, "profileName", patch.profile_name.as_deref());
+    apply_optional_string_field(section, "modelId", patch.model_id.as_deref());
+    apply_value_field(
+        section,
+        "fallbackToSessionModel",
+        patch.fallback_to_session_model,
+    )
+    .map_err(|error| invalid_memory_config(error.to_string()))
 }
 
-fn apply_embedding_patch(target: &mut EmbeddingConfig, patch: UpdateEmbeddingPatch) -> Value {
-    if let Some(mode) = patch.mode {
-        target.mode = mode;
+fn apply_embedding_patch(
+    section: &mut Map<String, Value>,
+    patch: UpdateEmbeddingPatch,
+) -> Result<(), ExtensionError> {
+    apply_value_field(section, "mode", patch.mode)
+        .map_err(|error| invalid_memory_config(error.to_string()))?;
+    apply_optional_string_field(section, "apiBaseUrl", patch.api_base_url.as_deref());
+    apply_secret_pair(
+        section,
+        "apiKey",
+        "apiKeyEnv",
+        patch.api_key.as_deref(),
+        patch.clear_api_key == Some(true),
+        patch.api_key_env.as_deref(),
+    );
+    apply_optional_string_field(section, "apiModel", patch.api_model.as_deref());
+    apply_value_field(section, "apiChunkChars", patch.api_chunk_chars)
+        .map_err(|error| invalid_memory_config(error.to_string()))?;
+    apply_optional_string_field(section, "localModelDir", patch.local_model_dir.as_deref());
+    if let Some(trimmed) = non_empty_trimmed(patch.local_download_base_url.as_deref()) {
+        section.insert("localDownloadBaseUrl".to_owned(), Value::String(trimmed));
     }
-    if let Some(base) = patch.api_base_url {
-        let trimmed = base.trim();
-        target.api_base_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if patch.clear_api_key == Some(true) {
-        target.api_key = None;
-    } else if let Some(key) = patch.api_key {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            target.api_key = Some(trimmed.to_owned());
-        }
-    }
-    if let Some(env_name) = patch.api_key_env {
-        let trimmed = env_name.trim();
-        target.api_key_env = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(model) = patch.api_model {
-        let trimmed = model.trim();
-        target.api_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(chunk) = patch.api_chunk_chars {
-        target.api_chunk_chars = chunk;
-    }
-    if let Some(dir) = patch.local_model_dir {
-        let trimmed = dir.trim();
-        target.local_model_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(dl) = patch.local_download_base_url {
-        let trimmed = dl.trim();
-        if !trimmed.is_empty() {
-            target.local_download_base_url = trimmed.to_owned();
-        }
-    }
-    serde_json::to_value(&*target).unwrap_or_else(|_| Value::Object(Map::new()))
+    Ok(())
 }
 
 pub(crate) fn apply_config_update(
@@ -652,127 +538,110 @@ pub(crate) fn apply_config_update(
     let request = UpdateMemoryConfigPatch::deserialize(patch)
         .map_err(|error| invalid_memory_config(error.to_string()))?;
 
-    let mut candidate = if current.is_null() {
-        MemoryConfig::default()
-    } else {
-        MemoryConfig::deserialize(&*current).unwrap_or_default()
-    };
     let mut root = current.as_object().cloned().unwrap_or_default();
-
-    macro_rules! stage_field {
-        ($opt:expr, $field:ident, $key:literal) => {
-            if let Some(value) = $opt {
-                candidate.$field = value;
-                root.insert($key.to_owned(), serde_json::json!(value));
-            }
-        };
-    }
-
-    stage_field!(request.max_contexts, max_contexts, "maxContexts");
-    stage_field!(request.auto_extract, auto_extract, "autoExtract");
-    stage_field!(
-        request.auto_extract_after_save,
-        auto_extract_after_save,
-        "autoExtractAfterSave"
+    apply_optional_values(
+        &mut root,
+        [
+            ("maxContexts", request.max_contexts.map(Into::into)),
+            ("autoExtract", request.auto_extract.map(Into::into)),
+            (
+                "autoExtractAfterSave",
+                request.auto_extract_after_save.map(Into::into),
+            ),
+            (
+                "maxChangedSessions",
+                request.max_changed_sessions.map(Into::into),
+            ),
+            (
+                "minConversationChars",
+                request.min_conversation_chars.map(Into::into),
+            ),
+            (
+                "maxContextAgeDays",
+                request.max_context_age_days.map(Into::into),
+            ),
+            (
+                "injectProjectMemoriesPerTurn",
+                request.inject_project_memories_per_turn.map(Into::into),
+            ),
+            (
+                "maxInjectedProjectMemories",
+                request.max_injected_project_memories.map(Into::into),
+            ),
+            (
+                "maxInjectedMemoryChars",
+                request.max_injected_memory_chars.map(Into::into),
+            ),
+            (
+                "minRecallQueryChars",
+                request.min_recall_query_chars.map(Into::into),
+            ),
+            (
+                "profileBudgetChars",
+                request.profile_budget_chars.map(Into::into),
+            ),
+            (
+                "autoRecallMaxItems",
+                request.auto_recall_max_items.map(Into::into),
+            ),
+            (
+                "autoRecallMaxChars",
+                request.auto_recall_max_chars.map(Into::into),
+            ),
+            (
+                "consolidationTurnThreshold",
+                request.consolidation_turn_threshold.map(Into::into),
+            ),
+            (
+                "consolidationIdleSecs",
+                request.consolidation_idle_secs.map(Into::into),
+            ),
+            (
+                "includeChannelSessions",
+                request.include_channel_sessions.map(Into::into),
+            ),
+            (
+                "exportMarkdownView",
+                request.export_markdown_view.map(Into::into),
+            ),
+        ],
     );
-    stage_field!(
-        request.max_changed_sessions,
-        max_changed_sessions,
-        "maxChangedSessions"
-    );
-    stage_field!(
-        request.min_conversation_chars,
-        min_conversation_chars,
-        "minConversationChars"
-    );
-    stage_field!(
-        request.max_context_age_days,
-        max_context_age_days,
-        "maxContextAgeDays"
-    );
-    stage_field!(
-        request.inject_project_memories_per_turn,
-        inject_project_memories_per_turn,
-        "injectProjectMemoriesPerTurn"
-    );
-    stage_field!(
-        request.max_injected_project_memories,
-        max_injected_project_memories,
-        "maxInjectedProjectMemories"
-    );
-    stage_field!(
+    apply_value_field(
+        &mut root,
+        "minProjectMemoryScore",
         request.min_project_memory_score,
-        min_project_memory_score,
-        "minProjectMemoryScore"
-    );
-    stage_field!(
-        request.max_injected_memory_chars,
-        max_injected_memory_chars,
-        "maxInjectedMemoryChars"
-    );
-    stage_field!(
-        request.min_recall_query_chars,
-        min_recall_query_chars,
-        "minRecallQueryChars"
-    );
-    stage_field!(
-        request.profile_budget_chars,
-        profile_budget_chars,
-        "profileBudgetChars"
-    );
-    stage_field!(
-        request.auto_recall_max_items,
-        auto_recall_max_items,
-        "autoRecallMaxItems"
-    );
-    stage_field!(
-        request.auto_recall_max_chars,
-        auto_recall_max_chars,
-        "autoRecallMaxChars"
-    );
-    stage_field!(
-        request.consolidation_turn_threshold,
-        consolidation_turn_threshold,
-        "consolidationTurnThreshold"
-    );
-    stage_field!(
-        request.consolidation_idle_secs,
-        consolidation_idle_secs,
-        "consolidationIdleSecs"
-    );
-    stage_field!(
-        request.include_channel_sessions,
-        include_channel_sessions,
-        "includeChannelSessions"
-    );
-    stage_field!(
-        request.export_markdown_view,
-        export_markdown_view,
-        "exportMarkdownView"
-    );
+    )
+    .map_err(|error| invalid_memory_config(error.to_string()))?;
+    apply_value_field(
+        &mut root,
+        "serviceAccessPolicy",
+        request.service_access_policy,
+    )
+    .map_err(|error| invalid_memory_config(error.to_string()))?;
 
     if let Some(model_patch) = request.consolidation_model {
-        let serialized =
-            apply_model_override_patch(&mut candidate.consolidation_model, model_patch);
-        root.insert("consolidationModel".to_owned(), serialized);
+        mutate_object_section(&mut root, "consolidationModel", |section| {
+            apply_model_override_patch(section, model_patch)
+        })?;
     }
     if let Some(model_patch) = request.profile_model {
-        let serialized = apply_model_override_patch(&mut candidate.profile_model, model_patch);
-        root.insert("profileModel".to_owned(), serialized);
+        mutate_object_section(&mut root, "profileModel", |section| {
+            apply_model_override_patch(section, model_patch)
+        })?;
     }
     if let Some(embed_patch) = request.embedding {
-        let serialized = apply_embedding_patch(&mut candidate.embedding, embed_patch);
-        root.insert("embedding".to_owned(), serialized);
-    }
-    if let Some(policy) = request.service_access_policy {
-        let serialized = serde_json::to_value(&policy)
-            .map_err(|error| invalid_memory_config(error.to_string()))?;
-        candidate.service_access_policy = policy;
-        root.insert("serviceAccessPolicy".to_owned(), serialized);
+        mutate_object_section(&mut root, "embedding", |section| {
+            apply_embedding_patch(section, embed_patch)
+        })?;
     }
 
+    let next_value = Value::Object(root);
+    let mut candidate = MemoryConfig::deserialize(&next_value)
+        .map_err(|error| invalid_memory_config(error.to_string()))?;
+    candidate.consolidation_model = candidate.consolidation_model.normalized();
+    candidate.profile_model = candidate.profile_model.normalized();
     candidate.validate()?;
-    *current = Value::Object(root);
+    *current = next_value;
 
     let final_enabled = request.enabled.unwrap_or(currently_enabled);
     let warning = (!final_enabled).then(|| {
