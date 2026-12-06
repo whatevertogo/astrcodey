@@ -1,4 +1,4 @@
-//! HTTP/SSE server binary (used by desktop sidecar and standalone HTTP hosting).
+//! HTTP/SSE and WebSocket ACP server binary (used by desktop sidecar and standalone HTTP hosting).
 
 #![windows_subsystem = "windows"]
 

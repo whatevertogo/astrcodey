@@ -4622,3 +4622,286 @@ async fn runtime_with_event_store(
         std::env::temp_dir(),
     ))
 }
+
+async fn spawn_http_server_for_ws(
+    server_app: Arc<ServerApp>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app_router(Arc::clone(&server_app));
+    let shutdown_token = server_app.runtime().shutdown_token().clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown_token.cancelled().await;
+            })
+            .await;
+    });
+    (addr, handle)
+}
+
+async fn send_ws_jsonrpc(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    payload: serde_json::Value,
+) {
+    use futures_util::SinkExt as _;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        payload.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn recv_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
+    use futures_util::StreamExt as _;
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for ACP WebSocket message")
+        .expect("ACP WebSocket stream ended unexpectedly")
+        .expect("ACP WebSocket read error");
+    let text = frame.into_text().expect("expected UTF-8 text frame");
+    serde_json::from_str(&text).expect("valid JSON-RPC frame")
+}
+
+#[tokio::test]
+async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
+    use agent_client_protocol::{
+        schema::ProtocolVersion,
+        v1::schema::{
+            ContentBlock, InitializeRequest, InitializeResponse, NewSessionRequest,
+            NewSessionResponse, PromptRequest, PromptResponse, SessionNotification, SessionUpdate,
+            StopReason, TextContent,
+        },
+    };
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let ws_url = format!("ws://{addr}/api/acp");
+
+    let (mut ws, _response) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // 1. Initialize over WebSocket
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": InitializeRequest::new(ProtocolVersion::V1),
+        }),
+    )
+    .await;
+    let init_msg = recv_ws_json(&mut ws).await;
+    assert_eq!(init_msg["id"], 1);
+    let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
+    assert_eq!(init.protocol_version, ProtocolVersion::V1);
+    assert_eq!(init.agent_info.as_ref().unwrap().name, "astrcode");
+
+    // 2. Create a session via ACP and confirm the HTTP API sees the exact same session
+    let cwd = std::env::temp_dir();
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": NewSessionRequest::new(cwd),
+        }),
+    )
+    .await;
+    let created_msg = recv_ws_json(&mut ws).await;
+    assert_eq!(created_msg["id"], 2);
+    let created: NewSessionResponse =
+        serde_json::from_value(created_msg["result"].clone()).unwrap();
+    let acp_session_id = created.session_id.to_string();
+
+    let sessions_resp = app_router(Arc::clone(&server_app))
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions_resp.status(), StatusCode::OK);
+    let listed: SessionListResponseDto =
+        serde_json::from_slice(&body_bytes(sessions_resp).await).unwrap();
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .any(|s| s.session_id == acp_session_id),
+        "ACP session {acp_session_id} should be visible on the shared HTTP server"
+    );
+
+    // 3. Submit a prompt and receive streaming session/update notifications + PromptResponse
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": PromptRequest::new(
+                created.session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new("hello over ws"))],
+            ),
+        }),
+    )
+    .await;
+
+    let mut streamed_text = String::new();
+    let prompt_response = loop {
+        let msg = recv_ws_json(&mut ws).await;
+        if msg.get("id").and_then(|v| v.as_i64()) == Some(3) {
+            break serde_json::from_value::<PromptResponse>(msg["result"].clone()).unwrap();
+        }
+        if msg.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+            let notif: SessionNotification = serde_json::from_value(msg["params"].clone()).unwrap();
+            if let SessionUpdate::AgentMessageChunk(chunk) = notif.update
+                && let ContentBlock::Text(text) = chunk.content
+            {
+                streamed_text.push_str(&text.text);
+            }
+        }
+    };
+    assert_eq!(prompt_response.stop_reason, StopReason::EndTurn);
+    assert_eq!(streamed_text, "hello from http");
+
+    // 4. Closing one ACP client must NOT shut down the shared server; a second client can connect
+    ws.close(None).await.unwrap();
+    drop(ws);
+
+    assert!(
+        !server_app.runtime().shutdown_token().is_cancelled(),
+        "disconnecting an ACP WebSocket client must not shut down the server"
+    );
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    send_ws_jsonrpc(
+        &mut ws2,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": InitializeRequest::new(ProtocolVersion::V1),
+        }),
+    )
+    .await;
+    let init2 = recv_ws_json(&mut ws2).await;
+    assert_eq!(init2["id"], 10);
+    assert!(init2.get("result").is_some());
+
+    server_app.shutdown().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn acp_websocket_enforces_origin_allowlist() {
+    use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
+    use tokio_tungstenite::tungstenite::{ClientRequestBuilder, Error as WsError, http::Uri};
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let uri: Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+
+    // Disallowed browser origin must be rejected before WebSocket upgrade
+    let evil_req =
+        ClientRequestBuilder::new(uri.clone()).with_header("Origin", "https://evil.example");
+    let err = tokio_tungstenite::connect_async(evil_req)
+        .await
+        .expect_err("disallowed Origin must be rejected");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status().as_u16(), 403),
+        other => panic!("expected HTTP 403 rejection, got {other:?}"),
+    }
+
+    // Allowed desktop origin must upgrade and speak ACP
+    let allowed_req = ClientRequestBuilder::new(uri).with_header("Origin", "tauri://localhost");
+    let (mut ws, _) = tokio_tungstenite::connect_async(allowed_req).await.unwrap();
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": InitializeRequest::new(ProtocolVersion::V1),
+        }),
+    )
+    .await;
+    let init = recv_ws_json(&mut ws).await;
+    assert_eq!(init["id"], 1);
+    assert!(init.get("result").is_some());
+
+    server_app.shutdown().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
+    use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let ws_url = format!("ws://{addr}/api/acp");
+
+    // Binary frame terminates that connection cleanly without affecting the server
+    let (mut bad_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    bad_ws
+        .send(Message::Binary(vec![0xff, 0xfe].into()))
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = bad_ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "binary frame should terminate ACP WebSocket"
+    );
+
+    // Subsequent connection works and closes cleanly when server shuts down
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": InitializeRequest::new(ProtocolVersion::V1),
+        }),
+    )
+    .await;
+    let init = recv_ws_json(&mut ws).await;
+    assert_eq!(init["id"], 1);
+
+    server_app.shutdown().await;
+    let shutdown_closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        shutdown_closed.is_ok(),
+        "server shutdown should close active ACP WebSocket connection"
+    );
+    let _ = server_handle.await;
+}

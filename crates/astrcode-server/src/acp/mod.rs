@@ -1,15 +1,15 @@
 //! ACP (Agent Client Protocol) server adapter.
 //!
-//! Bridges the ACP JSON-RPC protocol (over stdio) to astrcode's session command
-//! service and event bus. This module is purely a DTO-mapping boundary — no
-//! session-runtime types leak through.
+//! Bridges the ACP JSON-RPC protocol (over stdio or HTTP WebSocket) to astrcode's
+//! session command service and event bus. This module is purely a DTO-mapping
+//! boundary — no session-runtime types leak through.
 
 mod events;
 
 use std::{collections::HashSet, sync::Arc};
 
 use agent_client_protocol::{
-    Agent, ByteStreams, Client, Error,
+    Agent, ByteStreams, Client, ConnectTo, Error,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo, Dispatch, Responder,
@@ -29,16 +29,25 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::bootstrap::ServerApp;
 
-/// Run the ACP server, reading from stdin and writing to stdout.
+/// Serve a single ACP connection over any transport (stdio, WebSocket, or in-memory channel)
+/// against an already-owned [`ServerApp`].
 ///
-/// This function blocks until the connection is closed or an unrecoverable
-/// error occurs.
-pub async fn run_acp_server(server_app: Arc<ServerApp>) -> agent_client_protocol::Result<()> {
+/// Unlike [`run_acp_server`], closing this connection does not shut down `server_app`,
+/// allowing shared servers (such as HTTP/desktop sidecar) to accept multiple ACP clients
+/// concurrently. If `server_app`'s shutdown token is cancelled, the connection exits cleanly.
+pub async fn serve_acp_connection<T>(
+    server_app: Arc<ServerApp>,
+    transport: T,
+) -> agent_client_protocol::Result<()>
+where
+    T: ConnectTo<Agent>,
+{
     server_app.initialize().await;
     let event_bus = Arc::clone(server_app.event_bus());
     let session_commands = server_app.session_commands().clone();
+    let shutdown_token = server_app.runtime().shutdown_token().clone();
 
-    let result = Agent
+    let connection = Agent
         .v1()
         .name("astrcode")
         .on_receive_request(
@@ -115,11 +124,28 @@ pub async fn run_acp_server(server_app: Arc<ServerApp>) -> agent_client_protocol
             },
             agent_client_protocol::on_receive_dispatch!(),
         )
-        .connect_to(ByteStreams::new(
+        .connect_to(transport);
+
+    tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => Ok(()),
+        result = connection => result,
+    }
+}
+
+/// Run the standalone ACP server, reading from stdin and writing to stdout.
+///
+/// This function blocks until the connection is closed or an unrecoverable
+/// error occurs, then shuts down `server_app`.
+pub async fn run_acp_server(server_app: Arc<ServerApp>) -> agent_client_protocol::Result<()> {
+    let result = serve_acp_connection(
+        Arc::clone(&server_app),
+        ByteStreams::new(
             tokio::io::stdout().compat_write(),
             tokio::io::stdin().compat(),
-        ))
-        .await;
+        ),
+    )
+    .await;
     server_app.shutdown().await;
     result
 }
