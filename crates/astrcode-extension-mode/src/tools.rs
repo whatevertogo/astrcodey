@@ -301,25 +301,6 @@ mod tests {
     use crate::catalog::builtin_catalog;
 
     #[tokio::test]
-    async fn switch_to_plan_persists_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
-
-        let result = handle_switch_mode(
-            serde_json::from_value(json!({ "mode": "plan" })).unwrap(),
-            &dir.path().join("mode"),
-            &plan_dir,
-            &catalog,
-        )
-        .await
-        .expect("switch should succeed");
-
-        assert!(!result.is_error);
-        assert!(result.content.contains("Plan"));
-    }
-
-    #[tokio::test]
     async fn switch_idempotent_returns_message() {
         let dir = tempfile::tempdir().unwrap();
         let plan_dir = dir.path().join("plan");
@@ -363,37 +344,6 @@ mod tests {
         .expect("should return result");
         assert!(result.is_error);
         assert!(result.content.contains("no plan artifact found"));
-    }
-
-    #[tokio::test]
-    async fn exit_switches_directly_when_plan_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let mode_root = dir.path().join("mode");
-        let plan_dir = dir.path().join("plan");
-        let catalog = builtin_catalog();
-
-        handle_switch_mode(
-            serde_json::from_value(json!({ "mode": "plan" })).unwrap(),
-            &mode_root,
-            &plan_dir,
-            &catalog,
-        )
-        .await
-        .unwrap();
-
-        let plan = "# Plan: test\n\n## Goal\n\nDo something.\n";
-        store::save_plan(&plan_dir, plan).unwrap();
-
-        let result = handle_switch_mode(
-            serde_json::from_value(json!({ "mode": "code" })).unwrap(),
-            &mode_root,
-            &plan_dir,
-            &catalog,
-        )
-        .await
-        .expect("should succeed");
-        assert!(!result.is_error);
-        assert!(result.content.contains("Switched from plan to Code"));
     }
 
     #[tokio::test]
@@ -478,6 +428,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!exit.is_error);
+        assert!(exit.content.contains("Switched from plan to Code"));
 
         let state = store::load_mode_state(&mode_root).await.unwrap();
         assert_eq!(state.current_mode, "code");

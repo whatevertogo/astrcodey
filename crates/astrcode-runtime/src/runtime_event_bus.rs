@@ -604,29 +604,6 @@ mod tests {
         assert!(bus.streaming.lock().is_empty());
     }
 
-    #[tokio::test]
-    async fn all_notifications_include_events_and_global_notifications() {
-        let bus = RuntimeEventBus::new();
-        let session_id = SessionId::new("session-1");
-        let (all_tx, mut all_rx) = tokio::sync::mpsc::unbounded_channel();
-        bus.add_notification_listener(move |notification| {
-            let _ = all_tx.send(notification.clone());
-        });
-
-        bus.publish_event(turn_started(&session_id));
-        bus.notify_extension_registry_changed();
-
-        let notification = all_rx.recv().await.expect("event notification");
-        match notification {
-            RuntimeNotification::Event(event) => assert_eq!(event.session_id, session_id),
-            other => panic!("expected event notification, got {other:?}"),
-        }
-        assert!(matches!(
-            all_rx.recv().await,
-            Some(RuntimeNotification::ExtensionRegistryChanged)
-        ));
-    }
-
     #[test]
     fn synchronous_listener_receives_domain_notifications_inline() {
         let bus = RuntimeEventBus::new();

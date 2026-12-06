@@ -169,11 +169,6 @@ impl TextDeltaAccumulator {
         Some(fragment.to_string())
     }
 
-    #[cfg(test)]
-    pub(crate) fn accumulated(&self) -> &str {
-        &self.accumulated
-    }
-
     pub(crate) fn into_accumulated(self) -> String {
         self.accumulated
     }
@@ -915,7 +910,7 @@ mod tests {
         assert_eq!(accumulated.push("The user"), Some(" user".into()));
         assert_eq!(accumulated.push("The user"), None);
         assert_eq!(accumulated.push(" asks"), Some(" asks".into()));
-        assert_eq!(accumulated.accumulated(), "The user asks");
+        assert_eq!(accumulated.into_accumulated(), "The user asks");
     }
 
     #[test]
@@ -925,7 +920,7 @@ mod tests {
         assert_eq!(accumulated.push("ab"), Some("ab".into()));
         assert_eq!(accumulated.push("cd"), Some("cd".into()));
         assert_eq!(accumulated.push("ab"), Some("ab".into()));
-        assert_eq!(accumulated.accumulated(), "abcdab");
+        assert_eq!(accumulated.into_accumulated(), "abcdab");
     }
 
     #[test]

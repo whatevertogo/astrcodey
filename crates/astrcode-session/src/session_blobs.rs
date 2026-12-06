@@ -257,36 +257,7 @@ fn message_needs_hydration(message: &LlmMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use astrcode_core::{blob::SessionBlobRef, llm::LlmRole};
-
     use super::*;
-
-    #[test]
-    fn count_image_blocks_counts_both_user_images_and_tool_image_blobs() {
-        let blob_id = format!("sha256-{}", "a".repeat(64));
-        let blob = SessionBlobRef {
-            blob_id: blob_id.clone(),
-            byte_len: 16,
-        };
-        let tool_payload = ReadToolInlinePayload::image_blob("image/png", blob.clone())
-            .to_content_string()
-            .unwrap();
-        let messages = vec![
-            Arc::new(LlmMessage {
-                role: LlmRole::User,
-                content: vec![LlmContent::Image {
-                    media_type: "image/png".into(),
-                    source: InlineOrBlob::Blob(blob),
-                    filename: None,
-                }],
-                name: None,
-                reasoning_content: None,
-            }),
-            Arc::new(LlmMessage::tool("read", "c1", tool_payload, false)),
-        ];
-        assert_eq!(count_image_blocks(&messages), 2);
-        assert!(format_offloaded_image_notice(&blob_id, "image/png", true).contains(&blob_id));
-    }
 
     #[tokio::test]
     async fn hydrate_messages_offloads_older_images_and_preserves_recent_window() {

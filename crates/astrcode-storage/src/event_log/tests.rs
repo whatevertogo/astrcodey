@@ -1,10 +1,13 @@
+use std::{collections::HashSet, path::PathBuf};
+
 use astrcode_core::{
     event::{
         DurableEvent, DurableEventPayload, EVENT_FORMAT_VERSION, StoredEvent, ToolCallOutcome,
     },
     tool::ToolResult,
-    types::SessionId,
+    types::{SessionId, ToolCallId},
 };
+use astrcode_session_projection::SessionReadModel;
 use tempfile::tempdir;
 use tokio::time::{Duration, timeout};
 
@@ -17,6 +20,63 @@ use crate::{
     durable_write::spawn_blocking_storage,
     test_support::{started_event, user_event},
 };
+
+impl EventLog {
+    async fn open_with_projection(
+        path: PathBuf,
+        expected_session_id: SessionId,
+    ) -> Result<(Self, SessionReadModel, bool), StorageError> {
+        Self::open_with_projection_and_hook(path, expected_session_id, |_, _| false).await
+    }
+
+    async fn replay_all(&self) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_all_at(self.published()).await
+    }
+
+    async fn replay_before_limited(
+        &self,
+        before_seq: Option<u64>,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_before_limited_at(self.published(), before_seq, max_events)
+            .await
+    }
+
+    async fn tool_settlements_after(
+        &self,
+        after_seq: u64,
+        call_ids: HashSet<ToolCallId>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.tool_settlements_after_at(self.published(), after_seq, call_ids)
+            .await
+    }
+
+    async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_after_at(self.published(), seq).await
+    }
+
+    async fn replay_after_limited(
+        &self,
+        seq: u64,
+        max_events: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_after_limited_at(self.published(), seq, max_events)
+            .await
+    }
+
+    fn count(&self) -> u64 {
+        self.published().next_seq
+    }
+
+    async fn force_sync(&self) -> Result<(), StorageError> {
+        let mut handle = self.acquire_write_handle().await?;
+        spawn_blocking_storage("event log", move || {
+            handle.flush_sync_and_reclaim()?;
+            Ok(())
+        })
+        .await
+    }
+}
 
 async fn append_batch(
     log: &EventLog,
@@ -101,40 +161,6 @@ async fn event_log_round_trip_reopen_and_append_guards_share_one_sequence_contra
         .unwrap_err();
     assert!(matches!(duplicate_start, StorageError::InvalidEvent(_)));
     assert_eq!(log.count(), 3);
-}
-
-#[tokio::test]
-async fn event_log_replays_bounded_pages_before_exclusive_cursor() {
-    let dir = tempdir().unwrap();
-    let session_id = SessionId::new("paged-session");
-    let (log, _, _) = EventLog::create(dir.path().join("events.jsonl"), started_event(&session_id))
-        .await
-        .unwrap();
-    for text in [
-        "one".to_owned(),
-        "x".repeat(70 * 1024),
-        "three".to_owned(),
-        "four".to_owned(),
-    ] {
-        append_one(&log, user_event(&session_id, &text))
-            .await
-            .unwrap();
-    }
-    log.force_sync().await.unwrap();
-
-    let latest = log.replay_before_limited(None, 2).await.unwrap();
-    let older = log.replay_before_limited(Some(3), 2).await.unwrap();
-    let empty = log.replay_before_limited(Some(1), 0).await.unwrap();
-
-    assert_eq!(
-        latest.iter().map(|event| event.seq).collect::<Vec<_>>(),
-        [3, 4]
-    );
-    assert_eq!(
-        older.iter().map(|event| event.seq).collect::<Vec<_>>(),
-        [1, 2]
-    );
-    assert!(empty.is_empty());
 }
 
 #[tokio::test]

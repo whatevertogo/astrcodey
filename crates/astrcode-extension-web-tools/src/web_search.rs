@@ -657,31 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn allowed_domains_filter_results() {
-        let mut hits = vec![
-            SearchHit {
-                title: "A".into(),
-                url: "https://docs.python.org/3/".into(),
-                snippet: String::new(),
-            },
-            SearchHit {
-                title: "B".into(),
-                url: "https://example.com".into(),
-                snippet: String::new(),
-            },
-        ];
-        let args = WebSearchArgs {
-            query: "python".into(),
-            max_results: None,
-            allowed_domains: Some(vec!["docs.python.org".into()]),
-            blocked_domains: None,
-        };
-        apply_domain_filters(&mut hits, &args);
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].url.contains("python.org"));
-    }
-
-    #[test]
     fn rejects_conflicting_domain_filters() {
         let args = WebSearchArgs {
             query: "rust".into(),

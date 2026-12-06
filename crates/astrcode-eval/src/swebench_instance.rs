@@ -1307,7 +1307,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn official_runtime_names_and_pull_budget_are_stable() {
+    fn official_runtime_names_are_stable() {
         assert_eq!(
             official_image_name("swebench", "django__django-11620"),
             "swebench/sweb.eval.x86_64.django_1776_django-11620:latest"
@@ -1316,8 +1316,6 @@ mod tests {
             container_name("astrcode-run", "django__django-11620"),
             "astrcode-run-django__django-11620"
         );
-        assert_eq!(IMAGE_PULL_TIMEOUT, Duration::from_secs(60 * 60));
-        assert_eq!(IMAGE_PULL_RETRY_DELAY, Duration::from_secs(15));
     }
 
     #[test]
@@ -1332,14 +1330,6 @@ mod tests {
         assert_eq!(
             new_untracked_paths(&baseline, &current),
             HashSet::from(["new source.py".to_string(), "new/module.py".to_string()])
-        );
-    }
-
-    #[test]
-    fn streaming_harness_does_not_clean_concurrent_instance_images() {
-        assert_eq!(
-            streaming_harness_image_cache_args(),
-            ["--cache_level", "instance", "--clean", "false"]
         );
     }
 

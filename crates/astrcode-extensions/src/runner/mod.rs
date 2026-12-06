@@ -1573,11 +1573,6 @@ impl ExtensionRunner {
         Arc::clone(&self.bindings.read().session_ops)
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn count(&self) -> usize {
-        self.registry.extensions.read().await.len()
-    }
-
     /// 为后续启动的扩展绑定启动阶段自定义事件通道。
     ///
     /// 该通道不属于某个 session；宿主负责决定如何消费这些进程级事件。

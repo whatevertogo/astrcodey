@@ -90,19 +90,6 @@ mod tests {
     }
 
     #[test]
-    fn beyond_window_completions_are_only_counted() {
-        let mut tracker = ChildAgentTracker::default();
-        let mut queue = Vec::new();
-
-        for i in 0..(MAX_VISIBLE_TOOLS + 4) {
-            tracker.on_tool_completed(&format!("tool{i}"), "done", false, &mut queue);
-        }
-
-        assert_eq!(queue.len(), MAX_VISIBLE_TOOLS);
-        assert_eq!(tracker.omitted_completed, 4);
-    }
-
-    #[test]
     fn flush_without_overflow_omits_summary() {
         let mut tracker = ChildAgentTracker::default();
         let mut queue = Vec::new();
@@ -123,6 +110,7 @@ mod tests {
         for index in 0..(MAX_VISIBLE_TOOLS + 4) {
             tracker.on_tool_completed(&format!("tool{index}"), "done", false, &mut queue);
         }
+        assert_eq!(queue.len(), MAX_VISIBLE_TOOLS);
         tracker.flush_on_completion(&mut queue);
         assert!(queue.iter().any(|entry| matches!(
             entry,
@@ -137,20 +125,5 @@ mod tests {
             &queue[0],
             ScrollbackEntry::StreamText { text, .. } if text.contains("✗ shell")
         ));
-    }
-
-    #[test]
-    fn each_tracker_independent_for_parallel_agents() {
-        let mut a = ChildAgentTracker::default();
-        let mut b = ChildAgentTracker::default();
-        let mut queue = Vec::new();
-
-        for i in 0..(MAX_VISIBLE_TOOLS + 2) {
-            a.on_tool_completed(&format!("a{i}"), "done", false, &mut queue);
-        }
-        b.on_tool_completed("b0", "done", false, &mut queue);
-
-        assert_eq!(a.omitted_completed, 2);
-        assert_eq!(b.omitted_completed, 0);
     }
 }

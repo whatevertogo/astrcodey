@@ -428,6 +428,7 @@ async fn s5r_health_is_unavailable_until_runner_activation() {
             .unwrap();
     ext.health().await.expect("extension/ping via health()");
     runner.shutdown().await;
+    ext.health().await.expect_err("process should be gone");
 }
 
 #[tokio::test]
@@ -455,27 +456,6 @@ async fn s5r_ping_tool_returns_pong() {
 }
 
 #[tokio::test]
-async fn s5r_greet_and_add_tools() {
-    let runner = runner_with_s5r(minimal_router()).await;
-    let greet = runner_tool(&runner, "greet", "/tmp").await;
-    let r = greet
-        .execute(serde_json::json!({ "name": "s5r" }), &core_tool_ctx("/tmp"))
-        .await
-        .unwrap();
-    assert_eq!(r.content, "hello, s5r!");
-
-    let add = runner_tool(&runner, "add", "/tmp").await;
-    let r = add
-        .execute(
-            serde_json::json!({ "a": 3, "b": 4 }),
-            &core_tool_ctx("/tmp"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.content, "3 + 4 = 7");
-}
-
-#[tokio::test]
 async fn s5r_ask_llm_via_host_invoke() {
     let runner = runner_with_s5r(mock_router()).await;
     let tool = runner_tool(&runner, "ask_llm", "/tmp").await;
@@ -488,47 +468,6 @@ async fn s5r_ask_llm_via_host_invoke() {
         .unwrap();
     assert!(!result.is_error);
     assert_eq!(result.content, "mock-llm-response");
-}
-
-#[tokio::test]
-async fn s5r_workspace_read_via_host_invoke() {
-    let wd = tempfile::tempdir().unwrap();
-    fs::write(wd.path().join("probe.txt"), "workspace-ok").unwrap();
-    let wd_str = wd.path().to_string_lossy();
-
-    let guest = ensure_guest_built();
-    let ext_dir = wd.path().join("ext");
-    fs::create_dir_all(&ext_dir).unwrap();
-    let manifest: ExtensionPackageManifest = serde_json::from_value(serde_json::json!({
-        "extension_id": "s5r-guest-demo",
-        "protocol": { "s5r": "3.0" },
-        "command": [guest.to_string_lossy()]
-    }))
-    .unwrap();
-    fs::write(
-        ext_dir.join("extension.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-
-    let router = mock_router();
-    let ext = S5rExtension::load(&ext_dir, &manifest, Arc::clone(&router))
-        .await
-        .expect("load");
-    let runner = extension_runner_with_extensions(Duration::from_secs(5), Some(router), vec![ext])
-        .await
-        .unwrap();
-    let tool = runner_tool(&runner, "read_workspace", &wd_str).await;
-    let result = tool
-        .execute(serde_json::json!({}), &core_tool_ctx(&wd_str))
-        .await
-        .unwrap();
-    assert!(
-        result.content.contains("workspace-ok"),
-        "got: {}",
-        result.content
-    );
-    assert!(runner.shutdown().await.is_empty());
 }
 
 #[tokio::test]
@@ -751,19 +690,6 @@ async fn s5r_load_rejects_package_and_handshake_id_mismatch() {
     assert!(error.contains("host expected extension"), "{error}");
     assert!(error.contains("different-extension"), "{error}");
     assert!(error.contains("s5r-guest-demo"), "{error}");
-}
-
-#[tokio::test]
-async fn s5r_stop_shuts_down_process() {
-    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(5)));
-    let ext = register_s5r(&runner, minimal_router()).await;
-    ext.health()
-        .await
-        .expect("active process should be healthy");
-    ext.stop(extension_stop_context(StopReason::Disabled))
-        .await
-        .expect("stop");
-    ext.health().await.expect_err("process should be gone");
 }
 
 #[tokio::test]

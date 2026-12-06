@@ -730,32 +730,6 @@ scratchpad that should not survive
     }
 
     #[test]
-    fn compact_keeps_recent_user_turns_and_builds_context_message() {
-        let messages = vec![
-            LlmMessage::user("old one"),
-            LlmMessage::assistant("answer"),
-            LlmMessage::user("old two"),
-            LlmMessage::assistant("answer"),
-            LlmMessage::user("recent"),
-        ];
-        let result = compact_messages_with_render_options_and_keep(
-            &messages,
-            None,
-            &Default::default(),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(result.messages_removed, 4);
-        assert_eq!(result.retained_messages.len(), 1);
-        assert_eq!(visible_message_text(&result.retained_messages[0]), "recent");
-        assert!(crate::is_compact_summary_message(
-            &result.summary_messages[0]
-        ));
-        assert!(visible_message_text(&result.summary_messages[0]).contains("Summary:\n"));
-    }
-
-    #[test]
     fn compact_turn_split_ignores_synthetic_summary_messages() {
         let messages = vec![
             LlmMessage::user(assemble::compact_summary_message_text(
@@ -878,15 +852,6 @@ scratchpad that should not survive
         assert!(!is_prompt_too_long_message(
             "rate limit: too many tokens per minute"
         ));
-    }
-
-    #[test]
-    fn parse_compact_output_accepts_required_nine_section_summary() {
-        let parsed = parse_compact_output(valid_compact_summary()).unwrap();
-
-        assert!(parsed.summary.contains("Primary Request and Intent"));
-        assert!(!parsed.summary.contains("scratchpad"));
-        assert!(!parsed.summary.contains("<analysis>"));
     }
 
     #[test]

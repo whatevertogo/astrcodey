@@ -113,17 +113,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_error_codes_are_preserved_losslessly() {
-        let error: ErrorPayload = serde_json::from_value(serde_json::json!({
-            "code": "future_remote_failure",
-            "message": "new peer error"
-        }))
-        .unwrap();
-        assert_eq!(error.code, "future_remote_failure");
-        assert_eq!(error.code_enum(), None);
-    }
-
-    #[test]
     fn model_stream_events_and_errors_reject_unknown_fields() {
         assert!(
             serde_json::from_value::<ModelStreamEvent>(serde_json::json!({

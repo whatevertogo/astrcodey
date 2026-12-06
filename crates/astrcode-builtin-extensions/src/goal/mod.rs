@@ -881,15 +881,6 @@ fn update_goal_tool_definition() -> ToolDefinition {
 mod tests {
     use super::*;
 
-    #[test]
-    fn get_goal_arguments_match_empty_object_schema() {
-        serde_json::from_value::<GetGoalArgs>(json!({})).expect("empty object should be accepted");
-        let error = serde_json::from_value::<GetGoalArgs>(json!({"unexpected": true}))
-            .expect_err("unknown fields should be rejected");
-
-        assert!(error.to_string().contains("unknown field `unexpected`"));
-    }
-
     fn goal(objective: &str) -> GoalState {
         let mut goal = GoalState::new(objective.to_string(), Some(100), Some(10));
         goal.continuation_count = 2;

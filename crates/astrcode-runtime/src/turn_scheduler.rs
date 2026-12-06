@@ -214,11 +214,6 @@ const ABORT_WAIT_POLL_MS: u64 = 50;
 const ABORT_WAIT_EXTRA_MS: u64 = 500;
 const FINALIZATION_RETRY_INITIAL_MS: u64 = 100;
 const FINALIZATION_RETRY_MAX_MS: u64 = 5_000;
-#[cfg(any(test, feature = "testing"))]
-pub(crate) enum CompletedRecycleOutcome {
-    Recycled,
-    StaleCompletion,
-}
 
 #[derive(Clone)]
 pub struct TurnScheduler {

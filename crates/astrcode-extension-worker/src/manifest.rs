@@ -695,16 +695,6 @@ mod tests {
                 Ok(ToolDiscovery::default())
             }
         }
-        #[async_trait::async_trait]
-        impl CommandDiscoveryHandler for DiscoveryHandler {
-            async fn discover(
-                &self,
-                _ctx: CommandDiscoveryContext,
-            ) -> Result<CommandDiscovery, astrcode_extension_sdk::extension::ExtensionError>
-            {
-                Ok(CommandDiscovery::default())
-            }
-        }
 
         struct UnsupportedExt;
         impl Extension for UnsupportedExt {
@@ -723,6 +713,5 @@ mod tests {
                 .code_enum(),
             Some(WireErrorCode::Unsupported)
         );
-        let _ = json!({});
     }
 }

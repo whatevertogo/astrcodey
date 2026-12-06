@@ -421,18 +421,8 @@ impl FileSystemSessionRepository {
     }
 
     #[cfg(test)]
-    pub(crate) fn cached_hot_session_count(&self) -> usize {
-        self.sessions.read().len()
-    }
-
-    #[cfg(test)]
     pub(crate) fn catalog_reconcile_run_count(&self) -> usize {
         self.catalog_reconcile_runs.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn evict_cold_sessions_for_test(&self) {
-        self.evict_cold_sessions(None).await;
     }
 
     /// 按容量上限（LRU）与空闲 TTL 驱逐已落盘且无活跃引用的冷 `SessionMeta`，释放内存与

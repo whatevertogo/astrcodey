@@ -14,7 +14,7 @@ pub use crate::{
     turn_registry::TurnRegistry,
     turn_scheduler::{
         DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
-        SessionExecutionView, StartedExecution, TurnScheduleError, TurnScheduler,
+        StartedExecution, TurnScheduleError, TurnScheduler,
     },
 };
 
@@ -94,56 +94,12 @@ pub fn session_started_event_for_test(
     )
 }
 
-pub fn child_session_started_event_for_test(
-    session_id: astrcode_core::types::SessionId,
-    working_dir: impl Into<String>,
-    model_id: impl Into<String>,
-    parent_session_id: astrcode_core::types::SessionId,
-) -> astrcode_core::event::DurableEvent {
-    let mut event = session_started_event_for_test(session_id, working_dir, model_id);
-    let astrcode_core::event::DurableEventPayload::SessionStarted(started) = &mut event.payload
-    else {
-        unreachable!("test session event is always SessionStarted");
-    };
-    started.parent = Some(astrcode_core::event::ParentSessionRef {
-        session_id: parent_session_id,
-    });
-    event
-}
-
 pub fn assemble_session_runtime_services_for_test(
     llm: std::sync::Arc<dyn astrcode_core::llm::LlmProvider>,
     effective: astrcode_core::config::EffectiveConfig,
     extension_runner: std::sync::Arc<astrcode_extensions::runner::ExtensionRunner>,
 ) -> std::sync::Arc<astrcode_session::SessionRuntimeServices> {
     crate::config_manager::assemble_session_runtime_services(llm, effective, extension_runner)
-}
-
-pub async fn recycle_completed_session_for_test(
-    scheduler: &TurnScheduler,
-    session_id: &astrcode_core::types::SessionId,
-    turn_id: &astrcode_core::types::TurnId,
-) -> Result<bool, TurnScheduleError> {
-    scheduler
-        .recycle_completed_session(session_id, turn_id, None)
-        .await
-        .map(|outcome| {
-            matches!(
-                outcome,
-                crate::turn_scheduler::CompletedRecycleOutcome::Recycled
-            )
-        })
-}
-
-pub async fn release_completed_execution_for_test(
-    scheduler: &TurnScheduler,
-    session_id: &astrcode_core::types::SessionId,
-    turn_id: &astrcode_core::types::TurnId,
-    finalization: Option<&astrcode_session::TurnFinalization>,
-) {
-    scheduler
-        .release_completed_execution(session_id, turn_id, finalization)
-        .await;
 }
 
 pub async fn finish_and_watch_next_for_test(
@@ -194,13 +150,6 @@ pub async fn cleanup_execution_for_test(
     session_id: &astrcode_core::types::SessionId,
 ) {
     scheduler.cleanup_execution(session_id).await;
-}
-
-pub async fn execution_view_for_test(
-    scheduler: &TurnScheduler,
-    session_id: &astrcode_core::types::SessionId,
-) -> Result<SessionExecutionView, TurnScheduleError> {
-    scheduler.execution_view(session_id).await
 }
 
 pub fn pause_next_completion_guard_registration_for_test(

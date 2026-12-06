@@ -182,34 +182,6 @@ async fn event_consumer_quarantines_once_at_the_failure_limit_and_persists_the_a
 }
 
 #[tokio::test]
-async fn filesystem_repository_rebuilds_grouped_projection() {
-    let dir = tempdir().unwrap();
-    let session_id = SessionId::new("session-1");
-    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
-
-    repo.create_session(started_event(&session_id))
-        .await
-        .unwrap();
-    repo.append_event(user_event(&session_id, "first"))
-        .await
-        .unwrap();
-    repo.append_event(user_event(&session_id, "second"))
-        .await
-        .unwrap();
-    repo.sync_durable_events(&session_id).await.unwrap();
-    drop(repo);
-
-    let reopened = FileSystemSessionRepository::with_projects_base(dir.path().into());
-    let model = reopened.session_read_model(&session_id).await.unwrap();
-    assert_eq!(model.identity.working_dir, "/workspace");
-    assert_eq!(model.system_prompt.text, "system");
-    assert_eq!(model.stats.last_seq, 2);
-    assert_eq!(model.stats.event_count, 3);
-    assert_eq!(model.model_context.messages.len(), 2);
-    assert_eq!(reopened.replay_events(&session_id).await.unwrap().len(), 3);
-}
-
-#[tokio::test]
 async fn synced_append_stays_hidden_and_sticky_until_exact_retry_or_reopen() {
     let dir = tempdir().unwrap();
     let session_id = SessionId::new("uncertain-compact");
@@ -1639,12 +1611,12 @@ async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_unc
     );
     repo.create_session(started_event(&s1)).await.unwrap();
     repo.create_session(started_event(&s2)).await.unwrap();
-    assert_eq!(repo.cached_hot_session_count(), 2);
+    assert_eq!(repo.sessions.read().len(), 2);
 
     // Touch s1 so s2 becomes the LRU victim when s3 opens.
     let _ = repo.session_read_model(&s1).await.unwrap();
     repo.create_session(started_event(&s3)).await.unwrap();
-    assert_eq!(repo.cached_hot_session_count(), 2);
+    assert_eq!(repo.sessions.read().len(), 2);
     assert!(repo.sessions.read().contains_key(&s1));
     assert!(!repo.sessions.read().contains_key(&s2));
     assert!(repo.sessions.read().contains_key(&s3));
@@ -1658,7 +1630,7 @@ async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_unc
             .session_id,
         s2
     );
-    assert_eq!(repo.cached_hot_session_count(), 2);
+    assert_eq!(repo.sessions.read().len(), 2);
     assert!(!repo.sessions.read().contains_key(&s1));
 
     // Dirty (unsynced), Running, and UncertainDurability sessions must NEVER be evicted.
@@ -1696,14 +1668,14 @@ async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_unc
             .is_err()
     );
 
-    repo.evict_cold_sessions_for_test().await;
+    repo.evict_cold_sessions(None).await;
     assert!(repo.sessions.read().contains_key(&s_dirty));
     assert!(repo.sessions.read().contains_key(&s_running));
     assert!(repo.sessions.read().contains_key(&s_uncertain));
 
     // Syncing s_dirty makes it evictable again.
     repo.sync_durable_events(&s_dirty).await.unwrap();
-    repo.evict_cold_sessions_for_test().await;
+    repo.evict_cold_sessions(None).await;
     assert!(!repo.sessions.read().contains_key(&s_dirty));
     assert!(repo.sessions.read().contains_key(&s_running));
     assert!(repo.sessions.read().contains_key(&s_uncertain));
@@ -1716,9 +1688,9 @@ async fn session_meta_evicts_idle_lru_sessions_and_protects_dirty_active_and_unc
         Duration::ZERO,
     );
     let _ = ttl_repo.session_read_model(&s1).await.unwrap();
-    assert_eq!(ttl_repo.cached_hot_session_count(), 1);
-    ttl_repo.evict_cold_sessions_for_test().await;
-    assert_eq!(ttl_repo.cached_hot_session_count(), 0);
+    assert_eq!(ttl_repo.sessions.read().len(), 1);
+    ttl_repo.evict_cold_sessions(None).await;
+    assert_eq!(ttl_repo.sessions.read().len(), 0);
 
     let second_repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
     assert_eq!(

@@ -255,7 +255,7 @@ impl TestSessionBuilder {
     }
 }
 
-pub fn effective_config(context: ContextSettings) -> EffectiveConfig {
+fn effective_config(context: ContextSettings) -> EffectiveConfig {
     let llm = LlmSettings {
         provider_kind: "mock".into(),
         base_url: String::new(),

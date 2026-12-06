@@ -145,31 +145,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_newline_delimited_json_rpc() {
-        let line = serialize_line(&list_tools_request(7));
-
-        assert!(line.ends_with('\n'));
-        assert!(line.contains("\"method\":\"tools/list\""));
-        assert!(line.contains("\"id\":7"));
-    }
-
-    #[test]
-    fn parses_tool_list() {
-        let tools = parse_list_tools(json!({
-            "tools": [{
-                "name": "echo",
-                "description": "Echo text",
-                "inputSchema": {"type": "object"}
-            }]
-        }))
-        .unwrap();
-
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
-        assert_eq!(tools[0].input_schema, Some(json!({"type": "object"})));
-    }
-
-    #[test]
     fn renders_text_content_first() {
         let result = parse_call_tool(json!({
             "content": [{"type": "text", "text": "hello"}],

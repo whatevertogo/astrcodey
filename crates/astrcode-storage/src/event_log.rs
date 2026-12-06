@@ -1653,14 +1653,6 @@ impl EventLog {
         Ok((Self::from_parts(state, offsets), model, indexed))
     }
 
-    #[cfg(test)]
-    pub(crate) async fn open_with_projection(
-        path: PathBuf,
-        expected_session_id: SessionId,
-    ) -> Result<(Self, SessionReadModel, bool), StorageError> {
-        Self::open_with_projection_and_hook(path, expected_session_id, |_, _| false).await
-    }
-
     /// 纯只读重放事件日志（支持 `.jsonl` 与压缩后的 `.jsonl.zst`）。
     ///
     /// 不需要写权限也不调用 `sync_all()`，适合外部评测/审计进程读取其他进程正在持有的
@@ -1981,61 +1973,6 @@ impl EventLog {
             );
         }
         self.readers.close_and_drain().await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn replay_all(&self) -> Result<Vec<StoredEvent>, StorageError> {
-        self.replay_all_at(self.published()).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn replay_before_limited(
-        &self,
-        before_seq: Option<u64>,
-        max_events: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.replay_before_limited_at(self.published(), before_seq, max_events)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn tool_settlements_after(
-        &self,
-        after_seq: u64,
-        call_ids: HashSet<ToolCallId>,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.tool_settlements_after_at(self.published(), after_seq, call_ids)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn replay_after(&self, seq: u64) -> Result<Vec<StoredEvent>, StorageError> {
-        self.replay_after_at(self.published(), seq).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn replay_after_limited(
-        &self,
-        seq: u64,
-        max_events: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.replay_after_limited_at(self.published(), seq, max_events)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) fn count(&self) -> u64 {
-        self.published().next_seq
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn force_sync(&self) -> Result<(), StorageError> {
-        let mut handle = self.acquire_write_handle().await?;
-        spawn_blocking_storage("event log", move || {
-            handle.flush_sync_and_reclaim()?;
-            Ok(())
-        })
-        .await
     }
 
     #[cfg(any(test, feature = "testing"))]

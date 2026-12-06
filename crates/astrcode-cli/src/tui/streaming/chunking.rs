@@ -54,11 +54,6 @@ impl AdaptiveChunkingPolicy {
         }
     }
 
-    #[cfg(test)]
-    fn mode(&self) -> ChunkingMode {
-        self.mode
-    }
-
     /// Decide how many lines to drain given current queue state.
     pub(crate) fn decide(
         &mut self,
@@ -149,7 +144,7 @@ mod tests {
         let now = Instant::now();
         let plan = policy.decide(3, Some(Duration::from_millis(10)), now);
         assert!(matches!(plan, DrainPlan::Single));
-        assert_eq!(policy.mode(), ChunkingMode::Smooth);
+        assert_eq!(policy.mode, ChunkingMode::Smooth);
     }
 
     #[test]
@@ -158,7 +153,7 @@ mod tests {
         let now = Instant::now();
         let plan = policy.decide(ENTER_QUEUE_DEPTH, Some(Duration::from_millis(10)), now);
         assert!(matches!(plan, DrainPlan::Batch(_)));
-        assert_eq!(policy.mode(), ChunkingMode::CatchUp);
+        assert_eq!(policy.mode, ChunkingMode::CatchUp);
     }
 
     #[test]
@@ -175,9 +170,9 @@ mod tests {
         let now = Instant::now();
         // Force into CatchUp.
         policy.decide(SEVERE_QUEUE_DEPTH, None, now);
-        assert_eq!(policy.mode(), ChunkingMode::CatchUp);
+        assert_eq!(policy.mode, ChunkingMode::CatchUp);
         // Empty queue resets.
         policy.decide(0, None, now);
-        assert_eq!(policy.mode(), ChunkingMode::Smooth);
+        assert_eq!(policy.mode, ChunkingMode::Smooth);
     }
 }

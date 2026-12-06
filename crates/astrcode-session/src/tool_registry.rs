@@ -64,14 +64,6 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
-    #[cfg(test)]
-    pub(crate) fn list_definitions(&self) -> Vec<ToolDefinition> {
-        self.tools
-            .values()
-            .map(|entry| entry.definition.clone())
-            .collect()
-    }
-
     pub(crate) fn list_tool_snapshots(&self) -> Vec<crate::deferred_tools::ToolSnapshot> {
         self.tools
             .values()
@@ -453,28 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn list_definitions_is_sorted_by_tool_name() {
-        let mut registry = ToolRegistry::new();
-        registry
-            .register(Arc::new(NamedTool("zeta", ExecutionMode::Sequential)))
-            .unwrap();
-        registry
-            .register(Arc::new(NamedTool("alpha", ExecutionMode::Sequential)))
-            .unwrap();
-        registry
-            .register(Arc::new(NamedTool("middle", ExecutionMode::Sequential)))
-            .unwrap();
-
-        let names = registry
-            .list_definitions()
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect::<Vec<_>>();
-
-        assert_eq!(names, ["alpha", "middle", "zeta"]);
-    }
-
-    #[test]
     fn duplicate_tool_registration_is_rejected_without_replacing_the_original() {
         let mut registry = ToolRegistry::new();
         registry
@@ -530,16 +500,15 @@ mod tests {
         let without_shell = registry.filtered(&SessionToolSelection::All {
             except: vec!["shell".into()],
         });
-        let without_shell_defs = without_shell.list_definitions();
-        assert!(!without_shell_defs.iter().any(|d| d.name == "shell"));
-        assert!(without_shell_defs.iter().any(|d| d.name == "read"));
+        assert!(!without_shell.contains("shell"));
+        assert!(without_shell.contains("read"));
 
         let only_shell = registry.filtered(&SessionToolSelection::Only {
             names: vec!["missing".into(), "shell".into(), "shell".into()],
         });
-        let only_shell_defs = only_shell.list_definitions();
-        assert!(!only_shell_defs.iter().any(|d| d.name == "read"));
-        assert!(only_shell_defs.iter().any(|d| d.name == "shell"));
+        assert!(!only_shell.contains("read"));
+        assert!(only_shell.contains("shell"));
+        assert_eq!(only_shell.list_tool_snapshots().len(), 1);
     }
 
     #[test]

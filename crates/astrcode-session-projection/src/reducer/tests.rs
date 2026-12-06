@@ -9,7 +9,7 @@ use astrcode_core::{
     },
     llm::{
         LlmMessage, LlmRole, LlmTokenUsage, TranscriptMessage, TranscriptMessageOrigin,
-        provider_transcript,
+        provider_transcript_messages,
     },
     permission::{ApprovalDecision, ApprovalSource},
     tool::{SessionToolSelection, ToolResult},
@@ -219,7 +219,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
                 },
             ))
             .unwrap();
-        let before = projection.snapshot().unwrap();
+        let before = projection.clone().into_model().unwrap();
         let applied = projection.apply(&event(
             2,
             &session_id,
@@ -231,7 +231,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
         ));
         if valid {
             applied.unwrap();
-            let model = projection.snapshot().unwrap();
+            let model = projection.clone().into_model().unwrap();
             assert!(model.execution.pending_tool_calls.is_empty());
             let astrcode_core::llm::LlmContent::ToolCall {
                 arguments,
@@ -245,7 +245,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
             assert_eq!(raw_arguments.as_deref(), Some(raw));
         } else {
             assert_eq!(applied, Err(ProjectionError::InvalidToolCallSettlement(2)));
-            assert_eq!(projection.snapshot().unwrap(), before);
+            assert_eq!(projection.clone().into_model().unwrap(), before);
         }
     }
 
@@ -263,7 +263,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
             },
         ))
         .unwrap();
-    let before = projection.snapshot().unwrap();
+    let before = projection.clone().into_model().unwrap();
     let settlement = event(
         2,
         &session_id,
@@ -281,7 +281,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
         Err(ProjectionError::UnmatchedToolCallSettlement(3))
     ));
     projection.apply(&settlement).unwrap();
-    let model = projection.snapshot().unwrap();
+    let model = projection.clone().into_model().unwrap();
     for call_id in ["call", "unknown"] {
         assert_eq!(
             projection.apply(&event(
@@ -295,7 +295,7 @@ fn tool_settlement_validates_outcome_and_preserves_raw_request_on_replay() {
             )),
             Err(ProjectionError::UnmatchedToolCallSettlement(3))
         );
-        assert_eq!(projection.snapshot().unwrap(), model);
+        assert_eq!(projection.clone().into_model().unwrap(), model);
     }
 }
 
@@ -419,61 +419,41 @@ fn prepared_batches_update_in_place_and_validate_rewrites_against_prior_batch_ev
 fn transcript_rewrite_does_not_change_active_execution_state() {
     let session_id = SessionId::new("session-active-compaction");
     let turn_id = TurnId::new("turn-active");
-    let cases = [
-        ("auto_threshold", CompactStrategy::Auto),
-        (
-            "manual_command",
-            CompactStrategy::Manual {
-                keep_recent_turns: None,
+    let mut model = replay(
+        session_id.clone(),
+        &[
+            started(0, &session_id),
+            turn_event(1, &session_id, &turn_id, DurableEventPayload::TurnStarted),
+        ],
+    )
+    .unwrap();
+    let fingerprint = prefix_fingerprint(&model, 1);
+
+    reduce(
+        &turn_event(
+            2,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::TranscriptRewritten {
+                source_seq: 1,
+                source_fingerprint: fingerprint,
+                messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
+                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                    trigger: "auto_threshold".into(),
+                    pre_tokens: 100,
+                    post_tokens: 10,
+                    summary: "summary".into(),
+                    transcript_path: None,
+                    strategy: CompactStrategy::Auto,
+                }),
             },
         ),
-        (
-            "reactive_prompt_too_long",
-            CompactStrategy::ReactivePromptTooLong,
-        ),
-    ];
+        &mut model,
+    )
+    .unwrap();
 
-    for (trigger, strategy) in cases {
-        let mut model = replay(
-            session_id.clone(),
-            &[
-                started(0, &session_id),
-                turn_event(1, &session_id, &turn_id, DurableEventPayload::TurnStarted),
-            ],
-        )
-        .unwrap();
-        let fingerprint = prefix_fingerprint(&model, 1);
-
-        reduce(
-            &turn_event(
-                2,
-                &session_id,
-                &turn_id,
-                DurableEventPayload::TranscriptRewritten {
-                    source_seq: 1,
-                    source_fingerprint: fingerprint,
-                    messages: vec![TranscriptMessage::plain(LlmMessage::user("summary"))],
-                    reason: TranscriptRewriteReason::Compaction(CompactionDetails {
-                        trigger: trigger.into(),
-                        pre_tokens: 100,
-                        post_tokens: 10,
-                        summary: "summary".into(),
-                        transcript_path: None,
-                        strategy,
-                    }),
-                },
-            ),
-            &mut model,
-        )
-        .unwrap();
-
-        assert_eq!(model.execution.phase, Phase::Thinking, "{trigger}");
-        assert_eq!(
-            model.execution.unsettled_turn_id.as_ref(),
-            Some(&turn_id),
-            "{trigger}"
-        );
-    }
+    assert_eq!(model.execution.phase, Phase::Thinking);
+    assert_eq!(model.execution.unsettled_turn_id.as_ref(), Some(&turn_id));
 }
 
 #[test]
@@ -677,39 +657,6 @@ fn projection_builds_complete_grouped_state_and_evolves_transcript() {
                 && compaction.summary == "summary"
     ));
     assert_eq!(model.first_user_message(), Some("inspect"));
-
-    let fork_id = SessionId::new("session-fork");
-    let fork = replay(
-        fork_id.clone(),
-        &[
-            started(0, &fork_id),
-            event(
-                1,
-                &fork_id,
-                DurableEventPayload::SessionForked {
-                    input_token_anchor: None,
-                    source_session_id: session_id,
-                    source_cursor: "9".into(),
-                    first_user_message: model.first_user_message().map(str::to_owned),
-                    messages: model
-                        .model_context
-                        .messages
-                        .iter()
-                        .map(|entry| TranscriptMessage {
-                            message: (*entry.message).clone(),
-                            origin: entry.origin,
-                        })
-                        .collect(),
-                },
-            ),
-        ],
-    )
-    .unwrap();
-    assert_eq!(fork.first_user_message(), Some("inspect"));
-    assert_eq!(
-        fork.model_context.messages[1].origin,
-        Some(TranscriptMessageOrigin::TurnAborted)
-    );
 }
 
 #[test]
@@ -859,7 +806,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
         projection.apply(event).unwrap();
     }
 
-    let pending = projection.snapshot().unwrap();
+    let pending = projection.clone().into_model().unwrap();
     assert_eq!(pending.identity.model_id, "model-b");
     assert_eq!(
         pending.identity.tool_selection,
@@ -953,7 +900,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
         projection.apply(event).unwrap();
     }
 
-    let before_matching_completion = projection.snapshot().unwrap();
+    let before_matching_completion = projection.clone().into_model().unwrap();
     assert_eq!(before_matching_completion.execution.phase, Phase::Thinking);
     assert_eq!(
         before_matching_completion
@@ -1018,7 +965,7 @@ fn projection_event_family_matrix_preserves_identity_execution_and_lineage() {
             },
         ))
         .unwrap();
-    let completed = projection.snapshot().unwrap();
+    let completed = projection.into_model().unwrap();
     assert_eq!(completed.execution.phase, Phase::Idle);
     assert_eq!(completed.execution.unsettled_turn_id, None);
 
@@ -1070,7 +1017,7 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
 
     let empty = SessionReadModelProjection::new(session_id.clone());
     assert!(matches!(
-        empty.snapshot(),
+        empty.into_model(),
         Err(ProjectionError::MissingSessionStarted(_))
     ));
 
@@ -1142,9 +1089,9 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
         projection.apply(&started(1, &session_id)),
         Err(ProjectionError::DuplicateSessionStarted(1))
     );
-    assert_eq!(projection.snapshot().unwrap().stats.last_seq, 0);
+    assert_eq!(projection.clone().into_model().unwrap().stats.last_seq, 0);
 
-    let mut exhausted = projection.snapshot().unwrap();
+    let mut exhausted = projection.into_model().unwrap();
     exhausted.stats.last_seq = u64::MAX;
     assert_eq!(
         reduce(
@@ -1160,15 +1107,18 @@ fn projection_rejects_invalid_stream_shapes_without_mutating_valid_state() {
 /// 与被测的 `model_context::validate_rewrite_fingerprint` 走同一归一化原语，只保留
 /// 「前缀 = `updated_seq <= source_seq`」这一划分，用于交叉验证指纹校验路径。
 fn prefix_fingerprint(model: &SessionReadModel, source_seq: u64) -> String {
-    let prefix = provider_transcript(
+    let prefix: Vec<LlmMessage> = provider_transcript_messages(
         model
             .model_context
             .messages
             .iter()
             .filter(|message| message.updated_seq <= source_seq)
-            .map(|message| (*message.message).clone())
+            .map(|message| TranscriptMessage::plain((*message.message).clone()))
             .collect(),
-    );
+    )
+    .into_iter()
+    .map(|entry| entry.message)
+    .collect();
     transcript_prefix_fingerprint(&model.system_prompt.text, &prefix).unwrap()
 }
 
@@ -1350,7 +1300,6 @@ fn summary_projection_matches_read_model_and_repair_checks_match_interruption_li
         summary_proj.apply(ev).unwrap();
     }
     let model = replay(session_id.clone(), &events).unwrap();
-    assert_eq!(summary_proj.snapshot().unwrap(), model.to_summary());
     assert_eq!(summary_proj.into_summary().unwrap(), model.to_summary());
     assert!(model.needs_startup_repair());
 

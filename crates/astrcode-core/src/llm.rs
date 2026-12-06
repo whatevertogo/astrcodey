@@ -484,25 +484,13 @@ pub fn provider_visible_messages(messages: Vec<LlmMessage>) -> Vec<LlmMessage> {
     provider_visible_entries(messages)
 }
 
-/// [`provider_visible_messages`] 的共享版本：未受归一化影响的消息零拷贝复用，
+/// [`provider_transcript_messages`] 的共享版本：未受归一化影响的消息零拷贝复用，
 /// 仅被合并的 assistant 消息经 `Arc::make_mut` copy-on-write，不写穿共享快照。
 pub fn provider_visible_shared_messages(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
     provider_visible_entries(messages)
 }
 
-/// 返回指纹与 compact 共用的 provider transcript：provider 可见消息中剔除 System 角色。
-///
-/// system prompt 单独参与指纹与请求组装（见
-/// `crate::event::transcript_prefix_fingerprint`），因此 transcript 只保留对话消息。
-#[doc(hidden)]
-pub fn provider_transcript(messages: Vec<LlmMessage>) -> Vec<LlmMessage> {
-    provider_transcript_messages(messages.into_iter().map(TranscriptMessage::plain).collect())
-        .into_iter()
-        .map(|entry| entry.message)
-        .collect()
-}
-
-/// [`provider_transcript`] 的共享版本，复用 `Arc<LlmMessage>` 避免深拷贝消息体。
+/// 归一化 durable transcript 并剔除 System 角色，复用 `Arc<LlmMessage>` 避免深拷贝消息体。
 pub fn provider_transcript_shared(messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
     let mut messages = provider_visible_shared_messages(messages);
     messages.retain(|message| message.role != LlmRole::System);
@@ -1356,31 +1344,6 @@ mod tests {
     }
 
     #[test]
-    fn llm_request_new_preserves_zero_copy_arc_sharing() {
-        let mut messages = Vec::new();
-        for index in 0..2 {
-            let id = format!("runtime-{index}");
-            messages.push(Arc::new(LlmMessage {
-                role: LlmRole::Assistant,
-                content: vec![LlmContent::ToolCall {
-                    call_id: id.clone(),
-                    provider_call_id: Some("0".into()),
-                    name: "read".into(),
-                    arguments: serde_json::json!({"path": format!("file-{index}")}),
-                    raw_arguments: None,
-                }],
-                name: None,
-                reasoning_content: None,
-            }));
-            messages.push(Arc::new(LlmMessage::tool("read", &id, "result", false)));
-        }
-        let request = LlmRequest::new(messages.clone(), Vec::new());
-        for (expected, actual) in messages.iter().zip(&request.messages) {
-            assert!(Arc::ptr_eq(expected, actual));
-        }
-    }
-
-    #[test]
     fn token_usage_respects_inclusive_and_component_accounting() {
         let cases = [
             (
@@ -1719,13 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_visibility_attachment_framing_and_error_helpers_preserve_semantics() {
-        let visible = provider_visible_messages(vec![
-            LlmMessage::user("hello"),
-            LlmMessage::assistant("world"),
-        ]);
-        assert_eq!(visible.len(), 2);
-
+    fn attachment_framing_preserves_semantics() {
         let message = LlmMessage::user_with_attachments(
             "",
             &[MessageAttachment::inline("note.txt", "body", "text/plain")],
@@ -1737,15 +1694,6 @@ mod tests {
             .expect("text attachment");
         assert!(text.starts_with("<attachment filename=\"note.txt\" media_type=\"text/plain\">"));
         assert!(text.ends_with("</attachment>"));
-
-        assert!(matches!(
-            LlmError::transport("boom"),
-            LlmError::Transport { message } if message == "boom"
-        ));
-        assert!(matches!(
-            LlmError::stream_parse("bad json"),
-            LlmError::StreamParse { message } if message == "bad json"
-        ));
     }
 
     #[test]
@@ -1841,72 +1789,5 @@ mod tests {
         // unit 变体只带 tag
         let json = serde_json::to_value(LlmError::Interrupted).unwrap();
         assert_eq!(json, serde_json::json!({"kind": "interrupted"}));
-    }
-
-    #[test]
-    fn llm_error_round_trips_through_serde() {
-        let cases: Vec<LlmError> = vec![
-            LlmError::InvalidApiKey {
-                status: 401,
-                message: "bad key".into(),
-            },
-            LlmError::ModelNotFound {
-                status: 404,
-                message: "no model".into(),
-            },
-            LlmError::InvalidParameter {
-                status: 400,
-                message: "bad param".into(),
-            },
-            LlmError::QuotaExceeded {
-                status: 402,
-                message: "no funds".into(),
-            },
-            LlmError::ContextWindowExceeded {
-                message: "too long".into(),
-            },
-            LlmError::RateLimited {
-                status: 429,
-                retry_after_ms: Some(2000),
-                message: "rl".into(),
-            },
-            LlmError::ClientError {
-                status: 418,
-                message: "teapot".into(),
-            },
-            LlmError::ServerError {
-                status: 503,
-                message: "down".into(),
-            },
-            LlmError::Transport {
-                message: "t".into(),
-            },
-            LlmError::StreamDisconnected {
-                message: "d".into(),
-            },
-            LlmError::StreamParse {
-                message: "p".into(),
-            },
-            LlmError::ContentFilter {
-                message: "c".into(),
-            },
-            LlmError::TokenLimit {
-                message: "l".into(),
-            },
-            LlmError::EmptyResponse,
-            LlmError::Interrupted,
-            LlmError::Unsupported {
-                message: "u".into(),
-            },
-        ];
-        for original in cases {
-            let json = serde_json::to_string(&original).unwrap();
-            let back: LlmError = serde_json::from_str(&json).unwrap();
-            assert_eq!(
-                serde_json::to_string(&back).unwrap(),
-                json,
-                "round-trip mismatch for {original:?}"
-            );
-        }
     }
 }

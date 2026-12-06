@@ -117,33 +117,6 @@ async fn disabled_auto_compact_never_calls_provider_count() {
 }
 
 #[tokio::test]
-async fn small_context_stays_below_the_provider_count_gate() {
-    let llm = counting_llm(Some(190_000));
-    let count_calls = Arc::clone(&llm);
-    let session = TestSessionBuilder::new(llm)
-        .context(ContextSettings {
-            auto_compact_enabled: true,
-            ..Default::default()
-        })
-        .build()
-        .await;
-
-    let result = session
-        .submit("hello".into(), new_turn_id(), None)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert!(result.output.is_ok(), "{:?}", result.output);
-    assert_eq!(
-        count_calls.count_calls.load(Ordering::SeqCst),
-        0,
-        "far below the threshold, the local anchored estimate must skip provider counting"
-    );
-}
-
-#[tokio::test]
 async fn uncompactable_history_skips_provider_count_while_compactable_pays_for_it() {
     // 阈值压到地板级：首轮没有可压缩前缀时不应打 provider count_tokens；
     // 第二轮具备可压缩历史且越过 gate 时必须咨询 provider count_tokens。

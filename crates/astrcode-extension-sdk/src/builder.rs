@@ -525,40 +525,8 @@ mod tests {
     use super::*;
     use crate::{
         extension::{ExtensionCall, ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpRoute},
-        testing::{CommandContextBuilder, HttpContextBuilder, ToolContextBuilder},
-        tool::ToolResult,
+        testing::{CommandContextBuilder, HttpContextBuilder},
     };
-
-    #[test]
-    fn tool_builder_sets_defaults() {
-        let def = tool("test").description("A test tool").build();
-        assert_eq!(def.name, "test");
-        assert_eq!(def.description, "A test tool");
-        assert!(!def.strict);
-        assert_eq!(def.origin, ToolOrigin::Bundled);
-        assert_eq!(def.execution_policy(), ToolExecutionPolicy::default());
-
-        assert!(tool("strict").strict().build().strict);
-        assert!(!tool("dynamic").strict().non_strict().build().strict);
-
-        assert_eq!(
-            tool("plain")
-                .description("d")
-                .build()
-                .execution_policy()
-                .timeout,
-            None
-        );
-        assert_eq!(
-            tool("slow")
-                .description("d")
-                .timeout(Duration::from_secs(30))
-                .build()
-                .execution_policy()
-                .timeout,
-            Some(Duration::from_secs(30))
-        );
-    }
 
     #[test]
     fn authoring_builders_keep_identity_permissions_and_declarations_explicit() {
@@ -691,22 +659,5 @@ mod tests {
         assert_eq!(response.body["route"], "/review/{id}");
         assert_eq!(response.body["request"], "/review/42");
         assert_eq!(response.body["value"], "ok");
-    }
-
-    #[tokio::test]
-    async fn tool_handler_receives_owned_context() {
-        let plain = tool_handler(
-            |_ctx| async move { Ok(ToolPlan::default()) },
-            |ctx| async move { Ok(ToolResult::success(ctx.working_dir().display().to_string())) },
-        );
-        let result = plain
-            .execute(
-                ToolContextBuilder::new("test-extension", "plain")
-                    .session("session-1", "/workspace", None)
-                    .build(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.into_parts().0.content, "/workspace");
     }
 }

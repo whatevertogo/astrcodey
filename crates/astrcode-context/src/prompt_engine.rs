@@ -590,19 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn environment_reports_gh_cli_availability() {
-        let mut available = input();
-        available.gh_cli_available = true;
-        let prompt = build_system_prompt(&available);
-        assert!(prompt.contains("GitHub CLI (gh): available"));
-
-        let mut unavailable = input();
-        unavailable.gh_cli_available = false;
-        let prompt = build_system_prompt(&unavailable);
-        assert!(!prompt.contains("GitHub CLI (gh): available"));
-    }
-
-    #[test]
     fn environment_changes_keep_identity_prefix_stable() {
         let tools = [tool("read", "Read files.", ToolOrigin::Bundled)];
         let base = SystemPromptInput {
@@ -662,9 +649,10 @@ mod tests {
     }
 
     #[test]
-    fn environment_renders_date_and_git_workspace_context() {
+    fn environment_renders_date_git_workspace_and_gh_availability() {
         let mut prompt_input = input();
         prompt_input.current_date = Some("2026-12-07".into());
+        prompt_input.gh_cli_available = true;
         prompt_input.git_context = Some(GitWorkspaceContext {
             branch: Some("main".into()),
             is_dirty: true,
@@ -675,5 +663,9 @@ mod tests {
         assert!(prompt.contains("Date: 2026-12-07"));
         assert!(prompt.contains("Git branch: main (dirty)"));
         assert!(prompt.contains("- ac70941b fix ci"));
+        assert!(prompt.contains("GitHub CLI (gh): available"));
+
+        prompt_input.gh_cli_available = false;
+        assert!(!build_system_prompt(&prompt_input).contains("GitHub CLI (gh): available"));
     }
 }

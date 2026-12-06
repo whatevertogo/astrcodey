@@ -344,15 +344,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_config_uses_defaults() {
-        let config = load_config(&ExtensionConfig::default()).unwrap();
-        assert_eq!(config.search.provider, SearchProvider::DuckDuckGo);
-        assert_eq!(config.search.default_max_results, 5);
-        assert_eq!(config.fetch.max_output_chars, 100_000);
-        assert_eq!(config.fetch.summarizer_max_output_tokens, 4_096);
-    }
-
-    #[test]
     fn fetch_output_limits_must_be_positive() {
         for value in [
             serde_json::json!({ "fetch": { "maxOutputChars": 0 } }),

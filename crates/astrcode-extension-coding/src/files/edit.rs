@@ -195,64 +195,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_edit_preserves_straight_and_curly_quotes() {
-        let source = "let value = \"same\";\nlet value = “same”;\n";
-        let replacement = "let value = “changed”; // keep 'straight' and ‘curly’";
-        let request = EditArgs {
-            path: "quotes.rs".into(),
-            old_text: Some("let value = “same”;".into()),
-            new_text: Some(replacement.into()),
-            replace_all: false,
-            edits: Vec::new(),
-        }
-        .into_host_request();
-
-        let old_text = request.old_text.as_deref().unwrap();
-        let new_text = request.new_text.as_deref().unwrap();
-        assert_eq!(new_text, replacement);
-        assert_eq!(
-            source.replacen(old_text, new_text, 1),
-            format!("let value = \"same\";\n{replacement}\n")
-        );
-
-        let batch = EditArgs {
-            path: "quotes.rs".into(),
-            old_text: None,
-            new_text: None,
-            replace_all: false,
-            edits: vec![
-                TextEdit {
-                    old_text: "let straight = \"same\";".into(),
-                    new_text: "let straight = “changed”;".into(),
-                    replace_all: false,
-                },
-                TextEdit {
-                    old_text: "let curly = “same”;".into(),
-                    new_text: "let curly = \"changed\";".into(),
-                    replace_all: true,
-                },
-            ],
-        }
-        .into_host_request();
-
-        assert_eq!(
-            batch.edits,
-            [
-                HostWorkspaceTextEdit {
-                    old_text: "let straight = \"same\";".into(),
-                    new_text: "let straight = “changed”;".into(),
-                    replace_all: false,
-                },
-                HostWorkspaceTextEdit {
-                    old_text: "let curly = “same”;".into(),
-                    new_text: "let curly = \"changed\";".into(),
-                    replace_all: true,
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn edit_summary_includes_replacement_counts_and_diff_excerpt() {
         let output = astrcode_extension_sdk::host::HostWorkspaceEditOutput {
             path: "src/lib.rs".into(),

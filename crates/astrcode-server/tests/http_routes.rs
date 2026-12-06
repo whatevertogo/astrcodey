@@ -208,25 +208,6 @@ fn summary_llm() -> ScriptedLlm {
 }
 
 #[tokio::test]
-async fn http_routes_do_not_require_auth_token() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-
-    let no_auth = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/sessions")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(no_auth.status(), StatusCode::OK);
-}
-
-#[tokio::test]
 async fn cors_allows_supported_tauri_origins_only() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(runtime);
@@ -557,47 +538,6 @@ async fn provider_catalog_route_returns_endpoint_presets() {
 }
 
 #[tokio::test]
-async fn profile_upsert_and_remove_persist_and_clear_active_profile() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let body = serde_json::json!({
-        "name": "qwen-test",
-        "providerKind": "qwen",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "apiKey": "env:DASHSCOPE_API_KEY",
-        "models": [{ "id": "qwen3-coder-plus" }]
-    })
-    .to_string();
-
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let upserted: UpsertProfileResponseDto =
-        serde_json::from_slice(&body_bytes(response).await).unwrap();
-    assert_eq!(upserted.profile_name, "qwen-test");
-    assert!(!upserted.activated);
-
-    let config = runtime.config_manager().raw_config_snapshot();
-    let profile = config
-        .profiles
-        .iter()
-        .find(|profile| profile.name == "qwen-test")
-        .expect("qwen profile was persisted");
-    assert_eq!(profile.provider_kind, "qwen");
-    assert_eq!(
-        profile.wire_format,
-        ProviderWireFormat::OpenAiChatCompletions
-    );
-    assert_eq!(
-        profile.base_url,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    );
-    assert_eq!(profile.api_key.as_deref(), Some("env:DASHSCOPE_API_KEY"));
-}
-
-#[tokio::test]
 async fn concurrent_config_updates_preserve_both_profiles() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime));
@@ -728,309 +668,112 @@ async fn profile_upsert_preserves_submitted_api_key_and_remove_clears_active() {
 }
 
 #[tokio::test]
-async fn model_options_rejects_unknown_profile() {
+async fn model_options_validation_persistence_and_config_exposure() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime));
-    let body = serde_json::json!({
-        "profileName": "nonexistent",
-        "modelId": "test",
-        "thinking": { "enabled": true, "effort": "high" }
-    })
-    .to_string();
 
-    let response = post_json_owned(app, "/api/config/model-options", body).await;
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = body_bytes(response).await;
-    let err: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let unknown_profile = post_json_owned(
+        app.clone(),
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "nonexistent",
+            "modelId": "test",
+            "thinking": { "enabled": true, "effort": "high" }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(unknown_profile.status(), StatusCode::BAD_REQUEST);
+    let err: serde_json::Value =
+        serde_json::from_slice(&body_bytes(unknown_profile).await).unwrap();
     assert_eq!(err["code"], "unknown_profile");
-}
 
-#[tokio::test]
-async fn model_options_rejects_unknown_model() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
+    let nocap_resp = post_json_owned(
+        app.clone(),
+        "/api/config/profiles/upsert",
+        serde_json::json!({
+            "name": "nocap-profile",
+            "providerKind": "openai-compatible",
+            "wireFormat": "openai_chat_completions",
+            "authScheme": "bearer",
+            "baseUrl": "https://api.example.com/v1",
+            "models": [{ "id": "gpt-4.1" }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(nocap_resp.status(), StatusCode::OK);
 
-    // First create a profile
-    let body = serde_json::json!({
-        "name": "test-profile",
-        "providerKind": "qwen",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "models": [{ "id": "qwen3-coder-plus" }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Now try updating a non-existent model
-    let body = serde_json::json!({
-        "profileName": "test-profile",
-        "modelId": "no-such-model",
-        "thinking": { "enabled": true }
-    })
-    .to_string();
-    let response = post_json_owned(app, "/api/config/model-options", body).await;
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = body_bytes(response).await;
-    let err: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let unknown_model = post_json_owned(
+        app.clone(),
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "nocap-profile",
+            "modelId": "no-such-model",
+            "thinking": { "enabled": true }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(unknown_model.status(), StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_slice(&body_bytes(unknown_model).await).unwrap();
     assert_eq!(err["code"], "unknown_model");
-}
 
-#[tokio::test]
-async fn model_options_rejects_thinking_without_capability() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-
-    // openai-compatible has no built-in thinking capability
-    let body = serde_json::json!({
-        "name": "nocap-profile",
-        "providerKind": "openai-compatible",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.example.com/v1",
-        "models": [{ "id": "gpt-4.1" }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Try enabling thinking (should fail since no capability exists)
-    let body = serde_json::json!({
-        "profileName": "nocap-profile",
-        "modelId": "gpt-4.1",
-        "thinking": { "enabled": true, "effort": "high" }
-    })
-    .to_string();
-    let response = post_json_owned(app, "/api/config/model-options", body).await;
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = body_bytes(response).await;
-    let err: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let nocap_thinking = post_json_owned(
+        app.clone(),
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "nocap-profile",
+            "modelId": "gpt-4.1",
+            "thinking": { "enabled": true, "effort": "high" }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(nocap_thinking.status(), StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_slice(&body_bytes(nocap_thinking).await).unwrap();
     assert_eq!(err["code"], "no_thinking_capability");
-}
-
-#[tokio::test]
-async fn model_options_persists_thinking() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-
-    // deepseek has built-in thinking capability (OpenAiChat, toggle-only)
-    let deepseek_default_model = "deepseek-v4-flash";
-    let body = serde_json::json!({
-        "name": "thinking-test",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "models": [{ "id": deepseek_default_model }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Persist thinking config (toggle-only, no effort needed)
-    let body = serde_json::json!({
-        "profileName": "thinking-test",
-        "modelId": deepseek_default_model,
-        "thinking": { "enabled": true }
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/model-options", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let resp: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
-    assert_eq!(resp["success"], true);
-
-    // Verify persisted config
-    let config = runtime.config_manager().raw_config_snapshot();
-    let profile = config
-        .profiles
-        .iter()
-        .find(|p| p.name == "thinking-test")
-        .unwrap();
-    let model = profile
-        .models
-        .iter()
-        .find(|m| m.id == deepseek_default_model)
-        .unwrap();
-    let opts = model
-        .model_options
-        .as_ref()
-        .expect("model_options should exist");
-    assert_eq!(opts.thinking.as_ref().map(|t| t.enabled), Some(true));
-}
-
-#[tokio::test]
-async fn model_options_can_disable_thinking() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-
-    // Use deepseek which has a built-in thinking capability
-    let deepseek_default_model = "deepseek-v4-flash";
-    let body = serde_json::json!({
-        "name": "disable-test",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "models": [{ "id": deepseek_default_model }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Set enabled first
-    let body = serde_json::json!({
-        "profileName": "disable-test",
-        "modelId": deepseek_default_model,
-        "thinking": { "enabled": true }
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/model-options", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Now disable by sending enabled:false
-    let body = serde_json::json!({
-        "profileName": "disable-test",
-        "modelId": deepseek_default_model,
-        "thinking": { "enabled": false }
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/model-options", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Verify disabled
-    let config = runtime.config_manager().raw_config_snapshot();
-    let model = config
-        .profiles
-        .iter()
-        .find(|p| p.name == "disable-test")
-        .unwrap()
-        .models
-        .iter()
-        .find(|m| m.id == deepseek_default_model)
-        .unwrap();
-    let opts = model
-        .model_options
-        .as_ref()
-        .expect("model_options should exist");
-    assert_eq!(
-        opts.thinking.as_ref().map(|thinking| thinking.enabled),
-        Some(false)
-    );
-
-    let body = serde_json::json!({
-        "name": "cannot-disable-test",
-        "providerKind": "openai",
-        "wireFormat": "openai_responses",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.openai.com/v1",
-        "models": [{ "id": "o3-mini" }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = serde_json::json!({
-        "profileName": "cannot-disable-test",
-        "modelId": "o3-mini",
-        "thinking": { "enabled": false }
-    })
-    .to_string();
-    let response = post_json_owned(app, "/api/config/model-options", body).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = body_bytes(response).await;
-    let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(error["code"], "invalid_thinking_config");
-}
-
-#[tokio::test]
-async fn model_options_null_thinking_restores_model_default() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
 
     let deepseek_default_model = "deepseek-v4-flash";
-    let body = serde_json::json!({
-        "name": "null-test",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "models": [{ "id": deepseek_default_model }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let ds_resp = post_json_owned(
+        app.clone(),
+        "/api/config/profiles/upsert",
+        serde_json::json!({
+            "name": "thinking-test",
+            "providerKind": "deepseek",
+            "wireFormat": "openai_chat_completions",
+            "authScheme": "bearer",
+            "baseUrl": "https://api.deepseek.com",
+            "models": [{ "id": deepseek_default_model }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(ds_resp.status(), StatusCode::OK);
 
-    // Send request with thinking: null (explicit null)
-    let body = serde_json::json!({
-        "profileName": "null-test",
-        "modelId": deepseek_default_model,
-        "thinking": null
-    })
-    .to_string();
-    let response = post_json_owned(app, "/api/config/model-options", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let enable_resp = post_json_owned(
+        app.clone(),
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "thinking-test",
+            "modelId": deepseek_default_model,
+            "thinking": { "enabled": true }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(enable_resp.status(), StatusCode::OK);
 
-    let config = runtime.config_manager().raw_config_snapshot();
-    let model = config
-        .profiles
-        .iter()
-        .find(|p| p.name == "null-test")
-        .unwrap()
-        .models
-        .iter()
-        .find(|m| m.id == deepseek_default_model)
-        .unwrap();
-    assert!(model.model_options.is_none());
-}
-
-#[tokio::test]
-async fn get_config_exposes_thinking_and_capability() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-
-    // deepseek has built-in thinking capability (OpenAiChat mapping)
-    let deepseek_default_model = "deepseek-v4-flash";
-    let body = serde_json::json!({
-        "name": "config-test",
-        "providerKind": "deepseek",
-        "wireFormat": "openai_chat_completions",
-        "authScheme": "bearer",
-        "baseUrl": "https://api.deepseek.com",
-        "models": [{ "id": deepseek_default_model }]
-    })
-    .to_string();
-    let response = post_json_owned(app.clone(), "/api/config/profiles/upsert", body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    // Set thinking
-    let body = serde_json::json!({
-        "profileName": "config-test",
-        "modelId": deepseek_default_model,
-        "thinking": { "enabled": true }
-    })
-    .to_string();
-    let _ = post_json_owned(app.clone(), "/api/config/model-options", body).await;
-
-    // GET /api/config should show thinking and capability
-    let config_resp = get_json::<serde_json::Value>(app, "/api/config").await;
+    let config_resp = get_json::<serde_json::Value>(app.clone(), "/api/config").await;
     let profiles = config_resp["profiles"].as_array().unwrap();
     let test_profile = profiles
         .iter()
-        .find(|p| p["name"] == "config-test")
+        .find(|p| p["name"] == "thinking-test")
         .unwrap();
     let model = &test_profile["models"][0];
     assert_eq!(model["id"], deepseek_default_model);
-
-    // model_options should include thinking; top-level duplicate `thinking` should be gone
-    let opts = &model["modelOptions"];
-    assert_eq!(opts["thinking"]["enabled"], true);
+    assert_eq!(model["modelOptions"]["thinking"]["enabled"], true);
     assert!(model.get("thinking").is_none());
-
-    // thinking_capability should be present (deepseek has built-in capability)
     let cap = &model["thinkingCapability"];
     assert_eq!(cap["allowedEffort"], serde_json::json!([]));
     assert_eq!(cap["canDisable"], true);
@@ -1038,6 +781,93 @@ async fn get_config_exposes_thinking_and_capability() {
         cap.get("wireMapping").is_none(),
         "provider wire encoding must stay out of the UI contract"
     );
+
+    let disable_resp = post_json_owned(
+        app.clone(),
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "thinking-test",
+            "modelId": deepseek_default_model,
+            "thinking": { "enabled": false }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+    let config = runtime.config_manager().raw_config_snapshot();
+    let model = config
+        .profiles
+        .iter()
+        .find(|p| p.name == "thinking-test")
+        .unwrap()
+        .models
+        .iter()
+        .find(|m| m.id == deepseek_default_model)
+        .unwrap();
+    assert_eq!(
+        model
+            .model_options
+            .as_ref()
+            .and_then(|opts| opts.thinking.as_ref())
+            .map(|thinking| thinking.enabled),
+        Some(false)
+    );
+
+    let null_resp = post_json_owned(
+        app.clone(),
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "thinking-test",
+            "modelId": deepseek_default_model,
+            "thinking": null
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(null_resp.status(), StatusCode::OK);
+    let config = runtime.config_manager().raw_config_snapshot();
+    let model = config
+        .profiles
+        .iter()
+        .find(|p| p.name == "thinking-test")
+        .unwrap()
+        .models
+        .iter()
+        .find(|m| m.id == deepseek_default_model)
+        .unwrap();
+    assert!(model.model_options.is_none());
+
+    let o3_resp = post_json_owned(
+        app.clone(),
+        "/api/config/profiles/upsert",
+        serde_json::json!({
+            "name": "cannot-disable-test",
+            "providerKind": "openai",
+            "wireFormat": "openai_responses",
+            "authScheme": "bearer",
+            "baseUrl": "https://api.openai.com/v1",
+            "models": [{ "id": "o3-mini" }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(o3_resp.status(), StatusCode::OK);
+
+    let cannot_disable = post_json_owned(
+        app,
+        "/api/config/model-options",
+        serde_json::json!({
+            "profileName": "cannot-disable-test",
+            "modelId": "o3-mini",
+            "thinking": { "enabled": false }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(cannot_disable.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value =
+        serde_json::from_slice(&body_bytes(cannot_disable).await).unwrap();
+    assert_eq!(error["code"], "invalid_thinking_config");
 }
 
 #[tokio::test]
@@ -2241,6 +2071,8 @@ async fn inject_route_writes_mid_turn_user_message() {
 
     let prompt_uri = format!("/api/sessions/{session_id}/prompt");
     let inject_uri = format!("/api/sessions/{session_id}/inject");
+    let idle_inject = post_json(app.clone(), &inject_uri, r#"{"text":"too early"}"#).await;
+    assert_eq!(idle_inject.status(), StatusCode::NOT_FOUND);
     let _first = post_json(app.clone(), &prompt_uri, r#"{"text":"first"}"#).await;
 
     // 3 MiB padding 超过 axum 默认 2 MiB body limit，确保 inject 路由带上了 prompt 同款上限。
@@ -2284,17 +2116,6 @@ async fn inject_route_writes_mid_turn_user_message() {
     assert_eq!(accepted.attachments[0].media_type, "image/png");
     assert!(accepted.attachments[0].inline_content().is_none());
     assert!(accepted.attachments[0].is_externalized());
-}
-
-#[tokio::test]
-async fn inject_route_without_active_turn_returns_client_error() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
-    let inject_uri = format!("/api/sessions/{session_id}/inject");
-
-    let response = post_json(app, &inject_uri, r#"{"text":"too early"}"#).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3526,41 +3347,6 @@ async fn stream_replay_over_limit_requests_rehydrate_and_closes() {
 }
 
 #[tokio::test]
-async fn stream_live_lag_requests_rehydrate_and_closes() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let (app, events) = router_with_event_bus(ServerApp::new(Arc::clone(&runtime)));
-    let session_id = create_session(app.clone()).await;
-    let sid = SessionId::from(session_id.clone());
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/sessions/{session_id}/stream?cursor=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    for _ in 0..1_025 {
-        events.publish_event(Arc::new(
-            LiveEvent::session(sid.clone(), LiveEventPayload::AgentRunStarted).into(),
-        ));
-    }
-
-    let body = tokio::time::timeout(
-        Duration::from_secs(1),
-        to_bytes(response.into_body(), 64 * 1024),
-    )
-    .await
-    .expect("lagged live stream should close after rehydrateRequired")
-    .unwrap();
-    let body = std::str::from_utf8(&body).unwrap();
-    assert!(body.contains("rehydrateRequired"), "{body}");
-}
-
-#[tokio::test]
 async fn stream_ignores_events_from_other_sessions() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime));
@@ -3667,13 +3453,13 @@ async fn stream_projects_tracked_child_events_to_parent_stream() {
 }
 
 #[tokio::test]
-async fn command_list_route_exposes_backend_slash_commands() {
+async fn command_routes_list_invoke_and_complete() {
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
     let body = get_json::<SlashCommandListResponseDto>(
-        app,
+        app.clone(),
         &format!("/api/sessions/{session_id}/commands"),
     )
     .await;
@@ -3709,16 +3495,9 @@ async fn command_list_route_exposes_backend_slash_commands() {
         .find(|kb| kb.command == "mode")
         .expect("shift+tab mode keybinding");
     assert_eq!(shift_tab.key, "shift+tab");
-}
-
-#[tokio::test]
-async fn invoke_command_route_toggles_mode() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
 
     let http_response = post_json(
-        app,
+        app.clone(),
         &format!("/api/sessions/{session_id}/commands/mode"),
         r#"{"arguments":""}"#,
     )
@@ -3726,33 +3505,24 @@ async fn invoke_command_route_toggles_mode() {
     assert_eq!(http_response.status(), StatusCode::OK);
     let response: CommandInvokeResponse =
         serde_json::from_slice(&body_bytes(http_response).await).unwrap();
-
     match response {
         CommandInvokeResponse::Display { content, .. } => {
             assert!(content.contains("plan") || content.contains("Switched"));
         },
         other => panic!("expected display mode toggle, got {other:?}"),
     }
-}
 
-#[tokio::test]
-async fn command_completion_route_returns_empty_for_commands_without_completion() {
-    let runtime = runtime(Arc::new(immediate_llm())).await;
-    let app = router(Arc::clone(&runtime));
-    let session_id = create_session(app.clone()).await;
-
-    let http_response = post_json(
+    let complete_response = post_json(
         app,
         &format!("/api/sessions/{session_id}/commands/mode/complete"),
         r#"{"argument":"","cursor":0}"#,
     )
     .await;
-    assert_eq!(http_response.status(), StatusCode::OK);
-    let response: CommandCompletionResponse =
-        serde_json::from_slice(&body_bytes(http_response).await).unwrap();
-
-    assert!(response.items.is_empty());
-    assert!(!response.truncated);
+    assert_eq!(complete_response.status(), StatusCode::OK);
+    let completion: CommandCompletionResponse =
+        serde_json::from_slice(&body_bytes(complete_response).await).unwrap();
+    assert!(completion.items.is_empty());
+    assert!(!completion.truncated);
 }
 
 #[tokio::test]

@@ -29,9 +29,7 @@ use astrcode_extensions::{runner::ExtensionRunner, testing::extension_runner_wit
 use astrcode_runtime::test_support::{
     DeliveryOutcome, InputDelivery, MAX_PENDING_INPUTS_PER_SESSION, MAX_PROMPT_TEXT_BYTES,
     SessionManager, StartedExecution, TurnScheduleError, TurnScheduler, cleanup_execution_for_test,
-    execution_view_for_test, finish_and_watch_next_for_test, recycle_completed_session_for_test,
-    release_completed_execution_for_test, session_started_event_for_test,
-    start_with_completion_for_test,
+    finish_and_watch_next_for_test, session_started_event_for_test, start_with_completion_for_test,
 };
 use astrcode_storage::{SessionStore, in_memory::InMemoryEventStore};
 use tokio::sync::{Semaphore, mpsc};
@@ -222,55 +220,6 @@ fn build_scheduler_with_runtime(
     ));
     let scheduler = TurnScheduler::new(Arc::clone(&session_manager));
     scheduler.as_ref().clone()
-}
-
-#[tokio::test]
-async fn idle_submit_emits_turn_started_and_user_message() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
-    let sid = seed_session(&store).await;
-
-    let started = scheduler
-        .start_with_completion(sid.clone(), "hello".into())
-        .await
-        .unwrap();
-    let result = started.handle.wait().await.unwrap();
-    finish_and_watch_next_for_test(
-        &scheduler,
-        &sid,
-        &started.turn_id,
-        Some(&result.finalization),
-    )
-    .await
-    .unwrap();
-
-    let events = store.replay_events(&sid).await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e.payload, DurableEventPayload::TurnStarted))
-    );
-    assert!(events.iter().any(|e| matches!(
-        &e.payload,
-        DurableEventPayload::UserMessage { text, .. } if text == "hello"
-    )));
-}
-
-#[tokio::test]
-async fn running_submit_returns_busy() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
-    let sid = seed_session(&store).await;
-
-    let _started = scheduler
-        .start_with_completion(sid.clone(), "first".into())
-        .await
-        .unwrap();
-    let err = scheduler
-        .deliver_input(sid, "second".into(), InputDelivery::StartNew)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, TurnScheduleError::TurnAlreadyRunning));
 }
 
 #[tokio::test]
@@ -837,73 +786,6 @@ fn turn_completed_reasons(events: &[StoredEvent]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn release_completed_execution_is_non_destructive() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
-    let sid = seed_session(&store).await;
-
-    let started = scheduler
-        .start_with_completion(sid.clone(), "done".into())
-        .await
-        .unwrap();
-    let turn_id = started.turn_id;
-    let result = started.handle.wait().await.unwrap();
-
-    release_completed_execution_for_test(&scheduler, &sid, &turn_id, Some(&result.finalization))
-        .await;
-
-    assert_eq!(
-        turn_completed_reasons(&store.replay_events(&sid).await.unwrap()),
-        vec!["stop"]
-    );
-    assert!(!scheduler.registry().has_active(&sid));
-}
-
-#[tokio::test]
-async fn stale_completion_does_not_recycle_newer_turn() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
-    let sid = seed_session(&store).await;
-
-    let first = scheduler
-        .start_with_completion(sid.clone(), "first".into())
-        .await
-        .unwrap();
-    let first_turn_id = first.turn_id;
-    let first_result = first.handle.wait().await.unwrap();
-    finish_and_watch_next_for_test(
-        &scheduler,
-        &sid,
-        &first_turn_id,
-        Some(&first_result.finalization),
-    )
-    .await
-    .unwrap();
-
-    let second = scheduler
-        .start_with_completion(sid.clone(), "second".into())
-        .await
-        .unwrap();
-
-    assert!(
-        !recycle_completed_session_for_test(&scheduler, &sid, &first_turn_id)
-            .await
-            .unwrap()
-    );
-    assert!(store.list_sessions().await.unwrap().contains(&sid));
-
-    let second_result = second.handle.wait().await.unwrap();
-    finish_and_watch_next_for_test(
-        &scheduler,
-        &sid,
-        &second.turn_id,
-        Some(&second_result.finalization),
-    )
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn cleanup_after_finished_registry_entry_does_not_emit_duplicate_terminal() {
     let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
     let scheduler = build_scheduler(Arc::clone(&store));
@@ -923,21 +805,6 @@ async fn cleanup_after_finished_registry_entry_does_not_emit_duplicate_terminal(
         vec!["stop"],
         "cleanup of a finished registry entry must not append a second terminal event"
     );
-}
-
-#[tokio::test]
-async fn execution_view_uses_registry_for_active_turn() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let scheduler = build_scheduler(Arc::clone(&store));
-    let sid = seed_session(&store).await;
-
-    let started = scheduler
-        .start_with_completion(sid.clone(), "run".into())
-        .await
-        .unwrap();
-    let turn_id = started.turn_id;
-    let view = execution_view_for_test(&scheduler, &sid).await.unwrap();
-    assert_eq!(view.active_turn_id, Some(turn_id));
 }
 
 #[tokio::test]

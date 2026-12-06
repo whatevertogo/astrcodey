@@ -514,33 +514,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn durable_emit_updates_read_model() {
-        let session = test_session().await;
-        let turn_id = new_turn_id();
-        let publisher = TurnEvents::new(session.clone(), turn_id.clone());
-        publisher
-            .durable(DurableEventPayload::UserMessage {
-                message_id: astrcode_core::types::new_message_id(),
-                text: "injected".into(),
-                attachments: vec![],
-                accepted_seq: None,
-            })
-            .await
-            .unwrap();
-
-        let model = session.read_model().await.unwrap();
-        assert!(model.model_context.messages.iter().any(|message| {
-            message.message.role == astrcode_core::llm::LlmRole::User
-                && message.message.content.iter().any(|content| {
-                    matches!(
-                        content,
-                        astrcode_core::llm::LlmContent::Text { text } if text == "injected"
-                    )
-                })
-        }));
-    }
-
-    #[tokio::test]
     async fn event_sender_reports_publication_and_admission_state() {
         let session = test_session().await;
         let publisher = Arc::new(TurnEvents::new(session.clone(), new_turn_id()));

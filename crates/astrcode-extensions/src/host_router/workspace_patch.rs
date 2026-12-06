@@ -59,16 +59,6 @@ struct TextDocument {
     has_trailing_newline: bool,
 }
 
-#[cfg(test)]
-pub(super) fn apply_patch(
-    root: &str,
-    request: HostWorkspaceApplyPatchRequest,
-    capability: &'static str,
-    observations: Option<&Arc<dyn FileObservationStore>>,
-) -> Result<HostWorkspaceApplyPatchOutput, ErrorPayload> {
-    apply_patch_with_access(root, request, capability, observations, false)
-}
-
 struct StagedFilePatch {
     kind: HostWorkspacePatchChangeKind,
     label: String,
@@ -613,7 +603,7 @@ mod tests {
             + "\n";
         std::fs::write(workspace.path().join("drifted.txt"), &drifted).expect("seed drifted");
 
-        let output = apply_patch(
+        let output = apply_patch_with_access(
             root,
             HostWorkspaceApplyPatchRequest {
                 patch: concat!(
@@ -627,6 +617,7 @@ mod tests {
             },
             "workspace patch",
             None,
+            false,
         )
         .expect("parse patch");
 
@@ -656,7 +647,7 @@ mod tests {
         std::fs::write(workspace.path().join("delete.txt"), "changed\n").expect("seed delete");
         std::fs::write(workspace.path().join("existing.txt"), "keep\n").expect("seed existing");
 
-        let output = apply_patch(
+        let output = apply_patch_with_access(
             root,
             HostWorkspaceApplyPatchRequest {
                 patch: concat!(
@@ -669,6 +660,7 @@ mod tests {
             },
             "workspace patch",
             None,
+            false,
         )
         .expect("parse patch");
 
@@ -705,13 +697,14 @@ mod tests {
         symlink(&target, &link).expect("create symlink");
         let link = link.to_str().expect("utf-8 link");
 
-        let output = apply_patch(
+        let output = apply_patch_with_access(
             workspace.path().to_str().expect("utf-8 workspace"),
             HostWorkspaceApplyPatchRequest {
                 patch: format!("--- {link}\n+++ /dev/null\n@@ -1 +0,0 @@\n-keep\n"),
             },
             "workspace patch",
             None,
+            false,
         )
         .expect("parse patch");
 

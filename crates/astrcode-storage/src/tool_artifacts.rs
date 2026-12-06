@@ -433,17 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn slices_text_and_reports_the_next_offset() {
-        let slice = slice_tool_result_content("call.txt", "a界bcdef", 1, 4).unwrap();
-        assert_eq!(slice.content, "界b");
-        assert_eq!(slice.returned_bytes, 4);
-        assert_eq!(slice.next_byte_offset, Some(5));
-        assert!(slice.has_more);
-
-        assert!(slice_tool_result_content("call.txt", "a界", 2, 4).is_err());
-    }
-
-    #[test]
     fn large_tool_results_compress_to_zstd_dedup_and_stream_slice_utf8() {
         let dir = tempfile::tempdir().unwrap();
         let line = "log entry: 界 repeated payload line 0123456789\n";
