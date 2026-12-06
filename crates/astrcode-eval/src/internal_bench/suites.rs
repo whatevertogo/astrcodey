@@ -1165,7 +1165,7 @@ impl LlmProvider for BenchContinuationLlm {
 
     fn model_limits(&self) -> ModelLimits {
         ModelLimits {
-            max_input_tokens: 2_000_000,
+            max_input_tokens: 16_000_000,
             max_output_tokens: 8_192,
         }
     }
@@ -1181,7 +1181,7 @@ fn bench_effective_config(tools_per_turn: usize) -> EffectiveConfig {
             api_key: String::new(),
             model_id: BENCH_MODEL_ID.to_owned(),
             max_tokens: 8_192,
-            context_limit: 2_000_000,
+            context_limit: 16_000_000,
             connect_timeout_secs: 5,
             read_timeout_secs: 5,
             max_retries: 0,
