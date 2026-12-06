@@ -8,10 +8,7 @@ import { defineConfig } from 'vite'
 import type { RunInfoDto } from './src/services/generated/RunInfoDto.ts'
 
 function resolveRunInfo(): RunInfoDto | undefined {
-  const astrcodeHome =
-    process.env.ASTRCODE_TEST_HOME ??
-    process.env.ASTRCODE_HOME_DIR ??
-    os.homedir()
+  const astrcodeHome = process.env.ASTRCODE_HOME_DIR ?? os.homedir()
   const runInfoPath = path.join(astrcodeHome, '.astrcode', 'run.json')
   try {
     const raw = fs.readFileSync(runInfoPath, 'utf8')

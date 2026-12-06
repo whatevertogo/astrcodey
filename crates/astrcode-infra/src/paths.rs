@@ -12,17 +12,14 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::trusted_tmp_launch_path;
 
-const TEST_HOME_ENV: &str = "ASTRCODE_TEST_HOME";
 const USER_HOME_ENV: &str = "ASTRCODE_HOME_DIR";
 
 /// Returns the user home directory used by AstrCode.
 ///
-/// The test-isolation directory takes precedence over the user override; when
-/// neither is set, the system home directory is used, falling back to the
-/// current directory when it cannot be resolved.
+/// Honors `ASTRCODE_HOME_DIR` when set; otherwise uses the system home directory,
+/// falling back to the current directory when it cannot be resolved.
 pub fn user_home_dir() -> PathBuf {
-    env_path(TEST_HOME_ENV)
-        .or_else(|| env_path(USER_HOME_ENV))
+    env_path(USER_HOME_ENV)
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -51,11 +48,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn application_directories_follow_test_home() {
+    fn application_directories_follow_home_dir_override() {
         let _guard = env_lock().lock().unwrap();
-        let previous = std::env::var_os(TEST_HOME_ENV);
+        let previous = std::env::var_os(USER_HOME_ENV);
         // SAFETY: tests accessing this variable serialize through `env_lock`.
-        unsafe { std::env::set_var(TEST_HOME_ENV, "/tmp/astrcode-paths-test") };
+        unsafe { std::env::set_var(USER_HOME_ENV, "/tmp/astrcode-paths-test") };
 
         assert_eq!(user_home_dir(), PathBuf::from("/tmp/astrcode-paths-test"));
         assert_eq!(
@@ -65,9 +62,9 @@ mod tests {
 
         match previous {
             // SAFETY: tests accessing this variable serialize through `env_lock`.
-            Some(value) => unsafe { std::env::set_var(TEST_HOME_ENV, value) },
+            Some(value) => unsafe { std::env::set_var(USER_HOME_ENV, value) },
             // SAFETY: tests accessing this variable serialize through `env_lock`.
-            None => unsafe { std::env::remove_var(TEST_HOME_ENV) },
+            None => unsafe { std::env::remove_var(USER_HOME_ENV) },
         }
     }
 

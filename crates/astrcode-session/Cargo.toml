@@ -17,7 +17,6 @@ futures-util = { workspace = true }
 jiff = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
     "fs",
@@ -36,3 +35,4 @@ uuid = { workspace = true }
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }
 # 启用 core 的 llm::testing 测试脚手架(ScriptedLlm/NeverLlm)。
 astrcode-core = { path = "../astrcode-core", features = ["testing"] }
+tempfile = { workspace = true }

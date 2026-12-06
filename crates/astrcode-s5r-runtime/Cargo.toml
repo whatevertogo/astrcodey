@@ -7,7 +7,7 @@ description = "S5R subprocess extension runtime: peer state machine, I/O driver,
 
 [features]
 default = []
-conformance = ["tokio/macros"]
+conformance = []
 
 [[bin]]
 name = "s5r-conformance"

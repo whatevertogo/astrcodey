@@ -77,7 +77,7 @@ impl SqliteConversationTimeline {
     }
 
     /// 全量清空/重建派生 SQLite 读模型（JSONL 真相源不受影响）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::http) async fn rebuild_all(&self) {
         let db = Arc::clone(&self.db);
         let _ = tokio::task::spawn_blocking(move || {

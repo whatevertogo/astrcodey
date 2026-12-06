@@ -609,7 +609,7 @@ async fn create_solver(
         "--mount",
         &state_mount,
         "--env",
-        "ASTRCODE_TEST_HOME=/astrcode-state",
+        "ASTRCODE_HOME_DIR=/astrcode-state",
         "--env",
         "PATH=/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:/usr/local/sbin:/usr/local/bin:\
          /usr/sbin:/usr/bin:/sbin:/bin",
