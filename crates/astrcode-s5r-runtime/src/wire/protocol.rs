@@ -31,11 +31,17 @@ pub const CAP_HANDLER_INVOKE: &str = "handler.invoke";
 pub const CAP_RUNTIME_PING: &str = "s5r.runtime.ping";
 pub const CAP_CONFIG_VIEW: &str = "s5r.config.view";
 pub const CAP_CONFIG_UPDATE: &str = "s5r.config.update";
+#[cfg(any(test, feature = "conformance"))]
 pub const CONFORMANCE_UNARY: &str = "s5r.conformance.unary";
+#[cfg(any(test, feature = "conformance"))]
 pub const CONFORMANCE_STREAM: &str = "s5r.conformance.stream";
+#[cfg(any(test, feature = "conformance"))]
 pub const CONFORMANCE_NESTED: &str = "s5r.conformance.nested";
+#[cfg(any(test, feature = "conformance"))]
 pub const CONFORMANCE_WAIT_FOR_CANCEL: &str = "s5r.conformance.wait_for_cancel";
+#[cfg(any(test, feature = "conformance"))]
 pub const CONFORMANCE_UNKNOWN_ERROR: &str = "s5r.conformance.unknown_error";
+#[cfg(any(test, feature = "conformance"))]
 pub const CONFORMANCE_HOST_ECHO: &str = "s5r.conformance.host_echo";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]

@@ -7,7 +7,7 @@ RUN cargo build --locked --release -p astrcode-cli
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    ASTRCODE_TEST_HOME=/state \
+    ASTRCODE_HOME_DIR=/state \
     GIT_CONFIG_GLOBAL=/dev/null \
     GIT_CONFIG_NOSYSTEM=1 \
     GIT_TERMINAL_PROMPT=0
