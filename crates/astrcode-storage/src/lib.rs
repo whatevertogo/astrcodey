@@ -16,6 +16,7 @@ pub mod testing;
 pub(crate) mod tool_artifacts;
 mod traits;
 mod types;
+pub(crate) mod zstd_file;
 
 #[cfg(test)]
 mod test_support;

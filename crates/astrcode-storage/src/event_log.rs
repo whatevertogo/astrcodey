@@ -35,6 +35,8 @@ const MAX_RETAINED_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const OFFSET_INDEX_STRIDE: u64 = 64;
 const SESSION_STARTED_TYPE: &str = "session_started";
 const TOOL_CALL_SETTLED_TYPE: &str = "tool_call_settled";
+/// 已回收 `.recycled/` 压缩日志最大解压字节上限（防 zip bomb）。
+pub(crate) const MAX_DECOMPRESSED_RECYCLED_LOG_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct RecordHeader<'a> {
@@ -288,13 +290,21 @@ fn scan_events_from_file(
     file: &mut File,
     path: &Path,
     max_bytes: Option<u64>,
-    mut visit: impl FnMut(StoredEvent) -> Result<bool, StorageError>,
+    visit: impl FnMut(StoredEvent) -> Result<bool, StorageError>,
 ) -> Result<ScanResult, StorageError> {
     file.seek(SeekFrom::Start(0)).map_err(StorageError::Io)?;
-    let mut reader = BufReader::with_capacity(
+    let reader = BufReader::with_capacity(
         READ_BUFFER_BYTES,
         (&*file).take(max_bytes.unwrap_or(u64::MAX)),
     );
+    scan_events_from_reader(reader, path, visit)
+}
+
+fn scan_events_from_reader<R: BufRead>(
+    mut reader: R,
+    path: &Path,
+    mut visit: impl FnMut(StoredEvent) -> Result<bool, StorageError>,
+) -> Result<ScanResult, StorageError> {
     let mut validator = EventStreamValidator::default();
     let mut offsets = SparseOffsetIndex::new();
     let mut line_number = 0usize;
@@ -306,6 +316,9 @@ fn scan_events_from_file(
         line.clear();
         let record_start = byte_offset;
         let bytes_read = reader.read_until(b'\n', &mut line).map_err(|e| {
+            if e.kind() == ErrorKind::InvalidData {
+                return corrupt_log(path, line_number + 1, e.to_string());
+            }
             StorageError::Io(std::io::Error::new(e.kind(), enhance_read_error(path, e)))
         })?;
         if bytes_read == 0 {
@@ -352,6 +365,25 @@ fn scan_events_from_file(
         saw_incomplete_tail,
         offsets,
     })
+}
+
+fn replay_events_from_reader<R: BufRead>(
+    reader: R,
+    path: &Path,
+    after_seq: Option<u64>,
+    max_events: Option<usize>,
+) -> Result<Vec<StoredEvent>, StorageError> {
+    if max_events == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    scan_events_from_reader(reader, path, |event| {
+        if after_seq.is_none_or(|seq| event.seq > seq) {
+            events.push(event);
+        }
+        Ok(!max_events.is_some_and(|limit| events.len() >= limit))
+    })?;
+    Ok(events)
 }
 
 fn replay_events_from_file(
@@ -1635,8 +1667,34 @@ impl EventLog {
         max_events: Option<usize>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         spawn_blocking_storage("event log", move || {
-            let (mut file, confirmed_len) = open_and_sync_existing_log(&path)?;
-            replay_events_from_file(&mut file, &path, Some(confirmed_len), after_seq, max_events)
+            match open_and_sync_existing_log(&path) {
+                Ok((mut file, confirmed_len)) => replay_events_from_file(
+                    &mut file,
+                    &path,
+                    Some(confirmed_len),
+                    after_seq,
+                    max_events,
+                ),
+                Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                    let zst_path = crate::zstd_file::with_zstd_extension(&path);
+                    let reader = crate::zstd_file::open_zstd_reader(
+                        &zst_path,
+                        MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
+                    )
+                    .map_err(|io_err| {
+                        if io_err.kind() == ErrorKind::InvalidData {
+                            corrupt_log(&zst_path, 1, io_err.to_string())
+                        } else {
+                            StorageError::Io(std::io::Error::new(
+                                io_err.kind(),
+                                enhance_open_error(&zst_path, io_err),
+                            ))
+                        }
+                    })?;
+                    replay_events_from_reader(reader, &zst_path, after_seq, max_events)
+                },
+                Err(error) => Err(error),
+            }
         })
         .await
     }

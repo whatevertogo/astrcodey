@@ -375,6 +375,13 @@ async fn recycled_read_model_is_read_only_and_preserves_child_identity() {
         repo.session_read_model(&child_id).await,
         Err(StorageError::NotFound(_))
     ));
+    let recycled_dir = repo.find_recycled_session_dir(&child_id).await.unwrap();
+    let recycled_plain = FileSystemSessionRepository::event_log_path(&recycled_dir, &child_id);
+    let recycled_zst = crate::zstd_file::with_zstd_extension(&recycled_plain);
+    assert!(
+        !recycled_plain.exists() && recycled_zst.is_file(),
+        "recycled cold session log must be stored compressed as .jsonl.zst"
+    );
 
     let recycled = repo.recycled_session_read_model(&child_id).await.unwrap();
     assert_eq!(
@@ -402,6 +409,13 @@ async fn recycled_read_model_is_read_only_and_preserves_child_identity() {
     ));
 
     repo.restore_session(&child_id).await.unwrap();
+    let restored_dir = repo.find_session_dir(&child_id).await.unwrap();
+    let restored_plain = FileSystemSessionRepository::event_log_path(&restored_dir, &child_id);
+    let restored_zst = crate::zstd_file::with_zstd_extension(&restored_plain);
+    assert!(
+        restored_plain.is_file() && !restored_zst.exists(),
+        "restored active session log must be plaintext .jsonl for SparseOffsetIndex"
+    );
     assert_eq!(
         repo.session_read_model(&child_id)
             .await
@@ -410,6 +424,9 @@ async fn recycled_read_model_is_read_only_and_preserves_child_identity() {
             .session_id,
         child_id
     );
+    repo.append_event(user_event(&child_id, "after restore"))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -906,7 +923,12 @@ async fn write_compact_snapshot_streams_valid_metadata_and_message_jsonl() {
         .unwrap()
         .unwrap();
 
-    let content = std::fs::read_to_string(&snapshot_path).unwrap();
+    assert!(
+        snapshot_path.ends_with(".jsonl.zst"),
+        "compact snapshots must be stored zstd-compressed: {snapshot_path}"
+    );
+    let compressed = std::fs::File::open(&snapshot_path).unwrap();
+    let content = String::from_utf8(zstd::stream::decode_all(compressed).unwrap()).unwrap();
     assert!(content.ends_with('\n'));
     let lines: Vec<serde_json::Value> = content
         .lines()

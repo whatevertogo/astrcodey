@@ -15,7 +15,14 @@ use super::{
 use crate::{
     CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
     EventConsumerFailureOutcome, EventConsumerState, SessionEventJournal, SessionStore,
-    StorageError, durable_write::spawn_blocking_storage, event_consumer::validate_quarantine_after,
+    StorageError,
+    durable_write::{spawn_blocking_storage, sync_directory},
+    event_consumer::validate_quarantine_after,
+    event_log::MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
+    zstd_file::{
+        compress_file_to_zstd_and_remove, decompress_zstd_file_to_plain_and_remove,
+        with_zstd_extension, write_zstd_atomic,
+    },
 };
 
 #[derive(Serialize)]
@@ -210,6 +217,16 @@ impl SessionStore for FileSystemSessionRepository {
                 .ok_or_else(|| StorageError::InvalidId("unexpected session dir path".into()))?;
             let dest = recycled.join(dir_name);
             tokio::fs::rename(&dir, &dest).await?;
+            // 回收后的冷会话日志改为 zstd 压缩存储（活跃会话日志保持明文与 SparseOffsetIndex）。
+            let recycled_log = Self::event_log_path(&dest, session_id);
+            let recycled_log_zst = with_zstd_extension(&recycled_log);
+            spawn_blocking_storage("compress recycled event log", move || {
+                if recycled_log.is_file() {
+                    compress_file_to_zstd_and_remove(&recycled_log, &recycled_log_zst)?;
+                }
+                Ok(())
+            })
+            .await?;
             let index = Arc::clone(&self.index);
             let _ = spawn_blocking_storage("session index recycle", move || {
                 let _ = index.move_subtree(&dir, &dest, true);
@@ -263,6 +280,21 @@ impl SessionStore for FileSystemSessionRepository {
         tokio::fs::create_dir_all(&dest_parent).await?;
         let dest = dest_parent.join(session_id.as_str());
 
+        // 恢复前将 `.jsonl.zst` 解压回明文 `.jsonl`，确保活跃会话继续走明文 EventLog 路径。
+        let recycled_log = Self::event_log_path(&recycled_path, session_id);
+        let recycled_log_zst = with_zstd_extension(&recycled_log);
+        spawn_blocking_storage("decompress restored event log", move || {
+            if !recycled_log.is_file() && recycled_log_zst.is_file() {
+                decompress_zstd_file_to_plain_and_remove(
+                    &recycled_log_zst,
+                    &recycled_log,
+                    MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
         tokio::fs::rename(&recycled_path, &dest).await?;
         let index = Arc::clone(&self.index);
         let updated = spawn_blocking_storage("session index restore", move || {
@@ -294,36 +326,38 @@ impl SessionStore for FileSystemSessionRepository {
 
             let created_at = Timestamp::now();
             let path = dir.join(format!(
-                "compact-{}-{}.jsonl",
+                "compact-{}-{}.jsonl.zst",
                 created_at.as_millisecond(),
                 Uuid::new_v4()
             ));
             let created_at_rfc3339 = format_rfc3339(created_at);
 
-            let file = std::fs::File::create(&path)?;
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            let metadata = CompactSnapshotMetadataLine {
-                kind: "metadata",
-                session_id: &session_id,
-                trigger: &snapshot.trigger,
-                created_at: &created_at_rfc3339,
-                model_id: &snapshot.model_id,
-                working_dir: &snapshot.working_dir,
-                system_prompt: snapshot.system_prompt.as_deref(),
-                message_count: snapshot.provider_messages.len(),
-            };
-            serde_json::to_writer(&mut writer, &metadata)?;
-            writer.write_all(b"\n")?;
-            for (index, message) in snapshot.provider_messages.iter().enumerate() {
-                let line = CompactSnapshotMessageLine {
-                    kind: "message",
-                    index,
-                    message,
+            write_zstd_atomic(&path, |encoder| {
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, encoder);
+                let metadata = CompactSnapshotMetadataLine {
+                    kind: "metadata",
+                    session_id: &session_id,
+                    trigger: &snapshot.trigger,
+                    created_at: &created_at_rfc3339,
+                    model_id: &snapshot.model_id,
+                    working_dir: &snapshot.working_dir,
+                    system_prompt: snapshot.system_prompt.as_deref(),
+                    message_count: snapshot.provider_messages.len(),
                 };
-                serde_json::to_writer(&mut writer, &line)?;
+                serde_json::to_writer(&mut writer, &metadata)?;
                 writer.write_all(b"\n")?;
-            }
-            writer.flush()?;
+                for (index, message) in snapshot.provider_messages.iter().enumerate() {
+                    let line = CompactSnapshotMessageLine {
+                        kind: "message",
+                        index,
+                        message,
+                    };
+                    serde_json::to_writer(&mut writer, &line)?;
+                    writer.write_all(b"\n")?;
+                }
+                writer.flush()
+            })?;
+            sync_directory(dir.parent())?;
 
             Ok(Some(path.to_string_lossy().to_string()))
         })
