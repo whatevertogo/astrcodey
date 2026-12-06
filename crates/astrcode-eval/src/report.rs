@@ -42,6 +42,9 @@ pub struct EvalSummary {
     pub failed: usize,
     pub pass_rate: f64,
     pub total_duration_ms: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cached_input_tokens: u64,
 }
 
 impl EvalReport {
@@ -55,6 +58,15 @@ impl EvalReport {
             0.0
         };
         let total_duration_ms = results.iter().map(|r| r.duration_ms).sum();
+        let total_input_tokens = results
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.metrics.input_tokens));
+        let total_output_tokens = results
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.metrics.output_tokens));
+        let total_cached_input_tokens = results.iter().fold(0u64, |acc, r| {
+            acc.saturating_add(r.metrics.cached_input_tokens)
+        });
         Self {
             results,
             summary: EvalSummary {
@@ -63,6 +75,9 @@ impl EvalReport {
                 failed,
                 pass_rate,
                 total_duration_ms,
+                total_input_tokens,
+                total_output_tokens,
+                total_cached_input_tokens,
             },
         }
     }
@@ -108,17 +123,24 @@ impl EvalReport {
                  collect `swe_bench_prediction` entries for the official harness.\n\n"
             ));
         }
-        md.push_str("| Case | Result | Duration | Tools | Errors |\n");
-        md.push_str("|------|--------|----------|-------|--------|\n");
+        md.push_str(
+            "| Case | Result | Duration | Tools | Compactions | Tokens (in/out) | Errors |\n",
+        );
+        md.push_str(
+            "|------|--------|----------|-------|-------------|-----------------|--------|\n",
+        );
         for r in &self.results {
             let result_str = if r.passed { "✅ Pass" } else { "❌ Fail" };
             let tools: usize = r.metrics.tool_calls.values().sum();
             md.push_str(&format!(
-                "| {} | {} | {:.1}s | {} | {} |\n",
+                "| {} | {} | {:.1}s | {} | {} | {}/{} | {} |\n",
                 r.case_id,
                 result_str,
                 r.duration_ms as f64 / 1000.0,
                 tools,
+                r.metrics.compactions,
+                r.metrics.input_tokens,
+                r.metrics.output_tokens,
                 r.metrics.errors,
             ));
         }

@@ -8,7 +8,7 @@
 //! provider 可见的 synthetic user message。真正的工具权限、hook 和 provider
 //! 调用细节由调用方通过闭包承担。
 
-use std::future::Future;
+use std::{borrow::Borrow, future::Future};
 
 use astrcode_core::llm::{LlmContent, LlmError, LlmMessage, LlmRole};
 
@@ -17,6 +17,8 @@ use crate::ContextSettings;
 const COMPACT_SUMMARY_END: &str = "</compact_summary>";
 const MAX_PTL_RETRIES: usize = 3;
 const MAX_SUMMARY_LINE_CHARS: usize = 320;
+/// 单轮长程自主执行（<=1 条非合成 user 消息）触发步级切分时，默认原文保留的最近 assistant step 数。
+const DEFAULT_SINGLE_TURN_KEEP_RECENT_STEPS: usize = 2;
 
 mod assemble;
 mod parse;
@@ -109,6 +111,7 @@ where
     };
     let mut repair_feedback: Option<String> = None;
     let mut fallback_state: Option<(PreparedCompactInput, Vec<usize>)> = None;
+    let mut ptl_retries = 0usize;
     let mut ptl_rounds_dropped = 0usize;
     let mut repair_attempts = 0u8;
     let max_attempts = settings.compact_max_retry_attempts.max(1);
@@ -146,6 +149,7 @@ where
                 if fallback_state.is_none() {
                     let prepared_input = plan::prepare_compact_input(&parts.prefix);
                     let round_starts = api_round_starts(&prepared_input.messages);
+                    ptl_retries = 1;
                     ptl_rounds_dropped = usize::from(round_starts.len() > 1);
                     if ptl_rounds_dropped >= round_starts.len() {
                         last_error = Some(error);
@@ -157,11 +161,13 @@ where
                 let round_count = fallback_state
                     .as_ref()
                     .map_or(0, |(_, starts)| starts.len());
-                let next_drop = ptl_rounds_dropped + 1;
-                if next_drop > MAX_PTL_RETRIES || next_drop >= round_count {
+                let next_retry = ptl_retries + 1;
+                let next_drop = next_ptl_round_drop(ptl_rounds_dropped, round_count, next_retry);
+                if next_retry > MAX_PTL_RETRIES || next_drop >= round_count {
                     last_error = Some(error);
                     break;
                 }
+                ptl_retries = next_retry;
                 ptl_rounds_dropped = next_drop;
                 continue;
             },
@@ -226,11 +232,6 @@ where
         }),
         Err(CompactError::Skip(reason)) => Err(reason),
         Err(error) => {
-            let llm_attempt = if matches!(error, CompactError::Llm(_)) {
-                LlmCompactAttempt::Failed
-            } else {
-                LlmCompactAttempt::Succeeded
-            };
             tracing::warn!(%error, "LLM compact failed, falling back to deterministic");
             compact_messages_with_render_options_and_keep(
                 messages,
@@ -240,7 +241,7 @@ where
             )
             .map(|result| CompactExecution {
                 result,
-                llm_attempt,
+                llm_attempt: LlmCompactAttempt::Failed,
             })
         },
     }
@@ -265,6 +266,26 @@ pub fn compact_messages_deterministic(
     })
 }
 
+/// 零分配判断当前历史是否存在可安全压缩的前缀。
+///
+/// 与 `prepare_compact_parts` 共享完全相同的切分边界，供 auto-compact 门控和
+/// `CompactionPipeline` 在发起 provider `count_tokens` 或落盘快照前快速剪枝。
+pub fn can_compact_messages<M: Borrow<LlmMessage>>(
+    messages: &[M],
+    keep_recent_turns: Option<usize>,
+) -> bool {
+    !messages.is_empty() && split_compact_start(messages, keep_recent_turns).is_some()
+}
+
+fn next_ptl_round_drop(current_dropped: usize, round_count: usize, next_retry: usize) -> usize {
+    let target = match next_retry {
+        2 => round_count / 3,
+        3 => (round_count.saturating_mul(2)) / 3,
+        _ => current_dropped.saturating_add(1),
+    };
+    target.max(current_dropped.saturating_add(1))
+}
+
 fn should_retry_prompt_too_long(error: &CompactError) -> bool {
     matches!(
         error,
@@ -275,8 +296,8 @@ fn should_retry_prompt_too_long(error: &CompactError) -> bool {
 /// 是否可在 `split_after` 所指的 message 之后切分压缩边界（Kimi `canSplitAfter` 语义）。
 ///
 /// `keep_start` 为保留区首条消息下标时，应对 `split_after = keep_start - 1` 调用本函数。
-fn can_split_after(messages: &[LlmMessage], split_after: usize) -> bool {
-    let Some(message) = messages.get(split_after) else {
+fn can_split_after<M: Borrow<LlmMessage>>(messages: &[M], split_after: usize) -> bool {
+    let Some(message) = messages.get(split_after).map(Borrow::borrow) else {
         return true;
     };
     if message.role == LlmRole::User && !is_synthetic_context_message(message) {
@@ -293,22 +314,22 @@ fn can_split_after(messages: &[LlmMessage], split_after: usize) -> bool {
     }
     if messages
         .get(split_after + 1)
-        .is_some_and(|next| next.role == LlmRole::Tool)
+        .is_some_and(|next| next.borrow().role == LlmRole::Tool)
     {
         return false;
     }
     true
 }
 
-fn can_compact_before(messages: &[LlmMessage], keep_start: usize) -> bool {
+fn can_compact_before<M: Borrow<LlmMessage>>(messages: &[M], keep_start: usize) -> bool {
     if keep_start == 0 {
         return false;
     }
     can_split_after(messages, keep_start - 1)
 }
 
-fn adjust_keep_start_to_safe_boundary(
-    messages: &[LlmMessage],
+fn adjust_keep_start_to_safe_boundary<M: Borrow<LlmMessage>>(
+    messages: &[M],
     turn_starts: &[usize],
     mut keep_start: usize,
 ) -> Option<usize> {
@@ -323,29 +344,56 @@ fn adjust_keep_start_to_safe_boundary(
     can_compact_before(messages, keep_start).then_some(keep_start)
 }
 
-fn split_compact_start(messages: &[LlmMessage], keep_recent_turns: Option<usize>) -> Option<usize> {
-    let has_compressible = messages
-        .iter()
-        .any(|m| m.role == LlmRole::Assistant && !is_synthetic_context_message(m));
-    if !has_compressible {
+fn split_compact_start<M: Borrow<LlmMessage>>(
+    messages: &[M],
+    keep_recent_turns: Option<usize>,
+) -> Option<usize> {
+    let has_assistant = messages.iter().any(|message| {
+        let message = message.borrow();
+        message.role == LlmRole::Assistant && !is_synthetic_context_message(message)
+    });
+    if !has_assistant {
         return None;
+    }
+
+    // 将 `keep_recent_turns` 兜底为 1，多轮对话默认保留最近一轮 user turn。
+    let keep_turns = keep_recent_turns.unwrap_or(1);
+    if keep_turns == 0 {
+        return plan::has_compressible_messages(messages).then_some(messages.len());
     }
 
     let turn_starts = user_turn_starts(messages);
-    // 将 `keep_recent_turns` 兜底为1，确保默认保留最近一轮llm消息，避免压缩掉所有消息导致信息丢失
-    let keep_turns = keep_recent_turns.unwrap_or(1);
-    if keep_turns >= turn_starts.len() {
-        return None;
+    if turn_starts.len() > keep_turns {
+        let candidate = turn_starts
+            .get(turn_starts.len().saturating_sub(keep_turns))
+            .copied()?;
+        let keep_start = adjust_keep_start_to_safe_boundary(messages, &turn_starts, candidate)?;
+        return plan::has_compressible_messages(&messages[..keep_start]).then_some(keep_start);
     }
 
-    if keep_turns == 0 {
-        return Some(messages.len());
+    // 单轮长程自主执行或上一轮 compact 后（非合成 user turn <= 1）：
+    // 按安全的 assistant-step 边界切分，保留最近若干完整工具轮次，避免单轮永不压缩死锁。
+    if turn_starts.len() <= 1 {
+        let step_starts = single_turn_step_starts(messages);
+        if !step_starts.is_empty() {
+            let keep_start = step_starts[step_starts
+                .len()
+                .saturating_sub(DEFAULT_SINGLE_TURN_KEEP_RECENT_STEPS)];
+            return Some(keep_start);
+        }
     }
 
-    let candidate = turn_starts
-        .get(turn_starts.len().saturating_sub(keep_turns))
-        .copied()?;
-    adjust_keep_start_to_safe_boundary(messages, &turn_starts, candidate)
+    None
+}
+
+fn single_turn_step_starts<M: Borrow<LlmMessage>>(messages: &[M]) -> Vec<usize> {
+    (1..messages.len())
+        .filter(|&index| {
+            messages[index].borrow().role == LlmRole::Assistant
+                && can_compact_before(messages, index)
+                && plan::has_compressible_messages(&messages[..index])
+        })
+        .collect()
 }
 
 fn removed_visible_messages(messages: &[LlmMessage]) -> usize {
@@ -367,10 +415,6 @@ fn prepare_compact_parts(
         .ok_or(CompactSkipReason::NothingToCompact)?;
 
     let prefix = messages[..keep_start].to_vec();
-    if !plan::has_compressible_messages(&prefix) {
-        return Err(CompactSkipReason::NothingToCompact);
-    }
-
     let retained_messages = messages[keep_start..].to_vec();
     let pre_tokens =
         crate::token_budget::estimate_request_tokens_with_prompt(messages, system_prompt);
@@ -383,11 +427,12 @@ fn prepare_compact_parts(
     })
 }
 
-fn user_turn_starts(messages: &[LlmMessage]) -> Vec<usize> {
+fn user_turn_starts<M: Borrow<LlmMessage>>(messages: &[M]) -> Vec<usize> {
     messages
         .iter()
         .enumerate()
         .filter_map(|(index, message)| {
+            let message = message.borrow();
             (message.role == LlmRole::User && !is_synthetic_context_message(message))
                 .then_some(index)
         })
@@ -488,7 +533,19 @@ fn summarize_prefix(messages: &[LlmMessage]) -> String {
         "6. All user messages:".to_string(),
     ];
 
-    for message in messages.iter().rev().take(12).rev() {
+    let recent_start = messages.len().saturating_sub(12);
+    // 单轮长程任务的前缀超过 12 条消息时，务必保留首条真实用户请求，避免降级摘要丢失主目标。
+    if let Some((first_user_idx, first_user)) = messages.iter().enumerate().find(|(_, message)| {
+        message.role == LlmRole::User && !is_synthetic_context_message(message)
+    }) && first_user_idx < recent_start
+    {
+        let text = visible_message_text(first_user);
+        if !text.trim().is_empty() {
+            lines.push(format!("   - {}", summary_line(&text)));
+        }
+    }
+
+    for message in &messages[recent_start..] {
         let role = message.role.as_str();
         let text = visible_message_text(message);
         if text.trim().is_empty() {
@@ -1028,6 +1085,190 @@ scratchpad that should not survive
                 .messages
                 .iter()
                 .any(|message| { visible_message_text(message).contains("round two user") })
+        );
+    }
+
+    #[test]
+    fn single_turn_multi_step_compacts_earlier_tool_rounds_and_keeps_recent_steps() {
+        let messages = vec![
+            LlmMessage::user("fix the authentication bug across the repo"),
+            assistant_tool_call("c1", "read", json!({"path": "a.rs"})),
+            LlmMessage::tool("read", "c1", "contents a", false),
+            assistant_tool_call("c2", "read", json!({"path": "b.rs"})),
+            LlmMessage::tool("read", "c2", "contents b", false),
+            assistant_tool_call("c3", "read", json!({"path": "c.rs"})),
+            LlmMessage::tool("read", "c3", "contents c", false),
+            assistant_tool_call("c4", "read", json!({"path": "d.rs"})),
+            LlmMessage::tool("read", "c4", "contents d", false),
+        ];
+
+        assert!(can_compact_messages(&messages, Some(1)));
+        let result = compact_messages_with_render_options_and_keep(
+            &messages,
+            None,
+            &Default::default(),
+            Some(1),
+        )
+        .unwrap();
+
+        // 保留最近 2 个完整 assistant+tool step（c3, c4），压缩前 2 步及原始 user prompt。
+        assert_eq!(result.messages_removed, 5);
+        assert_eq!(result.retained_messages.len(), 4);
+        assert_eq!(result.retained_messages[0].role, LlmRole::Assistant);
+        assert_eq!(result.retained_messages[1].role, LlmRole::Tool);
+        assert_eq!(result.retained_messages[2].role, LlmRole::Assistant);
+        assert_eq!(result.retained_messages[3].role, LlmRole::Tool);
+        assert!(crate::is_compact_summary_message(
+            &result.summary_messages[0]
+        ));
+    }
+
+    #[test]
+    fn post_compact_single_turn_compacts_incrementally_with_zero_real_user_turns() {
+        let mut messages = vec![LlmMessage::user(assemble::compact_summary_message_text(
+            "previous summary of steps 1-2",
+            &CompactSummaryRenderOptions::default(),
+        ))];
+        for index in 3..=6 {
+            let call_id = format!("c{index}");
+            messages.push(assistant_tool_call(
+                &call_id,
+                "read",
+                json!({"path": format!("f{index}.rs")}),
+            ));
+            messages.push(LlmMessage::tool(
+                "read",
+                &call_id,
+                format!("file {index}"),
+                false,
+            ));
+        }
+
+        assert!(can_compact_messages(&messages, Some(1)));
+        let result = compact_messages_with_render_options_and_keep(
+            &messages,
+            None,
+            &Default::default(),
+            Some(1),
+        )
+        .unwrap();
+
+        // 保留最近 2 步（c5, c6），压缩 c3, c4（4 条可见消息；synthetic summary 不计入 removed）。
+        assert_eq!(result.messages_removed, 4);
+        assert_eq!(result.retained_messages.len(), 4);
+        assert_eq!(result.retained_messages[0].role, LlmRole::Assistant);
+
+        // 单步或零工具步仍不允许 auto 切分（防止压缩模型尚未看到的唯一工具结果）。
+        let single_step = vec![
+            LlmMessage::user("task"),
+            assistant_tool_call("c1", "read", json!({"path": "only.rs"})),
+            LlmMessage::tool("read", "c1", "big output", false),
+        ];
+        assert!(!can_compact_messages(&single_step, Some(1)));
+        assert!(can_compact_messages(&single_step, Some(0)));
+    }
+
+    #[test]
+    fn deterministic_fallback_preserves_initial_user_prompt_past_twelve_messages() {
+        let mut messages = vec![LlmMessage::user("PRIMARY_GOAL_DO_NOT_LOSE")];
+        for index in 0..10 {
+            let call_id = format!("c{index}");
+            messages.push(assistant_tool_call(&call_id, "read", json!({})));
+            messages.push(LlmMessage::tool(
+                "read",
+                &call_id,
+                format!("output {index}"),
+                false,
+            ));
+        }
+        let summary = summarize_prefix(&messages);
+        assert!(
+            summary.contains("PRIMARY_GOAL_DO_NOT_LOSE"),
+            "deterministic fallback must preserve the primary user prompt: {summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_failure_fallback_reports_failed_llm_attempt_for_circuit_breaker() {
+        let settings = ContextSettings {
+            compact_max_retry_attempts: 1,
+            ..ContextSettings::default()
+        };
+        let messages = vec![
+            LlmMessage::user("old"),
+            LlmMessage::assistant("answer"),
+            LlmMessage::user("recent"),
+        ];
+        let execution = compact_messages_with_fallback(
+            &messages,
+            None,
+            &settings,
+            &CompactSummaryRenderOptions::default(),
+            Some(1),
+            |_| async { Ok("unstructured garbage without summary tags".to_string()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution.llm_attempt, LlmCompactAttempt::Failed);
+    }
+
+    #[tokio::test]
+    async fn ptl_retry_scales_drop_stride_on_long_single_turn_history() {
+        let settings = ContextSettings::default();
+        let mut messages = vec![LlmMessage::user("long autonomous task")];
+        for index in 0..12 {
+            let call_id = format!("c{index}");
+            messages.push(assistant_tool_call(
+                &call_id,
+                "read",
+                json!({"path": format!("file_{index}.rs")}),
+            ));
+            messages.push(LlmMessage::tool(
+                "read",
+                &call_id,
+                format!("marker_round_{index}"),
+                false,
+            ));
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::<CompactLlmRequest>::new()));
+        let requests_clone = Arc::clone(&requests);
+        let result = compact_messages_with_request(
+            &messages,
+            None,
+            &settings,
+            &CompactSummaryRenderOptions::default(),
+            Some(1),
+            move |request| {
+                let attempt = {
+                    let mut guard = requests_clone.lock().unwrap();
+                    guard.push(request);
+                    guard.len()
+                };
+                async move {
+                    if attempt <= 2 {
+                        Err(LlmError::ContextWindowExceeded {
+                            message: "prompt too long".into(),
+                        }
+                        .into())
+                    } else {
+                        Ok(valid_compact_summary().to_string())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.retained_messages.len(), 4);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        // 第 3 次请求（PTL 重试 #2）应按比例裁剪至少 1/3 轮次，而非仅多裁 1 条消息。
+        assert!(
+            requests[2].messages.len() + 4 <= requests[1].messages.len(),
+            "second PTL retry should shed substantial history: req1={} req2={}",
+            requests[1].messages.len(),
+            requests[2].messages.len()
         );
     }
 }

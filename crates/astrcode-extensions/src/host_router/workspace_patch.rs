@@ -1,6 +1,6 @@
 //! Unified-diff application behind the workspace Host boundary.
 
-use std::sync::Arc;
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use astrcode_core::tool::FileObservationStore;
 use astrcode_extension_sdk::{
@@ -13,8 +13,9 @@ use astrcode_extension_sdk::{
 };
 
 use super::workspace::{
-    ensure_observation_current, reject_sensitive_path, reject_symlink_target, remember_observation,
-    resolve_existing_path, resolve_write_target,
+    enforce_content_limit, ensure_observation_current, read_bounded_utf8_file,
+    reject_sensitive_path, reject_symlink_target, remember_observation, resolve_existing_path,
+    resolve_write_target, validate_create_target_without_mutating,
 };
 
 #[derive(Debug)]
@@ -68,6 +69,22 @@ pub(super) fn apply_patch(
     apply_patch_with_access(root, request, capability, observations, false)
 }
 
+struct StagedFilePatch {
+    kind: HostWorkspacePatchChangeKind,
+    label: String,
+    target_path: PathBuf,
+    operation: StagedPatchOperation,
+}
+
+enum StagedPatchOperation {
+    Write {
+        content: String,
+        added: usize,
+        removed: usize,
+    },
+    Delete,
+}
+
 pub(super) fn apply_patch_with_access(
     root: &str,
     request: HostWorkspaceApplyPatchRequest,
@@ -76,9 +93,50 @@ pub(super) fn apply_patch_with_access(
     allow_sensitive_paths: bool,
 ) -> Result<HostWorkspaceApplyPatchOutput, ErrorPayload> {
     let patches = parse_patch(&request.patch).map_err(invalid_patch)?;
-    let changes = patches
-        .iter()
-        .map(|patch| apply_file_patch(root, capability, patch, observations, allow_sensitive_paths))
+    // 两阶段提交：先在内存中校验并演算全部文件；只要任一文件校验失败，则零落盘返回明细。
+    let mut seen_targets = HashSet::with_capacity(patches.len());
+    let mut staged = Vec::with_capacity(patches.len());
+    let mut any_validation_failed = false;
+
+    for patch in &patches {
+        let result = stage_file_patch(
+            root,
+            capability,
+            patch,
+            observations,
+            allow_sensitive_paths,
+            &mut seen_targets,
+        );
+        if result.is_err() {
+            any_validation_failed = true;
+        }
+        staged.push(result);
+    }
+
+    if any_validation_failed {
+        let changes = staged
+            .into_iter()
+            .map(|entry| match entry {
+                Ok(staged_patch) => HostWorkspacePatchChange {
+                    kind: staged_patch.kind,
+                    path: staged_patch.label,
+                    applied: false,
+                    summary: "not applied because another file in the patch failed validation"
+                        .into(),
+                    error: None,
+                },
+                Err(failure) => failure,
+            })
+            .collect();
+        return Ok(HostWorkspaceApplyPatchOutput { changes });
+    }
+
+    let changes = staged
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(staged_patch) => commit_staged_patch(root, capability, staged_patch, observations),
+            Err(failure) => failure,
+        })
         .collect();
     Ok(HostWorkspaceApplyPatchOutput { changes })
 }
@@ -183,19 +241,20 @@ fn parse_hunk_header(header: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("invalid old range in hunk header: {header}"))
 }
 
-fn apply_file_patch(
+fn stage_file_patch(
     root: &str,
     capability: &'static str,
     patch: &FilePatch,
     observations: Option<&Arc<dyn FileObservationStore>>,
     allow_sensitive_paths: bool,
-) -> HostWorkspacePatchChange {
+    seen_targets: &mut HashSet<PathBuf>,
+) -> Result<StagedFilePatch, HostWorkspacePatchChange> {
     let Some(label) = patch.new_path.as_ref().or(patch.old_path.as_ref()) else {
-        return failed(
+        return Err(failed(
             HostWorkspacePatchChangeKind::Updated,
             "unknown",
             "patch specifies neither old nor new path",
-        );
+        ));
     };
     let kind = if patch.old_path.is_none() {
         HostWorkspacePatchChangeKind::Created
@@ -207,10 +266,10 @@ fn apply_file_patch(
     if let (Some(old), Some(new)) = (&patch.old_path, &patch.new_path)
         && old != new
     {
-        return failed(kind, label, "rename patches are not supported");
+        return Err(failed(kind, label, "rename patches are not supported"));
     }
     if !allow_sensitive_paths && let Err(error) = reject_sensitive_path(label) {
-        return failed(kind, label, &error.message);
+        return Err(failed(kind, label, &error.message));
     }
 
     let existing = patch.old_path.is_some();
@@ -218,29 +277,36 @@ fn apply_file_patch(
         && std::path::Path::new(label).is_absolute()
         && let Err(error) = reject_symlink_target(std::path::Path::new(label), capability)
     {
-        return failed(kind, label, &error.message);
+        return Err(failed(kind, label, &error.message));
     }
     let path = if existing {
         match resolve_existing_path(root, label, capability) {
             Ok(path) => path,
-            Err(error) => return failed(kind, label, &error.message),
+            Err(error) => return Err(failed(kind, label, &error.message)),
         }
     } else {
-        match resolve_write_target(root, label, capability, true) {
-            Ok((parent, file_name)) => parent.join(file_name),
-            Err(error) => return failed(kind, label, &error.message),
+        match validate_create_target_without_mutating(root, label, capability) {
+            Ok(path) => path,
+            Err(error) => return Err(failed(kind, label, &error.message)),
         }
     };
+    if !seen_targets.insert(path.clone()) {
+        return Err(failed(
+            kind,
+            label,
+            "patch targets the same file more than once; combine hunks into one file section",
+        ));
+    }
     if !existing && path.exists() {
-        return failed(kind, label, "create patch target already exists");
+        return Err(failed(kind, label, "create patch target already exists"));
     }
     if existing && let Err(error) = ensure_observation_current(observations, &path) {
-        return failed(kind, label, &error.message);
+        return Err(failed(kind, label, &error.message));
     }
     let original = if existing {
-        match std::fs::read_to_string(&path) {
+        match read_bounded_utf8_file(&path, capability) {
             Ok(content) => content,
-            Err(error) => return failed(kind, label, &format!("read failed: {error}")),
+            Err(error) => return Err(failed(kind, label, &error.message)),
         }
     } else {
         String::new()
@@ -248,22 +314,23 @@ fn apply_file_patch(
     let document = parse_document(&original);
     let lines = match apply_hunks(&document.lines, &patch.hunks) {
         Ok(lines) => lines,
-        Err(error) => return failed(kind, label, &error),
+        Err(error) => return Err(failed(kind, label, &error)),
     };
 
     if matches!(kind, HostWorkspacePatchChangeKind::Deleted) {
         if !lines.is_empty() {
-            return failed(kind, label, "delete patch does not remove the full file");
+            return Err(failed(
+                kind,
+                label,
+                "delete patch does not remove the full file",
+            ));
         }
-        if std::path::Path::new(label).is_absolute()
-            && let Err(error) = reject_symlink_target(std::path::Path::new(label), capability)
-        {
-            return failed(kind, label, &error.message);
-        }
-        return match std::fs::remove_file(&path) {
-            Ok(()) => succeeded(kind, label, format!("deleted {}", path.display())),
-            Err(error) => failed(kind, label, &format!("delete failed: {error}")),
-        };
+        return Ok(StagedFilePatch {
+            kind,
+            label: label.clone(),
+            target_path: path,
+            operation: StagedPatchOperation::Delete,
+        });
     }
 
     let trailing_newline = if existing {
@@ -272,22 +339,81 @@ fn apply_file_patch(
         request_implies_trailing_newline(patch)
     };
     let content = render_document(&lines, document.line_ending, trailing_newline);
-    if let Err(error) = write_file_atomic_bytes(&path, content.as_bytes()) {
-        return failed(kind, label, &format!("write failed: {error}"));
-    }
-    if let Err(error) = remember_observation(observations, &path) {
-        return failed(kind, label, &error.message);
+    if let Err(error) = enforce_content_limit(&content) {
+        return Err(failed(kind, label, &error.message));
     }
     let (added, removed) = patch_counts(patch);
-    succeeded(
+    Ok(StagedFilePatch {
+        kind,
+        label: label.clone(),
+        target_path: path,
+        operation: StagedPatchOperation::Write {
+            content,
+            added,
+            removed,
+        },
+    })
+}
+
+fn commit_staged_patch(
+    root: &str,
+    capability: &'static str,
+    staged: StagedFilePatch,
+    observations: Option<&Arc<dyn FileObservationStore>>,
+) -> HostWorkspacePatchChange {
+    let StagedFilePatch {
         kind,
         label,
-        format!(
-            "{} {} (+{added} -{removed})",
-            kind_name(kind),
-            path.display()
-        ),
-    )
+        target_path,
+        operation,
+    } = staged;
+
+    match operation {
+        StagedPatchOperation::Delete => {
+            if std::path::Path::new(&label).is_absolute()
+                && let Err(error) = reject_symlink_target(std::path::Path::new(&label), capability)
+            {
+                return failed(kind, &label, &error.message);
+            }
+            match std::fs::remove_file(&target_path) {
+                Ok(()) => succeeded(kind, &label, format!("deleted {}", target_path.display())),
+                Err(error) => failed(kind, &label, &format!("delete failed: {error}")),
+            }
+        },
+        StagedPatchOperation::Write {
+            content,
+            added,
+            removed,
+        } => {
+            let write_path = if matches!(kind, HostWorkspacePatchChangeKind::Created) {
+                match resolve_write_target(root, &label, capability, true) {
+                    Ok((parent, file_name)) => parent.join(file_name),
+                    Err(error) => return failed(kind, &label, &error.message),
+                }
+            } else {
+                target_path
+            };
+            if let Err(error) = reject_symlink_target(&write_path, capability) {
+                return failed(kind, &label, &error.message);
+            }
+            if let Err(error) = write_file_atomic_bytes(&write_path, content.as_bytes()) {
+                return failed(kind, &label, &format!("write failed: {error}"));
+            }
+            let canonical_written = std::fs::canonicalize(&write_path).unwrap_or(write_path);
+            if let Err(error) = remember_observation(observations, &canonical_written) {
+                return failed(kind, &label, &error.message);
+            }
+            succeeded(
+                kind,
+                &label,
+                format!(
+                    "{} {} (+{added} -{removed})",
+                    kind_name(kind),
+                    canonical_written.display()
+                ),
+            )
+        },
+    }
 }
 
 fn apply_hunks(content: &[String], hunks: &[Hunk]) -> Result<Vec<String>, String> {
@@ -351,11 +477,21 @@ fn find_match(content: &[String], hunk: &Hunk, anchor: usize) -> Option<usize> {
     if matches_at(content, &expected, anchor) {
         return Some(anchor);
     }
-    let lower = anchor.saturating_sub(expected.len().max(10));
-    (lower..anchor)
-        .rev()
-        .chain((anchor + 1)..=content.len().saturating_sub(expected.len()))
-        .find(|position| matches_at(content, &expected, *position))
+    let max_start = content.len().checked_sub(expected.len())?;
+    let max_distance = anchor.max(max_start.saturating_sub(anchor));
+    for distance in 1..=max_distance {
+        if let Some(up) = anchor.checked_sub(distance)
+            && up <= max_start
+            && matches_at(content, &expected, up)
+        {
+            return Some(up);
+        }
+        let down = anchor.saturating_add(distance);
+        if down <= max_start && matches_at(content, &expected, down) {
+            return Some(down);
+        }
+    }
+    None
 }
 
 fn matches_at(content: &[String], expected: &[&str], position: usize) -> bool {
@@ -464,17 +600,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn applies_create_update_and_rejects_mismatched_delete() {
+    fn applies_create_update_and_delete_when_all_files_validate() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().to_str().expect("utf-8 root");
+        std::fs::write(workspace.path().join("update.txt"), "old\r\n").expect("seed update");
+        std::fs::write(workspace.path().join("delete.txt"), "gone\n").expect("seed delete");
+        // 构造一个向后偏移 20 行的文件，验证 hunk 行号大幅偏大时也能向上找到最近匹配。
+        let drifted = (1..=30)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(workspace.path().join("drifted.txt"), &drifted).expect("seed drifted");
+
+        let output = apply_patch(
+            root,
+            HostWorkspaceApplyPatchRequest {
+                patch: concat!(
+                    "--- /dev/null\n+++ b/nested/new.txt \tgenerated\n@@ -0,0 +1 @@\n+new\n",
+                    "--- a/update.txt\n+++ b/update.txt\n@@ -1 +1 @@\n-old\n+new\n",
+                    "--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+                    "--- a/drifted.txt\n+++ b/drifted.txt\n@@ -25,3 +25,3 @@\n \
+                     line-2\n-line-3\n+line-3-updated\n line-4\n",
+                )
+                .into(),
+            },
+            "workspace patch",
+            None,
+        )
+        .expect("parse patch");
+
+        assert_eq!(output.changes.len(), 4);
+        assert!(output.changes.iter().all(|change| change.applied));
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("nested/new.txt")).expect("created"),
+            "new\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("update.txt")).expect("updated"),
+            "new\r\n"
+        );
+        assert!(!workspace.path().join("delete.txt").exists());
+        assert!(
+            std::fs::read_to_string(workspace.path().join("drifted.txt"))
+                .expect("drifted updated")
+                .contains("line-3-updated")
+        );
+    }
+
+    #[test]
+    fn multi_file_patch_commits_nothing_when_any_file_fails_validation() {
         let workspace = tempdir().expect("workspace");
         let root = workspace.path().to_str().expect("utf-8 root");
         std::fs::write(workspace.path().join("update.txt"), "old\r\n").expect("seed update");
         std::fs::write(workspace.path().join("delete.txt"), "changed\n").expect("seed delete");
         std::fs::write(workspace.path().join("existing.txt"), "keep\n").expect("seed existing");
+
         let output = apply_patch(
             root,
             HostWorkspaceApplyPatchRequest {
                 patch: concat!(
-                    "--- /dev/null\n+++ b/new.txt \tgenerated\n@@ -0,0 +1 @@\n+new\n",
+                    "--- /dev/null\n+++ b/nested/new.txt \tgenerated\n@@ -0,0 +1 @@\n+new\n",
                     "--- a/update.txt\n+++ b/update.txt\n@@ -1 +1 @@\n-old\n+new\n",
                     "--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
                     "--- /dev/null\n+++ b/existing.txt\n@@ -0,0 +1 @@\n+replace\n",
@@ -487,13 +673,16 @@ mod tests {
         .expect("parse patch");
 
         assert_eq!(output.changes.len(), 4);
-        assert!(output.changes[0].applied);
-        assert!(output.changes[1].applied);
-        assert!(!output.changes[2].applied);
-        assert!(!output.changes[3].applied);
+        assert!(output.changes.iter().all(|change| !change.applied));
+        assert!(output.changes[0].error.is_none());
+        assert!(output.changes[1].error.is_none());
+        assert!(output.changes[2].error.is_some());
+        assert!(output.changes[3].error.is_some());
+        // 零副作用：前两个校验通过的文件及其新建父目录均不得落盘。
+        assert!(!workspace.path().join("nested").exists());
         assert_eq!(
-            std::fs::read_to_string(workspace.path().join("update.txt")).expect("updated"),
-            "new\r\n"
+            std::fs::read_to_string(workspace.path().join("update.txt")).expect("update untouched"),
+            "old\r\n"
         );
         assert!(workspace.path().join("delete.txt").exists());
         assert_eq!(

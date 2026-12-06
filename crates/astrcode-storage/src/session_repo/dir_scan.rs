@@ -223,7 +223,7 @@ fn all_session_roots_strict_blocking(projects_base: &Path) -> Result<Vec<PathBuf
     Ok(roots)
 }
 
-fn find_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
+pub(super) fn find_session_dir_blocking(projects_base: &Path, id: &SessionId) -> Option<PathBuf> {
     for root in all_session_roots_blocking(projects_base) {
         let dir = root.join(id.as_str());
         if dir.is_dir() {

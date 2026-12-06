@@ -56,6 +56,11 @@ impl ToolHandler for PatchHandler {
             .filter(|change| change.applied)
             .count();
         let failed = output.changes.len().saturating_sub(applied);
+        let validation_errors = output
+            .changes
+            .iter()
+            .filter(|change| change.error.is_some())
+            .count();
         let files = output
             .changes
             .iter()
@@ -75,10 +80,13 @@ impl ToolHandler for PatchHandler {
                 output.changes.len()
             )
         } else if applied == 0 {
-            format!("patch: all {failed} file(s) failed to apply")
+            format!(
+                "patch: no files changed ({validation_errors} of {} file(s) failed validation)",
+                output.changes.len()
+            )
         } else {
             format!(
-                "patch: {applied}/{} files changed, {failed} failed (partial changes committed)",
+                "patch: {applied}/{} files changed, {failed} failed during write",
                 output.changes.len()
             )
         };
@@ -116,7 +124,8 @@ pub(super) fn definition() -> ToolDefinition {
             "Apply a unified diff across one or more files.\n\n",
             "When NOT to use:\n- Single small replacement → `edit`\n- New file creation → \
              `write`\n\n",
-            "Tips:\n- One diff can touch multiple files; failures roll back only that file\n",
+            "Tips:\n- One diff can touch multiple files; all files are validated before any file \
+             is written (no partial writes on validation failure)\n",
             "- Format: `---` / `+++` headers and `@@` hunk markers\n",
             "- Context must match the current file exactly; re-read first."
         )

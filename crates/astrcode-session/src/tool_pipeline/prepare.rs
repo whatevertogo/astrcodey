@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use astrcode_core::{
+    event::TurnCompletionReason,
     hooks::{PreToolUseAdmission, runtime_pre_tool_use_context},
     permission::{ApprovalMode, ApprovalSource},
     tool::{ExecutionMode, ToolDefinition, ToolPlanningContext, access::ToolPlan},
@@ -28,10 +29,20 @@ impl ToolCalls {
         index: usize,
         tools: &[ToolDefinition],
         deduplicator: &mut ToolCallDeduplicator,
+        response_finish_reason: Option<TurnCompletionReason>,
     ) -> Result<PreparedToolInvocation, TurnError> {
-        let args = match parse_and_repair_json(&tc.arguments, &tc.name) {
-            Ok(arguments) => arguments,
-            Err(error) => return Ok(reject_malformed_tool_call(tc, index, &error)),
+        let args = if response_finish_reason == Some(TurnCompletionReason::Length) {
+            // 输出因 max_output_tokens 截断时禁止自动补全参数 JSON，防止对 write/edit 等
+            // 副作用工具静默写入半截内容。
+            match serde_json::from_str(&tc.arguments) {
+                Ok(arguments) => arguments,
+                Err(error) => return Ok(reject_truncated_tool_call(tc, index, &error)),
+            }
+        } else {
+            match parse_and_repair_executable_json(&tc.arguments, &tc.name) {
+                Ok(arguments) => arguments,
+                Err(error) => return Ok(reject_malformed_tool_call(tc, index, &error)),
+            }
         };
 
         if !tool_is_visible(tools, &tc.name) {
@@ -196,6 +207,7 @@ impl ToolCalls {
         tool_calls: &[StreamedToolCall],
         visible_tools: &[ToolDefinition],
         state: &mut TurnState,
+        response_finish_reason: Option<TurnCompletionReason>,
     ) -> Result<Vec<PreparedToolInvocation>, TurnError> {
         let mut prepared = Vec::with_capacity(tool_calls.len());
 
@@ -206,6 +218,7 @@ impl ToolCalls {
                     index,
                     visible_tools,
                     &mut state.tool_deduplicator,
+                    response_finish_reason,
                 )
                 .await?;
             prepared.push(prepared_call);
@@ -247,7 +260,7 @@ impl ToolCalls {
     }
 }
 
-fn parse_and_repair_json(
+fn parse_and_repair_executable_json(
     arguments: &str,
     tool_name: &str,
 ) -> serde_json::Result<serde_json::Value> {
@@ -257,18 +270,18 @@ fn parse_and_repair_json(
             tracing::warn!(
                 tool = %tool_name,
                 arguments_len = arguments.len(),
-                "Failed to parse tool call arguments, attempting repair"
+                "Failed to parse tool call arguments, attempting lossless syntax repair"
             );
-            match astrcode_core::tool::parse_tool_arguments(arguments) {
+            match astrcode_core::tool::parse_executable_tool_arguments(arguments) {
                 Ok(value) => {
-                    tracing::debug!(tool = %tool_name, "Successfully repaired tool call arguments");
+                    tracing::debug!(tool = %tool_name, "Successfully repaired tool call syntax");
                     Ok(value)
                 },
                 Err(_) => {
                     tracing::error!(
                         tool = %tool_name,
                         error = %original_error,
-                        "Tool call argument repair failed"
+                        "Tool call argument repair rejected (malformed or truncated)"
                     );
                     Err(original_error)
                 },
@@ -314,6 +327,31 @@ fn tool_planning_context(
     )
     .with_cancellation(cancellation)
     .with_turn_id(turn.turn_id.clone())
+}
+
+fn reject_truncated_tool_call(
+    tool_call: &StreamedToolCall,
+    index: usize,
+    error: &serde_json::Error,
+) -> PreparedToolInvocation {
+    let message = format!(
+        "tool call arguments were truncated because the model hit the output token limit \
+         (finish_reason=length; parse error: {error}). `{}` was NOT executed. Retry with smaller \
+         arguments or split the change into smaller edits",
+        tool_call.name
+    );
+    PreparedToolInvocation {
+        index,
+        call_id: tool_call.call_id.clone(),
+        provider_call_id: tool_call.provider_call_id.clone(),
+        name: tool_call.name.clone(),
+        tool_input: serde_json::Value::String(tool_call.arguments.clone()),
+        raw_arguments: tool_call.arguments.clone(),
+        plan: ToolPlan::default(),
+        mode: ExecutionMode::Sequential,
+        discovery_gate: None,
+        disposition: PreparedToolDisposition::Rejected { error: message },
+    }
 }
 
 fn reject_malformed_tool_call(
@@ -547,6 +585,7 @@ mod tests {
                 0,
                 &visible_tools,
                 &mut ToolCallDeduplicator::new(),
+                Some(TurnCompletionReason::ToolCalls),
             )
             .await
             .unwrap();
@@ -614,5 +653,118 @@ mod tests {
             ),
             PreparedToolDisposition::Rejected { error } if error == "blocked"
         ));
+    }
+
+    #[tokio::test]
+    async fn length_truncated_tool_call_is_never_repaired_or_executed() {
+        let observations = Arc::new(PreparationObservations::default());
+        let hooks: Arc<dyn TurnHooks> = Arc::new(astrcode_core::runtime_ports::NoopRuntimePorts);
+        let runtime_services = test_runtime_services_with_hooks(Arc::clone(&hooks));
+        let store: Arc<dyn astrcode_storage::SessionStore> = Arc::new(InMemoryEventStore::new());
+        let runtime = Arc::new(SessionRuntimeState::new(new_session_id(), store));
+        let session = Session::create_with_params(SessionCreateParams {
+            working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            model_id: "mock-model".into(),
+            model_override: None,
+            parent_session_id: None,
+            tool_selection: None,
+            source_extension: None,
+            extra_system_prompt: None,
+            initial_system_prompt: None,
+            runtime,
+            runtime_services: Arc::clone(&runtime_services),
+        })
+        .await
+        .unwrap();
+
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(RecordingPlanTool(Arc::clone(&observations))))
+            .unwrap();
+        let registry = Arc::new(registry);
+        let visible_tools = registry.list_definitions();
+        let state = session.read_model().await.unwrap();
+        let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
+        let (llm, model_selection) = runtime_generation
+            .resolve_session_llm(&state.identity)
+            .unwrap();
+        let turn = TurnToolContext::for_turn(
+            &session,
+            &runtime_generation,
+            state.identity.working_dir.clone(),
+            llm,
+            model_selection,
+            new_turn_id(),
+            Default::default(),
+            None,
+            CancellationToken::new(),
+        );
+        let calls = ToolCalls::new(turn, Arc::clone(&registry), hooks, session, 1);
+
+        // 可被旧 `parse_tool_arguments` 补全的截断 JSON，在 finish_reason=length
+        // 与普通停止下均不得执行。
+        let truncated = StreamedToolCall {
+            provider_call_id: "call-trunc".into(),
+            call_id: "call-trunc".into(),
+            name: "canonicalProbe".into(),
+            arguments: r#"{"enabled": true, "optional": "half-written file content"#.into(),
+        };
+
+        let on_length = calls
+            .prepare_single_tool_call(
+                &truncated,
+                0,
+                &visible_tools,
+                &mut ToolCallDeduplicator::new(),
+                Some(TurnCompletionReason::Length),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            on_length.disposition,
+            PreparedToolDisposition::Rejected { ref error }
+                if error.contains("finish_reason=length") && error.contains("NOT executed")
+        ));
+
+        let on_tool_calls = calls
+            .prepare_single_tool_call(
+                &truncated,
+                0,
+                &visible_tools,
+                &mut ToolCallDeduplicator::new(),
+                Some(TurnCompletionReason::ToolCalls),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            on_tool_calls.disposition,
+            PreparedToolDisposition::Rejected { ref error } if error.contains("invalid JSON")
+        ));
+        assert!(observations.planning.lock().unwrap().is_empty());
+
+        // finish_reason=length 下语法完整、合法的 JSON 仍允许进入执行链。
+        let complete = StreamedToolCall {
+            provider_call_id: "call-ok".into(),
+            call_id: "call-ok".into(),
+            name: "canonicalProbe".into(),
+            arguments: r#"{"enabled": true}"#.into(),
+        };
+        let on_length_complete = calls
+            .prepare_single_tool_call(
+                &complete,
+                0,
+                &visible_tools,
+                &mut ToolCallDeduplicator::new(),
+                Some(TurnCompletionReason::Length),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                on_length_complete.disposition,
+                PreparedToolDisposition::Rejected { .. }
+            ),
+            "complete JSON tool call must still pass preparation"
+        );
     }
 }

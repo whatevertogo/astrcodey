@@ -86,6 +86,11 @@ pub(crate) struct TurnLoop {
 const FROZEN_INPUT_TOKENS_STREAK_WARN: u32 = 3;
 /// `provider_request_error` 钩子重试次数硬上限，防止异常扩展无限重试。
 const MAX_PROVIDER_ERROR_HOOK_ATTEMPTS: u32 = 8;
+/// 单次溢出事件连续 reactive compaction 上限：第 1 次保留近期步，第 2 次升级为全量摘要。
+const MAX_CONSECUTIVE_REACTIVE_COMPACTIONS: u32 = 2;
+/// 单个长程 turn 内允许的 reactive compaction
+/// 总次数上限，避免单次用尽后长任务提前失败，同时防止死循环。
+const MAX_REACTIVE_COMPACTIONS_PER_TURN: u32 = 8;
 
 impl TurnLoop {
     pub(crate) fn session(&self) -> &Session {
@@ -112,13 +117,17 @@ impl TurnLoop {
     }
 
     async fn recover_context_overflow(&self, state: &mut TurnState) -> Result<bool, TurnError> {
-        if state.reactive_compact_used() {
+        let consecutive = state.consecutive_reactive_compactions();
+        if consecutive >= MAX_CONSECUTIVE_REACTIVE_COMPACTIONS
+            || state.total_reactive_compactions() >= MAX_REACTIVE_COMPACTIONS_PER_TURN
+        {
             return Ok(false);
         }
 
-        state.mark_reactive_compact_used();
+        let force_full_compact = consecutive > 0;
+        state.record_reactive_compaction();
         let host = self.compaction_host();
-        run_reactive_compaction(&host, state).await
+        run_reactive_compaction(&host, state, force_full_compact).await
     }
 
     pub(crate) fn new_with_llm(
@@ -368,6 +377,7 @@ impl TurnLoop {
         if outcome.needs_context_recovery() {
             return self.recover_or_fail(state).await;
         }
+        state.reset_consecutive_reactive_compactions();
 
         if outcome.response.tool_calls.is_empty() {
             timed_stage(
@@ -902,7 +912,7 @@ impl TurnLoop {
 
         let plan = self
             .tools
-            .prepare_tool_batch(tool_calls, &visible_tools, state)
+            .prepare_tool_batch(tool_calls, &visible_tools, state, response_finish_reason)
             .await?;
         self.tools.declare_tool_batch(&plan, publisher).await?;
         self.acknowledge_provider_request(publisher, &request_id, &model, &acknowledgements)

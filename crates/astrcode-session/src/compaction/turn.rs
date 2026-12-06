@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use astrcode_context::{
-    ContextPrepareInput, ContextSettings, ContextSnapshot, should_auto_compact,
+    ContextPrepareInput, ContextSettings, ContextSnapshot,
+    compaction::can_compact_messages,
+    should_auto_compact,
     token_budget::{PROVIDER_COUNT_GATE_RATIO, compact_threshold_tokens},
 };
 use astrcode_core::{
@@ -25,6 +27,7 @@ use crate::{
 
 pub(crate) struct CompactionPlan {
     strategy: CompactStrategy,
+    keep_recent_turns_override: Option<usize>,
     pre_tokens_hint: Option<usize>,
 }
 
@@ -55,6 +58,12 @@ pub(crate) async fn plan_auto_compaction(
     tools_tokens: usize,
 ) -> Option<CompactionPlan> {
     if !host.context_settings.auto_compact_enabled {
+        return None;
+    }
+    if !can_compact_messages(
+        &snapshot.messages,
+        host.context_settings.compact_keep_recent_turns,
+    ) {
         return None;
     }
     let model_limits = host.llm.model_limits();
@@ -98,6 +107,7 @@ pub(crate) async fn plan_auto_compaction(
 
     Some(CompactionPlan {
         strategy: CompactStrategy::Auto,
+        keep_recent_turns_override: None,
         pre_tokens_hint: provider_input_tokens,
     })
 }
@@ -135,15 +145,34 @@ pub(crate) async fn prepare_provider_history(
 pub(crate) async fn run_reactive_compaction(
     host: &CompactionHost<'_>,
     state: &TurnState,
+    force_full_compact: bool,
 ) -> Result<bool, TurnError> {
     let model = host.session.read_model().await?;
     let snapshot = context_snapshot(&model);
+    let configured_keep = host.context_settings.compact_keep_recent_turns;
+    let keep_recent_turns_override = if force_full_compact {
+        Some(0)
+    } else if !can_compact_messages(&snapshot.messages, configured_keep)
+        && can_compact_messages(&snapshot.messages, Some(0))
+    {
+        // 单步大工具结果直接打满窗口时，保留区切分没有可压缩前缀，自动升级为全量摘要压缩。
+        Some(0)
+    } else {
+        None
+    };
+    let effective_keep = keep_recent_turns_override.or(configured_keep);
+    if !can_compact_messages(&snapshot.messages, effective_keep) {
+        tracing::warn!("reactive compaction has no compactable prefix; prompt remains too long");
+        return Ok(false);
+    }
+
     let tools = state.visible_tools();
     let (_, outcome) = run_compaction(
         host,
         snapshot.messages.clone(),
         CompactionPlan {
             strategy: CompactStrategy::ReactivePromptTooLong,
+            keep_recent_turns_override,
             pre_tokens_hint: None,
         },
         tools,
@@ -165,6 +194,7 @@ async fn run_compaction(
 ) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
     let CompactionPlan {
         strategy,
+        keep_recent_turns_override,
         pre_tokens_hint,
     } = plan;
     let breaker_attempt = if matches!(strategy, CompactStrategy::Auto) {
@@ -183,6 +213,7 @@ async fn run_compaction(
         tools,
         deferred_catalog,
         strategy,
+        keep_recent_turns_override,
         use_llm,
         pre_tokens_hint,
     }

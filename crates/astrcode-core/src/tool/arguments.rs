@@ -11,6 +11,22 @@
 
 use serde_json::Value;
 
+/// Parse tool-call arguments for live execution without fabricating truncated values.
+///
+/// Only applies lossless provider syntax fixes (escaping raw control characters inside
+/// strings and stripping trailing commas). Unclosed strings, containers, or truncated
+/// literals are rejected so cut-off payloads never execute side-effectful tools.
+pub fn parse_executable_tool_arguments(arguments: &str) -> serde_json::Result<Value> {
+    let original_error = match serde_json::from_str::<Value>(arguments) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let Some(repaired) = repair_tool_arguments(arguments.trim(), false) else {
+        return Err(original_error);
+    };
+    serde_json::from_str::<Value>(&repaired).map_err(|_| original_error)
+}
+
 /// Parse tool-call arguments and repair common provider mistakes.
 ///
 /// The normal path parses without allocating. If parsing fails, one scan:
@@ -27,14 +43,15 @@ pub fn parse_tool_arguments(arguments: &str) -> serde_json::Result<Value> {
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
-    let Some(repaired) = repair_tool_arguments(arguments.trim()) else {
+    let Some(repaired) = repair_tool_arguments(arguments.trim(), true) else {
         return Err(original_error);
     };
     serde_json::from_str::<Value>(&repaired).map_err(|_| original_error)
 }
 
-/// Produce one repaired candidate, or `None` when the input was unchanged.
-fn repair_tool_arguments(arguments: &str) -> Option<String> {
+/// Produce one repaired candidate, or `None` when the input was unchanged or requires
+/// truncation fabrication when `allow_truncation_close` is `false`.
+fn repair_tool_arguments(arguments: &str, allow_truncation_close: bool) -> Option<String> {
     let mut repaired = String::with_capacity(arguments.len());
     let mut open_containers = Vec::new();
     let mut comma_pending = false;
@@ -121,15 +138,20 @@ fn repair_tool_arguments(arguments: &str) -> Option<String> {
         }
     }
 
-    // 输入结束：根级尾逗号直接丢弃；容器内的尾逗号保留（逗号+空白位于随后补上的
-    // 闭合括号之前，仍是合法 JSON）。
+    // 输入结束：根级尾逗号直接丢弃；容器内未闭合结构仅在允许截断补全时修复。
     if comma_pending {
         if open_containers.is_empty() {
             changed = true;
-        } else {
+        } else if allow_truncation_close {
             repaired.push(',');
             repaired.push_str(&whitespace_after_comma);
+        } else {
+            return None;
         }
+    }
+
+    if !allow_truncation_close && (escaped || in_string || !open_containers.is_empty()) {
+        return None;
     }
 
     if escaped {
@@ -143,7 +165,7 @@ fn repair_tool_arguments(arguments: &str) -> Option<String> {
         changed = true;
     }
 
-    if complete_truncated_literal(&mut repaired, &open_containers) {
+    if allow_truncation_close && complete_truncated_literal(&mut repaired, &open_containers) {
         changed = true;
     }
 
@@ -328,6 +350,36 @@ mod tests {
             let original_error = serde_json::from_str::<Value>(input).unwrap_err();
             let repaired_error = parse_tool_arguments(input).unwrap_err();
             assert_eq!(repaired_error.to_string(), original_error.to_string());
+        }
+    }
+
+    #[test]
+    fn executable_parser_repairs_lossless_syntax_but_rejects_truncation() {
+        assert_eq!(
+            parse_executable_tool_arguments("{\"path\":\"a.rs\",\"content\":\"line1\nline2\",}")
+                .unwrap(),
+            serde_json::json!({"path": "a.rs", "content": "line1\nline2"})
+        );
+        assert_eq!(
+            parse_executable_tool_arguments(r#"{"ok":true},"#).unwrap(),
+            serde_json::json!({"ok": true})
+        );
+
+        let truncated_cases = [
+            r#"{"path":"a.rs","content":"fn main() {"#,
+            r#"{"path":"a.rs","content":"abc\"#,
+            r#"{"todos":[{"status":"com"#,
+            r#"{"ok": tru"#,
+        ];
+        for input in truncated_cases {
+            assert!(
+                parse_tool_arguments(input).is_ok(),
+                "wire replay parser should still accept {input}"
+            );
+            assert!(
+                parse_executable_tool_arguments(input).is_err(),
+                "executable parser must reject truncated input: {input}"
+            );
         }
     }
 }

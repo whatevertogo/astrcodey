@@ -25,7 +25,9 @@ use crate::{
     EvalError, SweBenchInstanceConfig, SweBenchStreamingHarnessConfig,
     case::{EvalCase, JudgeConfig, Setup},
     client::EvalClient,
+    metrics::Metrics,
     report::SweBenchPrediction,
+    runner::collect_case_metrics_from_root,
 };
 
 const INSTANCE_WORKDIR: &str = "/testbed";
@@ -42,10 +44,19 @@ fn streaming_harness_image_cache_args() -> [&'static str; 4] {
     ["--cache_level", "instance", "--clean", "false"]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamingHarnessOutcome {
+    Resolved,
+    Unresolved,
+    Failed(String),
+}
+
 pub(crate) struct InstanceOutcome {
     pub session_id: String,
     pub prediction: SweBenchPrediction,
     pub has_patch: bool,
+    pub metrics: Metrics,
+    pub harness_outcome: Option<StreamingHarnessOutcome>,
 }
 
 pub(crate) async fn validate(config: &SweBenchInstanceConfig) -> Result<(), EvalError> {
@@ -110,7 +121,7 @@ pub(crate) async fn run_case(
 
     let image = official_image_name(&config.image_namespace, instance_id);
     pull_image(&image).await?;
-    let result = run_case_in_image(
+    let mut result = run_case_in_image(
         case,
         config,
         &image,
@@ -120,7 +131,7 @@ pub(crate) async fn run_case(
         &network_name,
     )
     .await;
-    if let (Ok(outcome), Some(harness)) = (&result, config.streaming_harness.as_ref()) {
+    if let (Ok(outcome), Some(harness)) = (&mut result, config.streaming_harness.as_ref()) {
         match run_streaming_harness(
             instance_id,
             &outcome.prediction,
@@ -131,6 +142,11 @@ pub(crate) async fn run_case(
         .await
         {
             Ok(resolved) => {
+                outcome.harness_outcome = Some(if resolved {
+                    StreamingHarnessOutcome::Resolved
+                } else {
+                    StreamingHarnessOutcome::Unresolved
+                });
                 tracing::info!(
                     instance_id,
                     resolved,
@@ -139,6 +155,7 @@ pub(crate) async fn run_case(
             },
             Err(error) => {
                 record_streaming_harness_failure(&case_audit_dir, &error);
+                outcome.harness_outcome = Some(StreamingHarnessOutcome::Failed(error.to_string()));
                 tracing::error!(
                     instance_id,
                     %error,
@@ -325,7 +342,7 @@ async fn run_case_in_image(
         network_name,
         &config.provider_gateway_container,
     );
-    let result = async {
+    let mut result = async {
         write_case_metadata(case_audit_dir, image, network_name, config).await?;
         create_solver(
             solver_name,
@@ -355,6 +372,11 @@ async fn run_case_in_image(
     }
     .await;
     containers.stop_solver().await;
+    // solver 停止并刷盘后，直接从宿主机挂载的 state/.astrcode 目录只读重放会话指标。
+    if let Ok(outcome) = &mut result {
+        let storage_root = case_audit_dir.join("state").join(".astrcode");
+        outcome.metrics = collect_case_metrics_from_root(&outcome.session_id, &storage_root).await;
+    }
     save_server_log(solver_name, case_audit_dir).await;
     finish_case_metadata(case_audit_dir, &result);
     containers.remove().await;
@@ -389,6 +411,8 @@ async fn run_session(
         session_id,
         prediction: prediction(case.id.clone(), model_name_or_path.to_string(), model_patch),
         has_patch,
+        metrics: Metrics::default(),
+        harness_outcome: None,
     })
 }
 

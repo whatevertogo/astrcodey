@@ -130,7 +130,8 @@ impl TurnTranscript {
 /// Mutable state carried across provider/tool iterations in a single turn.
 pub(crate) struct TurnState {
     pub(crate) transcript: TurnTranscript,
-    reactive_compact_used: bool,
+    consecutive_reactive_compactions: u32,
+    total_reactive_compactions: u32,
     continue_after_stop_count: u32,
     continue_after_stop_by_hook: Arc<Mutex<HashMap<String, u32>>>,
     /// 最近一个 step 的 provider `input_tokens` 与连续相同计数(frozen 视图检测)。
@@ -166,7 +167,8 @@ impl TurnState {
 
         Self {
             transcript: TurnTranscript::default(),
-            reactive_compact_used: false,
+            consecutive_reactive_compactions: 0,
+            total_reactive_compactions: 0,
             continue_after_stop_count: 0,
             continue_after_stop_by_hook: Arc::new(Mutex::new(HashMap::new())),
             last_step_input_tokens: None,
@@ -223,12 +225,22 @@ impl TurnState {
         self.same_input_tokens_streak
     }
 
-    pub(crate) fn reactive_compact_used(&self) -> bool {
-        self.reactive_compact_used
+    pub(crate) fn consecutive_reactive_compactions(&self) -> u32 {
+        self.consecutive_reactive_compactions
     }
 
-    pub(crate) fn mark_reactive_compact_used(&mut self) {
-        self.reactive_compact_used = true;
+    pub(crate) fn total_reactive_compactions(&self) -> u32 {
+        self.total_reactive_compactions
+    }
+
+    pub(crate) fn record_reactive_compaction(&mut self) {
+        self.consecutive_reactive_compactions =
+            self.consecutive_reactive_compactions.saturating_add(1);
+        self.total_reactive_compactions = self.total_reactive_compactions.saturating_add(1);
+    }
+
+    pub(crate) fn reset_consecutive_reactive_compactions(&mut self) {
+        self.consecutive_reactive_compactions = 0;
     }
 
     pub(crate) fn visible_tools(&self) -> &[ToolDefinition] {

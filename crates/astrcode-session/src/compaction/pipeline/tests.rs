@@ -190,6 +190,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
+            keep_recent_turns_override: None,
             use_llm: false,
             pre_tokens_hint: None,
         }
@@ -363,6 +364,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
+            keep_recent_turns_override: None,
             use_llm: true,
             pre_tokens_hint: None,
         }

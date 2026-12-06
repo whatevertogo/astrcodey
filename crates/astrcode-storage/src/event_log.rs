@@ -1661,6 +1661,37 @@ impl EventLog {
         Self::open_with_projection_and_hook(path, expected_session_id, |_, _| false).await
     }
 
+    /// 纯只读重放事件日志（支持 `.jsonl` 与压缩后的 `.jsonl.zst`）。
+    ///
+    /// 不需要写权限也不调用 `sync_all()`，适合外部评测/审计进程读取其他进程正在持有的
+    /// 会话日志或已完成容器写出的只读卷。
+    pub(crate) fn replay_read_only_unlocked_blocking(
+        path: &Path,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        match replay_events_at_path(path, None, None, None) {
+            Ok(events) => Ok(events),
+            Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                let zst_path = crate::zstd_file::with_zstd_extension(path);
+                let reader = crate::zstd_file::open_zstd_reader(
+                    &zst_path,
+                    MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
+                )
+                .map_err(|io_err| {
+                    if io_err.kind() == ErrorKind::InvalidData {
+                        corrupt_log(&zst_path, 1, io_err.to_string())
+                    } else {
+                        StorageError::Io(std::io::Error::new(
+                            io_err.kind(),
+                            enhance_open_error(&zst_path, io_err),
+                        ))
+                    }
+                })?;
+                replay_events_from_reader(reader, &zst_path, None, None)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn replay_read_only_range(
         path: PathBuf,
         after_seq: Option<u64>,

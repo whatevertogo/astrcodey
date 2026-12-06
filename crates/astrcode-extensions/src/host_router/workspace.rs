@@ -1201,11 +1201,17 @@ fn write_with_access(
             }
         })
         .map_err(io_error)?;
+    if previous_bytes.is_some() {
+        // 与 write 工具契约对齐：覆写既有文件前必须已读取且未发生外部漂移。
+        let canonical_existing = std::fs::canonicalize(&path).map_err(io_error)?;
+        ensure_observation_current(observations, &canonical_existing)?;
+    }
     let previous_content = previous_bytes
         .filter(|bytes| *bytes <= HOST_WORKSPACE_MAX_FILE_BYTES as u64)
         .and_then(|_| std::fs::read_to_string(&path).ok());
     write_file_atomic_bytes(&path, content.as_bytes()).map_err(io_error)?;
-    remember_observation(observations, &path)?;
+    let canonical_written = std::fs::canonicalize(&path).unwrap_or(path);
+    remember_observation(observations, &canonical_written)?;
     Ok(HostWorkspaceWriteOutput {
         path: relative_path.to_owned(),
         created: previous_bytes.is_none(),
@@ -1240,36 +1246,28 @@ fn edit_with_access(
     enforce_sensitive_path(relative_path, allow_sensitive_paths)?;
     let path = resolve_existing_path(root, relative_path, capability)?;
     ensure_observation_current(observations, &path)?;
-    let metadata = std::fs::metadata(&path).map_err(io_error)?;
-    if !metadata.is_file() || metadata.len() > HOST_WORKSPACE_MAX_FILE_BYTES as u64 {
-        return Err(ErrorPayload::new(
-            WireErrorCode::FileTooLarge,
-            format!(
-                "{capability} supports regular files up to {HOST_WORKSPACE_MAX_FILE_BYTES} bytes"
-            ),
-        ));
-    }
-    let content = read_bounded_file(&path, HOST_WORKSPACE_MAX_FILE_BYTES)
-        .map_err(io_error)?
-        .ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::FileTooLarge,
-                format!(
-                    "{capability} supports regular files up to {HOST_WORKSPACE_MAX_FILE_BYTES} \
-                     bytes"
-                ),
-            )
-        })?;
-    let content = String::from_utf8(content).map_err(io_error)?;
-    let mut edited = content.clone();
+    let content = read_bounded_utf8_file(&path, capability)?;
+    // read 工具对模型统一返回 LF 换行；匹配与替换在 LF 视图上执行，落盘时还原原始换行风格。
+    let uses_crlf = content.contains("\r\n");
+    let mut edited_lf = if uses_crlf {
+        content.replace("\r\n", "\n")
+    } else {
+        content.clone()
+    };
     let mut replacements = 0usize;
     for operation in &operations {
-        let matches = edited.matches(&operation.old_text).count();
+        let old_text = operation.old_text.replace("\r\n", "\n");
+        let new_text = operation.new_text.replace("\r\n", "\n");
+        let matches = edited_lf.matches(&old_text).count();
         if matches == 0 {
-            return Err(ErrorPayload::new(
+            let mut error = ErrorPayload::new(
                 WireErrorCode::InvalidInput,
                 format!("old_text not found in {relative_path}"),
-            ));
+            );
+            if let Some(hint) = missing_old_text_hint(&edited_lf, &old_text, relative_path) {
+                error = error.with_hint(hint);
+            }
+            return Err(error);
         }
         if !operation.replace_all && matches > 1 {
             return Err(ErrorPayload::new(
@@ -1280,13 +1278,18 @@ fn edit_with_access(
                 ),
             ));
         }
-        edited = if operation.replace_all {
-            edited.replace(&operation.old_text, &operation.new_text)
+        edited_lf = if operation.replace_all {
+            edited_lf.replace(&old_text, &new_text)
         } else {
-            edited.replacen(&operation.old_text, &operation.new_text, 1)
+            edited_lf.replacen(&old_text, &new_text, 1)
         };
         replacements += if operation.replace_all { matches } else { 1 };
     }
+    let edited = if uses_crlf {
+        edited_lf.replace('\n', "\r\n")
+    } else {
+        edited_lf
+    };
     enforce_content_limit(&edited)?;
     write_file_atomic_bytes(&path, edited.as_bytes()).map_err(io_error)?;
     remember_observation(observations, &path)?;
@@ -1301,6 +1304,30 @@ fn edit_with_access(
             &edited,
         ),
     })
+}
+
+fn missing_old_text_hint(
+    content_lf: &str,
+    old_text_lf: &str,
+    relative_path: &str,
+) -> Option<String> {
+    if let Some(anchor) = old_text_lf
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        && let Some(line_no) = content_lf
+            .lines()
+            .enumerate()
+            .find_map(|(index, line)| (line.trim() == anchor).then_some(index + 1))
+    {
+        return Some(format!(
+            "line {line_no} of {relative_path} matches the first non-empty line ignoring \
+             indentation; check whitespace or surrounding lines and re-read before retrying"
+        ));
+    }
+    Some(format!(
+        "re-read {relative_path} to verify the exact text before retrying"
+    ))
 }
 
 fn summarize_text_change(
@@ -1406,6 +1433,44 @@ pub(super) fn resolve_existing_path(
     let canonical_root = canonical_root(root)?;
     reject_symlink_components(&canonical_root, Path::new(relative_path), capability)?;
     canonicalize_workspace_path(root, relative_path)
+}
+
+/// 仅校验新建文件目标路径的合法性与符号链接约束，不在磁盘上提前创建缺失父目录。
+///
+/// 供 multi-file patch 预检阶段使用，确保任一文件失败时磁盘保持零副作用。
+pub(super) fn validate_create_target_without_mutating(
+    root: &str,
+    relative_path: &str,
+    capability: &str,
+) -> Result<PathBuf, ErrorPayload> {
+    let target = Path::new(relative_path);
+    if target.is_absolute() {
+        if relative_path.contains('\0') {
+            return Err(ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                "path contains NUL",
+            ));
+        }
+        validate_absolute_path_components(target)?;
+        target
+            .file_name()
+            .filter(|name| *name != OsStr::new(".."))
+            .ok_or_else(|| {
+                ErrorPayload::new(WireErrorCode::InvalidInput, "path must reference a file")
+            })?;
+        reject_symlink_target(target, capability)?;
+        return Ok(target.to_path_buf());
+    }
+    validate_relative_path_components(target)?;
+    target
+        .file_name()
+        .filter(|name| *name != OsStr::new(".."))
+        .ok_or_else(|| {
+            ErrorPayload::new(WireErrorCode::InvalidInput, "path must reference a file")
+        })?;
+    let canonical_root = std::fs::canonicalize(root).map_err(io_error)?;
+    reject_symlink_components(&canonical_root, target, capability)?;
+    Ok(canonical_root.join(target))
 }
 
 pub(super) fn resolve_write_target(
@@ -1570,7 +1635,7 @@ fn required_non_empty<'a>(value: &'a str, key: &str) -> Result<&'a str, ErrorPay
     }
 }
 
-fn enforce_content_limit(content: &str) -> Result<(), ErrorPayload> {
+pub(super) fn enforce_content_limit(content: &str) -> Result<(), ErrorPayload> {
     if content.len() > HOST_WORKSPACE_MAX_FILE_BYTES {
         return Err(ErrorPayload::new(
             WireErrorCode::FileTooLarge,
@@ -1578,6 +1643,33 @@ fn enforce_content_limit(content: &str) -> Result<(), ErrorPayload> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn read_bounded_utf8_file(
+    path: &Path,
+    capability: &str,
+) -> Result<String, ErrorPayload> {
+    let metadata = std::fs::metadata(path).map_err(io_error)?;
+    if !metadata.is_file() || metadata.len() > HOST_WORKSPACE_MAX_FILE_BYTES as u64 {
+        return Err(ErrorPayload::new(
+            WireErrorCode::FileTooLarge,
+            format!(
+                "{capability} supports regular files up to {HOST_WORKSPACE_MAX_FILE_BYTES} bytes"
+            ),
+        ));
+    }
+    let bytes = read_bounded_file(path, HOST_WORKSPACE_MAX_FILE_BYTES)
+        .map_err(io_error)?
+        .ok_or_else(|| {
+            ErrorPayload::new(
+                WireErrorCode::FileTooLarge,
+                format!(
+                    "{capability} supports regular files up to {HOST_WORKSPACE_MAX_FILE_BYTES} \
+                     bytes"
+                ),
+            )
+        })?;
+    String::from_utf8(bytes).map_err(io_error)
 }
 
 fn canonical_root(root: &str) -> Result<PathBuf, ErrorPayload> {
@@ -2459,5 +2551,179 @@ mod tests {
         .expect("limited list");
         assert_eq!(limited.returned_entries, 1);
         assert!(limited.truncated);
+    }
+
+    #[test]
+    fn edit_preserves_crlf_line_endings_and_returns_helpful_mismatch_hint() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().to_str().expect("utf-8 workspace");
+        let file = workspace.path().join("windows.rs");
+        std::fs::write(
+            &file,
+            "fn main() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n",
+        )
+        .expect("seed CRLF file");
+
+        // read 对模型输出 LF 换行；随后模型以 LF old_text/new_text 调用 edit 应命中并保留 CRLF。
+        let read_out = read(
+            root,
+            HostWorkspaceReadRequest {
+                path: "windows.rs".into(),
+                max_bytes: None,
+                line_offset: 0,
+                line_limit: None,
+            },
+            HostOperation::WorkspaceRead.wire_name(),
+            None,
+        )
+        .expect("read CRLF file");
+        let HostWorkspaceReadOutput::Text { content, .. } = read_out else {
+            panic!("expected text output");
+        };
+        assert!(!content.contains('\r'));
+
+        let edited = edit(
+            root,
+            HostWorkspaceEditRequest {
+                path: "windows.rs".into(),
+                old_text: Some("    let x = 1;\n    let y = 2;".into()),
+                new_text: Some("    let x = 10;\n    let y = 20;".into()),
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            HostOperation::WorkspaceEdit.wire_name(),
+            None,
+        )
+        .expect("CRLF multiline edit must succeed");
+        assert_eq!(edited.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read back edited file"),
+            "fn main() {\r\n    let x = 10;\r\n    let y = 20;\r\n}\r\n"
+        );
+
+        let mismatch = edit(
+            root,
+            HostWorkspaceEditRequest {
+                path: "windows.rs".into(),
+                old_text: Some("  let x = 10;\n  let y = 999;".into()),
+                new_text: Some("x".into()),
+                replace_all: false,
+                edits: Vec::new(),
+            },
+            HostOperation::WorkspaceEdit.wire_name(),
+            None,
+        )
+        .expect_err("wrong indentation/context must still fail");
+        assert_eq!(mismatch.code_enum(), Some(WireErrorCode::InvalidInput));
+        assert!(
+            mismatch
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("line 2")),
+            "mismatch hint should point to the nearest matching line: {mismatch:?}"
+        );
+    }
+
+    #[test]
+    fn write_enforces_observation_check_when_overwriting_existing_file() {
+        use std::{collections::HashMap, sync::Mutex};
+
+        #[derive(Default)]
+        struct TestObservationStore(Mutex<HashMap<String, FileObservation>>);
+
+        impl FileObservationStore for TestObservationStore {
+            fn remember(&self, observation: FileObservation) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(observation.path.clone(), observation);
+            }
+
+            fn load(&self, path: &str) -> Option<FileObservation> {
+                self.0.lock().unwrap().get(path).cloned()
+            }
+        }
+
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().to_str().expect("utf-8 workspace");
+        let store: std::sync::Arc<dyn FileObservationStore> =
+            std::sync::Arc::new(TestObservationStore::default());
+
+        // 新建文件不要求先 read，但落盘后会登记 observation。
+        let created = write(
+            root,
+            HostWorkspaceWriteRequest {
+                path: "created.txt".into(),
+                content: "v1\n".into(),
+                create_dirs: false,
+            },
+            HostOperation::WorkspaceWrite.wire_name(),
+            Some(&store),
+        )
+        .expect("create new file without prior read");
+        assert!(created.created);
+
+        // 外部预置的既有文件未经 read 直接覆写必须拒绝。
+        let existing = workspace.path().join("existing.txt");
+        std::fs::write(&existing, "before\n").expect("seed existing");
+        let stale = write(
+            root,
+            HostWorkspaceWriteRequest {
+                path: "existing.txt".into(),
+                content: "clobber\n".into(),
+                create_dirs: false,
+            },
+            HostOperation::WorkspaceWrite.wire_name(),
+            Some(&store),
+        )
+        .expect_err("overwriting unread existing file must fail with StaleFile");
+        assert_eq!(stale.code_enum(), Some(WireErrorCode::StaleFile));
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "before\n");
+
+        // read 后即可覆写。
+        read(
+            root,
+            HostWorkspaceReadRequest {
+                path: "existing.txt".into(),
+                max_bytes: None,
+                line_offset: 0,
+                line_limit: None,
+            },
+            HostOperation::WorkspaceRead.wire_name(),
+            Some(&store),
+        )
+        .expect("read existing file");
+        let updated = write(
+            root,
+            HostWorkspaceWriteRequest {
+                path: "existing.txt".into(),
+                content: "after\n".into(),
+                create_dirs: false,
+            },
+            HostOperation::WorkspaceWrite.wire_name(),
+            Some(&store),
+        )
+        .expect("overwrite observed existing file");
+        assert!(!updated.created);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "after\n");
+
+        // 外部变更后再次覆写必须再次拒绝。
+        std::fs::write(&existing, "external change\n").expect("external write");
+        let drifted = write(
+            root,
+            HostWorkspaceWriteRequest {
+                path: "existing.txt".into(),
+                content: "stale write\n".into(),
+                create_dirs: false,
+            },
+            HostOperation::WorkspaceWrite.wire_name(),
+            Some(&store),
+        )
+        .expect_err("externally modified file must fail observation check");
+        assert_eq!(drifted.code_enum(), Some(WireErrorCode::StaleFile));
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "external change\n"
+        );
     }
 }

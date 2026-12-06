@@ -10,7 +10,7 @@ use std::{
 };
 
 use astrcode_core::types::SessionId;
-use astrcode_storage::{EventReader, session_repo::FileSystemSessionRepository};
+use astrcode_storage::session_repo::replay_session_events_read_only;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::sync::Semaphore;
 
@@ -132,6 +132,7 @@ impl EvalRunner {
             let permit = Arc::clone(&semaphore);
             let server_addr = self.server_addr.clone();
             let use_local_storage = self.config.server_addr.is_none();
+            let storage_root = self.config.storage_root.clone();
             let instance_config = self.config.swe_bench_instance.clone();
             let cases_dir = self.config.cases_dir.clone();
             let keep_workdir = self.config.keep_workdir;
@@ -160,6 +161,7 @@ impl EvalRunner {
                         &cases_dir,
                         keep_workdir,
                         use_local_storage,
+                        storage_root.as_deref(),
                     )
                     .await
                 } else {
@@ -244,22 +246,11 @@ fn enforce_patch_budget(result: &mut EvalResult, retained_bytes: &mut usize) {
 async fn run_instance_case(case: &EvalCase, config: &crate::SweBenchInstanceConfig) -> EvalResult {
     let started = Instant::now();
     match swebench_instance::run_case(case, config).await {
-        Ok(outcome) => EvalResult {
-            case_id: case.id.clone(),
-            session_id: outcome.session_id,
-            passed: outcome.has_patch,
-            verdicts: if outcome.has_patch {
-                vec![Verdict::Pass]
-            } else {
-                vec![Verdict::Fail {
-                    reason: "SWE-bench model patch is empty".to_string(),
-                }]
-            },
-            metrics: Metrics::default(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            swe_bench_prediction: Some(outcome.prediction),
-            error: None,
-        },
+        Ok(outcome) => instance_outcome_to_eval_result(
+            case.id.clone(),
+            outcome,
+            started.elapsed().as_millis() as u64,
+        ),
         Err(error) => {
             let mut result = failed_eval_result(
                 case.id.clone(),
@@ -278,6 +269,56 @@ async fn run_instance_case(case: &EvalCase, config: &crate::SweBenchInstanceConf
             ));
             result
         },
+    }
+}
+
+fn instance_outcome_to_eval_result(
+    case_id: String,
+    outcome: swebench_instance::InstanceOutcome,
+    duration_ms: u64,
+) -> EvalResult {
+    use swebench_instance::StreamingHarnessOutcome;
+
+    let (passed, verdicts, error) = match outcome.harness_outcome {
+        Some(StreamingHarnessOutcome::Resolved) => (true, vec![Verdict::Pass], None),
+        Some(StreamingHarnessOutcome::Unresolved) => (
+            false,
+            vec![Verdict::Fail {
+                reason: "SWE-bench official harness reported unresolved".to_string(),
+            }],
+            None,
+        ),
+        Some(StreamingHarnessOutcome::Failed(harness_error)) => (
+            false,
+            vec![Verdict::Fail {
+                reason: format!("SWE-bench official harness failed: {harness_error}"),
+            }],
+            Some(harness_error),
+        ),
+        None => {
+            if outcome.has_patch {
+                (true, vec![Verdict::Pass], None)
+            } else {
+                (
+                    false,
+                    vec![Verdict::Fail {
+                        reason: "SWE-bench model patch is empty".to_string(),
+                    }],
+                    None,
+                )
+            }
+        },
+    };
+
+    EvalResult {
+        case_id,
+        session_id: outcome.session_id,
+        passed,
+        verdicts,
+        metrics: outcome.metrics,
+        duration_ms,
+        swe_bench_prediction: Some(outcome.prediction),
+        error,
     }
 }
 
@@ -343,6 +384,7 @@ async fn run_single_case(
     cases_dir: &std::path::Path,
     keep_workdir: bool,
     use_local_storage: bool,
+    storage_root: Option<&std::path::Path>,
 ) -> EvalResult {
     let started = Instant::now();
     let case_id = case.id.clone();
@@ -410,7 +452,7 @@ async fn run_single_case(
         }
     }
 
-    let metrics = collect_case_metrics(&session_id, use_local_storage).await;
+    let metrics = collect_case_metrics(&session_id, use_local_storage, storage_root).await;
 
     // Run judges
     let ctx = JudgeContext {
@@ -458,19 +500,37 @@ fn failed_eval_result(
     }
 }
 
-async fn collect_case_metrics(session_id: &str, use_local_storage: bool) -> Metrics {
+async fn collect_case_metrics(
+    session_id: &str,
+    use_local_storage: bool,
+    storage_root: Option<&std::path::Path>,
+) -> Metrics {
     if !use_local_storage {
         return Metrics::default();
     }
-    let repo = FileSystemSessionRepository::new();
-    match repo
-        .replay_events(&SessionId::from(session_id.to_string()))
+    let default_root;
+    let root = match storage_root {
+        Some(root) => root,
+        None => {
+            default_root = astrcode_core::config::defaults::astrcode_dir();
+            &default_root
+        },
+    };
+    collect_case_metrics_from_root(session_id, root).await
+}
+
+pub(crate) async fn collect_case_metrics_from_root(
+    session_id: &str,
+    storage_root: &std::path::Path,
+) -> Metrics {
+    match replay_session_events_read_only(storage_root, &SessionId::from(session_id.to_string()))
         .await
     {
         Ok(events) => Metrics::from_events(&events),
         Err(error) => {
             tracing::debug!(
                 session_id,
+                storage_root = %storage_root.display(),
                 %error,
                 "failed to replay local session events for metrics; using default metrics"
             );
@@ -656,5 +716,146 @@ mod tests {
             String::new()
         );
         assert!(result.error.unwrap().contains("audit limit"));
+    }
+
+    #[tokio::test]
+    async fn collect_case_metrics_reads_custom_storage_root_without_owner_lease_conflict() {
+        use astrcode_core::{
+            event::{
+                DurableEvent, DurableEventPayload, PersistedSystemPrompt, SessionStarted,
+                SystemPromptSource, TurnCompletionReason, TurnEndReason,
+            },
+            llm::{LlmInputTokenAccounting, LlmTokenUsage},
+            tool::SessionToolSelection,
+        };
+        use astrcode_storage::{SessionEventJournal, testing::filesystem_session_repository};
+
+        let storage_root = tempfile::tempdir().unwrap();
+        let projects_base = storage_root.path().join("projects");
+        // 模拟运行中的本地 server 持有该会话目录的 SessionOwnerLease。
+        let live_server_repo = filesystem_session_repository(projects_base);
+        let session_id = SessionId::from("eval-session-1");
+        live_server_repo
+            .create_session(DurableEvent::session(
+                session_id.clone(),
+                DurableEventPayload::SessionStarted(SessionStarted {
+                    working_dir: storage_root.path().to_string_lossy().into_owned(),
+                    model_id: "test-model".into(),
+                    model_override: None,
+                    parent: None,
+                    tool_selection: SessionToolSelection::default(),
+                    source_extension: None,
+                    initial_system_prompt: PersistedSystemPrompt {
+                        text: "sys".into(),
+                        extra_system_prompt: None,
+                        fingerprint: "fp".into(),
+                        source: SystemPromptSource::default(),
+                    },
+                }),
+            ))
+            .await
+            .unwrap();
+        live_server_repo
+            .append_events(vec![
+                DurableEvent::session(session_id.clone(), DurableEventPayload::TurnStarted),
+                DurableEvent::session(
+                    session_id.clone(),
+                    DurableEventPayload::TokenUsageRecorded {
+                        usage: LlmTokenUsage {
+                            input_tokens: Some(400),
+                            cached_input_tokens: Some(1_600),
+                            cache_creation_input_tokens: Some(200),
+                            input_accounting: Some(LlmInputTokenAccounting::Components),
+                            output_tokens: Some(120),
+                            ..Default::default()
+                        },
+                        model_context_window: 200_000,
+                    },
+                ),
+                DurableEvent::session(
+                    session_id.clone(),
+                    DurableEventPayload::TurnEnded {
+                        reason: TurnEndReason::Completed {
+                            finish_reason: TurnCompletionReason::Stop,
+                        },
+                    },
+                ),
+            ])
+            .await
+            .unwrap();
+
+        let metrics =
+            collect_case_metrics(session_id.as_str(), true, Some(storage_root.path())).await;
+        assert_eq!(metrics.total_turns, 1);
+        assert_eq!(metrics.finish_reason, "stop");
+        assert_eq!(metrics.input_tokens, 2_200);
+        assert_eq!(metrics.output_tokens, 120);
+        assert_eq!(metrics.cached_input_tokens, 1_600);
+        assert_eq!(metrics.cache_creation_input_tokens, 200);
+        drop(live_server_repo);
+    }
+
+    #[test]
+    fn instance_outcome_propagates_metrics_and_streaming_harness_verdict() {
+        use swebench_instance::{InstanceOutcome, StreamingHarnessOutcome};
+
+        let make_outcome = |has_patch, harness_outcome| InstanceOutcome {
+            session_id: "s-1".into(),
+            prediction: SweBenchPrediction {
+                instance_id: "repo__proj-1".into(),
+                model_name_or_path: "model".into(),
+                model_patch: if has_patch {
+                    "diff --git".into()
+                } else {
+                    String::new()
+                },
+            },
+            has_patch,
+            metrics: Metrics {
+                total_turns: 3,
+                input_tokens: 9_000,
+                output_tokens: 450,
+                compactions: 1,
+                ..Metrics::default()
+            },
+            harness_outcome,
+        };
+
+        // 即使生成了 patch，只要官方 streaming harness 判定 unresolved，EvalResult.passed 必须为
+        // false。
+        let unresolved = instance_outcome_to_eval_result(
+            "repo__proj-1".into(),
+            make_outcome(true, Some(StreamingHarnessOutcome::Unresolved)),
+            1234,
+        );
+        assert!(!unresolved.passed);
+        assert_eq!(unresolved.metrics.total_turns, 3);
+        assert_eq!(unresolved.metrics.input_tokens, 9_000);
+        assert_eq!(unresolved.metrics.compactions, 1);
+
+        let resolved = instance_outcome_to_eval_result(
+            "repo__proj-1".into(),
+            make_outcome(true, Some(StreamingHarnessOutcome::Resolved)),
+            1234,
+        );
+        assert!(resolved.passed);
+        assert!(resolved.error.is_none());
+
+        let harness_err = instance_outcome_to_eval_result(
+            "repo__proj-1".into(),
+            make_outcome(
+                true,
+                Some(StreamingHarnessOutcome::Failed("docker err".into())),
+            ),
+            1234,
+        );
+        assert!(!harness_err.passed);
+        assert_eq!(harness_err.error.as_deref(), Some("docker err"));
+
+        // 未启用 streaming harness 时维持 has_patch 判定。
+        let patch_only =
+            instance_outcome_to_eval_result("repo__proj-1".into(), make_outcome(true, None), 1234);
+        assert!(patch_only.passed);
+        assert_eq!(patch_only.metrics.output_tokens, 450);
     }
 }

@@ -26,3 +26,6 @@ tempfile = { workspace = true }
 walkdir = { workspace = true }
 futures-util = { workspace = true }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }

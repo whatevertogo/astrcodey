@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use astrcode_context::{
-    CompactError, CompactResult, CompactSummaryRenderOptions, ContextSettings, ContextSnapshot,
+    CompactError, CompactResult, CompactSkipReason, CompactSummaryRenderOptions, ContextSettings,
+    ContextSnapshot,
     compaction::{
         CompactLlmRequest, LlmCompactAttempt, append_compact_retained_context,
-        compact_messages_deterministic, compact_messages_with_fallback,
+        can_compact_messages, compact_messages_deterministic, compact_messages_with_fallback,
     },
 };
 use astrcode_core::{
@@ -40,6 +41,8 @@ pub(crate) struct CompactionPipeline<'a> {
     pub tools: &'a [ToolDefinition],
     pub deferred_catalog: &'a [ToolDefinition],
     pub strategy: CompactStrategy,
+    /// 覆盖本次压缩保留的最近 turn 数（仅用于 reactive PTL 升级到全量压缩，不改变落盘策略）。
+    pub keep_recent_turns_override: Option<usize>,
     pub use_llm: bool,
     /// `compact_gate` 阶段若已向 provider 请求过 pre-compact token 数，透传复用避免重复 HTTP
     /// 调用。
@@ -160,6 +163,20 @@ impl CompactionPipeline<'_> {
             },
         };
         let source_snapshot = context_snapshot(&source_model);
+        let keep_recent_turns = self
+            .keep_recent_turns_override
+            .or_else(|| self.strategy.keep_recent_turns())
+            .or(self.context_settings.compact_keep_recent_turns);
+        if !can_compact_messages(&source_snapshot.messages, keep_recent_turns) {
+            let reason = if source_snapshot.messages.is_empty() {
+                CompactSkipReason::Empty
+            } else {
+                CompactSkipReason::NothingToCompact
+            };
+            return CompactionPipelineOutcome::Skipped {
+                message: format!("compact skipped: {reason:?}"),
+            };
+        }
 
         let transcript_path = if matches!(self.strategy, CompactStrategy::Manual { .. }) {
             match self
@@ -190,10 +207,6 @@ impl CompactionPipeline<'_> {
             None
         };
 
-        let keep_recent_turns = self
-            .strategy
-            .keep_recent_turns()
-            .or(self.context_settings.compact_keep_recent_turns);
         let render_options = CompactSummaryRenderOptions {
             transcript_path,
             custom_instructions: contributions.instructions,

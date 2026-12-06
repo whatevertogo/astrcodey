@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,7 +17,7 @@ use astrcode_session_projection::{SessionReadModel, SessionSummary, replay};
 
 use super::{
     FileSystemSessionRepository, SessionMeta, corrupt_projection,
-    dir_scan::is_subagent_dir,
+    dir_scan::{find_session_dir_blocking, is_subagent_dir},
     log_stamp::LogStamp,
     session_index::{ColdQueryPlan, FastColdQueryOutcome, IndexedSessionUpsert},
     validate_storage_session_id,
@@ -790,4 +790,24 @@ where
         outputs.extend(batch);
     }
     Ok(outputs)
+}
+
+/// 从指定 AstrCode 数据根目录以纯只读方式重放单个会话的完整事件流。
+///
+/// 不创建目录、不打开 SQLite 索引、不获取跨进程 `SessionOwnerLease`，适合外部评测或审计
+/// 进程读取运行中 server 或已完成容器写出的会话事件日志。
+pub async fn replay_session_events_read_only(
+    storage_root: &Path,
+    session_id: &SessionId,
+) -> Result<Vec<StoredEvent>, StorageError> {
+    validate_storage_session_id(session_id)?;
+    let projects_base = storage_root.join("projects");
+    let session_id = session_id.clone();
+    spawn_blocking_storage("read-only session replay", move || {
+        let session_dir = find_session_dir_blocking(&projects_base, &session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
+        let log_path = FileSystemSessionRepository::event_log_path(&session_dir, &session_id);
+        EventLog::replay_read_only_unlocked_blocking(&log_path)
+    })
+    .await
 }

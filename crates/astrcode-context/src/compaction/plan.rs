@@ -4,6 +4,8 @@
 //! 是否存在上一轮 compact summary。真正的“保留哪些尾部消息”在
 //! `compaction` 主流程中完成。
 
+use std::borrow::Borrow;
+
 use astrcode_core::{
     llm::{LlmContent, LlmMessage, LlmRole},
     tool::read_image::ReadToolInlinePayload,
@@ -35,22 +37,25 @@ pub(crate) struct PreparedCompactInput {
 }
 
 /// 零分配判断前缀中是否存在可压缩的可见消息（与 `prepare_compact_input` 过滤条件等价）。
-pub(crate) fn has_compressible_messages(messages: &[LlmMessage]) -> bool {
-    messages.iter().any(|message| match message.role {
-        LlmRole::System => false,
-        LlmRole::User if is_synthetic_context_message(message) => false,
-        LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
-            message.content.iter().any(|content| match content {
-                LlmContent::Text { text } => !text.trim().is_empty(),
-                LlmContent::Image { .. }
-                | LlmContent::Attachment { .. }
-                | LlmContent::ToolCall { .. } => true,
-                LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
-                LlmContent::Thinking { .. }
-                | LlmContent::RedactedThinking { .. }
-                | LlmContent::ToolReference { .. } => false,
-            })
-        },
+pub(crate) fn has_compressible_messages<M: Borrow<LlmMessage>>(messages: &[M]) -> bool {
+    messages.iter().any(|message| {
+        let message = message.borrow();
+        match message.role {
+            LlmRole::System => false,
+            LlmRole::User if is_synthetic_context_message(message) => false,
+            LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
+                message.content.iter().any(|content| match content {
+                    LlmContent::Text { text } => !text.trim().is_empty(),
+                    LlmContent::Image { .. }
+                    | LlmContent::Attachment { .. }
+                    | LlmContent::ToolCall { .. } => true,
+                    LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
+                    LlmContent::Thinking { .. }
+                    | LlmContent::RedactedThinking { .. }
+                    | LlmContent::ToolReference { .. } => false,
+                })
+            },
+        }
     })
 }
 

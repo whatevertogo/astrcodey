@@ -56,6 +56,7 @@ pub async fn compact_manual_session(
         tools: &tools,
         deferred_catalog: &deferred_catalog,
         strategy: CompactStrategy::Manual { keep_recent_turns },
+        keep_recent_turns_override: None,
         use_llm: true,
         pre_tokens_hint: None,
     }

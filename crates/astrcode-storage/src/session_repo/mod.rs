@@ -47,6 +47,7 @@ use astrcode_session_projection::{ProjectionError, SessionReadModel, SessionSumm
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 
+pub use self::reader::replay_session_events_read_only;
 use self::{
     log_stamp::LogStamp,
     owner_lease::SessionOwnerLease,
