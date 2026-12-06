@@ -13,8 +13,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # rustfmt.toml uses nightly-only formatting options; all builds/tests/releases use rust-toolchain.toml (stable).
-  RUSTFMT_TOOLCHAIN: nightly-2026-07-27
 
 jobs:
   # ── Impact Analysis & Architecture Guard ──────────────────────────
@@ -79,13 +77,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: [impact]
     if: needs.impact.outputs.run_rust_fmt == 'true'
+    # rustfmt.toml uses nightly-only formatting options; all builds/tests/releases use rust-toolchain.toml (stable).
     env:
-      RUSTUP_TOOLCHAIN: ${{ env.RUSTFMT_TOOLCHAIN }}
+      RUSTUP_TOOLCHAIN: nightly-2026-07-27
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.RUSTFMT_TOOLCHAIN }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt
       - run: cargo fmt --all -- --check
 
