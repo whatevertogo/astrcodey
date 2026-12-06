@@ -59,7 +59,7 @@ jobs:
           echo "Detected merged release ${TAG}"
           echo "should_release=true" >> "${GITHUB_OUTPUT}"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         if: steps.check.outputs.should_release == 'true'
 
       - uses: taiki-e/install-action@v2

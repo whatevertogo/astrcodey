@@ -52,6 +52,7 @@ GLOBAL_RUST_TRIGGERS: frozenset[str] = frozenset(
         "scripts/check-deps.py",
         "scripts/ci_impact.py",
         ".github/workflows/ci.yml",
+        ".github/actions/setup-rust/action.yml",
         "frontend/scripts/prepare-sidecar.mjs",
     }
 )

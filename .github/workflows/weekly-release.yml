@@ -93,7 +93,7 @@ jobs:
           echo "::error::CI has not succeeded on main (${HEAD_SHA}). Wait for CI to pass or re-run with skip_ci_check=true." >&2
           exit 1
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
 
       - uses: actions/setup-node@v6
