@@ -435,6 +435,16 @@ pub fn process_peak_rss_mb() -> Option<f64> {
         Some(counters.PeakWorkingSetSize as f64 / (1024.0 * 1024.0))
     }
 
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(mb) = parse_proc_status_vm_hwm_mb(&status)
+    {
+        // Prefer `VmHWM` over `getrusage(RUSAGE_SELF).ru_maxrss` on Linux: `ru_maxrss` retains the
+        // pre-`execve` forked parent's high-water mark when a heavy coordinator spawns a worker,
+        // whereas `VmHWM` reflects only the current post-`execve` address space.
+        return Some(mb);
+    }
+
     #[cfg(unix)]
     {
         // SAFETY: `libc::rusage` is a C plain-old-data struct; zero initialization is valid.
@@ -457,6 +467,17 @@ pub fn process_peak_rss_mb() -> Option<f64> {
     {
         None
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_vm_hwm_mb(status: &str) -> Option<f64> {
+    let kb_str = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?
+        .split_whitespace()
+        .next()?;
+    let kb: f64 = kb_str.parse().ok()?;
+    Some(kb / 1024.0)
 }
 
 /// Compute the median of a non-empty float slice (upper-middle element for even counts, matching
@@ -635,3 +656,16 @@ renderMemory();
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::parse_proc_status_vm_hwm_mb;
+
+    #[test]
+    fn parse_proc_status_extracts_vm_hwm_in_mib() {
+        let sample = "Name:\tastrcode-eval\nVmPeak:\t  512000 kB\nVmHWM:\t   65536 kB\nVmRSS:\t   \
+                      40960 kB\n";
+        assert_eq!(parse_proc_status_vm_hwm_mb(sample), Some(64.0));
+        assert_eq!(parse_proc_status_vm_hwm_mb("Name:\ttest\n"), None);
+    }
+}

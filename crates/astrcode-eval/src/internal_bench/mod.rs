@@ -335,7 +335,11 @@ mod tests {
                 budgets::CORPUS_FORK_P99_FULL,
             ),
             ("agent request prep", 180.9, budgets::AGENT_REQUEST_PREP),
-            ("agent live 20 turns", 48.5, budgets::AGENT_LIVE_20_TURNS),
+            (
+                "agent live 800-turn + 20 turns",
+                366.4,
+                budgets::AGENT_LIVE_20_TURNS,
+            ),
             (
                 "agent single-turn compact",
                 0.5,
