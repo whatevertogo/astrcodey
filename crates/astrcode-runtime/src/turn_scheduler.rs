@@ -385,14 +385,6 @@ impl TurnScheduler {
         input: UserInput,
     ) -> Result<StartedExecution, TurnScheduleError> {
         let _admission = self.admit_owned()?;
-        self.start_with_completion_admitted(session_id, input).await
-    }
-
-    async fn start_with_completion_admitted(
-        &self,
-        session_id: SessionId,
-        input: UserInput,
-    ) -> Result<StartedExecution, TurnScheduleError> {
         let operation = self.begin_session_operation(&session_id).await?;
         let reserved = self.reserve_new_execution(&operation, input).await?;
         drop(operation);
@@ -453,26 +445,18 @@ impl TurnScheduler {
         operation: SessionOperationGuard,
         input: UserInput,
     ) -> Result<(TurnId, oneshot::Receiver<TurnCompletion>), TurnScheduleError> {
-        let admission = self.admit_owned()?;
-        let session_id = operation.session_id().clone();
-        let reserved = self.reserve_new_execution(&operation, input).await?;
-        drop(operation);
-        let StartedExecution { turn_id, handle } = self
-            .start_reserved_execution(reserved)
-            .await
-            .map_err(|failure| failure.error)?;
         let (completion_tx, completion_rx) = oneshot::channel();
-        self.watch_owned_turn(
-            admission,
-            session_id,
-            turn_id.clone(),
-            handle,
-            CompletionWatch {
-                source: "tracked",
-                completion_tx: Some(completion_tx),
-                output_tx: None,
-            },
-        );
+        let turn_id = self
+            .start_tracked_in_operation(
+                operation,
+                input,
+                CompletionWatch {
+                    source: "tracked",
+                    completion_tx: Some(completion_tx),
+                    output_tx: None,
+                },
+            )
+            .await?;
         Ok((turn_id, completion_rx))
     }
 
@@ -483,10 +467,11 @@ impl TurnScheduler {
         input: UserInput,
     ) -> Result<(TurnId, oneshot::Receiver<Result<String, TurnScheduleError>>), TurnScheduleError>
     {
+        let operation = self.begin_session_operation(&session_id).await?;
         let (output_tx, output_rx) = oneshot::channel();
         let turn_id = self
-            .start_tracked(
-                session_id,
+            .start_tracked_in_operation(
+                operation,
                 input,
                 CompletionWatch {
                     source: "tracked-output",
@@ -498,16 +483,20 @@ impl TurnScheduler {
         Ok((turn_id, output_rx))
     }
 
-    async fn start_tracked(
+    async fn start_tracked_in_operation(
         &self,
-        session_id: SessionId,
+        operation: SessionOperationGuard,
         input: UserInput,
         watch: CompletionWatch,
     ) -> Result<TurnId, TurnScheduleError> {
         let admission = self.admit_owned()?;
+        let session_id = operation.session_id().clone();
+        let reserved = self.reserve_new_execution(&operation, input).await?;
+        drop(operation);
         let StartedExecution { turn_id, handle } = self
-            .start_with_completion_admitted(session_id.clone(), input)
-            .await?;
+            .start_reserved_execution(reserved)
+            .await
+            .map_err(|failure| failure.error)?;
         self.watch_owned_turn(admission, session_id, turn_id.clone(), handle, watch);
         Ok(turn_id)
     }

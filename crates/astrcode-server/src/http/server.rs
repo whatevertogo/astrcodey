@@ -29,10 +29,11 @@ use super::{
 };
 use crate::bootstrap::ServerApp;
 
-const MAX_PROMPT_HTTP_BODY_BYTES: usize = astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
-    + astrcode_core::message_attachment::MAX_ATTACHMENTS
-        * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
-    + 64 * 1024;
+pub(in crate::http) const MAX_PROMPT_HTTP_BODY_BYTES: usize =
+    astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
+        + astrcode_core::message_attachment::MAX_ATTACHMENTS
+            * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
+        + 64 * 1024;
 const RUN_INFO_TEMPFILE_PREFIX: &str = ".run.json.";
 
 /// HTTP server startup and runtime errors.

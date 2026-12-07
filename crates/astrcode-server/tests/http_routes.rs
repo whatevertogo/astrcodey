@@ -4393,6 +4393,9 @@ async fn runtime_with_event_store(
     ))
 }
 
+type TestWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 async fn spawn_http_server_for_ws(
     server_app: Arc<ServerApp>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -4410,12 +4413,7 @@ async fn spawn_http_server_for_ws(
     (addr, handle)
 }
 
-async fn send_ws_jsonrpc(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    payload: serde_json::Value,
-) {
+async fn send_ws_jsonrpc(ws: &mut TestWsStream, payload: serde_json::Value) {
     use futures_util::SinkExt as _;
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         payload.to_string().into(),
@@ -4424,11 +4422,7 @@ async fn send_ws_jsonrpc(
     .unwrap();
 }
 
-async fn recv_ws_json(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> serde_json::Value {
+async fn recv_ws_json(ws: &mut TestWsStream) -> serde_json::Value {
     use futures_util::StreamExt as _;
     let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
@@ -4437,6 +4431,39 @@ async fn recv_ws_json(
         .expect("ACP WebSocket read error");
     let text = frame.into_text().expect("expected UTF-8 text frame");
     serde_json::from_str(&text).expect("valid JSON-RPC frame")
+}
+
+async fn recv_ws_until_id(
+    ws: &mut TestWsStream,
+    id: i64,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut notifications = Vec::new();
+    loop {
+        let msg = recv_ws_json(ws).await;
+        if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
+            return (msg, notifications);
+        }
+        notifications.push(msg);
+    }
+}
+
+async fn call_ws_jsonrpc(
+    ws: &mut TestWsStream,
+    id: i64,
+    method: &str,
+    params: impl serde::Serialize,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    send_ws_jsonrpc(
+        ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }),
+    )
+    .await;
+    recv_ws_until_id(ws, id).await
 }
 
 #[tokio::test]
@@ -4458,36 +4485,25 @@ async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
     let (mut ws, _response) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
     // 1. Initialize over WebSocket
-    send_ws_jsonrpc(
+    let (init_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let init_msg = recv_ws_json(&mut ws).await;
-    assert_eq!(init_msg["id"], 1);
     let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
     assert_eq!(init.protocol_version, ProtocolVersion::V1);
     assert_eq!(init.agent_info.as_ref().unwrap().name, "astrcode");
 
     // 2. Create a session via ACP and confirm the HTTP API sees the exact same session
-    let cwd = std::env::temp_dir();
-    send_ws_jsonrpc(
+    let (created_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": NewSessionRequest::new(cwd),
-        }),
+        2,
+        "session/new",
+        NewSessionRequest::new(std::env::temp_dir()),
     )
     .await;
-    let created_msg = recv_ws_json(&mut ws).await;
-    assert_eq!(created_msg["id"], 2);
     let created: NewSessionResponse =
         serde_json::from_value(created_msg["result"].clone()).unwrap();
     let acp_session_id = created.session_id.to_string();
@@ -4514,35 +4530,30 @@ async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
     );
 
     // 3. Submit a prompt and receive streaming session/update notifications + PromptResponse
-    send_ws_jsonrpc(
+    let (prompt_msg, notifs) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/prompt",
-            "params": PromptRequest::new(
-                created.session_id.clone(),
-                vec![ContentBlock::Text(TextContent::new("hello over ws"))],
-            ),
-        }),
+        3,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("hello over ws"))],
+        ),
     )
     .await;
-
-    let mut streamed_text = String::new();
-    let prompt_response = loop {
-        let msg = recv_ws_json(&mut ws).await;
-        if msg.get("id").and_then(|v| v.as_i64()) == Some(3) {
-            break serde_json::from_value::<PromptResponse>(msg["result"].clone()).unwrap();
-        }
-        if msg.get("method").and_then(|v| v.as_str()) == Some("session/update") {
-            let notif: SessionNotification = serde_json::from_value(msg["params"].clone()).unwrap();
-            if let SessionUpdate::AgentMessageChunk(chunk) = notif.update
-                && let ContentBlock::Text(text) = chunk.content
-            {
-                streamed_text.push_str(&text.text);
-            }
-        }
-    };
+    let prompt_response: PromptResponse =
+        serde_json::from_value(prompt_msg["result"].clone()).unwrap();
+    let streamed_text: String = notifs
+        .into_iter()
+        .filter(|msg| msg.get("method").and_then(|v| v.as_str()) == Some("session/update"))
+        .filter_map(|msg| serde_json::from_value::<SessionNotification>(msg["params"].clone()).ok())
+        .filter_map(|notif| match notif.update {
+            SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                ContentBlock::Text(text) => Some(text.text),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
     assert_eq!(prompt_response.stop_reason, StopReason::EndTurn);
     assert_eq!(streamed_text, "hello from http");
 
@@ -4555,18 +4566,13 @@ async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
         "disconnecting an ACP WebSocket client must not shut down the server"
     );
     let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    send_ws_jsonrpc(
+    let (init2, _) = call_ws_jsonrpc(
         &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        10,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let init2 = recv_ws_json(&mut ws2).await;
-    assert_eq!(init2["id"], 10);
     assert!(init2.get("result").is_some());
 
     server_app.shutdown().await;
@@ -4583,9 +4589,9 @@ async fn acp_websocket_enforces_origin_allowlist() {
     let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
     let uri: Uri = format!("ws://{addr}/api/acp").parse().unwrap();
 
-    // Disallowed browser origin must be rejected before WebSocket upgrade
-    let evil_req =
-        ClientRequestBuilder::new(uri.clone()).with_header("Origin", "https://evil.example");
+    // Unique RFC 2606 `.invalid` origin cannot collide with any host `ASTRCODE_CORS_ORIGINS`.
+    let disallowed_origin = format!("https://disallowed-{}.invalid", uuid::Uuid::new_v4());
+    let evil_req = ClientRequestBuilder::new(uri.clone()).with_header("Origin", disallowed_origin);
     let err = tokio_tungstenite::connect_async(evil_req)
         .await
         .expect_err("disallowed Origin must be rejected");
@@ -4597,18 +4603,13 @@ async fn acp_websocket_enforces_origin_allowlist() {
     // Allowed desktop origin must upgrade and speak ACP
     let allowed_req = ClientRequestBuilder::new(uri).with_header("Origin", "tauri://localhost");
     let (mut ws, _) = tokio_tungstenite::connect_async(allowed_req).await.unwrap();
-    send_ws_jsonrpc(
+    let (init, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let init = recv_ws_json(&mut ws).await;
-    assert_eq!(init["id"], 1);
     assert!(init.get("result").is_some());
 
     server_app.shutdown().await;
@@ -4619,7 +4620,7 @@ async fn acp_websocket_enforces_origin_allowlist() {
 async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
     use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
     use futures_util::{SinkExt as _, StreamExt as _};
-    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
     let runtime = runtime(Arc::new(immediate_llm())).await;
     let server_app = ServerApp::new(Arc::clone(&runtime));
@@ -4645,51 +4646,33 @@ async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
         "binary frame should terminate ACP WebSocket"
     );
 
-    // Subsequent connection works and closes cleanly when server shuts down
+    // Subsequent connection works and receives a clean Close(Going Away) frame on server shutdown
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    send_ws_jsonrpc(
+    let _ = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let init = recv_ws_json(&mut ws).await;
-    assert_eq!(init["id"], 1);
 
     server_app.shutdown().await;
-    let shutdown_closed = tokio::time::timeout(Duration::from_secs(5), async {
+    let close_code = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(frame) = ws.next().await {
-            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
-                break;
+            if let Ok(Message::Close(Some(close))) = frame {
+                return Some(close.code);
             }
         }
+        None
     })
-    .await;
-    assert!(
-        shutdown_closed.is_ok(),
-        "server shutdown should close active ACP WebSocket connection"
+    .await
+    .expect("server shutdown should close active ACP WebSocket connection");
+    assert_eq!(
+        close_code,
+        Some(CloseCode::Away),
+        "server shutdown should send a clean WebSocket Close(1001 Away) handshake"
     );
     let _ = server_handle.await;
-}
-
-async fn recv_ws_until_id(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    id: i64,
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    let mut notifications = Vec::new();
-    loop {
-        let msg = recv_ws_json(ws).await;
-        if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
-            return (msg, notifications);
-        }
-        notifications.push(msg);
-    }
 }
 
 #[tokio::test]
@@ -4714,17 +4697,13 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
     // 1. Initialize advertises rich stable ACP v1 capabilities
-    send_ws_jsonrpc(
+    let (init_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let (init_msg, _) = recv_ws_until_id(&mut ws, 1).await;
     let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
     assert!(init.agent_capabilities.load_session);
     assert!(init.agent_capabilities.prompt_capabilities.image);
@@ -4746,17 +4725,13 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
 
     // 2. session/new returns modes and emits available_commands_update
     let cwd = std::env::temp_dir();
-    send_ws_jsonrpc(
+    let (created_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": NewSessionRequest::new(cwd.clone()),
-        }),
+        2,
+        "session/new",
+        NewSessionRequest::new(cwd.clone()),
     )
     .await;
-    let (created_msg, _) = recv_ws_until_id(&mut ws, 2).await;
     let created: NewSessionResponse =
         serde_json::from_value(created_msg["result"].clone()).unwrap();
     let modes = created
@@ -4791,28 +4766,24 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     );
 
     // 3. session/prompt accepts embedded text resource + text and emits session_info_update
-    send_ws_jsonrpc(
+    let (prompt_msg, prompt_notifs) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/prompt",
-            "params": PromptRequest::new(
-                created.session_id.clone(),
-                vec![
-                    ContentBlock::Text(TextContent::new("summarize note")),
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::TextResourceContents(
-                            TextResourceContents::new("hello resource", "file:///tmp/note.txt")
-                                .mime_type(Some("text/plain".into())),
-                        ),
-                    )),
-                ],
-            ),
-        }),
+        3,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![
+                ContentBlock::Text(TextContent::new("summarize note")),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    EmbeddedResourceResource::TextResourceContents(
+                        TextResourceContents::new("hello resource", "file:///tmp/note.txt")
+                            .mime_type(Some("text/plain".into())),
+                    ),
+                )),
+            ],
+        ),
     )
     .await;
-    let (prompt_msg, prompt_notifs) = recv_ws_until_id(&mut ws, 3).await;
     let prompt_resp: PromptResponse = serde_json::from_value(prompt_msg["result"].clone()).unwrap();
     assert_eq!(prompt_resp.stop_reason, StopReason::EndTurn);
     assert!(prompt_notifs.iter().any(|n| {
@@ -4822,20 +4793,16 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     }));
 
     // Second turn must not overwrite the session's initial title
-    send_ws_jsonrpc(
+    let (second_prompt_msg, second_notifs) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 31,
-            "method": "session/prompt",
-            "params": PromptRequest::new(
-                created.session_id.clone(),
-                vec![ContentBlock::Text(TextContent::new("follow-up question"))],
-            ),
-        }),
+        31,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("follow-up question"))],
+        ),
     )
     .await;
-    let (second_prompt_msg, second_notifs) = recv_ws_until_id(&mut ws, 31).await;
     let second_resp: PromptResponse =
         serde_json::from_value(second_prompt_msg["result"].clone()).unwrap();
     assert_eq!(second_resp.stop_reason, StopReason::EndTurn);
@@ -4846,34 +4813,26 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     }));
 
     // 4. session/list returns the session filtered by cwd
-    send_ws_jsonrpc(
+    let (list_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "session/list",
-            "params": ListSessionsRequest::new().cwd(cwd.clone()),
-        }),
+        4,
+        "session/list",
+        ListSessionsRequest::new().cwd(cwd.clone()),
     )
     .await;
-    let (list_msg, _) = recv_ws_until_id(&mut ws, 4).await;
     let listed: ListSessionsResponse = serde_json::from_value(list_msg["result"].clone()).unwrap();
     assert!(listed.sessions.iter().any(
         |s| s.session_id == created.session_id && s.title.as_deref() == Some("summarize note")
     ));
 
     // 5. session/set_mode switches mode to plan and emits current_mode_update
-    send_ws_jsonrpc(
+    let (mode_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "session/set_mode",
-            "params": SetSessionModeRequest::new(created.session_id.clone(), "plan"),
-        }),
+        5,
+        "session/set_mode",
+        SetSessionModeRequest::new(created.session_id.clone(), "plan"),
     )
     .await;
-    let (mode_msg, _) = recv_ws_until_id(&mut ws, 5).await;
     assert!(mode_msg.get("result").is_some());
     let mode_notif_msg = recv_ws_json(&mut ws).await;
     assert_eq!(
@@ -4883,34 +4842,26 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     assert_eq!(mode_notif_msg["params"]["update"]["currentModeId"], "plan");
 
     // Invalid mode returns invalid_params
-    send_ws_jsonrpc(
+    let (bad_mode_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "session/set_mode",
-            "params": SetSessionModeRequest::new(created.session_id.clone(), "nonexistent"),
-        }),
+        6,
+        "session/set_mode",
+        SetSessionModeRequest::new(created.session_id.clone(), "nonexistent"),
     )
     .await;
-    let (bad_mode_msg, _) = recv_ws_until_id(&mut ws, 6).await;
     assert_eq!(bad_mode_msg["error"]["code"], -32602);
 
     // Slash command through session/prompt executes directly without starting an LLM turn
-    send_ws_jsonrpc(
+    let (cmd_prompt_msg, cmd_notifs) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 61,
-            "method": "session/prompt",
-            "params": PromptRequest::new(
-                created.session_id.clone(),
-                vec![ContentBlock::Text(TextContent::new("/mode code"))],
-            ),
-        }),
+        61,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("/mode code"))],
+        ),
     )
     .await;
-    let (cmd_prompt_msg, cmd_notifs) = recv_ws_until_id(&mut ws, 61).await;
     let cmd_resp: PromptResponse =
         serde_json::from_value(cmd_prompt_msg["result"].clone()).unwrap();
     assert_eq!(cmd_resp.stop_reason, StopReason::EndTurn);
@@ -4921,49 +4872,32 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     );
 
     // Unknown config option returns invalid_params
-    send_ws_jsonrpc(
+    let (bad_cfg_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 62,
-            "method": "session/set_config_option",
-            "params": SetSessionConfigOptionRequest::new(
-                created.session_id.clone(),
-                "unknown_option",
-                "value",
-            ),
-        }),
+        62,
+        "session/set_config_option",
+        SetSessionConfigOptionRequest::new(created.session_id.clone(), "unknown_option", "value"),
     )
     .await;
-    let (bad_cfg_msg, _) = recv_ws_until_id(&mut ws, 62).await;
     assert_eq!(bad_cfg_msg["error"]["code"], -32602);
 
-    // 6. session/load on a second connection replays conversation history BEFORE
-    //    LoadSessionResponse
+    // 6. session/load on a second connection replays history BEFORE LoadSessionResponse
     let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    send_ws_jsonrpc(
+    let _ = call_ws_jsonrpc(
         &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let _ = recv_ws_until_id(&mut ws2, 1).await;
 
-    send_ws_jsonrpc(
+    let (load_msg, replayed_notifs) = call_ws_jsonrpc(
         &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/load",
-            "params": LoadSessionRequest::new(created.session_id.clone(), cwd.clone()),
-        }),
+        2,
+        "session/load",
+        LoadSessionRequest::new(created.session_id.clone(), cwd.clone()),
     )
     .await;
-    let (load_msg, replayed_notifs) = recv_ws_until_id(&mut ws2, 2).await;
     assert!(load_msg.get("result").is_some());
     assert!(
         replayed_notifs
@@ -4979,17 +4913,13 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     );
 
     // 7. session/resume succeeds without replaying message chunks
-    send_ws_jsonrpc(
+    let (resume_msg, resume_pre_notifs) = call_ws_jsonrpc(
         &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/resume",
-            "params": ResumeSessionRequest::new(created.session_id.clone(), cwd.clone()),
-        }),
+        3,
+        "session/resume",
+        ResumeSessionRequest::new(created.session_id.clone(), cwd),
     )
     .await;
-    let (resume_msg, resume_pre_notifs) = recv_ws_until_id(&mut ws2, 3).await;
     assert!(resume_msg.get("result").is_some());
     assert!(
         !resume_pre_notifs
@@ -4999,43 +4929,26 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     );
 
     // 8. session/close and session/delete remove the session
-    send_ws_jsonrpc(
+    let (close_msg, _) = call_ws_jsonrpc(
         &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "session/close",
-            "params": CloseSessionRequest::new(created.session_id.clone()),
-        }),
+        4,
+        "session/close",
+        CloseSessionRequest::new(created.session_id.clone()),
     )
     .await;
-    let (close_msg, _) = recv_ws_until_id(&mut ws2, 4).await;
     assert!(close_msg.get("result").is_some());
 
-    send_ws_jsonrpc(
+    let (del_msg, _) = call_ws_jsonrpc(
         &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "session/delete",
-            "params": DeleteSessionRequest::new(created.session_id.clone()),
-        }),
+        5,
+        "session/delete",
+        DeleteSessionRequest::new(created.session_id.clone()),
     )
     .await;
-    let (del_msg, _) = recv_ws_until_id(&mut ws2, 5).await;
     assert!(del_msg.get("result").is_some());
 
-    send_ws_jsonrpc(
-        &mut ws2,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "session/list",
-            "params": ListSessionsRequest::new(),
-        }),
-    )
-    .await;
-    let (list_after_msg, _) = recv_ws_until_id(&mut ws2, 6).await;
+    let (list_after_msg, _) =
+        call_ws_jsonrpc(&mut ws2, 6, "session/list", ListSessionsRequest::new()).await;
     let list_after: ListSessionsResponse =
         serde_json::from_value(list_after_msg["result"].clone()).unwrap();
     assert!(
@@ -5065,30 +4978,21 @@ async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop()
     let ws_url = format!("ws://{addr}/api/acp");
 
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-
-    send_ws_jsonrpc(
+    let _ = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": InitializeRequest::new(ProtocolVersion::V1),
-        }),
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
     )
     .await;
-    let _ = recv_ws_until_id(&mut ws, 1).await;
 
-    send_ws_jsonrpc(
+    let (created_msg, _) = call_ws_jsonrpc(
         &mut ws,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": NewSessionRequest::new(std::env::temp_dir()),
-        }),
+        2,
+        "session/new",
+        NewSessionRequest::new(std::env::temp_dir()),
     )
     .await;
-    let (created_msg, _) = recv_ws_until_id(&mut ws, 2).await;
     let created: NewSessionResponse =
         serde_json::from_value(created_msg["result"].clone()).unwrap();
 
@@ -5107,7 +5011,6 @@ async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop()
     )
     .await;
 
-    // Wait briefly for turn to start, then send session/cancel notification
     tokio::time::sleep(Duration::from_millis(100)).await;
     send_ws_jsonrpc(
         &mut ws,

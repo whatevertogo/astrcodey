@@ -249,17 +249,14 @@ pub(super) fn replay_read_model_notifications(
                         } else {
                             ToolCallStatus::Completed
                         };
-                        let mut fields = ToolCallUpdateFields::new()
-                            .status(Some(status))
-                            .raw_output(Some(serde_json::json!({
+                        let fields = settled_tool_fields(
+                            status,
+                            content,
+                            serde_json::json!({
                                 "content": content,
                                 "is_error": is_error,
-                            })));
-                        if !content.is_empty() {
-                            fields = fields.content(Some(vec![ToolCallContent::from(
-                                truncate_tool_content(content),
-                            )]));
-                        }
+                            }),
+                        );
                         updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                             ToolCallId::new(tool_call_id.as_str()),
                             fields,
@@ -320,15 +317,8 @@ fn durable_session_updates(
         } => {
             let parsed_args = astrcode_core::tool::parse_tool_arguments(arguments)
                 .unwrap_or_else(|_| serde_json::Value::String(arguments.clone()));
-            let locations = extract_tool_locations(&parsed_args);
-            let mut fields = ToolCallUpdateFields::new()
-                .title(Some(format_tool_title(tool_name, &parsed_args)))
-                .kind(Some(infer_tool_kind(tool_name)))
-                .status(Some(ToolCallStatus::Pending))
-                .raw_input(Some(parsed_args));
-            if !locations.is_empty() {
-                fields = fields.locations(Some(locations));
-            }
+            let title = format_tool_title(tool_name, &parsed_args);
+            let fields = pending_tool_call_fields(tool_name, title, &parsed_args);
             vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 ToolCallId::new(call_id.as_str()),
                 fields,
@@ -346,8 +336,9 @@ fn durable_session_updates(
             } else {
                 ToolCallStatus::Failed
             };
-            let mut fields = completed_tool_fields(
+            let fields = settled_tool_fields(
                 status,
+                &result.content,
                 serde_json::json!({
                     "content": result.content,
                     "is_error": result.is_error,
@@ -357,11 +348,6 @@ fn durable_session_updates(
                     ACP_TOOL_CALL_CANCELLED_MARKER: *outcome == ToolCallOutcome::Cancelled,
                 }),
             );
-            if !result.content.is_empty() {
-                fields = fields.content(Some(vec![ToolCallContent::from(truncate_tool_content(
-                    &result.content,
-                ))]));
-            }
             let mut updates = vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 ToolCallId::new(call_id.as_str()),
                 fields,
@@ -606,7 +592,24 @@ fn error_session_update(
     }
 }
 
-pub(super) fn infer_tool_kind(tool_name: &str) -> ToolKind {
+pub(super) fn pending_tool_call_fields(
+    tool_name: &str,
+    title: String,
+    args: &serde_json::Value,
+) -> ToolCallUpdateFields {
+    let locations = extract_tool_locations(args);
+    let mut fields = ToolCallUpdateFields::new()
+        .title(Some(title))
+        .kind(Some(infer_tool_kind(tool_name)))
+        .status(Some(ToolCallStatus::Pending))
+        .raw_input(Some(args.clone()));
+    if !locations.is_empty() {
+        fields = fields.locations(Some(locations));
+    }
+    fields
+}
+
+fn infer_tool_kind(tool_name: &str) -> ToolKind {
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
         "switchmode" | "switch_mode" => ToolKind::SwitchMode,
@@ -673,7 +676,7 @@ pub(super) fn format_tool_title(tool_name: &str, args: &serde_json::Value) -> St
     tool_name.to_string()
 }
 
-pub(super) fn extract_tool_locations(args: &serde_json::Value) -> Vec<ToolCallLocation> {
+fn extract_tool_locations(args: &serde_json::Value) -> Vec<ToolCallLocation> {
     let path = args
         .get("file_path")
         .or_else(|| args.get("path"))
@@ -744,6 +747,20 @@ fn truncate_tool_content(content: &str) -> String {
     }
     let prefix = astrcode_core::types::utf8_prefix(content, MAX_TOOL_CONTENT_PREVIEW_BYTES);
     format!("{prefix}\n...[truncated; see rawOutput for full result]")
+}
+
+fn settled_tool_fields(
+    status: ToolCallStatus,
+    content: &str,
+    raw_output: serde_json::Value,
+) -> ToolCallUpdateFields {
+    let mut fields = completed_tool_fields(status, raw_output);
+    if !content.is_empty() {
+        fields = fields.content(Some(vec![ToolCallContent::from(truncate_tool_content(
+            content,
+        ))]));
+    }
+    fields
 }
 
 fn completed_tool_fields(
