@@ -5,6 +5,22 @@ All notable changes to AstrCode are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/) (while on `0.x.y`, breaking changes
 bump `minor` and backward-compatible changes bump `patch`).
+## [0.4.1] - 2026-12-07
+
+### ✨ Features
+
+- **cli**: Rewrite TUI with Grok-style full-screen interactive pager (#88) ([fdc75ba9](https://github.com/whatevertogo/astrcodey/commit/fdc75ba9ba7344822e9e4a3c8393816bf808d841))
+- **server,acp**: 在 HTTP 服务暴露 WebSocket ACP 并开放 ACP v1 完整稳定能力面 (#84) ([16e781c9](https://github.com/whatevertogo/astrcodey/commit/16e781c9196426ee6478c20ac0389e4b22c35c68))
+
+### 🐛 Bug Fixes
+
+- **deps**: Upgrade serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([e16101ac](https://github.com/whatevertogo/astrcodey/commit/e16101ac992a824f4749e4143fdd974b63b32f94))
+- **server**: Resync SQLite timeline from start after corruption rebuild on suffix chunks (#87) ([f55594bc](https://github.com/whatevertogo/astrcodey/commit/f55594bc1f7b4907a9e8908c6853b0eb064f818f))
+
+### ⚡ Performance
+
+- Reduce hot-path copies, clones, and serialization across workspace (#86) ([e7a92f2f](https://github.com/whatevertogo/astrcodey/commit/e7a92f2f59f6d86bfff8397c2cea105ffe6c4ca7))
+
 ## [0.4.0] - 2026-12-07
 
 ### ✨ Features
