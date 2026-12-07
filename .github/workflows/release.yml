@@ -180,9 +180,11 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
         with:
           projectPath: src-tauri
           tauriScript: node ../frontend/node_modules/@tauri-apps/cli/tauri.js
+          args: --target ${{ matrix.target }}
           tagName: ${{ needs.prepare.outputs.tag }}
           releaseName: ${{ needs.prepare.outputs.tag }}
           releaseBody: "__INSTALLERS__"
