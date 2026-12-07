@@ -19,18 +19,18 @@ use astrcode_extension_sdk::{
 use serde_json::Value;
 
 use super::{
-    InvokeContext, acknowledgement, backend_unavailable,
+    HostPayload, InvokeContext, acknowledgement, backend_unavailable,
     context::{SessionStateWriteGates, read_gated_bounded_bytes, write_gated_atomic},
     io_error, route_ops, run_blocking_io, run_blocking_io_to_completion,
 };
 
 pub(super) async fn invoke(
     operation: HostOperation,
-    input: &Value,
+    input: HostPayload,
     ctx: &InvokeContext,
     global_store_dir: Option<&Path>,
     write_gates: &SessionStateWriteGates,
-) -> Result<Value, ErrorPayload> {
+) -> Result<HostPayload, ErrorPayload> {
     route_ops!(
         operation,
         input,

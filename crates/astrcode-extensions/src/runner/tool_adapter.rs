@@ -346,12 +346,12 @@ impl Tool for HandlerTool {
             .contains(&ExtensionCapability::Model)
             .then(|| ctx.capabilities.models.model_id.clone())
             .flatten();
-        let available_tools = ctx
+        let available_tools: Arc<[ToolDefinition]> = ctx
             .capabilities
             .host
             .available_tools
             .clone()
-            .unwrap_or_default();
+            .unwrap_or_else(|| Arc::from([]));
         let ctx = tool_context(
             call,
             session_id,

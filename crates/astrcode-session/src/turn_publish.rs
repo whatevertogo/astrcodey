@@ -16,7 +16,7 @@ use std::sync::{
 use astrcode_core::{
     event::{
         DurableEventPayload, EventDeliveryReceipt, EventPayload, EventPublisher, EventSendError,
-        LiveEventPayload, StoredEvent,
+        LiveEventPayload,
     },
     types::{EventId, TurnId},
 };
@@ -24,6 +24,7 @@ use astrcode_session_projection::SessionReadModel;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    StoredEventReceipt,
     payload::JSON_RPC_INTERNAL_ERROR,
     session::Session,
     turn_context::{TurnError, TurnEventTx},
@@ -101,7 +102,7 @@ impl TurnEvents {
     async fn persist_durable(
         &self,
         payload: DurableEventPayload,
-    ) -> Result<StoredEvent, TurnError> {
+    ) -> Result<StoredEventReceipt, TurnError> {
         self.session
             .emit_durable(Some(&self.turn_id), payload)
             .await
@@ -150,7 +151,7 @@ impl TurnEvents {
 async fn durable_with_retry(
     publisher: &TurnEvents,
     payload: DurableEventPayload,
-) -> Result<StoredEvent, TurnError> {
+) -> Result<StoredEventReceipt, TurnError> {
     let mut attempt = 0u32;
     let mut payload = Some(payload);
     loop {
@@ -202,10 +203,10 @@ async fn dispatch_payload(
 ) -> Result<EventDeliveryReceipt, TurnError> {
     match payload {
         EventPayload::Durable(payload) => {
-            let stored = durable_with_retry(publisher, payload).await?;
+            let receipt = durable_with_retry(publisher, payload).await?;
             Ok(EventDeliveryReceipt::Persisted {
-                event_id: stored.id.clone(),
-                seq: stored.seq,
+                event_id: receipt.id,
+                seq: receipt.seq,
             })
         },
         // 自定义实时事件走 required 路径，确保生产扩展能观察到入队失败；

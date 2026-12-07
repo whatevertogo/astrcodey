@@ -19,15 +19,29 @@ struct WriteArgs {
     create_dirs: bool,
 }
 
+/// 规划阶段用的借用参数视图：直接从 `&serde_json::Value` 借用 `&str`，复用完整 schema
+/// 校验而不拷贝大正文。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WritePlanArgs<'a> {
+    path: &'a str,
+    #[serde(rename = "content")]
+    _content: &'a str,
+    #[serde(default, rename = "createDirs")]
+    _create_dirs: bool,
+}
+
 pub(super) struct WriteHandler;
 
 #[async_trait::async_trait]
 impl ToolHandler for WriteHandler {
     async fn plan(&self, context: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
-        let args: WriteArgs = context.arguments()?;
+        let args = WritePlanArgs::deserialize(context.raw_arguments()).map_err(|error| {
+            ExtensionError::invalid_input(format!("invalid write arguments: {error}"), None)
+        })?;
         Ok(ToolPlan::new([ResourceAccess::write_file(resolve_path(
             context.working_dir(),
-            Path::new(&args.path),
+            Path::new(args.path),
         ))]))
     }
 

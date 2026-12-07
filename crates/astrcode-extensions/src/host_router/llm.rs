@@ -5,9 +5,9 @@ use std::sync::Arc;
 use astrcode_core::llm::{LlmError, LlmEvent, LlmProvider, LlmRequest, ModelProviderResolver};
 use astrcode_extension_sdk::{
     host::{
-        EmptyRequest, HostAvailableModel, HostListModelsOutput, HostLlmChatOutput,
-        HostLlmChatRequest, HostOperation,
-        internal::{HostOperationGroup, llm_messages_from_wire},
+        HostAvailableModel, HostListModelsOutput, HostLlmChatOutput, HostLlmChatRequest,
+        HostOperation,
+        internal::{HostOperationGroup, llm_messages_from_wire, operations},
     },
     wire::{ErrorPayload, WireErrorCode, protocol::ModelStreamEvent},
 };
@@ -18,8 +18,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    HOST_INVOKE_TIMEOUT, backend_unavailable, invalid_group_operation, parse_wire_request,
-    serialize_wire_response,
+    HOST_INVOKE_TIMEOUT, HostPayload, backend_unavailable, invalid_group_operation, route_ops,
 };
 
 pub(super) struct LlmGroup {
@@ -41,14 +40,16 @@ impl LlmGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: Value,
+        input: HostPayload,
         ctx_provider: Option<&Arc<dyn LlmProvider>>,
         ctx_model_id: Option<&str>,
         cancel_token: Option<&CancellationToken>,
-    ) -> Result<Value, ErrorPayload> {
-        match operation {
-            HostOperation::LlmListModels => {
-                let _: EmptyRequest = parse_wire_request(&input, operation.wire_name())?;
+    ) -> Result<HostPayload, ErrorPayload> {
+        route_ops!(
+            operation,
+            input,
+            HostOperationGroup::Llm,
+            LlmListModels => operations::LlmListModels => |_| async move {
                 let models = self
                     .model_resolver
                     .as_ref()
@@ -64,11 +65,11 @@ impl LlmGroup {
                             .collect()
                     })
                     .unwrap_or_default();
-                serialize_wire_response(HostListModelsOutput { models }, operation.wire_name())
+                Ok(HostListModelsOutput { models })
             },
-            HostOperation::LlmChat => {
+            LlmChat => operations::LlmChat => |request| async move {
                 let (provider, model_label, request) =
-                    self.prepare_chat(input, ctx_provider, ctx_model_id)?;
+                    self.prepare_chat_request(request, ctx_provider, ctx_model_id)?;
                 super::run_until_deadline(
                     run_host_llm_chat(&*provider, &model_label, request),
                     Instant::now() + HOST_INVOKE_TIMEOUT,
@@ -83,8 +84,7 @@ impl LlmGroup {
                 )
                 .await
             },
-            _ => Err(invalid_group_operation(operation, HostOperationGroup::Llm)),
-        }
+        )
     }
 
     pub(super) async fn invoke_event_stream(
@@ -241,7 +241,15 @@ impl LlmGroup {
                 format!("invalid llm.chat request: {error}"),
             )
         })?;
+        self.prepare_chat_request(request, ctx_provider, ctx_model_id)
+    }
 
+    fn prepare_chat_request(
+        &self,
+        request: HostLlmChatRequest,
+        ctx_provider: Option<&Arc<dyn LlmProvider>>,
+        ctx_model_id: Option<&str>,
+    ) -> Result<(Arc<dyn LlmProvider>, String, LlmRequest), ErrorPayload> {
         if request.messages.is_empty() {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
@@ -335,7 +343,7 @@ async fn run_host_llm_chat(
     provider: &dyn LlmProvider,
     model_label: &str,
     request: LlmRequest,
-) -> Result<Value, ErrorPayload> {
+) -> Result<HostLlmChatOutput, ErrorPayload> {
     let mut rx = provider
         .generate_request(request)
         .await
@@ -357,13 +365,10 @@ async fn run_host_llm_chat(
             _ => {},
         }
     }
-    serialize_wire_response(
-        HostLlmChatOutput {
-            content: text,
-            model: model_label.to_owned(),
-        },
-        model_label,
-    )
+    Ok(HostLlmChatOutput {
+        content: text,
+        model: model_label.to_owned(),
+    })
 }
 
 fn llm_error_payload(error: LlmError) -> ErrorPayload {

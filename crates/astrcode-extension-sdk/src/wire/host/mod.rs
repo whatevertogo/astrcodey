@@ -3,6 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn validate_non_empty_string(value: &str, field: &'static str) -> Result<(), String> {
+    if value.is_empty() {
+        Err(format!("{field} must not be empty"))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn deserialize_non_empty_string<'de, D>(
     deserializer: D,
     field: &'static str,
@@ -11,13 +19,9 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = String::deserialize(deserializer)?;
-    if value.is_empty() {
-        Err(serde::de::Error::custom(format_args!(
-            "{field} must not be empty"
-        )))
-    } else {
-        Ok(value)
-    }
+    validate_non_empty_string(&value, field)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +34,54 @@ pub struct Acknowledgement {
     pub ok: bool,
 }
 
+pub(crate) fn validate_bounded_utf8(
+    value: &str,
+    max_bytes: usize,
+    field: &str,
+) -> Result<(), String> {
+    if value.len() > max_bytes {
+        Err(format!("{field} exceeds {max_bytes} UTF-8 bytes"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_optional_bounded_utf8(
+    value: Option<&str>,
+    max_bytes: usize,
+    field: &str,
+) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_bounded_utf8(value, max_bytes, field)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_bounded_usize(
+    value: usize,
+    min: usize,
+    max: usize,
+    field: &str,
+) -> Result<(), String> {
+    if (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{field} must be between {min} and {max}"))
+    }
+}
+
+pub(crate) fn validate_optional_bounded_usize(
+    value: Option<usize>,
+    min: usize,
+    max: usize,
+    field: &str,
+) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_bounded_usize(value, min, max, field)?;
+    }
+    Ok(())
+}
+
 fn serialize_bounded_utf8<S>(
     value: &str,
     max_bytes: usize,
@@ -39,11 +91,7 @@ fn serialize_bounded_utf8<S>(
 where
     S: serde::Serializer,
 {
-    if value.len() > max_bytes {
-        return Err(serde::ser::Error::custom(format_args!(
-            "{field} exceeds {max_bytes} UTF-8 bytes"
-        )));
-    }
+    validate_bounded_utf8(value, max_bytes, field).map_err(serde::ser::Error::custom)?;
     serializer.serialize_str(value)
 }
 
@@ -56,13 +104,9 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = String::deserialize(deserializer)?;
-    if value.len() > max_bytes {
-        Err(serde::de::Error::custom(format_args!(
-            "{field} exceeds {max_bytes} UTF-8 bytes"
-        )))
-    } else {
-        Ok(value)
-    }
+    validate_bounded_utf8(&value, max_bytes, field)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 fn deserialize_optional_bounded_utf8<'de, D>(
@@ -74,12 +118,9 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<String>::deserialize(deserializer)?;
-    match value {
-        Some(value) if value.len() > max_bytes => Err(serde::de::Error::custom(format_args!(
-            "{field} exceeds {max_bytes} UTF-8 bytes"
-        ))),
-        value => Ok(value),
-    }
+    validate_optional_bounded_utf8(value.as_deref(), max_bytes, field)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 fn deserialize_bounded_usize<'de, D>(
@@ -92,13 +133,9 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = usize::deserialize(deserializer)?;
-    if (min..=max).contains(&value) {
-        Ok(value)
-    } else {
-        Err(serde::de::Error::custom(format_args!(
-            "{field} must be between {min} and {max}"
-        )))
-    }
+    validate_bounded_usize(value, min, max, field)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 fn deserialize_optional_bounded_usize<'de, D>(
@@ -111,12 +148,9 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<usize>::deserialize(deserializer)?;
-    match value {
-        Some(value) if !(min..=max).contains(&value) => Err(serde::de::Error::custom(
-            format_args!("{field} must be between {min} and {max}"),
-        )),
-        value => Ok(value),
-    }
+    validate_optional_bounded_usize(value, min, max, field)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }
 
 macro_rules! bounded_utf8_serde_fns {
@@ -211,6 +245,7 @@ pub use session::{
 pub use session_state::{
     HOST_SESSION_STATE_KEY_MAX_LENGTH, HOST_SESSION_STATE_VALUE_MAX_BYTES,
     HostSessionStateReadOutput, HostSessionStateReadRequest, HostSessionStateWriteRequest,
+    validate_session_state_key,
 };
 pub use storage::{
     HOST_STORAGE_KEY_MAX_LEN, HOST_STORAGE_VALUE_MAX_BYTES, HostStorageDeleteOutput,

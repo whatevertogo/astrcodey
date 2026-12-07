@@ -21,8 +21,8 @@ use astrcode_s5r_runtime::{
     PeerHandle, PeerInvokeHandler,
     wire::{
         ConfigUpdateRequest, ConfigUpdateResponse, ConfigViewRequest, ConfigViewResponse,
-        ErrorPayload, FeatureName, HandlerId, HandlerInvokeRequest, HandlerResult,
-        ModelStreamEvent, PeerInfo, StdioFrameTransport,
+        ErrorPayload, FeatureName, HandlerId, HandlerResult, ModelStreamEvent, PeerInfo,
+        StdioFrameTransport,
         protocol::{
             CAP_CONFIG_UPDATE, CAP_CONFIG_VIEW, CAP_HANDLER_INVOKE, CAP_RUNTIME_PING, S5R_STACK,
         },
@@ -405,17 +405,13 @@ impl S5rV3Session {
             invoke_context.clone(),
             &self.host_invoke.invoke_contexts,
         );
-        let invoke = handle.invoke_with_id(
-            request_id,
-            CAP_HANDLER_INVOKE,
-            serde_json::to_value(HandlerInvokeRequest {
-                handler_id: handler_id.clone(),
-                event,
-            })
-            .map_err(|error| {
-                ExtensionError::Internal(format!("serialize handler request: {error}"))
-            })?,
+        let mut payload = serde_json::Map::with_capacity(2);
+        payload.insert(
+            "handler_id".into(),
+            Value::String(handler_id.as_str().to_owned()),
         );
+        payload.insert("event".into(), event);
+        let invoke = handle.invoke_with_id(request_id, CAP_HANDLER_INVOKE, Value::Object(payload));
         let extension_cancellation = invoke_context
             .tasks
             .as_ref()

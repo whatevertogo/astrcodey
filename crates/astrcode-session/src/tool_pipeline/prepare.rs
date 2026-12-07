@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use astrcode_core::{
     event::TurnCompletionReason,
@@ -27,7 +27,7 @@ impl ToolCalls {
         &self,
         tc: &StreamedToolCall,
         index: usize,
-        tools: &[ToolDefinition],
+        tools: &Arc<[ToolDefinition]>,
         deduplicator: &mut ToolCallDeduplicator,
         response_finish_reason: Option<TurnCompletionReason>,
     ) -> Result<PreparedToolInvocation, TurnError> {
@@ -69,7 +69,7 @@ impl ToolCalls {
             tc.name.clone(),
             args,
             self.turn.shared.approval_mode,
-            tools.to_vec(),
+            Arc::clone(tools),
         );
         let mut approvals = Vec::new();
         let mut tool_input = self
@@ -127,7 +127,7 @@ impl ToolCalls {
                     tc.name.clone(),
                     tool_input.clone(),
                     self.turn.shared.approval_mode,
-                    tools.to_vec(),
+                    Arc::clone(tools),
                 )
                 .map_payload(|payload| payload.with_planned_resources(plan.resources().to_vec()));
                 match self
@@ -205,7 +205,7 @@ impl ToolCalls {
     pub(crate) async fn prepare_tool_batch(
         &self,
         tool_calls: &[StreamedToolCall],
-        visible_tools: &[ToolDefinition],
+        visible_tools: &Arc<[ToolDefinition]>,
         state: &mut TurnState,
         response_finish_reason: Option<TurnCompletionReason>,
     ) -> Result<Vec<PreparedToolInvocation>, TurnError> {
@@ -550,11 +550,12 @@ mod tests {
             .register(Arc::new(RecordingPlanTool(Arc::clone(&observations))))
             .unwrap();
         let registry = Arc::new(registry);
-        let visible_tools: Vec<_> = registry
+        let visible_tools: Arc<[ToolDefinition]> = registry
             .list_tool_snapshots()
             .into_iter()
             .map(|s| s.definition)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let cancellation = CancellationToken::new();
         let state = session.read_model().await.unwrap();
         let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
@@ -686,11 +687,12 @@ mod tests {
             .register(Arc::new(RecordingPlanTool(Arc::clone(&observations))))
             .unwrap();
         let registry = Arc::new(registry);
-        let visible_tools: Vec<_> = registry
+        let visible_tools: Arc<[ToolDefinition]> = registry
             .list_tool_snapshots()
             .into_iter()
             .map(|s| s.definition)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let state = session.read_model().await.unwrap();
         let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
         let (llm, model_selection) = runtime_generation

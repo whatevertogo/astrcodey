@@ -35,11 +35,11 @@ async fn declare_tool_call(
 pub(super) async fn finish_tool_call(
     publisher: &TurnEvents,
     call_id: &str,
-    outcome: &ToolExecutionOutcome,
+    outcome: ToolExecutionOutcome,
 ) -> Result<(), TurnError> {
     let (outcome, result) = match outcome {
         ToolExecutionOutcome::Completed(result) => {
-            (ToolCallOutcome::Completed, result.result().clone())
+            (ToolCallOutcome::Completed, result.into_result())
         },
         ToolExecutionOutcome::Failed {
             error,
@@ -47,9 +47,9 @@ pub(super) async fn finish_tool_call(
             duration_ms,
         } => (
             ToolCallOutcome::Failed,
-            astrcode_core::tool::ToolResult::error(error.clone())
-                .with_metadata(metadata.clone())
-                .with_duration_ms(*duration_ms),
+            astrcode_core::tool::ToolResult::error(error)
+                .with_metadata(metadata)
+                .with_duration_ms(duration_ms),
         ),
         ToolExecutionOutcome::Cancelled {
             reason,
@@ -57,7 +57,7 @@ pub(super) async fn finish_tool_call(
         } => (
             ToolCallOutcome::Cancelled,
             astrcode_core::tool::ToolResult::error(format!("Tool cancelled: {reason}"))
-                .with_duration_ms(*duration_ms),
+                .with_duration_ms(duration_ms),
         ),
     };
     let payload = DurableEventPayload::ToolCallSettled {

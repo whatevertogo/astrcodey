@@ -239,7 +239,7 @@ impl SessionCommandService {
             .session_manager()
             .read_model(session_id)
             .await?;
-        self.event_bus().send_session_resumed(&state);
+        self.event_bus().send_session_resumed(Arc::clone(&state));
         Ok(state)
     }
 
@@ -340,8 +340,8 @@ impl SessionCommandService {
             models.insert(0, active);
         }
         Ok(AvailableModelsSnapshot {
-            active_profile: config.active_profile,
-            active_model: config.active_model,
+            active_profile: config.active_profile.clone(),
+            active_model: config.active_model.clone(),
             models,
         })
     }
@@ -610,7 +610,7 @@ impl SessionCommandService {
             .map_err(HandlerError::Session)?;
         if matches!(outcome, ManualCompactionOutcome::Compacted { .. }) {
             let state = session.read_model().await.map_err(HandlerError::Session)?;
-            self.event_bus().send_session_resumed(&state);
+            self.event_bus().send_session_resumed(state);
         }
         Ok(outcome)
     }
@@ -669,7 +669,7 @@ impl SessionCommandService {
             .session_manager()
             .read_model(&new_session_id)
             .await?;
-        self.event_bus().send_session_resumed(&state);
+        self.event_bus().send_session_resumed(state);
         tracing::info!(
             source_session_id = %source_id,
             %new_session_id,

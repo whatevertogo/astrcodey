@@ -150,7 +150,7 @@ impl SharedTurnContext {
         &self,
         request_id: ProviderRequestId,
         messages: Vec<Arc<LlmMessage>>,
-        tools: Vec<ToolDefinition>,
+        tools: Arc<[ToolDefinition]>,
         candidate_models: Vec<ConfiguredModelInfo>,
         max_output_tokens: Option<usize>,
     ) -> RuntimeProviderContext {
@@ -171,7 +171,7 @@ impl SharedTurnContext {
         attempt: u32,
         error: LlmErrorSummary,
         messages: Vec<Arc<LlmMessage>>,
-        tools: Vec<ToolDefinition>,
+        tools: Arc<[ToolDefinition]>,
         candidate_models: Vec<ConfiguredModelInfo>,
         effective_model: ModelSelection,
     ) -> RuntimeProviderRequestErrorContext {

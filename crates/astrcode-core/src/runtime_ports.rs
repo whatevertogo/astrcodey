@@ -207,7 +207,7 @@ pub trait TurnHooks: Send + Sync {
         &self,
         ctx: RuntimePreToolUseContext,
     ) -> Result<serde_json::Value, RuntimePortError> {
-        Ok(ctx.tool_input().clone())
+        Ok(ctx.into_payload().into_tool_input())
     }
 
     async fn emit_pre_tool_use(
@@ -215,6 +215,12 @@ pub trait TurnHooks: Send + Sync {
         _ctx: RuntimePreToolUseContext,
     ) -> Result<PreToolUseAdmission, RuntimePortError> {
         Ok(PreToolUseAdmission::Allow)
+    }
+
+    /// 供调用方在无匹配 `PostToolUse` 钩子时跳过大载荷 `ToolResult` 克隆。
+    /// 默认返回 `true`，确保未覆写的自定义/测试实现始终被调用。
+    fn has_post_tool_use_hooks(&self, _tool_name: &str) -> bool {
+        true
     }
 
     async fn emit_post_tool_use(
@@ -360,7 +366,11 @@ impl ToolCatalogProvider for NoopRuntimePorts {}
 impl PromptContributor for NoopRuntimePorts {}
 
 #[async_trait::async_trait]
-impl TurnHooks for NoopRuntimePorts {}
+impl TurnHooks for NoopRuntimePorts {
+    fn has_post_tool_use_hooks(&self, _tool_name: &str) -> bool {
+        false
+    }
+}
 
 impl TurnExtensionViewProvider for NoopRuntimePorts {
     fn turn_extension_view(&self) -> TurnExtensionView {

@@ -4,22 +4,24 @@
 //! AstrCode's internal messages/tools into the exact JSON contracts required by Chat Completions
 //! and Responses.
 
-use std::sync::Arc;
+use std::{io::Write as _, sync::Arc};
 
 use astrcode_core::{
-    event::stable_hash_hex,
+    event::Fnv1a64,
     llm::{
-        LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver,
+        LlmError, LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver,
         thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping},
     },
     tool::ToolDefinition,
 };
+use bytes::Bytes;
+use serde::Serialize;
 
 use super::{
     OpenAiApiMode,
     serialization::{
-        chat_message_to_json, prompt_cache_retention_wire_value, responses_input_items,
-        responses_tools_json, system_text, tools_to_json,
+        ChatMessage, ChatToolsWire, ResponsesInputItem, ResponsesToolsWire, SystemInstructions,
+        chat_message_wire, prompt_cache_retention_wire_value, push_responses_input_items,
     },
 };
 
@@ -67,11 +69,76 @@ pub(crate) fn input_tokens_endpoint(base_url: &str) -> String {
     }
 }
 
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct OpenAiChatThinking {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenAiResponsesReasoning<'a> {
+    effort: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatRequestBody<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+    max_tokens: usize,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<ChatToolsWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<OpenAiChatThinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ResponsesRequestBody<'a> {
+    model: &'a str,
+    instructions: SystemInstructions<'a>,
+    input: Vec<ResponsesInputItem<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<ResponsesToolsWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<OpenAiResponsesReasoning<'a>>,
+}
+
+fn serialize_wire_body<T: Serialize>(body: &T) -> Result<Bytes, LlmError> {
+    serde_json::to_vec(body)
+        .map(Bytes::from)
+        .map_err(|error| LlmError::transport(format!("failed to serialize OpenAI body: {error}")))
+}
+
 pub(crate) fn build_request_body(
     config: OpenAiRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
-) -> serde_json::Value {
+) -> Result<Bytes, LlmError> {
     match config.api_mode {
         OpenAiApiMode::ChatCompletions => build_chat_request_body(config, messages, tools),
         OpenAiApiMode::Responses => build_responses_request_body(config, messages, tools),
@@ -82,175 +149,204 @@ pub(crate) fn build_input_token_count_body(
     config: OpenAiRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
-) -> serde_json::Value {
-    let system = system_text(messages);
-    let mut body = build_responses_body(config, messages, tools, &system);
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("max_output_tokens");
-        obj.remove("stream");
-        obj.remove("parallel_tool_calls");
-    }
-    body
+) -> Result<Bytes, LlmError> {
+    let body = build_responses_wire_body(config, messages, tools, false);
+    serialize_wire_body(&body)
 }
 
 fn build_chat_request_body(
     config: OpenAiRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
-) -> serde_json::Value {
+) -> Result<Bytes, LlmError> {
     let mut call_ids = ProviderCallIdResolver::new();
-    let messages_json: Vec<serde_json::Value> = messages
+    let wire_messages: Vec<ChatMessage<'_>> = messages
         .iter()
-        .map(|m| chat_message_to_json(m.as_ref(), &mut call_ids))
+        .map(|m| chat_message_wire(m.as_ref(), &mut call_ids))
         .collect();
+    let (thinking, reasoning_effort) = chat_thinking_fields(config);
+    let (prompt_cache_key, prompt_cache_retention) = prompt_cache_fields(config, messages, tools);
 
-    let mut body = serde_json::json!({
-        "model": config.model_id,
-        "messages": messages_json,
-        "max_tokens": config.max_output_tokens,
-        "stream": true,
-    });
-    if config.supports_stream_usage {
-        body["stream_options"] = serde_json::json!({ "include_usage": true });
-    }
-
-    if !tools.is_empty() {
-        body["tools"] = tools_to_json(tools, config.supports_strict_tool_use);
-        body["tool_choice"] = serde_json::json!("auto");
-    }
-    apply_common_chat_thinking(config, &mut body);
-    let system = system_text(messages);
-    apply_prompt_cache_fields(config, &mut body, &system);
-    body
+    let body = ChatRequestBody {
+        model: config.model_id,
+        messages: wire_messages,
+        max_tokens: config.max_output_tokens,
+        stream: true,
+        stream_options: config.supports_stream_usage.then_some(StreamOptions {
+            include_usage: true,
+        }),
+        tools: (!tools.is_empty()).then_some(ChatToolsWire {
+            tools,
+            supports_strict_tool_use: config.supports_strict_tool_use,
+            canonical: false,
+        }),
+        tool_choice: (!tools.is_empty()).then_some("auto"),
+        thinking,
+        reasoning_effort,
+        prompt_cache_key,
+        prompt_cache_retention,
+    };
+    serialize_wire_body(&body)
 }
 
 /// Apply OpenAI Chat Completions thinking fields based on capability mapping.
-fn apply_common_chat_thinking(config: OpenAiRequestConfig<'_>, body: &mut serde_json::Value) {
+fn chat_thinking_fields<'a>(
+    config: OpenAiRequestConfig<'a>,
+) -> (Option<OpenAiChatThinking>, Option<&'a str>) {
     let Some(cap) = config.thinking_capability else {
         // Unknown/no capability: emit no thinking fields
-        return;
+        return (None, None);
     };
     if cap.wire_mapping != ThinkingWireMapping::OpenAiChat {
-        return;
+        return (None, None);
     }
     if config.thinking.enabled {
-        body["thinking"] = serde_json::json!({"type": "enabled"});
-        if let Some(ref effort) = config.thinking.effort {
-            // If effort set for an explicitly declared OpenAiChat capability,
-            // also emit reasoning_effort using that exact allowed value.
-            body["reasoning_effort"] = serde_json::json!(effort);
-        }
+        // If effort set for an explicitly declared OpenAiChat capability,
+        // also emit reasoning_effort using that exact allowed value.
+        (
+            Some(OpenAiChatThinking { kind: "enabled" }),
+            config.thinking.effort.as_deref(),
+        )
     } else {
-        body["thinking"] = serde_json::json!({"type": "disabled"});
+        (Some(OpenAiChatThinking { kind: "disabled" }), None)
     }
 }
 
-/// 构建 Responses 请求体的公共形状（model/instructions/input/tools/parallel_tool_calls）。
-///
-/// 不含 prompt cache 字段与 reasoning——由具体调用方按需追加。`system` 由调用方算好传入，
-/// 避免正式请求与 count_tokens 各自重复计算系统提示；count_tokens 路径也因此完全不触碰缓存键。
-fn build_responses_body(
-    config: OpenAiRequestConfig<'_>,
-    messages: &[Arc<LlmMessage>],
-    tools: &[ToolDefinition],
-    system: &str,
-) -> serde_json::Value {
+/// 构建 Responses 请求体：正式流式请求（`streaming == true`）携带流式/缓存/推理字段，
+/// `input_tokens` 计数路径仅保留 `model`/`instructions`/`input`/`tools`。
+fn build_responses_wire_body<'a>(
+    config: OpenAiRequestConfig<'a>,
+    messages: &'a [Arc<LlmMessage>],
+    tools: &'a [ToolDefinition],
+    streaming: bool,
+) -> ResponsesRequestBody<'a> {
     let mut call_ids = ProviderCallIdResolver::new();
-    let input: Vec<serde_json::Value> = messages
-        .iter()
-        .filter(|m| !matches!(m.role, LlmRole::System))
-        .flat_map(|m| responses_input_items(m.as_ref(), &mut call_ids))
-        .collect();
-
-    let mut body = serde_json::json!({
-        "model": config.model_id,
-        "instructions": system,
-        "input": input,
-        "max_output_tokens": config.max_output_tokens,
-        "stream": true,
-    });
-
-    if !tools.is_empty() {
-        body["parallel_tool_calls"] = serde_json::json!(true);
-        body["tools"] = responses_tools_json(tools, config.supports_strict_tool_use);
+    let mut input = Vec::with_capacity(messages.len());
+    for message in messages {
+        if !matches!(message.role, LlmRole::System) {
+            push_responses_input_items(&mut input, message.as_ref(), &mut call_ids);
+        }
     }
-    body
+    let (prompt_cache_key, prompt_cache_retention) = if streaming {
+        prompt_cache_fields(config, messages, tools)
+    } else {
+        (None, None)
+    };
+    let reasoning = if streaming {
+        responses_thinking_field(config)
+    } else {
+        None
+    };
+
+    ResponsesRequestBody {
+        model: config.model_id,
+        instructions: SystemInstructions(messages),
+        input,
+        max_output_tokens: streaming.then_some(config.max_output_tokens),
+        stream: streaming.then_some(true),
+        parallel_tool_calls: (streaming && !tools.is_empty()).then_some(true),
+        tools: (!tools.is_empty()).then_some(ResponsesToolsWire {
+            tools,
+            supports_strict_tool_use: config.supports_strict_tool_use,
+            canonical: false,
+        }),
+        prompt_cache_key,
+        prompt_cache_retention,
+        reasoning,
+    }
 }
 
 fn build_responses_request_body(
     config: OpenAiRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
-) -> serde_json::Value {
-    let system = system_text(messages);
-    let mut body = build_responses_body(config, messages, tools, &system);
-    apply_prompt_cache_fields(config, &mut body, &system);
-    apply_responses_thinking(config, &mut body);
-    body
+) -> Result<Bytes, LlmError> {
+    let body = build_responses_wire_body(config, messages, tools, true);
+    serialize_wire_body(&body)
 }
 
 /// Apply OpenAI Responses thinking fields.
 /// Emits reasoning.effort only when capability is OpenAiResponses, thinking enabled, and effort
 /// set.
-fn apply_responses_thinking(config: OpenAiRequestConfig<'_>, body: &mut serde_json::Value) {
-    let Some(cap) = config.thinking_capability else {
-        return;
-    };
-    if cap.wire_mapping != ThinkingWireMapping::OpenAiResponses {
-        return;
+fn responses_thinking_field<'a>(
+    config: OpenAiRequestConfig<'a>,
+) -> Option<OpenAiResponsesReasoning<'a>> {
+    let cap = config.thinking_capability?;
+    if cap.wire_mapping != ThinkingWireMapping::OpenAiResponses || !config.thinking.enabled {
+        return None;
     }
-    if !config.thinking.enabled {
-        return;
-    }
-    if let Some(ref effort) = config.thinking.effort {
-        body["reasoning"] = serde_json::json!({
-            "effort": effort
-        });
-    }
+    config
+        .thinking
+        .effort
+        .as_deref()
+        .map(|effort| OpenAiResponsesReasoning { effort })
 }
 
-fn apply_prompt_cache_fields(
+fn prompt_cache_fields(
     config: OpenAiRequestConfig<'_>,
-    body: &mut serde_json::Value,
-    system_text: &str,
-) {
+    messages: &[Arc<LlmMessage>],
+    tools: &[ToolDefinition],
+) -> (Option<String>, Option<&'static str>) {
     if !config.supports_prompt_cache_key {
-        return;
+        return (None, None);
     }
 
-    body["prompt_cache_key"] =
-        serde_json::json!(prompt_cache_key(config.model_id, system_text, body));
-    if let Some(retention) = config
+    let key = prompt_cache_key(config, messages, tools);
+    let retention = config
         .prompt_cache_retention
-        .and_then(|retention| prompt_cache_retention_wire_value(config.api_mode, retention))
-    {
-        body["prompt_cache_retention"] = serde_json::json!(retention);
-    }
+        .and_then(|retention| prompt_cache_retention_wire_value(config.api_mode, retention));
+    (Some(key), retention)
 }
 
-/// 派生 OpenAI prompt cache key：哈希 (model, system 文本, tools 序列化文本)。
+/// 派生 OpenAI prompt cache key：流式哈希 (model, system 文本, 按键排序的 tools 线缆 JSON)。
 ///
-/// tools 已由请求体构建器按当前 api_mode 组装进 `body["tools"]`，这里直接序列化复用，
-/// 不再按原始 `tools` 重建——避免每个请求把全部工具 schema 重建并序列化两次。
-fn prompt_cache_key(model_id: &str, system_text: &str, body: &serde_json::Value) -> String {
-    let tools_text = body
-        .get("tools")
-        .map(|tools| {
-            let mut tools = tools.clone();
-            // 缓存键沿用按对象键排序的 JSON，不能受依赖启用 preserve_order 影响。
-            tools.sort_all_objects();
-            tools.to_string()
-        })
-        .unwrap_or_else(|| "[]".to_string());
-    format!(
-        "astrcode-{}",
-        stable_hash_hex(&[model_id, system_text, tools_text.as_str()])
-    )
+/// 直接向 [`Fnv1a64`] 写入规范化字节流，不克隆 `serde_json::Value` 树，不分配工具 JSON 字符串。
+fn prompt_cache_key(
+    config: OpenAiRequestConfig<'_>,
+    messages: &[Arc<LlmMessage>],
+    tools: &[ToolDefinition],
+) -> String {
+    let mut hasher = Fnv1a64::new();
+    hasher.update_str(config.model_id);
+    hasher.finish_segment();
+
+    let _ = write!(hasher, "{}", SystemInstructions(messages));
+    hasher.finish_segment();
+
+    if tools.is_empty() {
+        hasher.update_str("[]");
+    } else {
+        match config.api_mode {
+            OpenAiApiMode::ChatCompletions => {
+                let canonical = ChatToolsWire {
+                    tools,
+                    supports_strict_tool_use: config.supports_strict_tool_use,
+                    canonical: true,
+                };
+                let _ = serde_json::to_writer(&mut hasher, &canonical);
+            },
+            OpenAiApiMode::Responses => {
+                let canonical = ResponsesToolsWire {
+                    tools,
+                    supports_strict_tool_use: config.supports_strict_tool_use,
+                    canonical: true,
+                };
+                let _ = serde_json::to_writer(&mut hasher, &canonical);
+            },
+        }
+    }
+    hasher.finish_segment();
+
+    format!("astrcode-{}", hasher.finish_hex())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_json(bytes: Bytes) -> serde_json::Value {
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
     #[test]
     fn resolves_responses_input_tokens_endpoint_from_base_url() {
@@ -321,15 +417,18 @@ mod tests {
             budget_tokens: None,
         };
 
-        let body = build_responses_request_body(
-            openai_thinking_config(
-                OpenAiApiMode::Responses,
-                "o3-mini",
-                &enabled_effort,
-                Some(&cap),
-            ),
-            &[],
-            &[],
+        let body = decode_json(
+            build_responses_request_body(
+                openai_thinking_config(
+                    OpenAiApiMode::Responses,
+                    "o3-mini",
+                    &enabled_effort,
+                    Some(&cap),
+                ),
+                &[],
+                &[],
+            )
+            .unwrap(),
         );
         assert_eq!(body["reasoning"]["effort"], "high");
 
@@ -338,10 +437,13 @@ mod tests {
             ("disabled", &disabled, Some(&cap)),
             ("no effort", &enabled_no_effort, Some(&cap)),
         ] {
-            let body = build_responses_request_body(
-                openai_thinking_config(OpenAiApiMode::Responses, "o3-mini", thinking, cap_ref),
-                &[],
-                &[],
+            let body = decode_json(
+                build_responses_request_body(
+                    openai_thinking_config(OpenAiApiMode::Responses, "o3-mini", thinking, cap_ref),
+                    &[],
+                    &[],
+                )
+                .unwrap(),
             );
             assert!(
                 body.get("reasoning").is_none(),
@@ -375,29 +477,35 @@ mod tests {
             effort: None,
             budget_tokens: None,
         };
-        let body = build_chat_request_body(
-            openai_thinking_config(
-                OpenAiApiMode::ChatCompletions,
-                "deepseek-chat",
-                &enabled,
-                Some(&toggle_cap),
-            ),
-            &[],
-            &[],
+        let body = decode_json(
+            build_chat_request_body(
+                openai_thinking_config(
+                    OpenAiApiMode::ChatCompletions,
+                    "deepseek-chat",
+                    &enabled,
+                    Some(&toggle_cap),
+                ),
+                &[],
+                &[],
+            )
+            .unwrap(),
         );
         assert_eq!(body["thinking"]["type"], "enabled");
         assert!(body.get("reasoning_effort").is_none());
 
         let disabled = ThinkingConfig::default();
-        let disabled_body = build_chat_request_body(
-            openai_thinking_config(
-                OpenAiApiMode::ChatCompletions,
-                "deepseek-chat",
-                &disabled,
-                Some(&toggle_cap),
-            ),
-            &[],
-            &[],
+        let disabled_body = decode_json(
+            build_chat_request_body(
+                openai_thinking_config(
+                    OpenAiApiMode::ChatCompletions,
+                    "deepseek-chat",
+                    &disabled,
+                    Some(&toggle_cap),
+                ),
+                &[],
+                &[],
+            )
+            .unwrap(),
         );
         assert_eq!(disabled_body["thinking"]["type"], "disabled");
 
@@ -406,28 +514,34 @@ mod tests {
             effort: Some("low".into()),
             budget_tokens: None,
         };
-        let generic_body = build_chat_request_body(
-            openai_thinking_config(
-                OpenAiApiMode::ChatCompletions,
-                "generic-model",
-                &with_effort,
-                None,
-            ),
-            &[],
-            &[],
+        let generic_body = decode_json(
+            build_chat_request_body(
+                openai_thinking_config(
+                    OpenAiApiMode::ChatCompletions,
+                    "generic-model",
+                    &with_effort,
+                    None,
+                ),
+                &[],
+                &[],
+            )
+            .unwrap(),
         );
         assert!(generic_body.get("thinking").is_none());
         assert!(generic_body.get("reasoning_effort").is_none());
 
-        let effort_body = build_chat_request_body(
-            openai_thinking_config(
-                OpenAiApiMode::ChatCompletions,
-                "deepseek-chat",
-                &with_effort,
-                Some(&effort_cap),
-            ),
-            &[],
-            &[],
+        let effort_body = decode_json(
+            build_chat_request_body(
+                openai_thinking_config(
+                    OpenAiApiMode::ChatCompletions,
+                    "deepseek-chat",
+                    &with_effort,
+                    Some(&effort_cap),
+                ),
+                &[],
+                &[],
+            )
+            .unwrap(),
         );
         assert_eq!(effort_body["thinking"]["type"], "enabled");
         assert_eq!(effort_body["reasoning_effort"], "low");
@@ -456,35 +570,41 @@ mod tests {
             Arc::new(LlmMessage::user("hi")),
         ];
 
-        let responses_body = build_responses_request_body(
-            OpenAiRequestConfig {
-                api_mode: OpenAiApiMode::Responses,
-                model_id: "pin-model",
-                max_output_tokens: 1024,
-                supports_stream_usage: false,
-                supports_prompt_cache_key: true,
-                supports_strict_tool_use: false,
-                prompt_cache_retention: None,
-                thinking: &thinking,
-                thinking_capability: None,
-            },
-            &messages,
-            &[sample_tool()],
+        let responses_body = decode_json(
+            build_responses_request_body(
+                OpenAiRequestConfig {
+                    api_mode: OpenAiApiMode::Responses,
+                    model_id: "pin-model",
+                    max_output_tokens: 1024,
+                    supports_stream_usage: false,
+                    supports_prompt_cache_key: true,
+                    supports_strict_tool_use: false,
+                    prompt_cache_retention: None,
+                    thinking: &thinking,
+                    thinking_capability: None,
+                },
+                &messages,
+                &[sample_tool()],
+            )
+            .unwrap(),
         );
-        let chat_body = build_chat_request_body(
-            OpenAiRequestConfig {
-                api_mode: OpenAiApiMode::ChatCompletions,
-                model_id: "pin-model",
-                max_output_tokens: 1024,
-                supports_stream_usage: false,
-                supports_prompt_cache_key: true,
-                supports_strict_tool_use: false,
-                prompt_cache_retention: None,
-                thinking: &thinking,
-                thinking_capability: None,
-            },
-            &messages,
-            &[sample_tool()],
+        let chat_body = decode_json(
+            build_chat_request_body(
+                OpenAiRequestConfig {
+                    api_mode: OpenAiApiMode::ChatCompletions,
+                    model_id: "pin-model",
+                    max_output_tokens: 1024,
+                    supports_stream_usage: false,
+                    supports_prompt_cache_key: true,
+                    supports_strict_tool_use: false,
+                    prompt_cache_retention: None,
+                    thinking: &thinking,
+                    thinking_capability: None,
+                },
+                &messages,
+                &[sample_tool()],
+            )
+            .unwrap(),
         );
         // 缓存键是与上游网关的事实线缆契约，逐位钉死：重构（复用 body["tools"]、
         // system_text 只算一次）后必须保持不变。
@@ -540,7 +660,7 @@ mod tests {
             thinking_capability: None,
         };
 
-        let chat_body = build_chat_request_body(base_config, &messages, &[]);
+        let chat_body = decode_json(build_chat_request_body(base_config, &messages, &[]).unwrap());
         assert_eq!(chat_body["messages"][0]["tool_calls"][0]["id"], "w0");
         assert_eq!(chat_body["messages"][1]["tool_call_id"], "w0");
         assert_eq!(chat_body["messages"][2]["tool_calls"][0]["id"], "r0");
@@ -550,8 +670,10 @@ mod tests {
             api_mode: OpenAiApiMode::Responses,
             ..base_config
         };
-        let responses_body = build_responses_request_body(responses_config, &messages, &[]);
-        let count_body = build_input_token_count_body(responses_config, &messages, &[]);
+        let responses_body =
+            decode_json(build_responses_request_body(responses_config, &messages, &[]).unwrap());
+        let count_body =
+            decode_json(build_input_token_count_body(responses_config, &messages, &[]).unwrap());
         for body in [&responses_body, &count_body] {
             assert_eq!(body["input"][0]["call_id"], "w0");
             assert_eq!(body["input"][1]["call_id"], "w0");
@@ -593,10 +715,13 @@ mod tests {
                 thinking: &thinking,
                 thinking_capability: None,
             };
-            let body = match api_mode {
-                OpenAiApiMode::ChatCompletions => build_chat_request_body(config, &[], &[]),
-                OpenAiApiMode::Responses => build_responses_request_body(config, &[], &[]),
-            };
+            let body = decode_json(
+                match api_mode {
+                    OpenAiApiMode::ChatCompletions => build_chat_request_body(config, &[], &[]),
+                    OpenAiApiMode::Responses => build_responses_request_body(config, &[], &[]),
+                }
+                .unwrap(),
+            );
             assert_eq!(
                 body.get("prompt_cache_retention").and_then(|v| v.as_str()),
                 expected

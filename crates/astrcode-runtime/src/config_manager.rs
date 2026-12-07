@@ -43,7 +43,7 @@ use crate::runtime_event_bus::RuntimeEventBus;
 
 pub struct ConfigManager {
     config_store: Arc<dyn ConfigStore>,
-    raw_config: Arc<RwLock<Config>>,
+    raw_config: Arc<RwLock<Arc<Config>>>,
     extension_runner: Arc<ExtensionRunner>,
     extension_working_dir: PathBuf,
     transport_profile: TransportProfile,
@@ -172,14 +172,18 @@ type ResolvedModelEntry = (Arc<dyn LlmProvider>, ModelSelection);
 
 /// 绑定到单个配置运行代的按需 provider 解析与缓存池。
 struct GenerationProviderPool {
-    raw: Config,
+    raw: Arc<Config>,
     effective: EffectiveConfig,
     default_llm: Arc<dyn LlmProvider>,
     cache: parking_lot::Mutex<HashMap<SessionModelOverride, ResolvedModelEntry>>,
 }
 
 impl GenerationProviderPool {
-    fn new(raw: Config, effective: EffectiveConfig, default_llm: Arc<dyn LlmProvider>) -> Self {
+    fn new(
+        raw: Arc<Config>,
+        effective: EffectiveConfig,
+        default_llm: Arc<dyn LlmProvider>,
+    ) -> Self {
         Self {
             raw,
             effective,
@@ -373,8 +377,9 @@ impl ConfigManager {
         transport_profile: TransportProfile,
     ) -> Result<(Self, Arc<SessionRuntimeServices>), astrcode_core::llm::LlmError> {
         let llm = build_provider_from_settings(&effective.llm)?;
+        let raw_config = Arc::new(raw_config);
         let pool = Arc::new(GenerationProviderPool::new(
-            raw_config.clone(),
+            Arc::clone(&raw_config),
             effective.clone(),
             Arc::clone(&llm),
         ));
@@ -409,7 +414,7 @@ impl ConfigManager {
     ) -> Self {
         Self {
             config_store,
-            raw_config: Arc::new(RwLock::new(raw_config)),
+            raw_config: Arc::new(RwLock::new(Arc::new(raw_config))),
             extension_runner,
             extension_working_dir,
             transport_profile: TransportProfile::default(),
@@ -428,12 +433,12 @@ impl ConfigManager {
         self.runtime_services.read_effective()
     }
 
-    pub fn raw_config_snapshot(&self) -> Config {
-        self.raw_config.read().clone()
+    pub fn raw_config_snapshot(&self) -> Arc<Config> {
+        Arc::clone(&self.raw_config.read())
     }
 
     /// 同时读取 raw/effective 配置时与更新事务串行，避免响应混合两个版本。
-    pub async fn config_snapshot(&self) -> (Config, Arc<EffectiveConfig>) {
+    pub async fn config_snapshot(&self) -> (Arc<Config>, Arc<EffectiveConfig>) {
         let _update = self.update_lock.lock().await;
         (self.raw_config_snapshot(), self.read_effective())
     }
@@ -477,7 +482,7 @@ impl ConfigManager {
             eff.llm.model_id.clone()
         };
         SessionModelInfo {
-            profile_name: raw.active_profile,
+            profile_name: raw.active_profile.clone(),
             model_id,
             provider_kind: eff.llm.provider_kind.clone(),
             wire_format: active_profile
@@ -580,7 +585,7 @@ impl ConfigManager {
         Fut: Future<Output = Result<(Config, T), E>>,
     {
         let update_guard = Arc::clone(&self.update_lock).lock_owned().await;
-        let candidate = self.raw_config_snapshot();
+        let candidate = (*self.raw_config_snapshot()).clone();
         let (candidate, result) = update(candidate)
             .await
             .map_err(ConfigUpdateError::Mutation)?;
@@ -720,7 +725,7 @@ impl ConfigManager {
     ) -> Result<(), PreparedConfigError> {
         self.publish_already_persisted(|this| {
             Ok(PreparedConfig {
-                raw: this.raw_config_snapshot(),
+                raw: (*this.raw_config_snapshot()).clone(),
                 effective: (*this.read_effective()).clone(),
                 llm: this.read_llm_provider(),
             })
@@ -729,7 +734,7 @@ impl ConfigManager {
     }
 
     pub(crate) async fn reload_extensions(&self) -> Result<(), PreparedConfigError> {
-        self.publish_already_persisted(|this| Self::prepare(this.raw_config_snapshot()))
+        self.publish_already_persisted(|this| Self::prepare((*this.raw_config_snapshot()).clone()))
             .await
     }
 
@@ -776,13 +781,14 @@ impl ConfigManager {
     }
 
     fn publish_to(
-        raw_config: &RwLock<Config>,
+        raw_config: &RwLock<Arc<Config>>,
         runtime_services: &SessionRuntimeServices,
         prepared: PreparedConfig,
         extension_generation: u64,
     ) {
+        let raw = Arc::new(prepared.raw);
         let pool = Arc::new(GenerationProviderPool::new(
-            prepared.raw.clone(),
+            Arc::clone(&raw),
             prepared.effective.clone(),
             Arc::clone(&prepared.llm),
         ));
@@ -792,7 +798,7 @@ impl ConfigManager {
             extension_generation,
             pool,
         );
-        *raw_config.write() = prepared.raw;
+        *raw_config.write() = raw;
     }
 
     pub(crate) async fn drain_transactions(&self) {

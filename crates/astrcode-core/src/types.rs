@@ -221,12 +221,57 @@ pub fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
 /// Collapse whitespace into single spaces and truncate to at most `max_chars` Unicode scalar
 /// values.
 pub fn inline_preview(text: &str, max_chars: usize) -> String {
-    let mut preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((byte_index, _)) = preview.char_indices().nth(max_chars) {
-        preview.truncate(byte_index);
-        preview.push('…');
+    let mut preview = String::with_capacity(max_chars.min(text.len()));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut started = false;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if started {
+                pending_space = true;
+            }
+            continue;
+        }
+        started = true;
+        if pending_space {
+            if count == max_chars {
+                preview.push('…');
+                return preview;
+            }
+            preview.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == max_chars {
+            preview.push('…');
+            return preview;
+        }
+        preview.push(ch);
+        count += 1;
     }
     preview
+}
+
+/// 零分配统计 `serde_json::Value` 紧凑 JSON 序列化后的 Unicode 标量字符数。
+pub fn serialized_json_char_len(value: &serde_json::Value) -> usize {
+    struct Utf8CharCountWriter(usize);
+
+    impl std::io::Write for Utf8CharCountWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // `serde_json::to_writer` 仅输出合法 UTF-8；非续字节数精确等于 `str::chars().count()`。
+            self.0 += buf.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Utf8CharCountWriter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 fn push_percent_encoded(output: &mut String, ch: char) {
@@ -252,6 +297,11 @@ mod tests {
     fn inline_preview_collapses_whitespace_and_truncates_by_chars() {
         assert_eq!(inline_preview("  hello\n\tworld  ", 20), "hello world");
         assert_eq!(inline_preview("hello  界bc", 7), "hello 界…");
+        assert_eq!(inline_preview("hello   \n\t ", 5), "hello");
+        assert_eq!(inline_preview("hello world", 5), "hello…");
+        assert_eq!(inline_preview("hello world", 6), "hello …");
+        assert_eq!(inline_preview("   ", 0), "");
+        assert_eq!(inline_preview("a", 0), "…");
     }
 
     #[test]

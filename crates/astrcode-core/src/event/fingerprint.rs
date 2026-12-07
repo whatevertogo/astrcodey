@@ -1,33 +1,119 @@
 //! Transcript 前缀指纹：rewrite 乐观并发校验用的跨进程稳定哈希。
 
-use std::borrow::Cow;
+use std::io;
 
-use crate::llm::{LlmContent, LlmMessage};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
+
+use crate::llm::{LlmContent, LlmMessage, LlmRole};
 
 const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV1A64_PRIME: u64 = 0x100000001b3;
 /// 段间分隔符，防止字段边界处的拼接歧义。
 const SEGMENT_SEPARATOR: u8 = 0xff;
 
+/// 跨进程、跨构建稳定的流式 FNV-1a（64 位）哈希器。
+///
+/// 实现 `io::Write`，供 `serde_json::to_writer` 直接流式写入，避免构造临时 `String`。
+#[derive(Debug, Clone)]
+pub struct Fnv1a64 {
+    hash: u64,
+}
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fnv1a64 {
+    pub const fn new() -> Self {
+        Self {
+            hash: FNV1A64_OFFSET,
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.hash = fnv1a_update(self.hash, bytes);
+    }
+
+    pub fn update_str(&mut self, value: &str) {
+        self.update(value.as_bytes());
+    }
+
+    /// 追加段间分隔符 `0xff`，与 [`stable_hash_hex`] 保持一致。
+    pub fn finish_segment(&mut self) {
+        self.update(&[SEGMENT_SEPARATOR]);
+    }
+
+    pub const fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    pub fn finish_hex(&self) -> String {
+        format!("{:016x}", self.hash)
+    }
+}
+
+impl io::Write for Fnv1a64 {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 按对象键字典序稳定序列化 `serde_json::Value`（零拷贝借用，不受 `preserve_order` 影响）。
+pub struct CanonicalJson<'a>(pub &'a serde_json::Value);
+
+impl Serialize for CanonicalJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalJson(item))?;
+                }
+                seq.end()
+            },
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(&str, &serde_json::Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                let mut out = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    out.serialize_entry(key, &CanonicalJson(value))?;
+                }
+                out.end()
+            },
+            primitive => primitive.serialize(serializer),
+        }
+    }
+}
+
 /// 稳定的十六进制段哈希：对每段逐字节做 FNV-1a（64 位），段间插入 `0xff` 分隔。
 ///
 /// 手写 FNV-1a 而非 `DefaultHasher`：哈希结果进入持久化指纹与 prompt cache key
 /// 等跨边界契约，必须跨进程、跨构建稳定；`DefaultHasher` 不保证跨版本稳定。
 pub fn stable_hash_hex(parts: &[&str]) -> String {
-    let mut hash = FNV1A64_OFFSET;
+    let mut hasher = Fnv1a64::new();
     for part in parts {
-        hash = fnv1a_update(hash, part.as_bytes());
-        hash = fnv1a_update(hash, &[SEGMENT_SEPARATOR]);
+        hasher.update_str(part);
+        hasher.finish_segment();
     }
-    format!("{hash:016x}")
+    hasher.finish_hex()
 }
 
 /// 初始提示词的持久化指纹；与 `stable_hash_hex` 不同，不追加段分隔符。
 pub fn system_prompt_fingerprint(system_prompt: &str) -> String {
-    format!(
-        "{:016x}",
-        fnv1a_update(FNV1A64_OFFSET, system_prompt.as_bytes())
-    )
+    let mut hasher = Fnv1a64::new();
+    hasher.update_str(system_prompt);
+    hasher.finish_hex()
 }
 
 /// 覆盖 system prompt 文本与将被替换的 transcript 前缀（provider 视角消息）。
@@ -46,29 +132,86 @@ pub fn transcript_prefix_fingerprint<M: std::borrow::Borrow<LlmMessage>>(
     system_prompt: &str,
     messages: &[M],
 ) -> Result<String, serde_json::Error> {
-    let serialized_messages: Vec<String> = messages
-        .iter()
-        .map(|message| {
-            let mut message = Cow::Borrowed(message.borrow());
-            if message
-                .content
-                .iter()
-                .any(|content| matches!(content, LlmContent::ToolCall { .. }))
-            {
-                // 只排序动态参数；派生结构的字段序属于既有持久化指纹契约。
-                for content in &mut message.to_mut().content {
-                    if let LlmContent::ToolCall { arguments, .. } = content {
-                        arguments.sort_all_objects();
+    let mut hasher = Fnv1a64::new();
+    hasher.update_str(system_prompt);
+    hasher.finish_segment();
+    for message in messages {
+        let message = message.borrow();
+        if message
+            .content
+            .iter()
+            .any(|content| matches!(content, LlmContent::ToolCall { .. }))
+        {
+            serde_json::to_writer(&mut hasher, &CanonicalLlmMessage::new(message))?;
+        } else {
+            serde_json::to_writer(&mut hasher, message)?;
+        }
+        hasher.finish_segment();
+    }
+    Ok(hasher.finish_hex())
+}
+
+#[derive(Serialize)]
+struct CanonicalLlmMessage<'a> {
+    role: LlmRole,
+    content: CanonicalContentSlice<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+}
+
+impl<'a> CanonicalLlmMessage<'a> {
+    fn new(message: &'a LlmMessage) -> Self {
+        Self {
+            role: message.role,
+            content: CanonicalContentSlice(&message.content),
+            name: message.name.as_deref(),
+            reasoning_content: message.reasoning_content.as_deref(),
+        }
+    }
+}
+
+struct CanonicalContentSlice<'a>(&'a [LlmContent]);
+
+impl Serialize for CanonicalContentSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            match item {
+                LlmContent::ToolCall {
+                    call_id,
+                    provider_call_id,
+                    name,
+                    arguments,
+                    raw_arguments,
+                } => {
+                    #[derive(Serialize)]
+                    struct CanonicalToolCall<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'static str,
+                        call_id: &'a str,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        provider_call_id: Option<&'a str>,
+                        name: &'a str,
+                        arguments: CanonicalJson<'a>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        raw_arguments: Option<&'a str>,
                     }
-                }
+                    seq.serialize_element(&CanonicalToolCall {
+                        kind: "tool_call",
+                        call_id,
+                        provider_call_id: provider_call_id.as_deref(),
+                        name,
+                        arguments: CanonicalJson(arguments),
+                        raw_arguments: raw_arguments.as_deref(),
+                    })?;
+                },
+                other => seq.serialize_element(other)?,
             }
-            serde_json::to_string(message.as_ref())
-        })
-        .collect::<Result<_, _>>()?;
-    let mut parts: Vec<&str> = Vec::with_capacity(serialized_messages.len() + 1);
-    parts.push(system_prompt);
-    parts.extend(serialized_messages.iter().map(String::as_str));
-    Ok(stable_hash_hex(&parts))
+        }
+        seq.end()
+    }
 }
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {

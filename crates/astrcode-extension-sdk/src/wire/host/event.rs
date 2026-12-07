@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::deserialize_non_empty_string;
+use super::{deserialize_non_empty_string, validate_non_empty_string};
+use crate::wire::operation::ValidateHostRequest;
 
 /// Typed request used by worker extensions to emit a declared event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -39,16 +40,27 @@ where
     deserialize_non_empty_string(deserializer, "event_type")
 }
 
+impl ValidateHostRequest for HostEventEmitRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_non_empty_string(&self.event_type, "event_type")?;
+        validate_positive_schema_version(self.schema_version)
+    }
+}
+
+fn validate_positive_schema_version(schema_version: u32) -> Result<(), String> {
+    if schema_version == 0 {
+        Err("schema_version must be greater than zero".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 fn deserialize_positive_schema_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let schema_version = u32::deserialize(deserializer)?;
-    if schema_version == 0 {
-        Err(serde::de::Error::custom(
-            "schema_version must be greater than zero",
-        ))
-    } else {
-        Ok(schema_version)
-    }
+    validate_positive_schema_version(schema_version)
+        .map(|()| schema_version)
+        .map_err(serde::de::Error::custom)
 }

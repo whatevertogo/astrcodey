@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 use astrcode_extension_sdk::{
     WireErrorCode,
@@ -170,28 +170,24 @@ fn render_text(
     returned_lines: usize,
     has_more_lines: bool,
 ) -> ToolResult {
-    let lines = content.lines().collect::<Vec<_>>();
-    let rendered = lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| format!("{:>6}\t{line}", line_offset + index + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
     let max_chars = args.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
     let char_offset = args.char_offset.unwrap_or(0);
-    let (mut content, returned_chars, char_more) = slice_chars(&rendered, char_offset, max_chars);
+    let (mut content, returned_chars, char_more) =
+        render_numbered_window(&content, line_offset, char_offset, max_chars);
     let next_char_offset = char_more.then_some(char_offset.saturating_add(returned_chars));
     let next_line_offset = has_more_lines.then_some(line_offset.saturating_add(returned_lines));
     if let Some(next_char_offset) = next_char_offset {
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "\n\n[Output truncated. Continue with read using charOffset={next_char_offset}.]"
-        ));
+        );
     } else if let Some(next_line_offset) = next_line_offset {
         let next_start_line = next_line_offset.saturating_add(1);
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "\n\n[More lines are available. Continue with read using startLine={next_start_line} \
              and charOffset=0.]"
-        ));
+        );
     }
     ToolResult::success(content).with_metadata(BTreeMap::from([
         ("path".into(), serde_json::json!(args.path)),
@@ -259,11 +255,115 @@ fn render_directory_listing(
     ]))
 }
 
-fn slice_chars(value: &str, offset: usize, max: usize) -> (String, usize, bool) {
-    let mut chars = value.chars().skip(offset);
-    let content = chars.by_ref().take(max).collect::<String>();
-    let returned = content.chars().count();
-    (content, returned, chars.next().is_some())
+struct CharWindow {
+    skip_remaining: usize,
+    take_remaining: usize,
+    output: String,
+    returned_chars: usize,
+    has_more: bool,
+}
+
+impl CharWindow {
+    fn new(offset: usize, max: usize, capacity_hint: usize) -> Self {
+        Self {
+            skip_remaining: offset,
+            take_remaining: max,
+            output: String::with_capacity(capacity_hint),
+            returned_chars: 0,
+            has_more: false,
+        }
+    }
+
+    /// Appends a slice into the `[offset, offset + max)` char window.
+    /// Returns `true` once the window is full and at least one extra char was observed.
+    fn push_str(&mut self, mut s: &str) -> bool {
+        if self.has_more || s.is_empty() {
+            return self.has_more;
+        }
+        if self.skip_remaining > 0 {
+            if s.is_ascii() {
+                if s.len() <= self.skip_remaining {
+                    self.skip_remaining -= s.len();
+                    return false;
+                }
+                s = &s[self.skip_remaining..];
+                self.skip_remaining = 0;
+            } else {
+                let mut byte_start = None;
+                for (byte_idx, _) in s.char_indices() {
+                    if self.skip_remaining == 0 {
+                        byte_start = Some(byte_idx);
+                        break;
+                    }
+                    self.skip_remaining -= 1;
+                }
+                let Some(start) = byte_start else {
+                    return false;
+                };
+                s = &s[start..];
+            }
+        }
+        if s.is_empty() {
+            return false;
+        }
+        if self.take_remaining == 0 {
+            self.has_more = true;
+            return true;
+        }
+        if s.is_ascii() {
+            if s.len() <= self.take_remaining {
+                self.output.push_str(s);
+                self.take_remaining -= s.len();
+                self.returned_chars += s.len();
+                return false;
+            }
+            self.output.push_str(&s[..self.take_remaining]);
+            self.returned_chars += self.take_remaining;
+            self.take_remaining = 0;
+            self.has_more = true;
+            return true;
+        }
+        let mut taken = 0usize;
+        for (byte_idx, _) in s.char_indices() {
+            if taken == self.take_remaining {
+                self.output.push_str(&s[..byte_idx]);
+                self.returned_chars += taken;
+                self.take_remaining = 0;
+                self.has_more = true;
+                return true;
+            }
+            taken += 1;
+        }
+        self.output.push_str(s);
+        self.returned_chars += taken;
+        self.take_remaining -= taken;
+        false
+    }
+}
+
+fn render_numbered_window(
+    content: &str,
+    line_offset: usize,
+    char_offset: usize,
+    max_chars: usize,
+) -> (String, usize, bool) {
+    let mut window = CharWindow::new(
+        char_offset,
+        max_chars,
+        content.len().min(max_chars.saturating_mul(2)),
+    );
+    let mut prefix = String::with_capacity(16);
+    for (index, line) in content.lines().enumerate() {
+        if index > 0 && window.push_str("\n") {
+            break;
+        }
+        prefix.clear();
+        let _ = write!(&mut prefix, "{:>6}\t", line_offset + index + 1);
+        if window.push_str(&prefix) || window.push_str(line) {
+            break;
+        }
+    }
+    (window.output, window.returned_chars, window.has_more)
 }
 
 fn validate(args: &ReadArgs) -> Result<(), ExtensionError> {
@@ -385,5 +485,28 @@ mod tests {
             limit: None,
         };
         assert!(validate(&both).is_err());
+    }
+
+    #[test]
+    fn render_numbered_window_matches_full_render_and_slice() {
+        let input = "alpha\n界beta\ngamma\n";
+        let full = input
+            .lines()
+            .enumerate()
+            .map(|(i, line)| format!("{:>6}\t{line}", 10 + i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full_chars: Vec<char> = full.chars().collect();
+        for offset in [0, 3, 7, 13, 15, full_chars.len(), full_chars.len() + 5] {
+            for max in [1, 5, 10, 100] {
+                let expected: String = full_chars.iter().skip(offset).take(max).collect();
+                let expected_returned = expected.chars().count();
+                let expected_more = full_chars.len() > offset + expected_returned;
+                let (actual, returned, more) = render_numbered_window(input, 10, offset, max);
+                assert_eq!(actual, expected, "offset={offset}, max={max}");
+                assert_eq!(returned, expected_returned, "offset={offset}, max={max}");
+                assert_eq!(more, expected_more, "offset={offset}, max={max}");
+            }
+        }
     }
 }

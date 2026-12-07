@@ -1,6 +1,6 @@
 //! 把 LLM message 历史与 EventPayload 投影成 ConversationBlockDto。
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use astrcode_context::is_synthetic_context_message;
 use astrcode_core::{
@@ -22,7 +22,7 @@ use astrcode_session_projection::{CompactionView, SequencedLlmMessage, SessionAr
 
 use super::{
     args::{format_args_inline, project_tool_arguments},
-    non_empty_metadata,
+    tool_terminal_metadata,
 };
 
 /// 对话 UI 中 compact 卡片的稳定 block id（多次 compact 时 upsert / 刷新替换）。
@@ -65,18 +65,20 @@ pub(in crate::http) fn streaming_assistant_block(
 pub(in crate::http) fn tool_call_block(
     id: String,
     name: &str,
-    arguments: Option<&serde_json::Value>,
+    arguments: Option<serde_json::Value>,
     status: ToolCallStatusDto,
 ) -> ConversationBlockDto {
     ConversationBlockDto::ToolCall {
         id,
         name: name.to_owned(),
-        arguments: arguments.map_or_else(String::new, format_args_inline),
+        arguments: arguments
+            .as_ref()
+            .map_or_else(String::new, format_args_inline),
         text: String::new(),
         status,
         metadata: None,
         approval: None,
-        arguments_json: arguments.cloned().map(Box::new),
+        arguments_json: arguments.map(Box::new),
     }
 }
 
@@ -135,7 +137,7 @@ pub(in crate::http) fn durable_block_from_payload(
         } => Some(tool_call_block(
             call_id.to_string(),
             tool_name,
-            Some(&project_tool_arguments(arguments)),
+            Some(project_tool_arguments(arguments)),
             ToolCallStatusDto::Pending,
         )),
         DurableEventPayload::ErrorOccurred { message, .. }
@@ -205,15 +207,15 @@ pub(in crate::http) fn persisted_transcript_blocks(
     messages: &[TranscriptMessage],
     source_seq: u64,
 ) -> Vec<ConversationBlockDto> {
-    let messages = messages
-        .iter()
-        .map(|entry| SequencedLlmMessage {
-            message: Arc::new(entry.message.clone()),
-            updated_seq: source_seq,
-            origin: entry.origin,
-        })
-        .collect::<Vec<_>>();
-    transcript_blocks(&messages, &[], None)
+    message_entries_to_blocks(
+        messages
+            .iter()
+            .map(|entry| (&entry.message, source_seq, entry.origin)),
+        None,
+    )
+    .into_iter()
+    .map(|entry| entry.block)
+    .collect()
 }
 
 struct SequencedConversationBlock {
@@ -225,12 +227,22 @@ fn sequenced_message_blocks(
     messages: &[SequencedLlmMessage],
     forkable_after_seq: Option<u64>,
 ) -> Vec<SequencedConversationBlock> {
+    message_entries_to_blocks(
+        messages
+            .iter()
+            .map(|entry| (entry.message.as_ref(), entry.updated_seq, entry.origin)),
+        forkable_after_seq,
+    )
+}
+
+fn message_entries_to_blocks<'a>(
+    entries: impl Iterator<Item = (&'a LlmMessage, u64, Option<TranscriptMessageOrigin>)>,
+    forkable_after_seq: Option<u64>,
+) -> Vec<SequencedConversationBlock> {
     let mut blocks = Vec::new();
     let mut tool_block_indices = BTreeMap::new();
 
-    for (index, seq_msg) in messages.iter().enumerate() {
-        let message = &seq_msg.message;
-        let origin = seq_msg.origin;
+    for (index, (message, updated_seq, origin)) in entries.enumerate() {
         if origin == Some(TranscriptMessageOrigin::TurnAborted)
             || is_synthetic_context_message(message)
         {
@@ -239,7 +251,7 @@ fn sequenced_message_blocks(
         let id = format!("snapshot-message-{index}");
         match message.role {
             LlmRole::User => blocks.push(SequencedConversationBlock {
-                seq: seq_msg.updated_seq,
+                seq: updated_seq,
                 block: ConversationBlockDto::User {
                     id,
                     text: visible_ui_text(message),
@@ -253,14 +265,14 @@ fn sequenced_message_blocks(
                 let text = visible_ui_text(message);
                 if !text.trim().is_empty() || message.reasoning_content.is_some() {
                     blocks.push(SequencedConversationBlock {
-                        seq: seq_msg.updated_seq,
+                        seq: updated_seq,
                         block: ConversationBlockDto::Assistant {
                             id,
                             text,
                             reasoning_content: message.reasoning_content.clone(),
                             storage_seq: forkable_after_seq
-                                .is_none_or(|seq| seq_msg.updated_seq > seq)
-                                .then_some(seq_msg.updated_seq),
+                                .is_none_or(|seq| updated_seq > seq)
+                                .then_some(updated_seq),
                             status: match origin {
                                 Some(TranscriptMessageOrigin::AssistantFailed) => {
                                     ConversationBlockStatusDto::Error
@@ -285,11 +297,11 @@ fn sequenced_message_blocks(
                     };
                     let block_index = blocks.len();
                     blocks.push(SequencedConversationBlock {
-                        seq: seq_msg.updated_seq,
+                        seq: updated_seq,
                         block: tool_call_block(
                             call_id.clone(),
                             name,
-                            Some(arguments),
+                            Some(arguments.clone()),
                             ToolCallStatusDto::Pending,
                         ),
                     });
@@ -302,12 +314,12 @@ fn sequenced_message_blocks(
                     &tool_block_indices,
                     message,
                     id,
-                    seq_msg.updated_seq,
+                    updated_seq,
                     origin,
                 );
             },
             LlmRole::System => blocks.push(SequencedConversationBlock {
-                seq: seq_msg.updated_seq,
+                seq: updated_seq,
                 block: ConversationBlockDto::SystemNote {
                     id,
                     text: visible_ui_text(message),
@@ -408,17 +420,6 @@ fn tool_status_from_message(origin: Option<TranscriptMessageOrigin>) -> ToolCall
         // `ToolResult.is_error` describes result semantics, not tool-call lifecycle.
         _ => ToolCallStatusDto::Complete,
     }
-}
-
-pub(in crate::http) fn tool_terminal_metadata(
-    metadata: &BTreeMap<String, serde_json::Value>,
-    duration_ms: Option<u64>,
-) -> Option<serde_json::Value> {
-    let mut metadata = metadata.clone();
-    if let Some(duration_ms) = duration_ms {
-        metadata.insert("durationMs".into(), duration_ms.into());
-    }
-    non_empty_metadata(&metadata)
 }
 
 fn transcript_artifact_block(artifact: &SessionArtifactView) -> ConversationBlockDto {
@@ -526,12 +527,9 @@ pub(in crate::http) async fn hydrate_event_for_http(
     Some(cloned)
 }
 
-pub(in crate::http) async fn hydrate_snapshot_user_blocks(
-    session_id: &astrcode_core::types::SessionId,
-    store: &dyn astrcode_storage::SessionBlobStore,
+pub(in crate::http) fn collect_snapshot_externalized_attachments(
     messages: &[SequencedLlmMessage],
-    blocks: &mut [ConversationBlockDto],
-) {
+) -> std::collections::HashMap<String, Vec<astrcode_core::message_attachment::MessageAttachment>> {
     let mut raw_by_block_id = std::collections::HashMap::new();
     for (index, seq_msg) in messages.iter().enumerate() {
         if seq_msg.message.role != LlmRole::User
@@ -545,6 +543,18 @@ pub(in crate::http) async fn hydrate_snapshot_user_blocks(
             raw_by_block_id.insert(format!("snapshot-message-{index}"), raw);
         }
     }
+    raw_by_block_id
+}
+
+pub(in crate::http) async fn hydrate_collected_snapshot_user_blocks(
+    session_id: &astrcode_core::types::SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    raw_by_block_id: std::collections::HashMap<
+        String,
+        Vec<astrcode_core::message_attachment::MessageAttachment>,
+    >,
+    blocks: &mut [ConversationBlockDto],
+) {
     if raw_by_block_id.is_empty() {
         return;
     }

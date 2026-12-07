@@ -93,12 +93,58 @@ macro_rules! host_operations {
     };
 }
 
+/// Wire-boundary validator enforced on both JSON deserialization and in-process typed dispatch.
+///
+/// Every `HostOp::Request` type must implement this trait so typed `HostRouter` calls cannot
+/// bypass validation rules that live on serde attributes.
+pub trait ValidateHostRequest {
+    fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+macro_rules! impl_empty_validate_host_request {
+    ($($ty:path),* $(,)?) => {
+        $(
+            impl ValidateHostRequest for $ty {}
+        )*
+    };
+}
+
+impl_empty_validate_host_request!(
+    crate::wire::service::ServiceInvokeRequest,
+    crate::wire::extension_http::ExtensionHttpDispatchRequest,
+    crate::wire::host::HostLlmChatRequest,
+    crate::wire::host::EmptyRequest,
+    crate::wire::host::HostProcessStartRequest,
+    crate::wire::host::HostProcessReadRequest,
+    crate::wire::host::HostProcessTargetRequest,
+    crate::wire::host::HostConfigureSessionToolsRequest,
+    crate::wire::host::HostConfigureSessionModelRequest,
+    crate::wire::host::HostSessionInputRequest,
+    crate::wire::host::HostWorkspaceEditRequest,
+    crate::wire::host::HostWorkspaceWriteRequest,
+    crate::wire::host::HostStorageListRequest,
+    crate::wire::session::HostSessionTargetRequest,
+    crate::wire::session::HostCreateSessionRequest,
+    crate::wire::session::HostRecycleSessionRequest,
+    crate::wire::session::HostSubmitTurnRequest,
+    crate::wire::session::HostSessionEventsPageRequest,
+    crate::wire::session::HostCreateRootSessionRequest,
+    crate::wire::session::HostRootSubmitTurnRequest,
+    crate::wire::session::HostForkRootSessionRequest,
+);
+
 #[diagnostic::on_unimplemented(
     message = "{Self} is not a declared S5R host operation",
     label = "use a marker from astrcode_extension_sdk::wire::operation::operations"
 )]
 pub trait HostOp: Send + Sync + 'static {
-    type Request: serde::Serialize + serde::de::DeserializeOwned + Send + 'static;
+    type Request: serde::Serialize
+        + serde::de::DeserializeOwned
+        + ValidateHostRequest
+        + Send
+        + 'static;
     type Response: serde::Serialize + serde::de::DeserializeOwned + Send + 'static;
 
     const OPERATION: HostOperation;

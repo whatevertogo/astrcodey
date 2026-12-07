@@ -55,7 +55,7 @@ pub(crate) async fn stream_request(
     client: reqwest::Client,
     endpoint: String,
     snapshot: ConnectionSnapshot,
-    body: serde_json::Value,
+    body: bytes::Bytes,
     api_mode: OpenAiApiMode,
     tx: mpsc::UnboundedSender<LlmEvent>,
 ) -> Result<(), LlmError> {

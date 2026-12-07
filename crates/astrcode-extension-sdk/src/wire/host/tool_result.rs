@@ -3,7 +3,8 @@
 pub use astrcode_core::tool::HOST_TOOL_RESULT_MAX_BYTES;
 use serde::{Deserialize, Serialize};
 
-use super::deserialize_bounded_usize;
+use super::{deserialize_bounded_usize, validate_bounded_usize};
+use crate::wire::operation::ValidateHostRequest;
 
 pub const HOST_TOOL_RESULT_DEFAULT_MAX_BYTES: usize = 20_000;
 pub const HOST_TOOL_RESULT_MIN_BYTES: usize = 4;
@@ -19,6 +20,17 @@ pub struct HostToolResultReadRequest {
         deserialize_with = "deserialize_tool_result_max_bytes"
     )]
     pub max_bytes: usize,
+}
+
+impl ValidateHostRequest for HostToolResultReadRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_bounded_usize(
+            self.max_bytes,
+            HOST_TOOL_RESULT_MIN_BYTES,
+            HOST_TOOL_RESULT_MAX_BYTES,
+            "max_bytes",
+        )
+    }
 }
 
 const fn default_tool_result_max_bytes() -> usize {

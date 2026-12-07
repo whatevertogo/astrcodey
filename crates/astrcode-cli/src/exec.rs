@@ -133,30 +133,30 @@ fn render_stream_item(
             }
             Ok(NotificationAction::Finish)
         },
-        RuntimeStreamEvent::Notification(RuntimeNotification::Event(event))
-            if event.session_id == *session_id =>
-        {
-            let kind = classify_event(event);
-            if jsonl {
-                write_jsonl_event(event, out)?;
-            } else {
-                match kind {
-                    NotificationKind::AssistantTextDelta(delta) => write!(out, "{delta}")?,
-                    NotificationKind::TurnEnded => writeln!(out)?,
-                    NotificationKind::Error(message) => writeln!(err, "Error: {message}")?,
-                    NotificationKind::Ignore => {},
+        RuntimeStreamEvent::Notification(notification) => match notification.as_ref() {
+            RuntimeNotification::Event(event) if event.session_id == *session_id => {
+                let kind = classify_event(event);
+                if jsonl {
+                    write_jsonl_event(event, out)?;
+                } else {
+                    match kind {
+                        NotificationKind::AssistantTextDelta(delta) => write!(out, "{delta}")?,
+                        NotificationKind::TurnEnded => writeln!(out)?,
+                        NotificationKind::Error(message) => writeln!(err, "Error: {message}")?,
+                        NotificationKind::Ignore => {},
+                    }
                 }
-            }
-            Ok(match kind {
-                NotificationKind::TurnEnded | NotificationKind::Error(_) => {
-                    NotificationAction::Finish
-                },
-                NotificationKind::AssistantTextDelta(_) | NotificationKind::Ignore => {
-                    NotificationAction::Continue
-                },
-            })
+                Ok(match kind {
+                    NotificationKind::TurnEnded | NotificationKind::Error(_) => {
+                        NotificationAction::Finish
+                    },
+                    NotificationKind::AssistantTextDelta(_) | NotificationKind::Ignore => {
+                        NotificationAction::Continue
+                    },
+                })
+            },
+            _ => Ok(NotificationAction::Continue),
         },
-        RuntimeStreamEvent::Notification(_) => Ok(NotificationAction::Continue),
     }
 }
 
@@ -200,7 +200,7 @@ mod tests {
                 LiveEvent::session(SessionId::from("session-1"), payload).into()
             },
         };
-        RuntimeStreamEvent::Notification(RuntimeNotification::Event(Arc::new(event)))
+        RuntimeStreamEvent::Notification(Arc::new(RuntimeNotification::Event(Arc::new(event))))
     }
 
     #[test]

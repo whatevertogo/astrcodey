@@ -455,6 +455,21 @@ impl HostInvoker for RouterHostInvoker {
             .map_err(HostError::from)
     }
 
+    fn supports_typed(&self) -> bool {
+        true
+    }
+
+    async fn invoke_typed(
+        &self,
+        operation: HostOperation,
+        input: Box<dyn std::any::Any + Send>,
+    ) -> Result<Box<dyn std::any::Any + Send>, HostError> {
+        self.router
+            .invoke_operation_typed(operation, input, &self.invoke_context)
+            .await
+            .map_err(HostError::from)
+    }
+
     async fn invoke_stream(
         &self,
         operation: HostOperation,

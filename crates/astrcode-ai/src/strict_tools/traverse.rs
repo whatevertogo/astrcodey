@@ -1,11 +1,67 @@
 //! Schema 遍历原语：三种遍历器（可变/计数/只读带路径）共享的子 schema 关键字清单与骨架。
 
+use std::fmt::Write as _;
+
 use astrcode_core::llm::LlmError;
 use serde_json::{Map, Value};
 
 /// 三种遍历器共享的子 schema 关键字清单：数组形态与对象形态各一组。
 const CHILD_SCHEMA_KEYWORDS: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
 const DEFINITION_KEYWORDS: [&str; 3] = ["$defs", "definitions", "patternProperties"];
+
+#[derive(Clone, Copy)]
+pub(super) enum PathPart<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// 懒格式化的 schema 路径栈：仅在校验报错冷路径上拼接 JSON Pointer，正常路径零字符串分配。
+pub(super) struct SchemaPath<'a> {
+    root: &'a str,
+    parts: Vec<PathPart<'a>>,
+}
+
+impl<'a> SchemaPath<'a> {
+    pub(super) fn new(root: &'a str) -> Self {
+        Self {
+            root,
+            parts: Vec::new(),
+        }
+    }
+
+    pub(super) fn format_with(&self, extra: &[PathPart<'_>]) -> String {
+        if self.parts.is_empty() && extra.is_empty() {
+            return self.root.to_owned();
+        }
+        let mut out = String::from(self.root.trim_end_matches('/'));
+        for part in self.parts.iter().chain(extra.iter()) {
+            out.push('/');
+            match *part {
+                PathPart::Key(segment) => {
+                    for ch in segment.chars() {
+                        match ch {
+                            '~' => out.push_str("~0"),
+                            '/' => out.push_str("~1"),
+                            other => out.push(other),
+                        }
+                    }
+                },
+                PathPart::Index(index) => {
+                    let _ = write!(&mut out, "{index}");
+                },
+            }
+        }
+        out
+    }
+
+    fn push(&mut self, part: PathPart<'a>) {
+        self.parts.push(part);
+    }
+
+    fn pop(&mut self) {
+        self.parts.pop();
+    }
+}
 
 /// 遍历所有子 schema；回调返回 `false` 时提前停止。三种遍历器共享的骨架。
 fn for_each_child_schema_mut(
@@ -71,43 +127,52 @@ pub(super) fn visit_child_schemas_mut(schema: &mut Value, mut visit: impl FnMut(
     });
 }
 
-pub(super) fn visit_child_schemas(
-    schema: &Map<String, Value>,
-    path: &str,
-    mut visit: impl FnMut(&Value, &str) -> Result<(), LlmError>,
+pub(super) fn visit_child_schemas<'a>(
+    schema: &'a Map<String, Value>,
+    path: &mut SchemaPath<'a>,
+    mut visit: impl FnMut(&'a Value, &mut SchemaPath<'a>) -> Result<(), LlmError>,
 ) -> Result<(), LlmError> {
     if let Some(Value::Object(properties)) = schema.get("properties") {
+        path.push(PathPart::Key("properties"));
         for (name, child) in properties {
-            let child_path = child_path(&child_path(path, "properties"), name);
-            visit(child, &child_path)?;
+            path.push(PathPart::Key(name.as_str()));
+            let res = visit(child, path);
+            path.pop();
+            res?;
         }
+        path.pop();
     }
     if let Some(items) = schema.get("items") {
-        visit(items, &child_path(path, "items"))?;
+        path.push(PathPart::Key("items"));
+        let res = visit(items, path);
+        path.pop();
+        res?;
     }
     for keyword in CHILD_SCHEMA_KEYWORDS {
         if let Some(Value::Array(children)) = schema.get(keyword) {
+            path.push(PathPart::Key(keyword));
             for (index, child) in children.iter().enumerate() {
-                visit(
-                    child,
-                    &format!("{}/{keyword}/{index}", path.trim_end_matches('/')),
-                )?;
+                path.push(PathPart::Index(index));
+                let res = visit(child, path);
+                path.pop();
+                res?;
             }
+            path.pop();
         }
     }
     for keyword in DEFINITION_KEYWORDS {
         if let Some(Value::Object(definitions)) = schema.get(keyword) {
+            path.push(PathPart::Key(keyword));
             for (name, child) in definitions {
-                let child_path = child_path(&child_path(path, keyword), name);
-                visit(child, &child_path)?;
+                path.push(PathPart::Key(name.as_str()));
+                let res = visit(child, path);
+                path.pop();
+                res?;
             }
+            path.pop();
         }
     }
     Ok(())
-}
-
-pub(super) fn child_path(parent: &str, segment: &str) -> String {
-    format!("{parent}/{}", segment.replace('~', "~0").replace('/', "~1"))
 }
 
 pub(super) fn is_object_schema_object(object: &Map<String, Value>) -> bool {

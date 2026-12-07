@@ -1,73 +1,279 @@
-//! 消息与工具的 JSON 序列化。
+//! 消息与工具的借用线缆序列化。
 //!
 //! 将 `astrcode_core` 的 [`LlmMessage`] / [`LlmContent`] / [`ToolDefinition`]
-//! 转换为 OpenAI Chat Completions 和 Responses API 所需的 JSON 结构。
+//! 直接以借用视图序列化为 OpenAI Chat Completions 和 Responses API 所需的 JSON，
+//! 避免在送模前先构造整棵 `serde_json::Value` 树。
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use astrcode_core::{
+    event::CanonicalJson,
     llm::{LlmContent, LlmMessage, LlmRole, PromptCacheRetention, ProviderCallIdResolver},
     tool::ToolDefinition,
 };
+use serde::{Serialize, Serializer};
 
 use super::OpenAiApiMode;
 use crate::tool_result_wire::{
+    DataUri, OpenAiChatToolResultContent, OpenAiResponsesToolResultOutput, UnhydratedBlobText,
     openai_chat_tool_result_content, openai_responses_tool_result_output,
 };
 
 // ─── 工具序列化 ────────────────────────────────────────────────────────
 
-pub(crate) fn tools_to_json(
-    tools: &[ToolDefinition],
-    supports_strict_tool_use: bool,
-) -> serde_json::Value {
-    serde_json::Value::Array(
-        tools
-            .iter()
-            .map(|t| {
-                let mut function = serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                });
-                if supports_strict_tool_use && t.strict {
-                    function["strict"] = serde_json::json!(true);
-                }
-                serde_json::json!({
-                    "type": "function",
-                    "function": function
-                })
-            })
-            .collect(),
-    )
+/// 工具 schema 参数借用视图：`Canonical` 仅用于 `prompt_cache_key` 稳定排序哈希。
+enum ToolParameters<'a> {
+    Raw(&'a serde_json::Value),
+    Canonical(&'a serde_json::Value),
 }
 
-pub(crate) fn responses_tools_json(
-    tools: &[ToolDefinition],
-    supports_strict_tool_use: bool,
-) -> serde_json::Value {
-    serde_json::Value::Array(
-        tools
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                    "strict": supports_strict_tool_use && t.strict,
-                })
-            })
-            .collect(),
-    )
+impl Serialize for ToolParameters<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Raw(value) => value.serialize(serializer),
+            Self::Canonical(value) => CanonicalJson(value).serialize(serializer),
+        }
+    }
+}
+
+/// 字段顺序严格按字典序排列，与 `serde_json::Value::sort_all_objects()` 一致，
+/// 便于请求体序列化与 `prompt_cache_key` 流式哈希共用同一类型。
+#[derive(Serialize)]
+struct ChatToolFunction<'a> {
+    description: &'a str,
+    name: &'a str,
+    parameters: ToolParameters<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ChatTool<'a> {
+    function: ChatToolFunction<'a>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ResponsesTool<'a> {
+    description: &'a str,
+    name: &'a str,
+    parameters: ToolParameters<'a>,
+    strict: bool,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+pub(crate) struct ChatToolsWire<'a> {
+    pub(crate) tools: &'a [ToolDefinition],
+    pub(crate) supports_strict_tool_use: bool,
+    pub(crate) canonical: bool,
+}
+
+impl Serialize for ChatToolsWire<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.tools.iter().map(|t| ChatTool {
+            function: ChatToolFunction {
+                description: &t.description,
+                name: &t.name,
+                parameters: if self.canonical {
+                    ToolParameters::Canonical(&t.parameters)
+                } else {
+                    ToolParameters::Raw(&t.parameters)
+                },
+                strict: (self.supports_strict_tool_use && t.strict).then_some(true),
+            },
+            kind: "function",
+        }))
+    }
+}
+
+pub(crate) struct ResponsesToolsWire<'a> {
+    pub(crate) tools: &'a [ToolDefinition],
+    pub(crate) supports_strict_tool_use: bool,
+    pub(crate) canonical: bool,
+}
+
+impl Serialize for ResponsesToolsWire<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.tools.iter().map(|t| ResponsesTool {
+            description: &t.description,
+            name: &t.name,
+            parameters: if self.canonical {
+                ToolParameters::Canonical(&t.parameters)
+            } else {
+                ToolParameters::Raw(&t.parameters)
+            },
+            strict: self.supports_strict_tool_use && t.strict,
+            kind: "function",
+        }))
+    }
+}
+
+// ─── 通用借用文本适配器 ────────────────────────────────────────────────
+
+/// 流式序列化工具调用参数 JSON 字符串：已有 `raw_arguments` 直接借用，否则直接把
+/// `serde_json::Value` 格式化进目标 JSON 字符串，不额外分配中间 `String`。
+pub(crate) enum ToolCallArguments<'a> {
+    Raw(&'a str),
+    Value(&'a serde_json::Value),
+}
+
+impl Serialize for ToolCallArguments<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Raw(raw) => serializer.serialize_str(raw),
+            Self::Value(value) => serializer.collect_str(value),
+        }
+    }
+}
+
+fn tool_call_arguments<'a>(
+    arguments: &'a serde_json::Value,
+    raw_arguments: Option<&'a str>,
+) -> ToolCallArguments<'a> {
+    match raw_arguments {
+        Some(raw) => ToolCallArguments::Raw(raw),
+        None => ToolCallArguments::Value(arguments),
+    }
+}
+
+struct JoinedContentText<'a>(&'a [LlmContent]);
+
+impl fmt::Display for JoinedContentText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for item in self.0 {
+            if let LlmContent::Text { text } = item {
+                f.write_str(text)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 将所有 `System` 消息的文本块以 `\n\n` 连接并流式写入 JSON 字符串，零中间 `String` 分配。
+pub(crate) struct SystemInstructions<'a>(pub(crate) &'a [Arc<LlmMessage>]);
+
+impl fmt::Display for SystemInstructions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for message in self.0 {
+            if message.role != LlmRole::System {
+                continue;
+            }
+            for item in &message.content {
+                if let LlmContent::Text { text } = item {
+                    if !first {
+                        f.write_str("\n\n")?;
+                    }
+                    first = false;
+                    f.write_str(text)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for SystemInstructions<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 // ─── Chat Completions 消息 ──────────────────────────────────────────────
 
-pub(crate) fn chat_message_to_json<'a>(
+#[derive(Serialize)]
+struct ChatToolCallFunction<'a> {
+    name: &'a str,
+    arguments: ToolCallArguments<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ChatToolCall<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: ChatToolCallFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatImageUrl<'a> {
+    url: DataUri<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum ChatContentPart<'a> {
+    #[serde(rename = "text")]
+    Text { text: &'a str },
+    #[serde(rename = "text")]
+    UnhydratedBlob { text: UnhydratedBlobText<'a> },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: ChatImageUrl<'a> },
+}
+
+pub(crate) struct ChatContent<'a>(&'a [LlmContent]);
+
+impl Serialize for ChatContent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let has_non_text = self
+            .0
+            .iter()
+            .any(|p| matches!(p, LlmContent::Image { .. } | LlmContent::Attachment { .. }));
+        if !has_non_text {
+            return serializer.collect_str(&JoinedContentText(self.0));
+        }
+        serializer.collect_seq(self.0.iter().filter_map(|p| match p {
+            LlmContent::Text { text } => Some(ChatContentPart::Text { text }),
+            LlmContent::Image {
+                source: astrcode_core::blob::InlineOrBlob::Inline(base64),
+                media_type,
+                ..
+            } => Some(ChatContentPart::ImageUrl {
+                image_url: ChatImageUrl {
+                    url: DataUri { media_type, base64 },
+                },
+            }),
+            LlmContent::Image {
+                source: astrcode_core::blob::InlineOrBlob::Blob(blob),
+                ..
+            }
+            | LlmContent::Attachment { blob, .. } => Some(ChatContentPart::UnhydratedBlob {
+                text: UnhydratedBlobText(&blob.blob_id),
+            }),
+            _ => None,
+        }))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ChatMessage<'a> {
+    Tool {
+        role: &'static str,
+        tool_call_id: &'a str,
+        content: OpenAiChatToolResultContent<'a>,
+    },
+    AssistantToolCalls {
+        role: &'static str,
+        content: ChatContent<'a>,
+        tool_calls: Vec<ChatToolCall<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<&'a str>,
+    },
+    Standard {
+        role: &'static str,
+        content: ChatContent<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<&'a str>,
+    },
+}
+
+pub(crate) fn chat_message_wire<'a>(
     message: &'a LlmMessage,
     call_ids: &mut ProviderCallIdResolver<'a>,
-) -> serde_json::Value {
+) -> ChatMessage<'a> {
     match message.role {
         LlmRole::Tool => {
             let Some(LlmContent::ToolResult {
@@ -76,14 +282,18 @@ pub(crate) fn chat_message_to_json<'a>(
                 ..
             }) = message.content.first()
             else {
-                return serde_json::json!({"role": "tool", "tool_call_id": "", "content": ""});
+                return ChatMessage::Tool {
+                    role: "tool",
+                    tool_call_id: "",
+                    content: OpenAiChatToolResultContent::Text(""),
+                };
             };
             let resolved_id = call_ids.resolve_tool_result(tool_call_id);
-            serde_json::json!({
-                "role": "tool",
-                "tool_call_id": resolved_id,
-                "content": openai_chat_tool_result_content(content),
-            })
+            ChatMessage::Tool {
+                role: "tool",
+                tool_call_id: resolved_id,
+                content: openai_chat_tool_result_content(content),
+            }
         },
         LlmRole::Assistant
             if message
@@ -91,7 +301,7 @@ pub(crate) fn chat_message_to_json<'a>(
                 .iter()
                 .any(|c| matches!(c, LlmContent::ToolCall { .. })) =>
         {
-            let tool_calls: Vec<serde_json::Value> = message
+            let tool_calls: Vec<ChatToolCall<'a>> = message
                 .content
                 .iter()
                 .filter_map(|content| match content {
@@ -104,101 +314,137 @@ pub(crate) fn chat_message_to_json<'a>(
                     } => {
                         let resolved_id =
                             call_ids.resolve_tool_call(call_id, provider_call_id.as_deref());
-                        Some(serde_json::json!({
-                            "id": resolved_id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": tool_call_arguments_text(
-                                    arguments,
-                                    raw_arguments.as_deref(),
-                                )
-                            }
-                        }))
+                        Some(ChatToolCall {
+                            id: resolved_id,
+                            kind: "function",
+                            function: ChatToolCallFunction {
+                                name,
+                                arguments: tool_call_arguments(arguments, raw_arguments.as_deref()),
+                            },
+                        })
                     },
                     _ => None,
                 })
                 .collect();
-            let mut obj = serde_json::json!({
-                "role": "assistant",
-                "content": chat_content_to_json(&message.content),
-                "tool_calls": tool_calls
-            });
-            set_reasoning_content(&mut obj, &message.reasoning_content);
-            obj
-        },
-        role @ (LlmRole::System | LlmRole::User | LlmRole::Assistant) => {
-            let mut obj = serde_json::json!({
-                "role": role.as_str(),
-                "content": chat_content_to_json(&message.content),
-            });
-            if matches!(role, LlmRole::Assistant) {
-                set_reasoning_content(&mut obj, &message.reasoning_content);
+            ChatMessage::AssistantToolCalls {
+                role: "assistant",
+                content: ChatContent(&message.content),
+                tool_calls,
+                reasoning_content: message.reasoning_content.as_deref(),
             }
-            obj
+        },
+        role @ (LlmRole::System | LlmRole::User | LlmRole::Assistant) => ChatMessage::Standard {
+            role: role.as_str(),
+            content: ChatContent(&message.content),
+            reasoning_content: if matches!(role, LlmRole::Assistant) {
+                message.reasoning_content.as_deref()
+            } else {
+                None
+            },
         },
     }
-}
-
-fn set_reasoning_content(obj: &mut serde_json::Value, reasoning_content: &Option<String>) {
-    if let Some(rc) = reasoning_content {
-        obj["reasoning_content"] = serde_json::json!(rc);
-    }
-}
-
-fn chat_content_to_json(content: &[LlmContent]) -> serde_json::Value {
-    let has_non_text = content
-        .iter()
-        .any(|p| matches!(p, LlmContent::Image { .. } | LlmContent::Attachment { .. }));
-    if !has_non_text {
-        let text = LlmContent::join_text(content, "");
-        return serde_json::json!(text);
-    }
-    serde_json::Value::Array(
-        content
-            .iter()
-            .filter_map(|p| match p {
-                LlmContent::Text { text } => {
-                    Some(serde_json::json!({"type": "text", "text": text}))
-                },
-                LlmContent::Image {
-                    source: astrcode_core::blob::InlineOrBlob::Inline(base64),
-                    media_type,
-                    ..
-                } => Some(serde_json::json!({
-                    "type": "image_url",
-                    "image_url": {"url": format!("data:{};base64,{}", media_type, base64)}
-                })),
-                LlmContent::Image {
-                    source: astrcode_core::blob::InlineOrBlob::Blob(blob),
-                    ..
-                }
-                | LlmContent::Attachment { blob, .. } => Some(serde_json::json!({
-                    "type": "text",
-                    "text": format!("[unhydrated blob: {}]", blob.blob_id)
-                })),
-                _ => None,
-            })
-            .collect(),
-    )
 }
 
 // ─── Responses 输入项 ──────────────────────────────────────────────────
 
-pub(crate) fn responses_input_items<'a>(
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum ResponsesMessagePart<'a> {
+    #[serde(rename = "input_text")]
+    InputText { text: &'a str },
+    #[serde(rename = "output_text")]
+    OutputText { text: &'a str },
+    #[serde(rename = "input_text")]
+    UnhydratedBlob { text: UnhydratedBlobText<'a> },
+    #[serde(rename = "input_image")]
+    InputImage { image_url: DataUri<'a> },
+}
+
+pub(crate) struct ResponsesMessageContent<'a> {
+    content: &'a [LlmContent],
+    input: bool,
+}
+
+impl Serialize for ResponsesMessageContent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let input = self.input;
+        serializer.collect_seq(self.content.iter().filter_map(move |p| match p {
+            LlmContent::Text { text } => Some(if input {
+                ResponsesMessagePart::InputText { text }
+            } else {
+                ResponsesMessagePart::OutputText { text }
+            }),
+            LlmContent::Image {
+                source: astrcode_core::blob::InlineOrBlob::Inline(base64),
+                media_type,
+                ..
+            } if input => Some(ResponsesMessagePart::InputImage {
+                image_url: DataUri { media_type, base64 },
+            }),
+            LlmContent::Image {
+                source: astrcode_core::blob::InlineOrBlob::Blob(blob),
+                ..
+            }
+            | LlmContent::Attachment { blob, .. }
+                if input =>
+            {
+                Some(ResponsesMessagePart::UnhydratedBlob {
+                    text: UnhydratedBlobText(&blob.blob_id),
+                })
+            },
+            _ => None,
+        }))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ResponsesInputItem<'a> {
+    Message {
+        role: &'static str,
+        content: ResponsesMessageContent<'a>,
+    },
+    FunctionCall {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        call_id: &'a str,
+        name: &'a str,
+        arguments: ToolCallArguments<'a>,
+    },
+    FunctionCallOutput {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        call_id: &'a str,
+        output: OpenAiResponsesToolResultOutput<'a>,
+    },
+}
+
+pub(crate) fn push_responses_input_items<'a>(
+    items: &mut Vec<ResponsesInputItem<'a>>,
     message: &'a LlmMessage,
     call_ids: &mut ProviderCallIdResolver<'a>,
-) -> Vec<serde_json::Value> {
+) {
     match message.role {
-        LlmRole::User => vec![serde_json::json!({
-            "role": "user",
-            "content": responses_message_content(&message.content, true)
-        })],
+        LlmRole::User => items.push(ResponsesInputItem::Message {
+            role: "user",
+            content: ResponsesMessageContent {
+                content: &message.content,
+                input: true,
+            },
+        }),
         LlmRole::Assistant => {
-            let mut items = Vec::new();
-            let text_content = responses_message_content(&message.content, false);
-            if text_content.as_array().is_some_and(|c| !c.is_empty()) {
-                items.push(serde_json::json!({"role": "assistant", "content": text_content}));
+            if message
+                .content
+                .iter()
+                .any(|part| matches!(part, LlmContent::Text { .. }))
+            {
+                items.push(ResponsesInputItem::Message {
+                    role: "assistant",
+                    content: ResponsesMessageContent {
+                        content: &message.content,
+                        input: false,
+                    },
+                });
             }
             for content in &message.content {
                 if let LlmContent::ToolCall {
@@ -211,92 +457,37 @@ pub(crate) fn responses_input_items<'a>(
                 {
                     let resolved_id =
                         call_ids.resolve_tool_call(call_id, provider_call_id.as_deref());
-                    items.push(serde_json::json!({
-                        "type": "function_call",
-                        "call_id": resolved_id,
-                        "name": name,
-                        "arguments": tool_call_arguments_text(
-                            arguments,
-                            raw_arguments.as_deref(),
-                        )
-                    }));
+                    items.push(ResponsesInputItem::FunctionCall {
+                        kind: "function_call",
+                        call_id: resolved_id,
+                        name,
+                        arguments: tool_call_arguments(arguments, raw_arguments.as_deref()),
+                    });
                 }
             }
-            items
         },
-        LlmRole::Tool => message
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                LlmContent::ToolResult {
+        LlmRole::Tool => {
+            for content in &message.content {
+                if let LlmContent::ToolResult {
                     tool_call_id,
                     content,
                     ..
-                } => {
+                } = content
+                {
                     let resolved_id = call_ids.resolve_tool_result(tool_call_id);
-                    Some(serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": resolved_id,
-                        "output": openai_responses_tool_result_output(content),
-                    }))
-                },
-                _ => None,
-            })
-            .collect(),
-        LlmRole::System => Vec::new(),
+                    items.push(ResponsesInputItem::FunctionCallOutput {
+                        kind: "function_call_output",
+                        call_id: resolved_id,
+                        output: openai_responses_tool_result_output(content),
+                    });
+                }
+            }
+        },
+        LlmRole::System => {},
     }
 }
 
-fn responses_message_content(content: &[LlmContent], input: bool) -> serde_json::Value {
-    serde_json::Value::Array(
-        content
-            .iter()
-            .filter_map(|p| match p {
-                LlmContent::Text { text } => {
-                    let kind = if input { "input_text" } else { "output_text" };
-                    Some(serde_json::json!({"type": kind, "text": text}))
-                },
-                LlmContent::Image {
-                    source: astrcode_core::blob::InlineOrBlob::Inline(base64),
-                    media_type,
-                    ..
-                } if input => Some(serde_json::json!({
-                    "type": "input_image",
-                    "image_url": format!("data:{};base64,{}", media_type, base64)
-                })),
-                LlmContent::Image {
-                    source: astrcode_core::blob::InlineOrBlob::Blob(blob),
-                    ..
-                }
-                | LlmContent::Attachment { blob, .. }
-                    if input =>
-                {
-                    Some(serde_json::json!({
-                        "type": "input_text",
-                        "text": format!("[unhydrated blob: {}]", blob.blob_id)
-                    }))
-                },
-                _ => None,
-            })
-            .collect(),
-    )
-}
-
-fn tool_call_arguments_text(arguments: &serde_json::Value, raw_arguments: Option<&str>) -> String {
-    raw_arguments.map_or_else(|| arguments.to_string(), str::to_owned)
-}
-
 // ─── Prompt cache 辅助 ─────────────────────────────────────────────────
-
-pub(crate) fn system_text(messages: &[Arc<LlmMessage>]) -> String {
-    LlmContent::join_text(
-        messages
-            .iter()
-            .filter(|message| message.role == LlmRole::System)
-            .flat_map(|message| &message.content),
-        "\n\n",
-    )
-}
 
 pub(crate) fn prompt_cache_retention_wire_value(
     api_mode: OpenAiApiMode,
@@ -318,7 +509,7 @@ mod tests {
         tool::{ToolDefinition, ToolOrigin},
     };
 
-    use super::{chat_message_to_json, responses_input_items, responses_tools_json, tools_to_json};
+    use super::{ChatToolsWire, ResponsesToolsWire, chat_message_wire, push_responses_input_items};
 
     fn strict_tool(strict: bool) -> ToolDefinition {
         ToolDefinition {
@@ -339,32 +530,62 @@ mod tests {
     fn serializes_strict_at_each_openai_wire_location() {
         let cases = [
             (
-                tools_to_json(&[strict_tool(true)], true),
+                serde_json::to_value(ChatToolsWire {
+                    tools: &[strict_tool(true)],
+                    supports_strict_tool_use: true,
+                    canonical: false,
+                })
+                .unwrap(),
                 "/0/function/strict",
                 Some(true),
             ),
             (
-                tools_to_json(&[strict_tool(true)], false),
+                serde_json::to_value(ChatToolsWire {
+                    tools: &[strict_tool(true)],
+                    supports_strict_tool_use: false,
+                    canonical: false,
+                })
+                .unwrap(),
                 "/0/function/strict",
                 None,
             ),
             (
-                tools_to_json(&[strict_tool(false)], true),
+                serde_json::to_value(ChatToolsWire {
+                    tools: &[strict_tool(false)],
+                    supports_strict_tool_use: true,
+                    canonical: false,
+                })
+                .unwrap(),
                 "/0/function/strict",
                 None,
             ),
             (
-                responses_tools_json(&[strict_tool(true)], true),
+                serde_json::to_value(ResponsesToolsWire {
+                    tools: &[strict_tool(true)],
+                    supports_strict_tool_use: true,
+                    canonical: false,
+                })
+                .unwrap(),
                 "/0/strict",
                 Some(true),
             ),
             (
-                responses_tools_json(&[strict_tool(true)], false),
+                serde_json::to_value(ResponsesToolsWire {
+                    tools: &[strict_tool(true)],
+                    supports_strict_tool_use: false,
+                    canonical: false,
+                })
+                .unwrap(),
                 "/0/strict",
                 Some(false),
             ),
             (
-                responses_tools_json(&[strict_tool(false)], true),
+                serde_json::to_value(ResponsesToolsWire {
+                    tools: &[strict_tool(false)],
+                    supports_strict_tool_use: true,
+                    canonical: false,
+                })
+                .unwrap(),
                 "/0/strict",
                 Some(false),
             ),
@@ -400,7 +621,11 @@ mod tests {
             reasoning_content: Some("private reasoning".into()),
         };
 
-        let value = chat_message_to_json(&message, &mut ProviderCallIdResolver::new());
+        let value = serde_json::to_value(chat_message_wire(
+            &message,
+            &mut ProviderCallIdResolver::new(),
+        ))
+        .unwrap();
 
         assert_eq!(value["role"], "assistant");
         assert_eq!(value["content"], "checking");
@@ -433,8 +658,18 @@ mod tests {
             reasoning_content: None,
         };
 
-        let chat = chat_message_to_json(&message, &mut ProviderCallIdResolver::new());
-        let responses = responses_input_items(&message, &mut ProviderCallIdResolver::new());
+        let chat = serde_json::to_value(chat_message_wire(
+            &message,
+            &mut ProviderCallIdResolver::new(),
+        ))
+        .unwrap();
+        let mut responses_items = Vec::new();
+        push_responses_input_items(
+            &mut responses_items,
+            &message,
+            &mut ProviderCallIdResolver::new(),
+        );
+        let responses = serde_json::to_value(responses_items).unwrap();
 
         assert_eq!(chat["tool_calls"][0]["function"]["arguments"], raw);
         assert_eq!(responses[0]["arguments"], raw);

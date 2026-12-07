@@ -29,6 +29,15 @@ use crate::{
     turn_stages::TurnState,
 };
 
+pub(crate) enum AutoCompactionDecision {
+    Compact(CompactionPlan),
+    /// 未触发自动压缩；若规划阶段已计算过 sticky micro-compact 剪枝结果，直接透传给
+    /// `prepare_provider_history` 复用，避免同一 step 重复扫描剪枝。
+    Skip {
+        effective_messages: Option<Vec<Arc<LlmMessage>>>,
+    },
+}
+
 pub(crate) struct CompactionPlan {
     strategy: CompactStrategy,
     keep_recent_turns_override: Option<usize>,
@@ -58,17 +67,21 @@ pub(crate) struct CompactionHost<'a> {
 pub(crate) async fn plan_auto_compaction(
     host: &CompactionHost<'_>,
     snapshot: &ContextSnapshot,
-    tools: &[ToolDefinition],
+    tools: &Arc<[ToolDefinition]>,
     tools_tokens: usize,
-) -> Option<CompactionPlan> {
+) -> AutoCompactionDecision {
     if !host.context_settings.auto_compact_enabled {
-        return None;
+        return AutoCompactionDecision::Skip {
+            effective_messages: None,
+        };
     }
     if !can_compact_messages(
         &snapshot.messages,
         host.context_settings.compact_keep_recent_turns,
     ) {
-        return None;
+        return AutoCompactionDecision::Skip {
+            effective_messages: None,
+        };
     }
     let model_limits = host.llm.model_limits();
     let threshold_tokens = compact_threshold_tokens(
@@ -81,11 +94,12 @@ pub(crate) async fn plan_auto_compaction(
     // oversized tool results before invoking provider token counting or full LLM compaction.
     let policy = ToolResultPrunePolicy::default();
     let active_watermark = host.session.runtime().micro_compact_watermark();
-    let mut effective_messages = match active_watermark {
+    let (mut effective_messages, baseline_saved) = match active_watermark {
         Some(watermark) => {
-            prune_tool_results_before(&snapshot.messages, watermark, &policy).messages
+            let report = prune_tool_results_before(&snapshot.messages, watermark, &policy);
+            (report.messages, report.chars_saved)
         },
-        None => snapshot.messages.clone(),
+        None => (snapshot.messages.clone(), 0),
     };
     let mut estimated_input_tokens = estimate_effective_input_tokens(
         snapshot,
@@ -102,11 +116,6 @@ pub(crate) async fn plan_auto_compaction(
         )
         && active_watermark.is_none_or(|existing| cutoff > existing)
     {
-        let baseline_saved = active_watermark
-            .map(|existing| {
-                prune_tool_results_before(&snapshot.messages, existing, &policy).chars_saved
-            })
-            .unwrap_or(0);
         let candidate = prune_tool_results_before(&snapshot.messages, cutoff, &policy);
         let incremental_saved = candidate.chars_saved.saturating_sub(baseline_saved);
         if incremental_saved >= policy.min_savings_chars {
@@ -159,10 +168,12 @@ pub(crate) async fn plan_auto_compaction(
         },
     );
     if !threshold_met {
-        return None;
+        return AutoCompactionDecision::Skip {
+            effective_messages: Some(effective_messages),
+        };
     }
 
-    Some(CompactionPlan {
+    AutoCompactionDecision::Compact(CompactionPlan {
         strategy: CompactStrategy::Auto,
         keep_recent_turns_override: None,
         pre_tokens_hint: provider_input_tokens,
@@ -186,12 +197,12 @@ fn estimate_effective_input_tokens(
 pub(crate) async fn prepare_provider_history(
     host: &CompactionHost<'_>,
     initial_snapshot: ContextSnapshot,
-    plan: Option<CompactionPlan>,
-    tools: &[ToolDefinition],
-    deferred_catalog: &[ToolDefinition],
+    decision: AutoCompactionDecision,
+    tools: &Arc<[ToolDefinition]>,
+    deferred_catalog: &Arc<[ToolDefinition]>,
 ) -> Result<PreparedProviderHistory, TurnError> {
-    let snapshot = match plan {
-        Some(plan) => {
+    let (snapshot, precomputed_messages) = match decision {
+        AutoCompactionDecision::Compact(plan) => {
             let (snapshot, _) = run_compaction(
                 host,
                 initial_snapshot.messages.clone(),
@@ -200,23 +211,28 @@ pub(crate) async fn prepare_provider_history(
                 deferred_catalog,
             )
             .await?;
-            snapshot
+            (snapshot, None)
         },
-        None => initial_snapshot,
+        AutoCompactionDecision::Skip { effective_messages } => {
+            (initial_snapshot, effective_messages)
+        },
     };
 
-    // 仅做 provider 可见消息规范化；若 session 启用了 sticky micro-compact watermark，
-    // 在出站投影上确定性剪枝对应前缀，不改写 durable 事件流。
-    let effective_messages = match host.session.runtime().micro_compact_watermark() {
-        Some(watermark) => {
-            prune_tool_results_before(
-                &snapshot.messages,
-                watermark,
-                &ToolResultPrunePolicy::default(),
-            )
-            .messages
+    // 仅做 provider 可见消息规范化；若规划阶段已应用 sticky micro-compact watermark 则直接复用，
+    // 避免同一 step 重复扫描剪枝。
+    let effective_messages = match precomputed_messages {
+        Some(messages) => messages,
+        None => match host.session.runtime().micro_compact_watermark() {
+            Some(watermark) => {
+                prune_tool_results_before(
+                    &snapshot.messages,
+                    watermark,
+                    &ToolResultPrunePolicy::default(),
+                )
+                .messages
+            },
+            None => snapshot.messages.clone(),
         },
-        None => snapshot.messages.clone(),
     };
     let messages = provider_visible_shared_messages(effective_messages);
 
@@ -276,7 +292,8 @@ pub(crate) async fn run_reactive_compaction(
         return Ok(false);
     }
 
-    let tools = state.visible_tools();
+    let tools = state.visible_tools_shared();
+    let deferred_catalog = state.deferred_catalog_shared();
     let (_, outcome) = run_compaction(
         host,
         snapshot.messages.clone(),
@@ -285,8 +302,8 @@ pub(crate) async fn run_reactive_compaction(
             keep_recent_turns_override,
             pre_tokens_hint: None,
         },
-        tools,
-        state.deferred_catalog(),
+        &tools,
+        &deferred_catalog,
     )
     .await?;
     if let CompactionOutcome::NotCommitted { reason } = &outcome {
@@ -299,8 +316,8 @@ async fn run_compaction(
     host: &CompactionHost<'_>,
     probe_messages: Vec<Arc<LlmMessage>>,
     plan: CompactionPlan,
-    tools: &[ToolDefinition],
-    deferred_catalog: &[ToolDefinition],
+    tools: &Arc<[ToolDefinition]>,
+    deferred_catalog: &Arc<[ToolDefinition]>,
 ) -> Result<(ContextSnapshot, CompactionOutcome), TurnError> {
     let CompactionPlan {
         strategy,
@@ -320,8 +337,8 @@ async fn run_compaction(
         extension_runner: host.extension_runner,
         hook_call: host.hook_call.clone(),
         pre_hook_messages: probe_messages,
-        tools,
-        deferred_catalog,
+        tools: Arc::clone(tools),
+        deferred_catalog: Arc::clone(deferred_catalog),
         strategy,
         keep_recent_turns_override,
         use_llm,

@@ -1,6 +1,11 @@
 //! Session-owned process handles.
 
-use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use astrcode_extension_sdk::{
     host::{
@@ -40,10 +45,17 @@ enum ProcessTermination {
     Cancelled,
 }
 
+pub(super) fn into_utf8_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
+}
+
 #[derive(Default)]
 struct IncrementalOutput {
     head: Vec<u8>,
-    tail: Vec<u8>,
+    tail: VecDeque<u8>,
     dropped_bytes: usize,
 }
 
@@ -67,12 +79,23 @@ impl IncrementalOutput {
     }
 
     fn append_tail(&mut self, chunk: &[u8]) {
-        self.tail.extend_from_slice(chunk);
-        if self.tail.len() > TAIL_BUFFER_BYTES {
-            let overflow = self.tail.len() - TAIL_BUFFER_BYTES;
+        if chunk.len() >= TAIL_BUFFER_BYTES {
+            let excess = chunk.len() - TAIL_BUFFER_BYTES;
+            self.dropped_bytes = self
+                .dropped_bytes
+                .saturating_add(self.tail.len())
+                .saturating_add(excess);
+            self.tail.clear();
+            self.tail.extend(&chunk[excess..]);
+            return;
+        }
+        let total = self.tail.len().saturating_add(chunk.len());
+        if total > TAIL_BUFFER_BYTES {
+            let overflow = total - TAIL_BUFFER_BYTES;
             self.tail.drain(..overflow);
             self.dropped_bytes = self.dropped_bytes.saturating_add(overflow);
         }
+        self.tail.extend(chunk);
     }
 
     fn take(&mut self, retain_incomplete_utf8: bool) -> (String, usize) {
@@ -81,25 +104,30 @@ impl IncrementalOutput {
         let dropped = std::mem::take(&mut self.dropped_bytes);
 
         if retain_incomplete_utf8 {
-            let trailing = if !tail.is_empty() {
-                incomplete_utf8_start(&tail).map(|start| tail.split_off(start))
-            } else {
-                incomplete_utf8_start(&head).map(|start| head.split_off(start))
-            };
-            if let Some(trailing) = trailing {
-                self.head = trailing;
+            if !tail.is_empty() {
+                let tail_slice = tail.make_contiguous();
+                if let Some(start) = incomplete_utf8_start(tail_slice) {
+                    self.head.extend_from_slice(&tail_slice[start..]);
+                    tail.truncate(start);
+                }
+            } else if let Some(start) = incomplete_utf8_start(&head) {
+                self.head = head.split_off(start);
             }
         }
 
         if dropped == 0 {
-            head.extend_from_slice(&tail);
-            return (String::from_utf8_lossy(&head).into_owned(), 0);
+            let (first, second) = tail.as_slices();
+            head.reserve(first.len() + second.len());
+            head.extend_from_slice(first);
+            head.extend_from_slice(second);
+            return (into_utf8_lossy(head), 0);
         }
 
+        let tail_slice = tail.make_contiguous();
         let head_clean_len = incomplete_utf8_start(&head).unwrap_or(head.len());
-        let tail_start = leading_utf8_continuation_bytes(&tail);
+        let tail_start = leading_utf8_continuation_bytes(tail_slice);
         let head_text = String::from_utf8_lossy(&head[..head_clean_len]);
-        let tail_text = String::from_utf8_lossy(&tail[tail_start..]);
+        let tail_text = String::from_utf8_lossy(&tail_slice[tail_start..]);
         let total_dropped = dropped
             .saturating_add(head.len() - head_clean_len)
             .saturating_add(tail_start);

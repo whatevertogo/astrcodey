@@ -61,7 +61,7 @@ impl EventPublisher for SessionScopedEventPublisher {
     ) -> Result<EventDeliveryReceipt, EventSendError> {
         match payload {
             EventPayload::Durable(payload) => {
-                let stored = self
+                let receipt = self
                     .event_sink
                     .append(
                         self.store.clone(),
@@ -70,8 +70,8 @@ impl EventPublisher for SessionScopedEventPublisher {
                     .await
                     .map_err(map_event_publish_error)?;
                 Ok(EventDeliveryReceipt::Persisted {
-                    event_id: stored.id.clone(),
-                    seq: stored.seq,
+                    event_id: receipt.id,
+                    seq: receipt.seq,
                 })
             },
             EventPayload::Live(payload) => {

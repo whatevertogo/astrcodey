@@ -110,7 +110,7 @@ impl SessionGroup {
         };
         Ok(SessionHistorySnapshotOutput {
             lifecycle,
-            read_model: session_inspect::read_model_dto((*model).clone()),
+            read_model: session_inspect::read_model_dto(&model),
         })
     }
 

@@ -4,6 +4,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use arc_swap::ArcSwap;
 use astrcode_core::{
     event::{
         AssistantDelta, CustomEventAudience, DurableEventPayload, Event, EventPayload,
@@ -36,7 +37,7 @@ pub enum RuntimeNotification {
     Event(Arc<Event>),
     SessionResumed {
         session_id: SessionId,
-        state: Box<SessionReadModel>,
+        state: Arc<SessionReadModel>,
     },
     ExtensionCommandResult {
         command_name: String,
@@ -88,10 +89,10 @@ pub struct RuntimeEventBus {
     conversation_events: Mutex<HashMap<SessionId, broadcast::Sender<Arc<Event>>>>,
     session_routes: Mutex<HashMap<SessionId, SessionRoute>>,
     streaming: Mutex<HashMap<SessionId, Arc<Mutex<StreamingState>>>>,
-    downstream_observers: Mutex<Vec<Arc<dyn SessionEventObserver>>>,
-    notification_listeners: Mutex<Vec<NotificationListener>>,
-    all_notifications: broadcast::Sender<RuntimeNotification>,
-    global_notifications: broadcast::Sender<RuntimeNotification>,
+    downstream_observers: ArcSwap<Vec<Arc<dyn SessionEventObserver>>>,
+    notification_listeners: ArcSwap<Vec<NotificationListener>>,
+    all_notifications: broadcast::Sender<Arc<RuntimeNotification>>,
+    global_notifications: broadcast::Sender<Arc<RuntimeNotification>>,
 }
 
 impl RuntimeEventBus {
@@ -104,26 +105,30 @@ impl RuntimeEventBus {
             conversation_events: Mutex::new(HashMap::new()),
             session_routes: Mutex::new(HashMap::new()),
             streaming: Mutex::new(HashMap::new()),
-            downstream_observers: Mutex::new(Vec::new()),
-            notification_listeners: Mutex::new(Vec::new()),
+            downstream_observers: ArcSwap::from_pointee(Vec::new()),
+            notification_listeners: ArcSwap::from_pointee(Vec::new()),
             all_notifications,
             global_notifications,
         }
     }
 
     /// Subscribe to the complete process-wide notification stream (including session events).
-    pub fn subscribe_all_notifications(&self) -> broadcast::Receiver<RuntimeNotification> {
+    pub fn subscribe_all_notifications(&self) -> broadcast::Receiver<Arc<RuntimeNotification>> {
         self.all_notifications.subscribe()
     }
 
     /// Subscribe only to global notifications (status updates, registry changes, global custom
     /// events).
-    pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<RuntimeNotification> {
+    pub fn subscribe_global_notifications(&self) -> broadcast::Receiver<Arc<RuntimeNotification>> {
         self.global_notifications.subscribe()
     }
 
     pub(crate) fn add_observer(&self, observer: Arc<dyn SessionEventObserver>) {
-        self.downstream_observers.lock().push(observer);
+        self.downstream_observers.rcu(|current| {
+            let mut next = (**current).clone();
+            next.push(Arc::clone(&observer));
+            next
+        });
     }
 
     /// Registers a synchronous callback invoked inline whenever a [`RuntimeNotification`] is
@@ -132,7 +137,12 @@ impl RuntimeEventBus {
         &self,
         listener: impl Fn(&RuntimeNotification) + Send + Sync + 'static,
     ) {
-        self.notification_listeners.lock().push(Arc::new(listener));
+        let listener: NotificationListener = Arc::new(listener);
+        self.notification_listeners.rcu(|current| {
+            let mut next = (**current).clone();
+            next.push(Arc::clone(&listener));
+            next
+        });
     }
 
     pub fn subscribe_conversation_events(
@@ -166,17 +176,17 @@ impl RuntimeEventBus {
         }
     }
 
-    pub fn send_session_resumed(&self, state: &SessionReadModel) {
-        let listeners = self.notification_listeners.lock().clone();
+    pub fn send_session_resumed(&self, state: Arc<SessionReadModel>) {
+        let listeners = self.notification_listeners.load();
         let has_channels = self.global_notifications.receiver_count() > 0
             || self.all_notifications.receiver_count() > 0;
         if listeners.is_empty() && !has_channels {
             return;
         }
-        let notification = RuntimeNotification::SessionResumed {
+        let notification = Arc::new(RuntimeNotification::SessionResumed {
             session_id: state.identity.session_id.clone(),
-            state: Box::new(state.clone()),
-        };
+            state,
+        });
         notify_listeners(&listeners, &notification);
         self.broadcast_notification(notification);
     }
@@ -206,7 +216,8 @@ impl RuntimeEventBus {
         match notification {
             RuntimeNotification::Event(event) => self.publish_event(event),
             notification => {
-                let listeners = self.notification_listeners.lock().clone();
+                let listeners = self.notification_listeners.load();
+                let notification = Arc::new(notification);
                 notify_listeners(&listeners, &notification);
                 self.broadcast_notification(notification);
             },
@@ -214,14 +225,14 @@ impl RuntimeEventBus {
     }
 
     pub fn publish_event(&self, event: Arc<Event>) {
-        let route = self.resolve_and_remember_event_route(&event);
+        let forward_root = self.resolve_and_remember_event_route(&event);
         self.update_streaming_snapshot(&event);
         self.send_to_existing_conversation_fanout(&event.session_id, Arc::clone(&event));
-        if route.root_session_id() != &event.session_id && route.forwards_to_root(&event.payload) {
-            self.send_to_existing_conversation_fanout(route.root_session_id(), Arc::clone(&event));
+        if let Some(root_session_id) = forward_root {
+            self.send_to_existing_conversation_fanout(&root_session_id, Arc::clone(&event));
         }
 
-        let listeners = self.notification_listeners.lock().clone();
+        let listeners = self.notification_listeners.load();
         let send_global = self.global_notifications.receiver_count() > 0;
         let send_all = self.all_notifications.receiver_count() > 0;
         if (!listeners.is_empty() || send_global)
@@ -229,25 +240,28 @@ impl RuntimeEventBus {
         {
             notify_listeners(&listeners, &global);
             if send_global {
-                let _ = self.global_notifications.send(global);
+                let _ = self.global_notifications.send(Arc::new(global));
             }
         }
         if !listeners.is_empty() || send_all {
-            let event_notification = RuntimeNotification::Event(Arc::clone(&event));
-            notify_listeners(&listeners, &event_notification);
             if send_all {
+                let event_notification = Arc::new(RuntimeNotification::Event(Arc::clone(&event)));
+                notify_listeners(&listeners, &event_notification);
                 let _ = self.all_notifications.send(event_notification);
+            } else {
+                let event_notification = RuntimeNotification::Event(Arc::clone(&event));
+                notify_listeners(&listeners, &event_notification);
             }
         }
 
-        let observers = self.downstream_observers.lock().clone();
-        for observer in observers {
+        let observers = self.downstream_observers.load();
+        for observer in observers.iter() {
             observer.publish(Arc::clone(&event));
         }
     }
 
-    fn broadcast_notification(&self, notification: RuntimeNotification) {
-        match notification {
+    fn broadcast_notification(&self, notification: Arc<RuntimeNotification>) {
+        match notification.as_ref() {
             RuntimeNotification::Event(_) => {
                 if self.all_notifications.receiver_count() > 0 {
                     let _ = self.all_notifications.send(notification);
@@ -265,7 +279,7 @@ impl RuntimeEventBus {
                 let send_global = self.global_notifications.receiver_count() > 0;
                 let send_all = self.all_notifications.receiver_count() > 0;
                 if send_global && send_all {
-                    let _ = self.global_notifications.send(notification.clone());
+                    let _ = self.global_notifications.send(Arc::clone(&notification));
                     let _ = self.all_notifications.send(notification);
                 } else if send_global {
                     let _ = self.global_notifications.send(notification);
@@ -319,7 +333,7 @@ impl RuntimeEventBus {
         }
     }
 
-    fn resolve_and_remember_event_route(&self, event: &Event) -> SessionRoute {
+    fn resolve_and_remember_event_route(&self, event: &Event) -> Option<SessionId> {
         let mut routes = self.session_routes.lock();
         match &event.payload {
             EventPayload::Durable(DurableEventPayload::SessionStarted(started)) => {
@@ -333,33 +347,44 @@ impl RuntimeEventBus {
                         SessionRoute::AgentChild(root_id)
                     },
                 };
-                routes.insert(event.session_id.clone(), route.clone());
-                route
+                let forward_root = (route.root_session_id() != &event.session_id
+                    && route.forwards_to_root(&event.payload))
+                .then(|| route.root_session_id().clone());
+                routes.insert(event.session_id.clone(), route);
+                forward_root
             },
             EventPayload::Durable(DurableEventPayload::AgentSessionSpawned {
                 child_session_id,
                 ..
             }) => {
-                let route = if let Some(existing) = routes.get(&event.session_id) {
-                    existing.clone()
+                let root_id = if let Some(existing) = routes.get(&event.session_id) {
+                    existing.root_session_id().clone()
                 } else {
                     let route = SessionRoute::Conversation(event.session_id.clone());
-                    routes.insert(event.session_id.clone(), route.clone());
-                    route
+                    routes.insert(event.session_id.clone(), route);
+                    event.session_id.clone()
                 };
-                routes.insert(
-                    child_session_id.clone(),
-                    SessionRoute::AgentChild(route.root_session_id().clone()),
-                );
-                route
+                routes.insert(child_session_id.clone(), SessionRoute::AgentChild(root_id));
+                None
             },
             _ => {
                 if let Some(existing) = routes.get(&event.session_id) {
-                    return existing.clone();
+                    return match existing {
+                        SessionRoute::Conversation(_) => None,
+                        SessionRoute::AgentChild(root_id)
+                            if root_id != &event.session_id
+                                && existing.forwards_to_root(&event.payload) =>
+                        {
+                            Some(root_id.clone())
+                        },
+                        SessionRoute::AgentChild(_) => None,
+                    };
                 }
-                let route = SessionRoute::Conversation(event.session_id.clone());
-                routes.insert(event.session_id.clone(), route.clone());
-                route
+                routes.insert(
+                    event.session_id.clone(),
+                    SessionRoute::Conversation(event.session_id.clone()),
+                );
+                None
             },
         }
     }
@@ -613,7 +638,7 @@ mod tests {
             seen_clone.lock().push(notification.clone());
         });
 
-        bus.send_session_resumed(&session_read_model("session-1"));
+        bus.send_session_resumed(Arc::new(session_read_model("session-1")));
         bus.send_status_item_update("mode".into(), "plan".into());
         bus.send_extension_command_result("review".into(), "done".into(), false);
         bus.notify_extension_registry_changed();
@@ -790,18 +815,18 @@ mod tests {
 
         bus.publish_event(turn_started(&session_id));
         assert!(matches!(
-            all_rx.try_recv(),
+            all_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::Event(ev)) if ev.session_id == session_id
         ));
         assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
 
         bus.send_status_item_update("mode".into(), "plan".into());
         assert!(matches!(
-            all_rx.try_recv(),
+            all_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::StatusItemUpdate { id, text }) if id == "mode" && text == "plan"
         ));
         assert!(matches!(
-            global_rx.try_recv(),
+            global_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::StatusItemUpdate { id, text }) if id == "mode" && text == "plan"
         ));
 
@@ -820,18 +845,18 @@ mod tests {
         // `all_notifications` receives the raw event; `global_notifications` receives
         // GlobalCustomEvent.
         assert!(matches!(
-            all_rx.try_recv(),
+            all_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::Event(ev)) if ev.session_id == session_id
         ));
         assert!(matches!(all_rx.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(
-            global_rx.try_recv(),
+            global_rx.try_recv().as_deref(),
             Ok(RuntimeNotification::GlobalCustomEvent {
                 session_id: sid,
                 extension_id,
                 event_type,
                 ..
-            }) if sid == session_id && extension_id == "questions" && event_type == "question.pending"
+            }) if *sid == session_id && extension_id == "questions" && event_type == "question.pending"
         ));
     }
 }

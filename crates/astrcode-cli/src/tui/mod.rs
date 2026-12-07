@@ -98,7 +98,7 @@ async fn run_tui_loop(
     // Initial draw
     let panel = build_panel(&app, &theme);
     terminal.draw_frame(|frame| {
-        render_panel(frame, &panel);
+        render_panel(frame, panel);
     })?;
 
     let commands = runtime.session_commands().await.map_err(io_error)?;
@@ -161,10 +161,9 @@ async fn run_tui_loop(
                 for ctrl in app.stream_states.values_mut() {
                     let output = run_commit_tick(&mut chunking_policy, Some(ctrl), now);
                     for line in output.lines {
-                        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                         app.scrollback_queue.push(
                             store::transcript::ScrollbackEntry::AssistantStreamText {
-                                text,
+                                text: line_into_string(line),
                             },
                         );
                     }
@@ -210,7 +209,7 @@ async fn run_tui_loop(
             let panel = build_panel(&app, &theme);
             let panel_height = panel_total_height(&panel);
             terminal.draw_frame_with_height(panel_height, |frame| {
-                render_panel(frame, &panel);
+                render_panel(frame, panel);
             })?;
         }
     }
@@ -466,29 +465,38 @@ async fn handle_key(
 }
 
 async fn accept_slash_selection(app: &mut App, commands: &SessionCommandService) -> io::Result<()> {
-    let available = slash::filtered(&app.slash_filter, &app.extension_commands);
-    let Some(spec) = available
-        .get(app.slash_selected.min(available.len().saturating_sub(1)))
-        .cloned()
-    else {
+    let selection = {
+        let available = slash::filtered(&app.slash_filter, &app.extension_commands);
+        available
+            .get(app.slash_selected.min(available.len().saturating_sub(1)))
+            .map(|spec| {
+                let cmd_name = spec
+                    .usage
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&spec.usage)
+                    .to_string();
+                (cmd_name, spec.needs_argument)
+            })
+    };
+    let Some((cmd_name, needs_argument)) = selection else {
         app.close_slash();
         return Ok(());
     };
 
-    let cmd_name = spec.usage.split_whitespace().next().unwrap_or(&spec.usage);
     let argument = app
         .input_text()
         .split_once(char::is_whitespace)
         .map(|(_, rest)| rest.trim())
         .unwrap_or("");
 
-    if spec.needs_argument && argument.is_empty() {
+    if needs_argument && argument.is_empty() {
         app.set_input(format!("{cmd_name} "));
         return Ok(());
     }
 
     let full_input = if argument.is_empty() {
-        cmd_name.to_string()
+        cmd_name
     } else {
         format!("{cmd_name} {argument}")
     };
@@ -497,14 +505,15 @@ async fn accept_slash_selection(app: &mut App, commands: &SessionCommandService)
 }
 
 fn complete_slash_selection(app: &mut App) {
-    let commands = slash::filtered(&app.slash_filter, &app.extension_commands);
-    let Some(spec) = commands
-        .get(app.slash_selected.min(commands.len().saturating_sub(1)))
-        .cloned()
-    else {
-        return;
+    let command_line = {
+        let commands = slash::filtered(&app.slash_filter, &app.extension_commands);
+        commands
+            .get(app.slash_selected.min(commands.len().saturating_sub(1)))
+            .map(|spec| slash::command_line_for(spec))
     };
-    app.set_input(slash::command_line_for(&spec));
+    if let Some(command_line) = command_line {
+        app.set_input(command_line);
+    }
 }
 
 async fn submit_current_input(app: &mut App, commands: &SessionCommandService) -> io::Result<()> {
@@ -1044,13 +1053,13 @@ fn build_panel(app: &App, theme: &Theme) -> Panel {
         "Enter send · /help"
     };
     // 拼接插件注册的状态栏项（按 key 字母序，排除空值）
-    let extension_status: String = app
-        .status_items
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(_, v)| v.as_str())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let mut extension_status = String::new();
+    for value in app.status_items.values().filter(|v| !v.is_empty()) {
+        if !extension_status.is_empty() {
+            extension_status.push_str(" · ");
+        }
+        extension_status.push_str(value);
+    }
     let footer_text = if extension_status.is_empty() {
         format!("  {model} · {cwd} · {session}   {hints}")
     } else {
@@ -1079,7 +1088,7 @@ fn panel_total_height(panel: &Panel) -> u16 {
     attachments + composer + slash + status + footer
 }
 
-fn render_panel(frame: &mut custom_terminal::Frame<'_>, panel: &Panel) {
+fn render_panel(frame: &mut custom_terminal::Frame<'_>, panel: Panel) {
     use ratatui::{
         layout::{Constraint, Direction, Layout},
         text::Text,
@@ -1111,13 +1120,13 @@ fn render_panel(frame: &mut custom_terminal::Frame<'_>, panel: &Panel) {
 
     let mut section = 0usize;
     if attachment_height > 0 {
-        let attachment_text = Text::from(panel.attachment_lines.clone());
+        let attachment_text = Text::from(panel.attachment_lines);
         frame.render_widget(Paragraph::new(attachment_text), layout[section]);
         section += 1;
     }
 
     // Composer
-    let text = Text::from(panel.composer_lines.clone());
+    let text = Text::from(panel.composer_lines);
     frame.render_widget(Paragraph::new(text), layout[section]);
 
     // Cursor position within the composer area.
@@ -1135,17 +1144,26 @@ fn render_panel(frame: &mut custom_terminal::Frame<'_>, panel: &Panel) {
 
     // Slash palette
     if !panel.slash_lines.is_empty() {
-        let slash_text = Text::from(panel.slash_lines.clone());
+        let slash_text = Text::from(panel.slash_lines);
         frame.render_widget(Paragraph::new(slash_text), layout[section]);
         section += 1;
     }
 
     // Status
-    frame.render_widget(Paragraph::new(panel.status_line.clone()), layout[section]);
+    frame.render_widget(Paragraph::new(panel.status_line), layout[section]);
     section += 1;
 
     // Footer
-    frame.render_widget(Paragraph::new(panel.footer_line.clone()), layout[section]);
+    frame.render_widget(Paragraph::new(panel.footer_line), layout[section]);
+}
+
+pub(crate) fn line_into_string(mut line: ratatui::text::Line<'static>) -> String {
+    if line.spans.len() == 1
+        && let Some(span) = line.spans.pop()
+    {
+        return span.content.into_owned();
+    }
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
 fn compact_path(path: &str) -> String {

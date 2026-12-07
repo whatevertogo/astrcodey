@@ -1817,17 +1817,16 @@ impl EventLog {
         }
         let path = self.shared.path.clone();
         let latest_seq = watermark.next_seq - 1;
+        let indexed_anchor = before_seq
+            .filter(|&before| before <= latest_seq)
+            .and_then(|before| self.shared.offsets.read().floor_offset(before));
         let seek_session = before_seq
             .is_some_and(|before| {
                 before <= latest_seq
-                    && latest_seq.saturating_sub(before) > max_events.max(64) as u64
+                    && (indexed_anchor.is_some()
+                        || latest_seq.saturating_sub(before) > max_events.max(64) as u64)
             })
             .then(|| self.session_id.clone());
-        let indexed_anchor = if seek_session.is_some() {
-            before_seq.and_then(|before| self.shared.offsets.read().floor_offset(before))
-        } else {
-            None
-        };
         spawn_blocking_storage("event log", move || {
             let _reader_guard = reader_guard;
             replay_events_before_at_path(

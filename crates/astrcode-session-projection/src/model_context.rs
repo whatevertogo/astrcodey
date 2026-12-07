@@ -151,10 +151,27 @@ fn validate_rewrite_fingerprint_against(
 
 pub(crate) fn apply_event(
     event: &StoredEvent,
-    system_prompt: &mut SessionSystemPrompt,
+    system_prompt: &mut Arc<SessionSystemPrompt>,
     context: &mut SessionModelContext,
 ) {
-    apply_provider_event(event, &mut system_prompt.text, &mut context.messages);
+    if let DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
+        text,
+        fingerprint,
+        extra_system_prompt,
+        source,
+    }) = &event.payload
+    {
+        let prompt = Arc::make_mut(system_prompt);
+        prompt.text.clone_from(text);
+        prompt.extra.clone_from(extra_system_prompt);
+        prompt.fingerprint.clone_from(fingerprint);
+        prompt.source = *source;
+        context.usage = None;
+        context.usage_deferred_tool_count = 0;
+        return;
+    }
+
+    apply_provider_messages_event(event, &mut context.messages);
 
     match &event.payload {
         DurableEventPayload::ModelIdChanged { .. }
@@ -187,18 +204,6 @@ pub(crate) fn apply_event(
                 0
             };
             context.prompt_locked = !messages.is_empty();
-        },
-        DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt {
-            fingerprint,
-            extra_system_prompt,
-            source,
-            ..
-        }) => {
-            system_prompt.extra = extra_system_prompt.clone();
-            system_prompt.fingerprint = fingerprint.clone();
-            system_prompt.source = *source;
-            context.usage = None;
-            context.usage_deferred_tool_count = 0;
         },
         DurableEventPayload::TranscriptRewritten {
             source_seq, reason, ..
@@ -252,11 +257,18 @@ fn apply_provider_event(
     system_prompt: &mut String,
     messages: &mut Vec<SequencedLlmMessage>,
 ) {
+    if let DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt { text, .. }) =
+        &event.payload
+    {
+        text.clone_into(system_prompt);
+        return;
+    }
+    apply_provider_messages_event(event, messages);
+}
+
+fn apply_provider_messages_event(event: &StoredEvent, messages: &mut Vec<SequencedLlmMessage>) {
     let event_seq = event.seq;
     match &event.payload {
-        DurableEventPayload::SystemPromptConfigured(PersistedSystemPrompt { text, .. }) => {
-            text.clone_into(system_prompt);
-        },
         DurableEventPayload::UserMessage {
             text, attachments, ..
         } => messages.push(SequencedLlmMessage::plain(
@@ -471,7 +483,33 @@ impl SessionModelContext {
     }
 
     pub(crate) fn has_tail_unanswered_tool_calls(&self) -> bool {
-        self.tail_unanswered_tool_call_iter().next().is_some()
+        self.tail_unanswered_tool_call_pairs().next().is_some()
+    }
+
+    pub(crate) fn has_tail_unanswered_tool_call(&self, target_call_id: &str) -> bool {
+        let Some((assistant_content, tail_tools)) = self.tail_tool_call_window() else {
+            return false;
+        };
+        let declared = assistant_content.iter().any(|content| {
+            matches!(content, LlmContent::ToolCall { call_id, .. } if call_id == target_call_id)
+        });
+        if !declared {
+            return false;
+        }
+        !tail_tools
+            .iter()
+            .flat_map(|message| &message.message.content)
+            .any(|content| {
+                matches!(
+                    content,
+                    LlmContent::ToolResult { tool_call_id, .. } if tool_call_id == target_call_id
+                )
+            })
+    }
+
+    pub(crate) fn tail_unanswered_call_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.tail_unanswered_tool_call_pairs()
+            .map(|(call_id, _)| call_id)
     }
 
     pub(crate) fn requested_tool_calls(
@@ -500,25 +538,43 @@ impl SessionModelContext {
     }
 
     pub(crate) fn tail_unanswered_tool_calls(&self) -> Vec<UnansweredToolCall> {
-        self.tail_unanswered_tool_call_iter().collect()
+        self.tail_unanswered_tool_call_pairs()
+            .map(|(call_id, name)| UnansweredToolCall {
+                call_id: call_id.to_owned(),
+                tool_name: name.to_owned(),
+            })
+            .collect()
     }
 
-    fn tail_unanswered_tool_call_iter(&self) -> impl Iterator<Item = UnansweredToolCall> + '_ {
-        let tail_split = self.messages.iter().rposition(|message| {
+    fn tail_tool_call_window(&self) -> Option<(&[LlmContent], &[SequencedLlmMessage])> {
+        let last_assistant_index = self.messages.iter().rposition(|message| {
             message.message.role == LlmRole::Assistant
                 && message
                     .message
                     .content
                     .iter()
                     .any(|content| matches!(content, LlmContent::ToolCall { .. }))
-        });
-        let (assistant_content, answered) = match tail_split {
-            Some(last_assistant_index)
-                if self.messages[last_assistant_index + 1..]
-                    .iter()
-                    .all(|message| message.message.role == LlmRole::Tool) =>
-            {
-                let answered: HashSet<&str> = self.messages[last_assistant_index + 1..]
+        })?;
+        let tail_tools = &self.messages[last_assistant_index + 1..];
+        if !tail_tools
+            .iter()
+            .all(|message| message.message.role == LlmRole::Tool)
+        {
+            return None;
+        }
+        Some((
+            self.messages[last_assistant_index]
+                .message
+                .content
+                .as_slice(),
+            tail_tools,
+        ))
+    }
+
+    fn tail_unanswered_tool_call_pairs(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        let (assistant_content, answered) = match self.tail_tool_call_window() {
+            Some((assistant_content, tail_tools)) => {
+                let answered: HashSet<&str> = tail_tools
                     .iter()
                     .flat_map(|message| &message.message.content)
                     .filter_map(|content| match content {
@@ -526,15 +582,9 @@ impl SessionModelContext {
                         _ => None,
                     })
                     .collect();
-                (
-                    self.messages[last_assistant_index]
-                        .message
-                        .content
-                        .as_slice(),
-                    answered,
-                )
+                (assistant_content, answered)
             },
-            _ => (&[][..], HashSet::new()),
+            None => (&[][..], HashSet::new()),
         };
         let mut seen = HashSet::new();
         assistant_content
@@ -543,10 +593,7 @@ impl SessionModelContext {
                 LlmContent::ToolCall { call_id, name, .. }
                     if !answered.contains(call_id.as_str()) && seen.insert(call_id.as_str()) =>
                 {
-                    Some(UnansweredToolCall {
-                        call_id: call_id.clone(),
-                        tool_name: name.clone(),
-                    })
+                    Some((call_id.as_str(), name.as_str()))
                 },
                 _ => None,
             })
@@ -555,6 +602,8 @@ impl SessionModelContext {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use astrcode_core::{
         event::{DurableEvent, DurableEventPayload, StoredEvent, SystemPromptSource},
         llm::LlmTokenUsage,
@@ -566,12 +615,12 @@ mod tests {
     #[test]
     fn usage_remains_anchored_to_covered_messages_until_context_identity_changes() {
         let session_id = SessionId::new("session-context-usage");
-        let mut system_prompt = SessionSystemPrompt {
+        let mut system_prompt = Arc::new(SessionSystemPrompt {
             text: "system".into(),
             extra: None,
             fingerprint: "fingerprint".into(),
             source: SystemPromptSource::Native,
-        };
+        });
         let mut context = SessionModelContext::default();
         let stored = |seq, payload| {
             StoredEvent::new(seq, DurableEvent::session(session_id.clone(), payload))
@@ -659,7 +708,7 @@ mod tests {
         struct Harness {
             sid: SessionId,
             seq: u64,
-            prompt: SessionSystemPrompt,
+            prompt: Arc<SessionSystemPrompt>,
             ctx: SessionModelContext,
         }
         impl Harness {
@@ -675,12 +724,12 @@ mod tests {
         let mut h = Harness {
             sid: SessionId::new("session-cache-projection"),
             seq: 0,
-            prompt: SessionSystemPrompt {
+            prompt: Arc::new(SessionSystemPrompt {
                 text: "system".into(),
                 extra: None,
                 fingerprint: "fp-1".into(),
                 source: SystemPromptSource::Native,
-            },
+            }),
             ctx: SessionModelContext::default(),
         };
 

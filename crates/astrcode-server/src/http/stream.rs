@@ -14,10 +14,7 @@ use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, Phase},
     types::SessionId,
 };
-use astrcode_protocol::http::{
-    ConversationBlockDto, ConversationCursorDto, ConversationDeltaDto,
-    ConversationStreamEnvelopeDto,
-};
+use astrcode_protocol::http::{ConversationBlockDto, ConversationDeltaDto};
 use astrcode_runtime::{RuntimeEventBus, RuntimeNotification};
 use astrcode_session_projection::AgentSessionStatus;
 use astrcode_storage::SessionBlobStore;
@@ -31,7 +28,7 @@ use axum::{
 use child_sessions::ChildSessionTracker;
 use futures_util::{StreamExt, stream};
 use replay::{ReplayedSettlements, parse_replay_cursor, replay_after_cursor};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -53,7 +50,7 @@ struct LiveStreamState {
     _event_bus: Arc<RuntimeEventBus>,
     blob_store: Option<Arc<dyn SessionBlobStore>>,
     event_rx: broadcast::Receiver<Arc<Event>>,
-    notification_rx: broadcast::Receiver<RuntimeNotification>,
+    notification_rx: broadcast::Receiver<Arc<RuntimeNotification>>,
     session_id: SessionId,
     /// 已有快照或 replay 覆盖的位置，live 阶段跳过 <= 该值的持久事件。
     replay_max_seq: Option<u64>,
@@ -67,13 +64,57 @@ struct LiveStreamState {
     /// 是否已完成初始 stale event 排水。
     drained: bool,
     child_sessions: ChildSessionTracker,
-    /// 本连接处理过的父会话持久位置。实时帧和子会话帧只沿用此值。
-    cursor: u64,
+    /// 本连接处理过的父会话持久位置及其十进制缓存，避免每帧实时 delta 重复格式化。
+    cursor: CachedCursor,
+}
+
+struct CachedCursor {
+    value: u64,
+    encoded: String,
+}
+
+impl CachedCursor {
+    fn new(value: u64) -> Self {
+        Self {
+            value,
+            encoded: value.to_string(),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.encoded
+    }
+
+    fn update(&mut self, seq: Option<u64>) {
+        if let Some(seq) = seq
+            && self.value != seq
+        {
+            self.value = seq;
+            self.encoded.clear();
+            let _ = std::fmt::Write::write_fmt(&mut self.encoded, format_args!("{seq}"));
+        }
+    }
+}
+
+/// 与 `ConversationStreamEnvelopeDto` 线缆格式完全一致的借用序列化视图，免去每帧拷贝
+/// `session_id`/`cursor`。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationStreamEnvelopeRef<'a> {
+    session_id: &'a str,
+    cursor: ConversationCursorRef<'a>,
+    delta: &'a ConversationDeltaDto,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationCursorRef<'a> {
+    value: &'a str,
 }
 
 enum LiveInput {
     Event(Arc<Event>),
-    Notification(Box<RuntimeNotification>),
+    Notification(Arc<RuntimeNotification>),
     Lagged,
 }
 
@@ -162,21 +203,23 @@ pub(in crate::http) async fn session_stream(
         .or(requested_seq);
     let replayed_settlements = ReplayedSettlements::new(&missed_events);
     let replay_session_id = session_id.clone();
-    let mut replay_cursor = requested_seq.unwrap_or(0);
+    let mut replay_cursor = CachedCursor::new(requested_seq.unwrap_or(0));
     let replay_stream = stream::iter(missed_events)
         .map(move |event| {
-            conversation_event_items(
+            let mut items = std::collections::VecDeque::new();
+            push_conversation_event_items(
+                &mut items,
                 &replay_session_id,
                 &mut replay_cursor,
                 event.seq,
                 event_to_replay_deltas(&event, has_messages),
-            )
+            );
+            items
         })
         .flat_map(stream::iter);
-    let replay_error_stream =
-        stream::iter(replay_error.then(|| {
-            conversation_sse_item(&session_id, 0, ConversationDeltaDto::RehydrateRequired)
-        }));
+    let replay_error_stream = stream::iter(replay_error.then(|| {
+        conversation_sse_item(&session_id, "0", &ConversationDeltaDto::RehydrateRequired)
+    }));
 
     let live_stream = stream::unfold(
         LiveStreamState {
@@ -191,7 +234,7 @@ pub(in crate::http) async fn session_stream(
             pending: std::collections::VecDeque::new(),
             has_messages,
             drained: false,
-            cursor: replay_max_seq.unwrap_or(0),
+            cursor: CachedCursor::new(replay_max_seq.unwrap_or(0)),
             child_sessions: child_session_tracker,
         },
         |mut state| async move {
@@ -213,17 +256,10 @@ pub(in crate::http) async fn session_stream(
             loop {
                 match recv_live_input(&mut state).await {
                     Some(input) => {
-                        let mut items: std::collections::VecDeque<_> =
-                            live_input_to_sse_items(&mut state, input).await.into();
-
-                        if items.is_empty() {
-                            continue;
+                        push_live_input_sse_items(&mut state, input).await;
+                        if let Some(first) = state.pending.pop_front() {
+                            return Some((first, state));
                         }
-                        let Some(first) = items.pop_front() else {
-                            continue;
-                        };
-                        state.pending = items;
-                        return Some((first, state));
                     },
                     None => return None,
                 }
@@ -263,7 +299,7 @@ async fn recv_live_input(state: &mut LiveStreamState) -> Option<LiveInput> {
             Err(broadcast::error::RecvError::Closed) => None,
         },
         notification = state.notification_rx.recv() => match notification {
-            Ok(notification) => Some(LiveInput::Notification(Box::new(notification))),
+            Ok(notification) => Some(LiveInput::Notification(notification)),
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(
                     session_id = %state.session_id,
@@ -322,12 +358,12 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
     }
     loop {
         match state.notification_rx.try_recv() {
-            Ok(notification) => match notification {
+            Ok(notification) => match notification.as_ref() {
                 RuntimeNotification::StatusItemUpdate { .. }
                 | RuntimeNotification::ExtensionRegistryChanged
                 | RuntimeNotification::ExtensionCommandResult { .. }
                 | RuntimeNotification::GlobalCustomEvent { .. } => {
-                    buffered.push(LiveInput::Notification(Box::new(notification)));
+                    buffered.push(LiveInput::Notification(notification));
                 },
                 _ => {},
             },
@@ -349,8 +385,7 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
         }
     }
     for input in buffered {
-        let items = live_input_to_sse_items(state, input).await;
-        state.pending.extend(items);
+        push_live_input_sse_items(state, input).await;
     }
 }
 
@@ -358,34 +393,36 @@ fn queue_lagged_rehydrate_and_close(state: &mut LiveStreamState) {
     state.pending.clear();
     state.pending.push_back(conversation_sse_item(
         &state.session_id,
-        state.cursor,
-        ConversationDeltaDto::RehydrateRequired,
+        state.cursor.as_str(),
+        &ConversationDeltaDto::RehydrateRequired,
     ));
     state.closing = true;
 }
 
-async fn live_input_to_sse_items(state: &mut LiveStreamState, input: LiveInput) -> Vec<SseItem> {
+async fn push_live_input_sse_items(state: &mut LiveStreamState, input: LiveInput) {
     match input {
-        LiveInput::Event(event) => event_to_sse_items(state, event).await,
-        LiveInput::Notification(notification) => notification_to_sse_items(state, *notification),
+        LiveInput::Event(event) => push_event_sse_items(state, event).await,
+        LiveInput::Notification(notification) => {
+            push_notification_sse_items(state, notification.as_ref());
+        },
         LiveInput::Lagged => {
             state.closing = true;
-            vec![conversation_sse_item(
+            state.pending.push_back(conversation_sse_item(
                 &state.session_id,
-                state.cursor,
-                ConversationDeltaDto::RehydrateRequired,
-            )]
+                state.cursor.as_str(),
+                &ConversationDeltaDto::RehydrateRequired,
+            ));
         },
     }
 }
 
-async fn event_to_sse_items(state: &mut LiveStreamState, event: Arc<Event>) -> Vec<SseItem> {
+async fn push_event_sse_items(state: &mut LiveStreamState, event: Arc<Event>) {
     match event.as_ref() {
         event if event.session_id == state.session_id => {
             if already_replayed(state.replay_max_seq, event.seq)
                 || state.replayed_settlements.contains(event)
             {
-                return Vec::new();
+                return;
             }
             if event_adds_message(event) {
                 state.has_messages = true;
@@ -399,38 +436,38 @@ async fn event_to_sse_items(state: &mut LiveStreamState, event: Arc<Event>) -> V
                 None => None,
             };
             let effective_event = hydrated.as_ref().unwrap_or(event);
-
-            conversation_event_items(
+            push_conversation_event_items(
+                &mut state.pending,
                 &state.session_id,
                 &mut state.cursor,
                 effective_event.seq,
                 event_to_deltas(effective_event, state.has_messages),
-            )
+            );
         },
         event => {
             let Some(delta) = state.child_sessions.project_event(event) else {
-                return Vec::new();
+                return;
             };
             // 子事件的 seq 属于子会话，不能用来更新父会话的 cursor
-            vec![conversation_sse_item(
+            state.pending.push_back(conversation_sse_item(
                 &state.session_id,
-                state.cursor,
-                delta,
-            )]
+                state.cursor.as_str(),
+                &delta,
+            ));
         },
     }
 }
 
-fn notification_to_sse_items(
-    state: &LiveStreamState,
-    notification: RuntimeNotification,
-) -> Vec<SseItem> {
+fn push_notification_sse_items(state: &mut LiveStreamState, notification: &RuntimeNotification) {
     let delta = match notification {
         RuntimeNotification::Event(_) | RuntimeNotification::SessionResumed { .. } => {
-            return Vec::new();
+            return;
         },
         RuntimeNotification::StatusItemUpdate { id, text } => {
-            ConversationDeltaDto::StatusItemUpdate { id, text }
+            ConversationDeltaDto::StatusItemUpdate {
+                id: id.clone(),
+                text: text.clone(),
+            }
         },
         RuntimeNotification::ExtensionRegistryChanged => {
             ConversationDeltaDto::ExtensionRegistryChanged
@@ -441,19 +478,19 @@ fn notification_to_sse_items(
             is_error,
         } => {
             let block_id = format!("cmd-{}", Uuid::new_v4());
-            let block = if is_error {
+            let block = if *is_error {
                 ConversationBlockDto::Error {
                     id: block_id,
                     message: if content.trim().is_empty() {
                         format!("/{command_name} failed")
                     } else {
-                        content
+                        content.clone()
                     },
                 }
             } else {
                 ConversationBlockDto::SystemNote {
                     id: block_id,
-                    text: content,
+                    text: content.clone(),
                 }
             };
             ConversationDeltaDto::AppendBlock { block }
@@ -465,23 +502,23 @@ fn notification_to_sse_items(
             schema_version,
             payload,
         } => {
-            if session_id == state.session_id {
-                return Vec::new();
+            if *session_id == state.session_id {
+                return;
             }
             ConversationDeltaDto::CustomEvent {
-                extension_id,
-                event_type,
-                schema_version,
-                payload,
+                extension_id: extension_id.clone(),
+                event_type: event_type.clone(),
+                schema_version: *schema_version,
+                payload: payload.clone(),
             }
         },
     };
 
-    vec![conversation_sse_item(
+    state.pending.push_back(conversation_sse_item(
         &state.session_id,
-        state.cursor,
-        delta,
-    )]
+        state.cursor.as_str(),
+        &delta,
+    ));
 }
 
 /// 事件是否已被 replay 阶段覆盖(durable 事件 seq 不超过 replay 已发送的最大 seq)。
@@ -500,42 +537,40 @@ fn event_adds_message(event: &Event) -> bool {
     )
 }
 
-fn conversation_event_items(
+fn push_conversation_event_items(
+    out: &mut std::collections::VecDeque<SseItem>,
     session_id: &SessionId,
-    cursor: &mut u64,
+    cursor: &mut CachedCursor,
     seq: Option<u64>,
     deltas: Vec<ConversationDeltaDto>,
-) -> Vec<SseItem> {
-    let previous_cursor = *cursor;
-    if let Some(seq) = seq {
-        *cursor = seq;
+) {
+    // A reconnect between deltas must replay the whole durable event, so only
+    // the final delta advances the cursor when a durable event fans out.
+    if deltas.len() > 1 && seq.is_some_and(|next| next != cursor.value) {
+        let mut iter = deltas.into_iter().peekable();
+        while let Some(delta) = iter.next() {
+            if iter.peek().is_none() {
+                cursor.update(seq);
+            }
+            out.push_back(conversation_sse_item(session_id, cursor.as_str(), &delta));
+        }
+        return;
     }
-    // A reconnect between deltas must replay the whole durable event.
-    let count = deltas.len();
-    deltas
-        .into_iter()
-        .enumerate()
-        .map(|(index, delta)| {
-            let frame_cursor = if index + 1 == count {
-                *cursor
-            } else {
-                previous_cursor
-            };
-            conversation_sse_item(session_id, frame_cursor, delta)
-        })
-        .collect()
+
+    cursor.update(seq);
+    for delta in &deltas {
+        out.push_back(conversation_sse_item(session_id, cursor.as_str(), delta));
+    }
 }
 
 fn conversation_sse_item(
     session_id: &SessionId,
-    cursor: u64,
-    delta: ConversationDeltaDto,
+    cursor: &str,
+    delta: &ConversationDeltaDto,
 ) -> SseItem {
-    Ok(sse_event(&ConversationStreamEnvelopeDto {
-        session_id: session_id.to_string(),
-        cursor: ConversationCursorDto {
-            value: cursor.to_string(),
-        },
+    Ok(sse_event(&ConversationStreamEnvelopeRef {
+        session_id: session_id.as_str(),
+        cursor: ConversationCursorRef { value: cursor },
         delta,
     }))
 }
@@ -563,7 +598,7 @@ mod tests {
     fn test_live_state(
         session_id: SessionId,
         event_rx: broadcast::Receiver<Arc<Event>>,
-        notification_rx: broadcast::Receiver<RuntimeNotification>,
+        notification_rx: broadcast::Receiver<Arc<RuntimeNotification>>,
         replay_max_seq: Option<u64>,
     ) -> LiveStreamState {
         LiveStreamState {
@@ -579,7 +614,7 @@ mod tests {
             has_messages: false,
             drained: replay_max_seq.is_none(),
             child_sessions: ChildSessionTracker::new(HashMap::new(), HashMap::new()),
-            cursor: replay_max_seq.unwrap_or(0),
+            cursor: CachedCursor::new(replay_max_seq.unwrap_or(0)),
         }
     }
 
@@ -603,11 +638,11 @@ mod tests {
 
         let mut state = test_live_state(session_id, event_rx, notification_rx, None);
         let input = recv_live_input(&mut state).await.expect("lagged signal");
-        let items = live_input_to_sse_items(&mut state, input).await;
+        push_live_input_sse_items(&mut state, input).await;
 
         assert!(state.closing);
-        assert_eq!(items.len(), 1);
-        let rendered = render_sse_items(items).await;
+        assert_eq!(state.pending.len(), 1);
+        let rendered = render_sse_items(std::mem::take(&mut state.pending)).await;
         assert!(rendered.contains("rehydrateRequired"), "{rendered}");
     }
 

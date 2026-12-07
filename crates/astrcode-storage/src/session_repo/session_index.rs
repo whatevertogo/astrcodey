@@ -253,6 +253,8 @@ fn collect_messages_search_text<'a>(
     buffer: &mut String,
     messages: impl Iterator<Item = &'a LlmMessage>,
 ) {
+    use astrcode_core::llm::LlmContent;
+
     for message in messages {
         if !matches!(message.role, LlmRole::User | LlmRole::Assistant) {
             continue;
@@ -260,8 +262,50 @@ fn collect_messages_search_text<'a>(
         if buffer.len() >= MAX_SEARCH_TEXT_BYTES {
             break;
         }
-        let piece = message.joined_display_text(" ");
-        push_search_snippet(buffer, &piece);
+        let mut wrote_in_message = false;
+        for content in &message.content {
+            if buffer.len() >= MAX_SEARCH_TEXT_BYTES {
+                break;
+            }
+            let owned;
+            let piece = match content {
+                LlmContent::Thinking { .. }
+                | LlmContent::RedactedThinking { .. }
+                | LlmContent::ToolReference { .. } => continue,
+                LlmContent::Text { text } => text.as_str(),
+                other => {
+                    owned = other.to_display_text();
+                    owned.as_str()
+                },
+            };
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let separator = if wrote_in_message {
+                Some(' ')
+            } else if !buffer.is_empty() {
+                Some('\n')
+            } else {
+                None
+            };
+            let separator_cost = usize::from(separator.is_some());
+            let allowed = MAX_SEARCH_TEXT_BYTES
+                .saturating_sub(buffer.len())
+                .saturating_sub(separator_cost);
+            if allowed == 0 {
+                break;
+            }
+            let snippet = utf8_prefix(trimmed, allowed);
+            if snippet.is_empty() {
+                continue;
+            }
+            if let Some(sep) = separator {
+                buffer.push(sep);
+            }
+            buffer.push_str(snippet);
+            wrote_in_message = true;
+        }
     }
 }
 

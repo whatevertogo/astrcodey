@@ -352,7 +352,7 @@ impl TurnLoop {
         let visible_tools = state.visible_tools_shared();
         let mut prepared = match timed_stage(
             "prepare",
-            self.prepare_stage(state, &visible_tools, publisher),
+            self.prepare_stage(state, visible_tools, publisher),
         )
         .await
         {
@@ -413,7 +413,6 @@ impl TurnLoop {
             ..
         } = response;
         let reasoning_content = non_empty_reasoning_content(reasoning_content);
-        let assistant_text_for_continue = text.clone();
         state
             .transcript
             .record_assistant_text(&text, reasoning_content, thinking_blocks);
@@ -440,7 +439,7 @@ impl TurnLoop {
         .await?;
 
         if self
-            .should_continue_after_stop(&assistant_text_for_continue, finish_reason.as_str(), state)
+            .should_continue_after_stop(&text, finish_reason.as_str(), state)
             .await?
         {
             return Ok(StepOutcome::Continue);
@@ -504,22 +503,23 @@ impl TurnLoop {
     async fn prepare_stage(
         &mut self,
         state: &TurnState,
-        visible_tools: &[ToolDefinition],
+        visible_tools: Arc<[ToolDefinition]>,
         publisher: &TurnEvents,
     ) -> Result<PreparedProviderRequest, TurnError> {
         let host = self.compaction_host();
         let model = publisher.snapshot_model().await?;
-        let snapshot = context_snapshot_for_tools(&model, visible_tools);
+        let snapshot = context_snapshot_for_tools(&model, &visible_tools);
         let tools_tokens = state.tools_token_estimate();
         let compaction_plan =
-            plan_auto_compaction(&host, &snapshot, visible_tools, tools_tokens).await;
+            plan_auto_compaction(&host, &snapshot, &visible_tools, tools_tokens).await;
 
+        let deferred_catalog = state.deferred_catalog_shared();
         let PreparedProviderHistory { snapshot, messages } = prepare_provider_history(
             &host,
             snapshot,
             compaction_plan,
-            visible_tools,
-            state.deferred_catalog(),
+            &visible_tools,
+            &deferred_catalog,
         )
         .await?;
 
@@ -544,7 +544,7 @@ impl TurnLoop {
             .prepare_provider_request(self.shared().provider_request_ctx(
                 request_id.clone(),
                 messages.clone(),
-                visible_tools.to_vec(),
+                Arc::clone(&visible_tools),
                 candidate_models,
                 baseline_max_output_tokens,
             ))
@@ -554,8 +554,8 @@ impl TurnLoop {
             request_id,
             messages,
             cache_policy: initial_cache_policy,
-            tools: visible_tools.to_vec(),
-            deferred_catalog: state.deferred_catalog().to_vec(),
+            tools: visible_tools,
+            deferred_catalog: state.deferred_catalog_shared(),
             tools_token_estimate: tools_tokens,
             llm: Arc::clone(&self.llm),
             model: self.shared().model_selection.clone(),
@@ -568,6 +568,7 @@ impl TurnLoop {
             &mut prepared,
             chain,
             Some(&snapshot),
+            Some(baseline_max_output_tokens),
             ModelOverridePolicy::KeepCurrentOnUnresolved,
         )?;
         Ok(prepared)
@@ -580,8 +581,8 @@ impl TurnLoop {
         state: &mut TurnState,
     ) -> Result<StreamOutcome, TurnError> {
         let mut response = StreamResponse::empty(new_message_id());
-        let candidate_models = self.runtime_generation.candidate_models();
-        let retry_counts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let mut candidate_models: Option<Vec<ConfiguredModelInfo>> = None;
+        let mut retry_counts: Option<Arc<Mutex<HashMap<String, u32>>>> = None;
         let mut attempt = 1u32;
         let result = loop {
             let model_context_window = prepared.llm.model_limits().max_input_tokens;
@@ -636,14 +637,11 @@ impl TurnLoop {
             let TurnError::Llm(ref llm_err) = failure.error else {
                 unreachable!("guarded by retryable_pre_output above");
             };
+            let models =
+                candidate_models.get_or_insert_with(|| self.runtime_generation.candidate_models());
+            let counts = retry_counts.get_or_insert_with(|| Arc::new(Mutex::new(HashMap::new())));
             match self
-                .try_recover_provider_error(
-                    prepared,
-                    attempt,
-                    llm_err,
-                    &candidate_models,
-                    &retry_counts,
-                )
+                .try_recover_provider_error(prepared, attempt, llm_err, models, counts)
                 .await
             {
                 Ok(true) => {
@@ -689,34 +687,38 @@ impl TurnLoop {
                 Ok(outcome)
             },
             Err(failure) => {
-                let outcome = match &failure.error {
+                let StreamFailure {
+                    mut response,
+                    error,
+                    ..
+                } = *failure;
+                self.record_input_tokens(response.usage.as_ref(), state);
+                let outcome = match &error {
                     TurnError::Aborted => AssistantAttemptOutcome::Cancelled,
                     error => AssistantAttemptOutcome::Failed {
                         error: error.to_string(),
                     },
                 };
-                if let Err(error) = failure
-                    .response
-                    .settle(publisher, outcome, model_context_window)
+                if let Err(settle_error) = response
+                    .settle_take(publisher, outcome, model_context_window)
                     .await
                 {
-                    tracing::warn!(%error, "could not settle failed model attempt");
+                    tracing::warn!(%settle_error, "could not settle failed model attempt");
                 }
                 if !matches!(
-                    &failure.error,
+                    &error,
                     TurnError::Aborted | TurnError::Llm(LlmError::ContextWindowExceeded { .. })
-                ) && let Err(error) = publisher
+                ) && let Err(persist_error) = publisher
                     .durable_error(
                         crate::payload::JSON_RPC_INTERNAL_ERROR,
-                        failure.error.to_string(),
+                        error.to_string(),
                         false,
                     )
                     .await
                 {
-                    tracing::warn!(%error, "could not persist provider error; keeping original failure");
+                    tracing::warn!(%persist_error, "could not persist provider error; keeping original failure");
                 }
-                self.record_input_tokens(failure.response.usage.as_ref(), state);
-                Err(failure.error)
+                Err(error)
             },
         }
     }
@@ -759,6 +761,7 @@ impl TurnLoop {
                 Ok(self.apply_chain_to_prepared(
                     prepared,
                     retry_chain,
+                    None,
                     None,
                     ModelOverridePolicy::RejectUnresolved,
                 )? == ApplyChainOutcome::Applied)
@@ -818,7 +821,7 @@ impl TurnLoop {
         llm: &dyn LlmProvider,
         model: &ModelSelection,
         request_messages: &[Arc<LlmMessage>],
-        tools: &[ToolDefinition],
+        tools: &Arc<[ToolDefinition]>,
         tools_token_estimate: usize,
     ) -> StreamOutcome {
         if outcome.response.usage.is_none() {
@@ -834,11 +837,11 @@ impl TurnLoop {
         llm: &dyn LlmProvider,
         model: &ModelSelection,
         request_messages: &[Arc<LlmMessage>],
-        tools: &[ToolDefinition],
+        tools: &Arc<[ToolDefinition]>,
         tools_token_estimate: usize,
     ) -> Option<LlmTokenUsage> {
         let (input_tokens, source) = match llm
-            .count_input_tokens(request_messages.to_vec(), tools.to_vec())
+            .count_input_tokens(request_messages.to_vec(), Arc::clone(tools))
             .await
         {
             Ok(count) => {
@@ -962,13 +965,17 @@ impl TurnLoop {
         prepared: &mut PreparedProviderRequest,
         chain: ProviderRequestChain,
         snapshot: Option<&astrcode_context::ContextSnapshot>,
+        baseline_max_output_tokens: Option<Option<usize>>,
         model_policy: ModelOverridePolicy,
     ) -> Result<ApplyChainOutcome, TurnError> {
         if let Some(reason) = chain.block_reason {
             return Err(TurnError::ProviderBlocked { reason });
         }
 
+        let mut needs_budget_recompute = baseline_max_output_tokens.is_none();
+
         if let Some(rewrite) = chain.messages_rewrite {
+            needs_budget_recompute = true;
             match rewrite {
                 MessagesRewrite::Replace(messages) => {
                     tracing::debug!(
@@ -1011,6 +1018,7 @@ impl TurnLoop {
                 Ok((llm, selection)) => {
                     prepared.llm = llm;
                     prepared.model = selection;
+                    needs_budget_recompute = true;
                 },
                 Err(error) => {
                     tracing::warn!(
@@ -1027,6 +1035,7 @@ impl TurnLoop {
         }
 
         if let Some(requested_tools) = chain.tools_override {
+            needs_budget_recompute = true;
             let (narrowed, rejected) = narrow_provider_tools(&prepared.tools, &requested_tools);
             for tool_name in rejected {
                 tracing::warn!(
@@ -1037,8 +1046,8 @@ impl TurnLoop {
             }
             let (narrowed_deferred, _) =
                 narrow_provider_tools(&prepared.deferred_catalog, &requested_tools);
-            prepared.tools = narrowed;
-            prepared.deferred_catalog = narrowed_deferred;
+            prepared.tools = narrowed.into();
+            prepared.deferred_catalog = narrowed_deferred.into();
             prepared.tools_token_estimate =
                 token_estimate::estimate_tool_definition_tokens(&prepared.tools);
         }
@@ -1047,18 +1056,21 @@ impl TurnLoop {
             prepared.max_output_tokens_override = Some(override_max);
         }
 
-        let computed_max = self
-            .compute_max_output_tokens(
+        let computed_max = if needs_budget_recompute {
+            self.compute_max_output_tokens(
                 prepared.llm.as_ref(),
                 &prepared.messages,
                 prepared.tools_token_estimate,
                 snapshot,
             )
-            .ok_or_else(|| {
-                TurnError::Llm(LlmError::ContextWindowExceeded {
-                    message: "local context budget leaves no output capacity".into(),
-                })
-            })?;
+        } else {
+            baseline_max_output_tokens.flatten()
+        }
+        .ok_or_else(|| {
+            TurnError::Llm(LlmError::ContextWindowExceeded {
+                message: "local context budget leaves no output capacity".into(),
+            })
+        })?;
         prepared.max_output_tokens = match prepared.max_output_tokens_override {
             Some(override_max) => override_max.clamp(1, computed_max),
             None => computed_max,
@@ -1070,8 +1082,8 @@ impl TurnLoop {
         &self,
         llm: &Arc<dyn LlmProvider>,
         send_messages: Vec<Arc<LlmMessage>>,
-        tools: &[ToolDefinition],
-        deferred_catalog: &[ToolDefinition],
+        tools: &Arc<[ToolDefinition]>,
+        deferred_catalog: &Arc<[ToolDefinition]>,
         max_output_tokens: usize,
         cache_policy: LlmCachePolicy,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, TurnError> {
@@ -1082,7 +1094,7 @@ impl TurnLoop {
         let (eager_tools, deferred_tools) = if llm.supports_native_deferred_tools() {
             split_native_deferred_tools(tools, deferred_catalog, &send_messages)
         } else {
-            (tools.to_vec(), Vec::new())
+            (Arc::clone(tools), Arc::from([]))
         };
         let result = tokio::select! {
             biased;

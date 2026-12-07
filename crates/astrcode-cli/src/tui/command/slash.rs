@@ -3,6 +3,8 @@
 //! 定义了 TUI 中支持的斜杠命令（如 /new、/resume、/quit 等），
 //! 提供命令规范、输入解析、面板过滤和帮助文本生成等功能。
 
+use std::sync::LazyLock;
+
 /// 斜杠命令的规范描述。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlashCommandSpec {
@@ -33,8 +35,8 @@ pub(crate) enum SlashCommand {
     Extension { name: String, arguments: String },
 }
 
-/// 内置斜杠命令规范列表。
-fn builtin_commands() -> Vec<SlashCommandSpec> {
+/// 内置斜杠命令规范列表（进程内只初始化一次）。
+static BUILTIN_COMMANDS: LazyLock<Vec<SlashCommandSpec>> = LazyLock::new(|| {
     vec![
         SlashCommandSpec {
             name: "new".into(),
@@ -67,33 +69,32 @@ fn builtin_commands() -> Vec<SlashCommandSpec> {
             needs_argument: false,
         },
     ]
-}
+});
 
 /// 根据过滤字符串筛选匹配的斜杠命令。
 ///
 /// 合并内置命令和扩展命令，去掉前导 `/` 后按前缀匹配。
 /// 空过滤字符串返回全部命令。
-pub(crate) fn filtered(
+pub(crate) fn filtered<'a>(
     filter: &str,
-    extension_commands: &[SlashCommandSpec],
-) -> Vec<SlashCommandSpec> {
-    let filter = filter.trim_start_matches('/').trim().to_ascii_lowercase();
-    let mut all = builtin_commands();
-    all.extend(extension_commands.iter().cloned());
+    extension_commands: &'a [SlashCommandSpec],
+) -> Vec<&'a SlashCommandSpec> {
+    let trimmed = filter.trim_start_matches('/').trim();
+    let all = BUILTIN_COMMANDS.iter().chain(extension_commands.iter());
 
-    if filter.is_empty() {
-        return all;
+    if trimmed.is_empty() {
+        return all.collect();
     }
 
-    all.into_iter()
-        .filter(|command| {
-            command.name.starts_with(filter.as_str())
-                || command
-                    .usage
-                    .trim_start_matches('/')
-                    .starts_with(filter.as_str())
-        })
-        .collect()
+    let filter = trimmed.to_ascii_lowercase();
+    all.filter(|command| {
+        command.name.starts_with(filter.as_str())
+            || command
+                .usage
+                .trim_start_matches('/')
+                .starts_with(filter.as_str())
+    })
+    .collect()
 }
 
 /// 尝试将输入字符串解析为斜杠命令。

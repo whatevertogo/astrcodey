@@ -1,7 +1,5 @@
 //! 将工具 schema 编译为各 provider 的 strict JSON Schema 方言。
 
-use std::collections::HashSet;
-
 use astrcode_core::{
     llm::LlmError,
     tool::{ToolDefinition, ToolOrigin},
@@ -15,8 +13,8 @@ use super::{
     },
     validate::{
         ANTHROPIC_MAX_OPTIONAL_PARAMETERS, ANTHROPIC_MAX_STRICT_TOOLS,
-        ANTHROPIC_MAX_UNION_PARAMETERS, collect_anthropic_schema_stats, validate_anthropic_tool,
-        validate_anthropic_tools,
+        ANTHROPIC_MAX_UNION_PARAMETERS, AnthropicSchemaStats,
+        collect_anthropic_schema_stats_single,
     },
 };
 
@@ -64,37 +62,53 @@ pub(super) fn prepare_anthropic_tools(tools: &mut [ToolDefinition]) -> Result<()
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(index, tool)| (tool_origin_priority(tool.origin), *index));
 
-    let mut accepted = Vec::new();
+    let mut accepted_count = 0usize;
+    let mut accepted_stats = AnthropicSchemaStats::default();
     let mut downgraded = Vec::new();
     for (index, mut candidate) in candidates {
-        validate_anthropic_tool(&candidate)?;
-        if accepted.len() < ANTHROPIC_MAX_STRICT_TOOLS {
-            let stats = {
-                let mut trial = accepted.iter().collect::<Vec<_>>();
-                trial.push(&candidate);
-                collect_anthropic_schema_stats(&trial)?
-            };
-            let optional_overflow = stats
+        let mut candidate_stats = collect_anthropic_schema_stats_single(&candidate)?;
+        if accepted_count < ANTHROPIC_MAX_STRICT_TOOLS {
+            let combined_optional = accepted_stats
                 .optional_parameters
-                .saturating_sub(ANTHROPIC_MAX_OPTIONAL_PARAMETERS);
+                .saturating_add(candidate_stats.optional_parameters);
+            let combined_union = accepted_stats
+                .union_parameters
+                .saturating_add(candidate_stats.union_parameters);
+            let optional_overflow =
+                combined_optional.saturating_sub(ANTHROPIC_MAX_OPTIONAL_PARAMETERS);
             if optional_overflow > 0 {
                 let promoted_unions =
                     promote_optional_parameters(&mut candidate.parameters, optional_overflow, true);
                 let remaining = optional_overflow.saturating_sub(promoted_unions);
-                let union_capacity =
-                    ANTHROPIC_MAX_UNION_PARAMETERS.saturating_sub(stats.union_parameters);
-                promote_optional_parameters(
+                let union_capacity = ANTHROPIC_MAX_UNION_PARAMETERS.saturating_sub(combined_union);
+                let promoted_others = promote_optional_parameters(
                     &mut candidate.parameters,
                     remaining.min(union_capacity),
                     false,
                 );
+                if promoted_unions > 0 || promoted_others > 0 {
+                    let Ok(revalidated) = collect_anthropic_schema_stats_single(&candidate) else {
+                        tools[index].strict = false;
+                        downgraded.push(tools[index].name.clone());
+                        continue;
+                    };
+                    candidate_stats = revalidated;
+                }
             }
 
-            let mut trial = accepted.iter().collect::<Vec<_>>();
-            trial.push(&candidate);
-            if validate_anthropic_tools(&trial).is_ok() {
-                tools[index] = candidate.clone();
-                accepted.push(candidate);
+            let next_optional = accepted_stats
+                .optional_parameters
+                .saturating_add(candidate_stats.optional_parameters);
+            let next_union = accepted_stats
+                .union_parameters
+                .saturating_add(candidate_stats.union_parameters);
+            if next_optional <= ANTHROPIC_MAX_OPTIONAL_PARAMETERS
+                && next_union <= ANTHROPIC_MAX_UNION_PARAMETERS
+            {
+                tools[index] = candidate;
+                accepted_count += 1;
+                accepted_stats.optional_parameters = next_optional;
+                accepted_stats.union_parameters = next_union;
                 continue;
             }
         }
@@ -123,14 +137,9 @@ fn promote_optional_parameters(
     let Some(object) = schema.as_object_mut() else {
         return 0;
     };
-    // 校验（validate_anthropic_tool）已保证 `required` 为数组或缺失；此处仅防御。
-    let Some(required) = required_array(object) else {
-        return 0;
-    };
-    let promoted =
-        promote_properties_to_required(object, required, maximum, |_, property_schema| {
-            is_union_schema(property_schema) == existing_unions_only
-        });
+    let promoted = promote_properties_to_required(object, maximum, |_, property_schema| {
+        is_union_schema(property_schema) == existing_unions_only
+    });
     if promoted == maximum {
         return promoted;
     }
@@ -140,50 +149,68 @@ fn promote_optional_parameters(
     }) + promoted
 }
 
-/// 提取 `required` 数组；`None` 表示该键存在但类型错误——调用方应保留原值，
-/// 让后续校验以"`required` must be an array"拒绝，而不是用默认值掩盖损坏。
-fn required_array(object: &Map<String, Value>) -> Option<Vec<Value>> {
-    match object.get("required") {
-        None => Some(Vec::new()),
-        Some(Value::Array(values)) => Some(values.clone()),
-        Some(_) => None,
-    }
-}
-
 /// 将对象属性提升进 `required`（对提升的属性做 nullable 包裹），返回提升数量。
 ///
 /// `required` 缺失视为空数组；`properties` 存在时写回提升后的 `required` 数组。
 fn promote_properties_to_required(
     object: &mut Map<String, Value>,
-    mut required: Vec<Value>,
     maximum: usize,
     mut should_promote: impl FnMut(&str, &Value) -> bool,
 ) -> usize {
-    let mut required_names = required
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect::<HashSet<_>>();
-    let Some(Value::Object(properties)) = object.get_mut("properties") else {
+    // 校验已保证或留待后续拒绝非数组 `required`；此处类型不符时保留原值直接返回。
+    let has_required_key = match object.get("required") {
+        None => false,
+        Some(Value::Array(_)) => true,
+        Some(_) => return 0,
+    };
+    let Some(Value::Object(properties)) = object.get("properties") else {
         return 0;
     };
-    let mut promoted = 0;
+    if properties.is_empty() {
+        if !has_required_key {
+            object.insert("required".into(), Value::Array(Vec::new()));
+        }
+        return 0;
+    }
+
+    let existing_required = object
+        .get("required")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut to_promote = Vec::new();
     for (name, property_schema) in properties {
-        if promoted == maximum {
+        if to_promote.len() == maximum {
             break;
         }
-        if required_names.contains(name) {
-            continue;
+        let already_required = existing_required
+            .iter()
+            .any(|item| item.as_str() == Some(name.as_str()));
+        if !already_required && should_promote(name, property_schema) {
+            to_promote.push(name.clone());
         }
-        if !should_promote(name, property_schema) {
-            continue;
-        }
-        make_nullable(property_schema);
-        required_names.insert(name.clone());
-        required.push(Value::String(name.clone()));
-        promoted += 1;
     }
-    object.insert("required".into(), Value::Array(required));
+    if to_promote.is_empty() {
+        if !has_required_key {
+            object.insert("required".into(), Value::Array(Vec::new()));
+        }
+        return 0;
+    }
+
+    if let Some(Value::Object(properties)) = object.get_mut("properties") {
+        for name in &to_promote {
+            if let Some(property_schema) = properties.get_mut(name) {
+                make_nullable(property_schema);
+            }
+        }
+    }
+    let promoted = to_promote.len();
+    let required = object
+        .entry("required".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(values) = required {
+        values.extend(to_promote.into_iter().map(Value::String));
+    }
     promoted
 }
 
@@ -201,10 +228,13 @@ fn compile_openai_schema(schema: &mut Value) {
         return;
     };
     // `required` 类型损坏时保留原值，由 validate_strict_tools 以类型化错误拒绝。
-    let Some(required) = required_array(object) else {
+    if object
+        .get("required")
+        .is_some_and(|value| !value.is_array())
+    {
         return;
-    };
-    promote_properties_to_required(object, required, usize::MAX, |_, _| true);
+    }
+    promote_properties_to_required(object, usize::MAX, |_, _| true);
     if is_object_schema_object(object) {
         object.insert("additionalProperties".into(), Value::Bool(false));
     }
@@ -328,8 +358,8 @@ mod tests {
             "required": ["query"]
         });
 
-        let mut openai_tools = vec![tool("search", natural_schema.clone())];
-        prepare_strict_tools(&mut openai_tools, true, StrictToolProvider::OpenAi)
+        let openai_input = [tool("search", natural_schema.clone())];
+        let openai_tools = prepare_strict_tools(&openai_input, true, StrictToolProvider::OpenAi)
             .expect("natural schema should compile for OpenAI");
         let openai = &openai_tools[0].parameters;
         assert_eq!(openai["required"], json!(["query", "mode", "options"]));
@@ -355,9 +385,10 @@ mod tests {
             false
         );
 
-        let mut anthropic_tools = vec![tool("search", natural_schema)];
-        prepare_strict_tools(&mut anthropic_tools, true, StrictToolProvider::Anthropic)
-            .expect("natural schema should compile for Anthropic");
+        let anthropic_input = [tool("search", natural_schema)];
+        let anthropic_tools =
+            prepare_strict_tools(&anthropic_input, true, StrictToolProvider::Anthropic)
+                .expect("natural schema should compile for Anthropic");
         let anthropic = &anthropic_tools[0].parameters;
         assert_eq!(anthropic["required"], json!(["query"]));
         assert!(anthropic["properties"]["options"]["type"].is_string());
@@ -382,12 +413,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         capped_tools[0].origin = ToolOrigin::Extension;
-        prepare_strict_tools(&mut capped_tools, true, StrictToolProvider::Anthropic)
+        let capped_tools = prepare_strict_tools(&capped_tools, true, StrictToolProvider::Anthropic)
             .expect("Anthropic overflow should degrade deterministically");
         assert!(!capped_tools[0].strict);
         assert!(capped_tools[1..].iter().all(|definition| definition.strict));
 
-        let mut structural_union = vec![tool(
+        let structural_union = [tool(
             "structuralUnion",
             json!({
                 "type": "object",
@@ -399,13 +430,13 @@ mod tests {
             }),
         )];
         assert!(
-            prepare_strict_tools(&mut structural_union, true, StrictToolProvider::OpenAi)
+            prepare_strict_tools(&structural_union, true, StrictToolProvider::OpenAi)
                 .expect_err("structural root unions must not be silently weakened")
                 .to_string()
                 .contains("$/anyOf")
         );
 
-        let mut external_constraint = vec![tool(
+        let mut external_constraint = [tool(
             "externalConstraint",
             json!({
                 "type": "object",
@@ -414,14 +445,60 @@ mod tests {
         )];
         external_constraint[0].origin = ToolOrigin::Extension;
         assert!(
-            prepare_strict_tools(
-                &mut external_constraint,
-                true,
-                StrictToolProvider::Anthropic
-            )
-            .expect_err("third-party constraints must not be silently removed")
-            .to_string()
-            .contains("$/properties/count/minimum")
+            prepare_strict_tools(&external_constraint, true, StrictToolProvider::Anthropic)
+                .expect_err("third-party constraints must not be silently removed")
+                .to_string()
+                .contains("$/properties/count/minimum")
         );
+    }
+
+    #[test]
+    fn anthropic_post_promotion_ref_breakage_downgrades_instead_of_aborting() {
+        // First tool uses all 24 optional parameter slots so the second tool overflows and
+        // triggers optional-parameter promotion.
+        let mut filler_props = serde_json::Map::new();
+        for i in 0..ANTHROPIC_MAX_OPTIONAL_PARAMETERS {
+            filler_props.insert(format!("opt_{i}"), json!({"type": "string"}));
+        }
+        let filler = tool(
+            "filler",
+            json!({
+                "type": "object",
+                "properties": filler_props,
+                "required": [],
+                "additionalProperties": false
+            }),
+        );
+
+        // Second tool has an optional `allOf` property whose inner path is targeted by a local
+        // `$ref`. Promoting it wraps it in `anyOf`, shifting `allOf` under `anyOf/0` and breaking
+        // `#/properties/cfg/allOf/0/properties/host`, which must downgrade this tool to non-strict
+        // rather than aborting the whole request.
+        let overflowing_with_ref = tool(
+            "overflow_ref",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cfg": {
+                        "allOf": [{
+                            "type": "object",
+                            "properties": { "host": { "type": "string" } },
+                            "required": ["host"],
+                            "additionalProperties": false
+                        }]
+                    },
+                    "mirror": { "$ref": "#/properties/cfg/allOf/0/properties/host" }
+                },
+                "required": ["mirror"],
+                "additionalProperties": false
+            }),
+        );
+
+        let input = [filler, overflowing_with_ref.clone()];
+        let prepared = prepare_strict_tools(&input, true, StrictToolProvider::Anthropic)
+            .expect("post-promotion validation failure must downgrade instead of failing");
+        assert!(prepared[0].strict);
+        assert!(!prepared[1].strict);
+        assert_eq!(prepared[1].parameters, overflowing_with_ref.parameters);
     }
 }

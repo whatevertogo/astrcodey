@@ -67,6 +67,44 @@ impl PreparedProjectionBatch {
             stored_events.push(StoredEvent::new(seq, event));
         }
 
+        if let [single] = stored_events.as_slice() {
+            validate_next_event_details(
+                single.seq,
+                &single.event,
+                &model.identity.session_id,
+                model.stats.last_seq,
+            )?;
+            validate_pending_input(single.seq, &single.payload, &model.execution.pending_inputs)?;
+            match &single.payload {
+                DurableEventPayload::ToolCallRequested { call_id, .. }
+                    if model.execution.pending_tool_calls.contains(call_id)
+                        || model
+                            .model_context
+                            .has_tail_unanswered_tool_call(call_id.as_str()) =>
+                {
+                    return Err(ProjectionError::ToolCallAlreadyPending(single.seq));
+                },
+                DurableEventPayload::ToolCallSettled { call_id, .. }
+                    if !model.execution.pending_tool_calls.contains(call_id)
+                        && !model
+                            .model_context
+                            .has_tail_unanswered_tool_call(call_id.as_str()) =>
+                {
+                    return Err(ProjectionError::UnmatchedToolCallSettlement(single.seq));
+                },
+                _ => {},
+            }
+            model_context::validate_rewrite_fingerprint(
+                &single.event,
+                &model.system_prompt,
+                &model.model_context,
+            )?;
+            return Ok(Self {
+                first_seq,
+                events: stored_events,
+            });
+        }
+
         let mut model_context = stored_events
             .iter()
             .any(|event| {
@@ -78,7 +116,7 @@ impl PreparedProjectionBatch {
             .then(|| ModelContextValidationState::new(&model.system_prompt, &model.model_context));
 
         let mut current_seq = model.stats.last_seq;
-        let mut pending_calls = None;
+        let mut pending_calls: Option<HashSet<&str>> = None;
         let mut pending_inputs = stored_events
             .iter()
             .any(|event| execution::settled_input_seq(&event.payload).is_some())
@@ -117,23 +155,24 @@ impl PreparedProjectionBatch {
             | DurableEventPayload::ToolCallSettled { call_id, .. } = &event.payload
             {
                 let pending = pending_calls.get_or_insert_with(|| {
-                    let mut pending = model.execution.pending_tool_calls.clone();
-                    pending.extend(
-                        model
-                            .model_context
-                            .tail_unanswered_tool_calls()
-                            .into_iter()
-                            .map(|call| call.call_id.into()),
-                    );
+                    let mut pending: HashSet<&str> = model
+                        .execution
+                        .pending_tool_calls
+                        .iter()
+                        .map(|id| id.as_str())
+                        .collect();
+                    pending.extend(model.model_context.tail_unanswered_call_ids());
                     pending
                 });
                 match &event.payload {
                     DurableEventPayload::ToolCallRequested { .. }
-                        if !pending.insert(call_id.clone()) =>
+                        if !pending.insert(call_id.as_str()) =>
                     {
                         return Err(ProjectionError::ToolCallAlreadyPending(event.seq));
                     },
-                    DurableEventPayload::ToolCallSettled { .. } if !pending.remove(call_id) => {
+                    DurableEventPayload::ToolCallSettled { .. }
+                        if !pending.remove(call_id.as_str()) =>
+                    {
                         return Err(ProjectionError::UnmatchedToolCallSettlement(event.seq));
                     },
                     _ => {},
@@ -360,9 +399,7 @@ fn validate_next_event(
         && !model.execution.pending_tool_calls.contains(call_id)
         && !model
             .model_context
-            .tail_unanswered_tool_calls()
-            .iter()
-            .any(|call| call.call_id == call_id.as_str())
+            .has_tail_unanswered_tool_call(call_id.as_str())
     {
         return Err(ProjectionError::UnmatchedToolCallSettlement(seq));
     }

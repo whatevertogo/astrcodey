@@ -31,19 +31,23 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::super::{
     HttpState, bad_request_response,
     conversation_timeline::{
         ConversationTimelineError, DEFAULT_PAGE_ITEMS, MAX_PAGE_BYTES, MAX_PAGE_ITEMS, PageBudget,
-        TimelineCursor,
+        TimelineBlockJson, TimelineCursor,
     },
     handler_error_response, internal_error_response, not_found_response,
     projection::{
-        blocks::hydrate_snapshot_user_blocks,
+        blocks::{
+            collect_snapshot_externalized_attachments, hydrate_collected_snapshot_user_blocks,
+        },
         session_title_from_working_dir,
-        snapshot::{conversation_state_to_dto, conversation_to_dto, decorate_timeline_items},
+        snapshot::{
+            conversation_state_to_dto, conversation_to_dto, decorate_latest_timeline_items,
+        },
     },
     session_read_error_response,
 };
@@ -121,6 +125,17 @@ pub(in crate::http) struct DeleteProjectParams {
 pub(in crate::http) struct ConversationItemsParams {
     before: Option<String>,
     limit: Option<usize>,
+}
+
+/// 与 `ConversationItemsPageResponseDto` 线缆格式完全一致，用于直接写出预序列化的历史块。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationItemsRawPageResponse {
+    items: Vec<TimelineBlockJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    older_cursor: Option<ConversationTimelineCursorDto>,
+    has_older: bool,
+    snapshot_cursor: ConversationCursorDto,
 }
 
 pub(in crate::http) async fn create_session(
@@ -315,10 +330,13 @@ pub(in crate::http) async fn conversation_snapshot(
         Ok(snapshot) => {
             let streaming = state.app.event_bus().streaming_snapshot(&session_id);
             let mut dto = conversation_to_dto(&snapshot, streaming.as_ref());
-            hydrate_snapshot_user_blocks(
+            let raw_attachments =
+                collect_snapshot_externalized_attachments(&snapshot.model_context.messages);
+            drop(snapshot);
+            hydrate_collected_snapshot_user_blocks(
                 &session_id,
                 state.app.runtime().event_store().as_ref(),
-                &snapshot.model_context.messages,
+                raw_attachments,
                 &mut dto.blocks,
             )
             .await;
@@ -368,34 +386,53 @@ pub(in crate::http) async fn conversation_items(
         Ok(snapshot) => snapshot,
         Err(error) => return session_read_error_response(error),
     };
+    let budget = PageBudget {
+        max_items: params
+            .limit
+            .unwrap_or(DEFAULT_PAGE_ITEMS)
+            .clamp(1, MAX_PAGE_ITEMS),
+        max_bytes: MAX_PAGE_BYTES,
+    };
+    let snapshot_cursor = ConversationCursorDto {
+        value: snapshot.cursor(),
+    };
+
+    if let Some(before) = before {
+        drop(snapshot);
+        let page = match state
+            .conversation_timeline
+            .page_before_raw(&session_id, Some(&before), budget)
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => return timeline_error_response(error),
+        };
+        return Json(ConversationItemsRawPageResponse {
+            items: page.items,
+            older_cursor: page
+                .older_cursor
+                .map(|cursor| ConversationTimelineCursorDto {
+                    value: cursor.into_string(),
+                }),
+            has_older: page.has_older,
+            snapshot_cursor,
+        })
+        .into_response();
+    }
+
+    let is_idle = snapshot.execution.unsettled_turn_id.is_none();
+    let pending_tool_approvals = snapshot.execution.pending_tool_approvals.clone();
+    drop(snapshot);
+
     let mut page = match state
         .conversation_timeline
-        .page_before(
-            &session_id,
-            before.as_ref(),
-            PageBudget {
-                max_items: params
-                    .limit
-                    .unwrap_or(DEFAULT_PAGE_ITEMS)
-                    .clamp(1, MAX_PAGE_ITEMS),
-                max_bytes: MAX_PAGE_BYTES,
-            },
-        )
+        .page_before(&session_id, None, budget)
         .await
     {
         Ok(page) => page,
-        Err(ConversationTimelineError::InvalidCursor) => {
-            return bad_request_response(
-                "invalid_timeline_cursor",
-                "invalid conversation timeline cursor",
-            );
-        },
-        Err(ConversationTimelineError::Storage(error)) => {
-            return session_read_error_response(error.into());
-        },
-        Err(error) => return internal_error_response("conversation_timeline_failed", error),
+        Err(error) => return timeline_error_response(error),
     };
-    decorate_timeline_items(&mut page.items, &snapshot, before.is_none());
+    decorate_latest_timeline_items(&mut page.items, is_idle, &pending_tool_approvals);
 
     Json(ConversationItemsPageResponseDto {
         items: page.items,
@@ -405,11 +442,20 @@ pub(in crate::http) async fn conversation_items(
                 value: cursor.into_string(),
             }),
         has_older: page.has_older,
-        snapshot_cursor: ConversationCursorDto {
-            value: snapshot.cursor(),
-        },
+        snapshot_cursor,
     })
     .into_response()
+}
+
+fn timeline_error_response(error: ConversationTimelineError) -> Response {
+    match error {
+        ConversationTimelineError::InvalidCursor => bad_request_response(
+            "invalid_timeline_cursor",
+            "invalid conversation timeline cursor",
+        ),
+        ConversationTimelineError::Storage(error) => session_read_error_response(error.into()),
+        error => internal_error_response("conversation_timeline_failed", error),
+    }
 }
 
 pub(in crate::http) async fn get_session_blob(

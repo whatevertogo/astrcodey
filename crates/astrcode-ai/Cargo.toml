@@ -9,6 +9,8 @@ description = "LLM provider integrations and streaming"
 
 [dependencies]
 astrcode-core = { path = "../astrcode-core" }
+bytes = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 serde_json = { workspace = true }
 async-trait = { workspace = true }

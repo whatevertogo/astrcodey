@@ -268,22 +268,19 @@ fn normalize_strict_arguments(value: &mut Value, schema: &Value, root_schema: &V
             let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
                 return;
             };
-            let names = arguments.keys().cloned().collect::<Vec<_>>();
-            for name in names {
-                let Some(property_schema) = properties.get(&name) else {
-                    continue;
+            arguments.retain(|name, argument| {
+                let Some(property_schema) = properties.get(name) else {
+                    return true;
                 };
-                let remove_provider_null = arguments.get(&name).is_some_and(|argument| {
-                    argument.is_null()
-                        && !required.contains(name.as_str())
-                        && !schema_allows_null(property_schema, root_schema, &mut Vec::new())
-                });
-                if remove_provider_null {
-                    arguments.remove(&name);
-                } else if let Some(argument) = arguments.get_mut(&name) {
-                    normalize_strict_arguments(argument, property_schema, root_schema);
+                if argument.is_null()
+                    && !required.contains(name.as_str())
+                    && !schema_allows_null(property_schema, root_schema, &mut Vec::new())
+                {
+                    return false;
                 }
-            }
+                normalize_strict_arguments(argument, property_schema, root_schema);
+                true
+            });
         },
         (Value::Array(arguments), Value::Object(schema)) => match schema.get("items") {
             Some(Value::Array(item_schemas)) => {

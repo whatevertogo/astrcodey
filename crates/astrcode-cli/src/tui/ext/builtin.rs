@@ -174,28 +174,32 @@ fn preview_summary_box(
     summary: String,
     tone: RenderTone,
 ) -> RenderSpec {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
+    let mut preview = String::new();
+    let mut total_lines = 0usize;
+    for line in content.lines() {
+        if total_lines < max_preview {
+            if total_lines > 0 {
+                preview.push('\n');
+            }
+            preview.push_str(line);
+        }
+        total_lines += 1;
+    }
+    if total_lines == 0 {
         return RenderSpec::Text {
             text: summary,
             tone,
         };
     }
 
-    let preview = lines
-        .iter()
-        .take(max_preview)
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
     let mut children = vec![RenderSpec::Code {
         language: None,
         text: preview,
         tone: RenderTone::Default,
     }];
-    if lines.len() > max_preview {
+    if total_lines > max_preview {
         children.push(RenderSpec::Text {
-            text: format!("… {} more{}", lines.len() - max_preview, more_suffix),
+            text: format!("… {} more{}", total_lines - max_preview, more_suffix),
             tone: RenderTone::Muted,
         });
     }

@@ -90,7 +90,7 @@ pub(super) async fn read_model(
     )
     .await?;
     Ok(SessionInspectReadModelOutput {
-        read_model: read_model_dto((*model).clone()),
+        read_model: read_model_dto(&model),
     })
 }
 
@@ -142,7 +142,7 @@ fn list_item(summary: SessionSummary) -> SessionInspectListItem {
     }
 }
 
-pub(super) fn read_model_dto(model: SessionReadModel) -> SessionInspectReadModel {
+pub(super) fn read_model_dto(model: &SessionReadModel) -> SessionInspectReadModel {
     let mut pending_tool_call_ids = model
         .execution
         .pending_tool_calls
@@ -150,59 +150,58 @@ pub(super) fn read_model_dto(model: SessionReadModel) -> SessionInspectReadModel
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     pending_tool_call_ids.sort();
-    let identity = model.identity;
-    let stats = model.stats;
-    let prompt = model.system_prompt;
-    let model_context = model.model_context;
-    let execution = model.execution;
+    let identity = &model.identity;
+    let stats = &model.stats;
+    let prompt = &model.system_prompt;
+    let model_context = &model.model_context;
+    let execution = &model.execution;
     SessionInspectReadModel {
         session_id: identity.session_id.to_string(),
         messages: model_context
             .messages
-            .into_iter()
+            .iter()
             .map(sequenced_message_dto)
             .collect(),
-        working_dir: identity.working_dir,
-        model_id: identity.model_id,
+        working_dir: identity.working_dir.clone(),
+        model_id: identity.model_id.clone(),
         phase: phase_output(execution.phase),
-        system_prompt: Some(prompt.text),
-        extra_system_prompt: prompt.extra,
-        system_prompt_fingerprint: Some(prompt.fingerprint),
+        system_prompt: Some(prompt.text.clone()),
+        extra_system_prompt: prompt.extra.clone(),
+        system_prompt_fingerprint: Some(prompt.fingerprint.clone()),
         pending_tool_call_ids,
         pending_tool_approvals: execution
             .pending_tool_approvals
-            .into_iter()
+            .iter()
             .map(|(id, approval)| {
                 (
                     id.to_string(),
                     SessionInspectPendingApproval {
-                        prompt: approval.prompt,
-                        rule_key: approval.rule_key,
+                        prompt: approval.prompt.clone(),
+                        rule_key: approval.rule_key.clone(),
                     },
                 )
             })
             .collect(),
         created_at: format_rfc3339(stats.created_at),
         updated_at: format_rfc3339(stats.updated_at),
-        parent_session_id: identity.parent.map(|parent| parent.session_id.to_string()),
-        tool_selection: Some(tool_selection_to_dto(identity.tool_selection)),
-        source_extension: identity.source_extension,
-        agent_sessions: model
-            .agent_sessions
-            .into_iter()
-            .map(agent_session_dto)
-            .collect(),
+        parent_session_id: identity
+            .parent
+            .as_ref()
+            .map(|parent| parent.session_id.to_string()),
+        tool_selection: Some(tool_selection_to_dto(identity.tool_selection.clone())),
+        source_extension: identity.source_extension.clone(),
+        agent_sessions: model.agent_sessions.iter().map(agent_session_dto).collect(),
         compactions: model_context
             .compactions
-            .into_iter()
+            .iter()
             .map(|boundary| {
                 let (strategy, keep_recent_turns) = compact_strategy(boundary.strategy);
                 SessionInspectCompaction {
-                    trigger: boundary.trigger,
+                    trigger: boundary.trigger.clone(),
                     pre_tokens: boundary.pre_tokens,
                     post_tokens: boundary.post_tokens,
-                    summary: boundary.summary,
-                    transcript_path: boundary.transcript_path,
+                    summary: boundary.summary.clone(),
+                    transcript_path: boundary.transcript_path.clone(),
                     seq: boundary.seq,
                     source_seq: boundary.source_seq,
                     strategy: strategy.into(),
@@ -214,28 +213,28 @@ pub(super) fn read_model_dto(model: SessionReadModel) -> SessionInspectReadModel
     }
 }
 
-fn sequenced_message_dto(message: SequencedLlmMessage) -> SessionInspectSequencedMessage {
+fn sequenced_message_dto(message: &SequencedLlmMessage) -> SessionInspectSequencedMessage {
     SessionInspectSequencedMessage {
-        message: llm_message_to_wire(Arc::unwrap_or_clone(message.message)),
+        message: llm_message_to_wire((*message.message).clone()),
         updated_seq: message.updated_seq,
         origin: message.origin.map(message_origin_dto),
     }
 }
 
-fn agent_session_dto(agent: AgentSessionLinkView) -> SessionInspectAgentSession {
+fn agent_session_dto(agent: &AgentSessionLinkView) -> SessionInspectAgentSession {
     SessionInspectAgentSession {
         child_session_id: agent.child_session_id.to_string(),
-        tool_call_id: agent.tool_call_id.map(|id| id.to_string()),
-        agent_name: agent.agent_name,
-        task: agent.task,
+        tool_call_id: agent.tool_call_id.as_ref().map(ToString::to_string),
+        agent_name: agent.agent_name.clone(),
+        task: agent.task.clone(),
         status: match agent.status {
             AgentSessionStatus::Running => SessionInspectAgentStatusDto::Running,
             AgentSessionStatus::Completed => SessionInspectAgentStatusDto::Completed,
             AgentSessionStatus::Failed => SessionInspectAgentStatusDto::Failed,
         },
-        final_session_id: agent.final_session_id.map(|id| id.to_string()),
-        summary: agent.summary,
-        error: agent.error,
+        final_session_id: agent.final_session_id.as_ref().map(ToString::to_string),
+        summary: agent.summary.clone(),
+        error: agent.error.clone(),
     }
 }
 
@@ -296,7 +295,7 @@ mod tests {
         });
 
         let value = serde_json::to_value(SessionInspectReadModelOutput {
-            read_model: read_model_dto(model),
+            read_model: read_model_dto(&model),
         })
         .expect("serialize mapped model");
 
@@ -333,7 +332,7 @@ mod tests {
         ];
 
         for (status, expected_status, expected_wire) in cases {
-            let dto = agent_session_dto(AgentSessionLinkView {
+            let dto = agent_session_dto(&AgentSessionLinkView {
                 child_session_id: SessionId::new(format!("child-{expected_wire}")),
                 tool_call_id: None,
                 agent_name: "reviewer".into(),

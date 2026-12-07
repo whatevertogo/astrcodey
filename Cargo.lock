@@ -204,9 +204,11 @@ version = "0.4.0"
 dependencies = [
  "astrcode-core",
  "async-trait",
+ "bytes",
  "futures-util",
  "getrandom 0.4.3",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -575,6 +577,7 @@ dependencies = [
 name = "astrcode-runtime"
 version = "0.4.0"
 dependencies = [
+ "arc-swap",
  "astrcode-ai",
  "astrcode-bundled-extensions",
  "astrcode-context",

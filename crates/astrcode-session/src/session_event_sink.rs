@@ -7,7 +7,7 @@ use std::{
 
 use astrcode_core::{
     event::{DurableEvent, Event, LiveEvent, StoredEvent},
-    types::SessionId,
+    types::{EventId, SessionId},
 };
 use astrcode_storage::{SessionEventJournal, StorageError};
 use parking_lot::Mutex;
@@ -17,6 +17,13 @@ use crate::perf_snapshot;
 
 const EVENT_PUBLISH_CAPACITY: usize = 1024;
 const MAX_DURABLE_BATCH_SIZE: usize = 32;
+
+/// 持久化事件成功入账后的轻量回执（仅保留 seq 与 id，避免把完整载荷回传并克隆）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEventReceipt {
+    pub seq: u64,
+    pub id: EventId,
+}
 
 pub trait SessionEventObserver: Send + Sync {
     fn publish(&self, event: Arc<Event>);
@@ -235,7 +242,7 @@ impl SessionEventSink {
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,
-    ) -> Result<StoredEvent, SessionEventPublishError> {
+    ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.lane(&event.session_id, journal)?
             .commit(DurableCommit::Create, event)
             .await
@@ -245,7 +252,7 @@ impl SessionEventSink {
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,
-    ) -> Result<StoredEvent, SessionEventPublishError> {
+    ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.lane(&event.session_id, journal)?
             .commit(DurableCommit::Append, event)
             .await
@@ -256,7 +263,7 @@ impl SessionEventSink {
         &self,
         journal: Arc<dyn SessionEventJournal>,
         event: DurableEvent,
-    ) -> Result<StoredEvent, SessionEventPublishError> {
+    ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.lane(&event.session_id, journal)?
             .commit(DurableCommit::AppendAndSync, event)
             .await
@@ -359,7 +366,7 @@ enum PublishCommand {
     Durable {
         kind: DurableCommit,
         event: DurableEvent,
-        reply: oneshot::Sender<Result<StoredEvent, SessionEventPublishError>>,
+        reply: oneshot::Sender<Result<StoredEventReceipt, SessionEventPublishError>>,
     },
     Live(LiveEvent),
     Sync {
@@ -418,7 +425,7 @@ impl SessionEventLane {
         &self,
         kind: DurableCommit,
         event: DurableEvent,
-    ) -> Result<StoredEvent, SessionEventPublishError> {
+    ) -> Result<StoredEventReceipt, SessionEventPublishError> {
         self.request(|reply| PublishCommand::Durable { kind, event, reply })
             .await
     }
@@ -485,7 +492,7 @@ async fn run_lane(
                         .create_session(event)
                         .await
                         .map_err(SessionEventPublishError::from)
-                        .inspect(|stored| publish_durable(observer.as_ref(), kind, stored));
+                        .map(|stored| publish_durable(observer.as_ref(), kind, stored));
                     let _ = reply.send(result);
                     continue;
                 }
@@ -539,8 +546,8 @@ async fn run_lane(
                     }) {
                     Ok(stored_events) => {
                         for (stored, reply) in stored_events.into_iter().zip(replies) {
-                            publish_durable(observer.as_ref(), kind, &stored);
-                            let _ = reply.send(Ok(stored));
+                            let receipt = publish_durable(observer.as_ref(), kind, stored);
+                            let _ = reply.send(Ok(receipt));
                         }
                     },
                     Err(error) => {
@@ -606,12 +613,20 @@ async fn retry_uncertain_sync(
         .await
         .map_err(SessionEventPublishError::from)?;
     for stored in confirmed {
-        publish_durable(observer, DurableCommit::AppendAndSync, &stored);
+        let _ = publish_durable(observer, DurableCommit::AppendAndSync, stored);
     }
     Ok(())
 }
 
-fn publish_durable(observer: &dyn SessionEventObserver, kind: DurableCommit, stored: &StoredEvent) {
+fn publish_durable(
+    observer: &dyn SessionEventObserver,
+    kind: DurableCommit,
+    stored: StoredEvent,
+) -> StoredEventReceipt {
+    let receipt = StoredEventReceipt {
+        seq: stored.seq,
+        id: stored.id.clone(),
+    };
     let event = Event::from(stored);
     let capture_name = match kind {
         DurableCommit::Create => "session.create",
@@ -619,6 +634,7 @@ fn publish_durable(observer: &dyn SessionEventObserver, kind: DurableCommit, sto
     };
     perf_snapshot::capture_event(capture_name, &event);
     observer.publish(Arc::new(event));
+    receipt
 }
 
 #[cfg(test)]

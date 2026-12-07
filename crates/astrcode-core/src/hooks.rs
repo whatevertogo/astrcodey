@@ -710,6 +710,10 @@ impl<P> HookInput<P> {
         &self.payload
     }
 
+    pub fn into_payload(self) -> P {
+        self.payload
+    }
+
     #[doc(hidden)]
     pub fn map_payload(mut self, map: impl FnOnce(P) -> P) -> Self {
         self.payload = map(self.payload);
@@ -858,7 +862,7 @@ impl PreToolUsePayload {
         tool_name: impl Into<String>,
         tool_input: serde_json::Value,
         approval_mode: ApprovalMode,
-        available_tools: Vec<ToolDefinition>,
+        available_tools: impl Into<Arc<[ToolDefinition]>>,
     ) -> Self {
         Self {
             call_id,
@@ -885,6 +889,10 @@ impl PreToolUsePayload {
 
     pub fn tool_input(&self) -> &serde_json::Value {
         &self.tool_input
+    }
+
+    pub fn into_tool_input(self) -> serde_json::Value {
+        self.tool_input
     }
 
     pub fn approval_mode(&self) -> ApprovalMode {
@@ -981,7 +989,7 @@ impl ProviderPayload {
         }
     }
 
-    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+    pub fn with_tools(mut self, tools: impl Into<Arc<[ToolDefinition]>>) -> Self {
         self.tools = tools.into();
         self
     }
@@ -1364,7 +1372,7 @@ pub fn runtime_pre_tool_use_context(
     tool_name: impl Into<String>,
     tool_input: serde_json::Value,
     approval_mode: ApprovalMode,
-    available_tools: Vec<ToolDefinition>,
+    available_tools: impl Into<Arc<[ToolDefinition]>>,
 ) -> RuntimePreToolUseContext {
     HookInput::new(
         call,
@@ -1432,7 +1440,7 @@ impl ProviderRequestErrorPayload {
         attempt: u32,
         error: LlmErrorSummary,
         messages: Vec<Arc<LlmMessage>>,
-        tools: Vec<ToolDefinition>,
+        tools: impl Into<Arc<[ToolDefinition]>>,
         candidate_models: Vec<ConfiguredModelInfo>,
     ) -> Self {
         Self {
@@ -1509,7 +1517,7 @@ pub fn runtime_provider_request_error_context(
     attempt: u32,
     error: LlmErrorSummary,
     messages: Vec<Arc<LlmMessage>>,
-    tools: Vec<ToolDefinition>,
+    tools: impl Into<Arc<[ToolDefinition]>>,
     candidate_models: Vec<ConfiguredModelInfo>,
 ) -> RuntimeProviderRequestErrorContext {
     HookInput::new(

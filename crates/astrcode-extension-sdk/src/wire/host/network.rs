@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::wire::operation::ValidateHostRequest;
+
 /// Redirect behavior for `astrcode.network.client`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +63,17 @@ impl HostNetworkRequest {
             timeout_ms: default_network_timeout_ms(),
             redirect_policy: HostNetworkRedirectPolicy::default(),
         }
+    }
+}
+
+impl ValidateHostRequest for HostNetworkRequest {
+    fn validate(&self) -> Result<(), String> {
+        if self.body.len() > HOST_NETWORK_MAX_REQUEST_BODY_BYTES {
+            return Err(format!(
+                "network request body exceeds {HOST_NETWORK_MAX_REQUEST_BODY_BYTES} bytes"
+            ));
+        }
+        Ok(())
     }
 }
 

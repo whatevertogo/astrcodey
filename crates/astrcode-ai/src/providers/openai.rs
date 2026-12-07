@@ -77,7 +77,7 @@ impl StandardProvider {
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
         max_output_tokens: Option<usize>,
-    ) -> serde_json::Value {
+    ) -> Result<bytes::Bytes, LlmError> {
         openai_wire::build_request_body(self.wire_config(max_output_tokens), messages, tools)
     }
 
@@ -85,7 +85,7 @@ impl StandardProvider {
         &self,
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
-    ) -> serde_json::Value {
+    ) -> Result<bytes::Bytes, LlmError> {
         openai_wire::build_input_token_count_body(self.wire_config(None), messages, tools)
     }
 }
@@ -101,17 +101,17 @@ impl LlmProvider for StandardProvider {
         let (tx, rx) = mpsc::unbounded_channel();
         let LlmRequest {
             messages,
-            mut tools,
+            tools,
             deferred_tools: _,
             max_output_tokens,
             cache_policy: _,
         } = request;
-        prepare_strict_tools(
-            &mut tools,
+        let tools = prepare_strict_tools(
+            &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::OpenAi,
         )?;
-        let body = self.build_request_body(&messages, &tools, max_output_tokens);
+        let body = self.build_request_body(&messages, &tools, max_output_tokens)?;
 
         let endpoint = self.endpoint();
         let client = self.client.clone();
@@ -132,7 +132,7 @@ impl LlmProvider for StandardProvider {
     async fn count_input_tokens(
         &self,
         messages: Vec<Arc<LlmMessage>>,
-        mut tools: Vec<ToolDefinition>,
+        tools: Arc<[ToolDefinition]>,
     ) -> Result<ProviderInputTokenCount, LlmError> {
         if self.api_mode != OpenAiApiMode::Responses {
             return Err(LlmError::Unsupported {
@@ -141,8 +141,8 @@ impl LlmProvider for StandardProvider {
                     .into(),
             });
         }
-        prepare_strict_tools(
-            &mut tools,
+        let tools = prepare_strict_tools(
+            &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::OpenAi,
         )?;
@@ -152,7 +152,7 @@ impl LlmProvider for StandardProvider {
             client: self.client.clone(),
             endpoint: self.input_tokens_endpoint(),
             headers: snapshot.headers,
-            body: self.build_responses_count_body(&messages, &tools),
+            body: self.build_responses_count_body(&messages, &tools)?,
             retry: snapshot.retry,
         }
         .json()
@@ -223,6 +223,10 @@ mod tests {
         }
     }
 
+    fn decode_json(bytes: bytes::Bytes) -> serde_json::Value {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[test]
     fn request_body_forwards_prompt_cache_stream_usage_and_max_tokens() {
         let chat_cached = provider(
@@ -231,13 +235,17 @@ mod tests {
             ThinkingConfig::default(),
             None,
         );
-        let cached_body = chat_cached.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("hi")),
-            ],
-            &[sample_tool()],
-            Some(123),
+        let cached_body = decode_json(
+            chat_cached
+                .build_request_body(
+                    &[
+                        Arc::new(LlmMessage::system("s")),
+                        Arc::new(LlmMessage::user("hi")),
+                    ],
+                    &[sample_tool()],
+                    Some(123),
+                )
+                .unwrap(),
         );
         assert!(
             cached_body["prompt_cache_key"]
@@ -253,13 +261,17 @@ mod tests {
             ThinkingConfig::default(),
             None,
         );
-        let uncached_body = chat_uncached.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("hi")),
-            ],
-            &[],
-            None,
+        let uncached_body = decode_json(
+            chat_uncached
+                .build_request_body(
+                    &[
+                        Arc::new(LlmMessage::system("s")),
+                        Arc::new(LlmMessage::user("hi")),
+                    ],
+                    &[],
+                    None,
+                )
+                .unwrap(),
         );
         assert_eq!(uncached_body["stream_options"]["include_usage"], true);
         assert!(uncached_body.get("prompt_cache_key").is_none());
@@ -272,30 +284,42 @@ mod tests {
         );
         let mut other = sample_tool();
         other.name = "other".into();
-        let a = resp_cached.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("a")),
-            ],
-            &[sample_tool()],
-            None,
+        let a = decode_json(
+            resp_cached
+                .build_request_body(
+                    &[
+                        Arc::new(LlmMessage::system("s")),
+                        Arc::new(LlmMessage::user("a")),
+                    ],
+                    &[sample_tool()],
+                    None,
+                )
+                .unwrap(),
         );
-        let b = resp_cached.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("b")),
-                Arc::new(LlmMessage::assistant("hist")),
-            ],
-            &[sample_tool()],
-            None,
+        let b = decode_json(
+            resp_cached
+                .build_request_body(
+                    &[
+                        Arc::new(LlmMessage::system("s")),
+                        Arc::new(LlmMessage::user("b")),
+                        Arc::new(LlmMessage::assistant("hist")),
+                    ],
+                    &[sample_tool()],
+                    None,
+                )
+                .unwrap(),
         );
-        let c = resp_cached.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("a")),
-            ],
-            &[other],
-            None,
+        let c = decode_json(
+            resp_cached
+                .build_request_body(
+                    &[
+                        Arc::new(LlmMessage::system("s")),
+                        Arc::new(LlmMessage::user("a")),
+                    ],
+                    &[other],
+                    None,
+                )
+                .unwrap(),
         );
         assert_eq!(a["prompt_cache_key"], b["prompt_cache_key"]);
         assert_ne!(a["prompt_cache_key"], c["prompt_cache_key"]);
@@ -319,12 +343,15 @@ mod tests {
                 can_disable: false,
             }),
         );
-        let body = p.build_responses_count_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("hi")),
-            ],
-            &[sample_tool()],
+        let body = decode_json(
+            p.build_responses_count_body(
+                &[
+                    Arc::new(LlmMessage::system("s")),
+                    Arc::new(LlmMessage::user("hi")),
+                ],
+                &[sample_tool()],
+            )
+            .unwrap(),
         );
 
         assert_eq!(
@@ -391,7 +418,7 @@ mod tests {
         let provider = count_tokens_provider(server.base_url().into());
 
         let count = provider
-            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], vec![])
+            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], Arc::from([]))
             .await
             .unwrap();
 
@@ -411,7 +438,7 @@ mod tests {
         let provider = count_tokens_provider(server.base_url().into());
 
         let result = provider
-            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], vec![])
+            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], Arc::from([]))
             .await;
 
         assert!(matches!(

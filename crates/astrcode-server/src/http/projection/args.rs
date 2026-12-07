@@ -1,5 +1,7 @@
 //! 工具参数在 HTTP 边界的解析投影与摘要展示。
 
+use std::borrow::Cow;
+
 use astrcode_core::types::inline_preview;
 
 const MAX_ARGUMENT_SUMMARY_CHARS: usize = 140;
@@ -12,7 +14,7 @@ pub(in crate::http) fn project_tool_arguments(arguments: &str) -> serde_json::Va
 /// 将工具调用参数 JSON 格式化为单行摘要文本。
 pub(in crate::http) fn format_args_inline(args: &serde_json::Value) -> String {
     if let Some(summary) = primary_argument(args) {
-        return inline_preview(&summary, MAX_ARGUMENT_SUMMARY_CHARS);
+        return inline_preview(summary, MAX_ARGUMENT_SUMMARY_CHARS);
     }
 
     match args {
@@ -36,7 +38,7 @@ pub(in crate::http) fn format_args_inline(args: &serde_json::Value) -> String {
     }
 }
 
-fn primary_argument(args: &serde_json::Value) -> Option<String> {
+fn primary_argument(args: &serde_json::Value) -> Option<&str> {
     const KEYS: [&str; 7] = [
         "description",
         "command",
@@ -46,8 +48,7 @@ fn primary_argument(args: &serde_json::Value) -> Option<String> {
         "prompt",
         "action",
     ];
-    KEYS.into_iter()
-        .find_map(|key| string_arg(args, key).map(str::to_owned))
+    KEYS.into_iter().find_map(|key| string_arg(args, key))
 }
 
 fn string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -57,10 +58,10 @@ fn string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn json_value_inline(value: &serde_json::Value) -> String {
+fn json_value_inline(value: &serde_json::Value) -> Cow<'_, str> {
     match value {
-        serde_json::Value::String(value) => value.clone(),
-        other => other.to_string(),
+        serde_json::Value::String(value) => Cow::Borrowed(value.as_str()),
+        other => Cow::Owned(other.to_string()),
     }
 }
 

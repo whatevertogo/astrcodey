@@ -4,7 +4,10 @@
 //! On resize: clear visible history rows, re-insert from buffer for the new width.
 //! This prevents "swallowed lines" on terminal resize.
 
-use std::io::{self, Stdout};
+use std::{
+    collections::VecDeque,
+    io::{self, Stdout},
+};
 
 use crossterm::{
     SynchronizedUpdate,
@@ -27,8 +30,8 @@ const REFLOW_MAX_LINES: usize = 500;
 
 pub(crate) struct TerminalSession {
     pub(crate) terminal: CustomTerminal<CrosstermBackend<Stdout>>,
-    /// All history lines ever written, kept for resize reflow.
-    history_source: Vec<Line<'static>>,
+    /// Recent history lines kept for resize reflow (bounded to `REFLOW_MAX_LINES`).
+    history_source: VecDeque<Line<'static>>,
     /// Last known terminal width (to detect width changes that need reflow).
     last_width: u16,
 }
@@ -62,7 +65,7 @@ impl TerminalSession {
 
         Ok(Self {
             terminal,
-            history_source: Vec::new(),
+            history_source: VecDeque::new(),
             last_width,
         })
     }
@@ -90,8 +93,20 @@ impl TerminalSession {
         let width = self.terminal.viewport_area.width;
         for entry in entries {
             let lines = scrollback_entry_to_lines(&entry, width, theme);
-            // Store in memory for reflow.
-            self.history_source.extend(lines.iter().cloned());
+            // Store bounded tail in memory for reflow.
+            let keep_from = lines.len().saturating_sub(REFLOW_MAX_LINES);
+            let incoming = lines.len() - keep_from;
+            let overflow = self
+                .history_source
+                .len()
+                .saturating_add(incoming)
+                .saturating_sub(REFLOW_MAX_LINES);
+            if overflow > 0 {
+                self.history_source
+                    .drain(..overflow.min(self.history_source.len()));
+            }
+            self.history_source
+                .extend(lines[keep_from..].iter().cloned());
             // Insert into terminal scrollback.
             insert_history_lines(&mut self.terminal, lines)?;
         }
@@ -180,7 +195,8 @@ impl TerminalSession {
             .min(available_rows)
             .min(REFLOW_MAX_LINES);
         let start = self.history_source.len().saturating_sub(replay_count);
-        let lines_to_replay: Vec<Line<'static>> = self.history_source[start..].to_vec();
+        let lines_to_replay: Vec<Line<'static>> =
+            self.history_source.iter().skip(start).cloned().collect();
 
         if !lines_to_replay.is_empty() {
             insert_history_lines(&mut self.terminal, lines_to_replay)?;

@@ -968,7 +968,7 @@ pub struct ToolHostServices {
     /// 当前 session 的工具结果 artifact 读取能力（仅 `read` 工具需要）。
     pub result_reader: Option<Arc<dyn ToolResultArtifactReader>>,
     /// 当前可用的工具定义列表（仅 FFI bridge 需要）。
-    pub available_tools: Option<Vec<ToolDefinition>>,
+    pub available_tools: Option<Arc<[ToolDefinition]>>,
 }
 
 /// 工具调用时按需注入的能力集合。

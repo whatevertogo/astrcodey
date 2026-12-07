@@ -374,7 +374,7 @@ impl LlmProvider for NoUsageCountingLlm {
     async fn count_input_tokens(
         &self,
         _messages: Vec<Arc<LlmMessage>>,
-        _tools: Vec<ToolDefinition>,
+        _tools: Arc<[ToolDefinition]>,
     ) -> Result<ProviderInputTokenCount, LlmError> {
         Ok(ProviderInputTokenCount::provider_count(321))
     }

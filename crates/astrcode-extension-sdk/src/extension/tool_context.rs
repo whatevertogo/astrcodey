@@ -41,7 +41,7 @@ impl ToolContext {
         call_id: Option<String>,
         arguments: Value,
         model_id: Option<String>,
-        available_tools: Vec<ToolDefinition>,
+        available_tools: impl Into<Arc<[ToolDefinition]>>,
     ) -> Self {
         Self {
             call,

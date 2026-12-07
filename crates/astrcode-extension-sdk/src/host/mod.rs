@@ -4,7 +4,7 @@ mod error;
 mod llm_mapping;
 mod workspace_patch;
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 pub use client::{
     ExtensionHttpClient, ModelClient, NetworkClient, ProcessClient, ServiceClient,
@@ -232,6 +232,19 @@ impl HostClientTransport for ExtensionHost {
         self.inner.invoker.invoke(operation, input).await
     }
 
+    fn supports_typed(&self) -> bool {
+        self.inner.invoker.supports_typed()
+    }
+
+    async fn invoke_typed(
+        &self,
+        operation: HostOperation,
+        input: Box<dyn Any + Send>,
+    ) -> Result<Box<dyn Any + Send>, Self::Error> {
+        self.inner.scope.preflight(operation)?;
+        self.inner.invoker.invoke_typed(operation, input).await
+    }
+
     async fn invoke_stream(
         &self,
         operation: HostOperation,
@@ -279,7 +292,7 @@ pub mod internal {
     use crate::wire::WireErrorCode;
     pub use crate::wire::{
         HOST_OPERATION_SPECS, HostBackendRequirement, HostOp, HostOperationGroup,
-        HostOperationSpec,
+        HostOperationSpec, ValidateHostRequest,
         host::{
             HostNetworkRedirectPolicy as NetworkRedirectPolicy,
             HostNetworkRequest as OutboundNetworkRequest,
@@ -493,6 +506,24 @@ pub mod internal {
     #[async_trait]
     pub trait HostInvoker: Send + Sync {
         async fn invoke(&self, operation: HostOperation, input: Value) -> Result<Value, HostError>;
+
+        fn supports_typed(&self) -> bool {
+            false
+        }
+
+        async fn invoke_typed(
+            &self,
+            operation: HostOperation,
+            _input: Box<dyn Any + Send>,
+        ) -> Result<Box<dyn Any + Send>, HostError> {
+            Err(HostError::new(
+                WireErrorCode::Unsupported,
+                format!(
+                    "{} transport does not support typed dispatch",
+                    operation.wire_name()
+                ),
+            ))
+        }
 
         async fn invoke_stream(
             &self,

@@ -579,11 +579,8 @@ impl LlmMessage {
     }
 }
 
-fn provider_visible_entries<E: ProviderVisibleEntry>(messages: Vec<E>) -> Vec<E> {
-    let mut messages: Vec<E> = messages
-        .into_iter()
-        .filter(|entry| entry.message().has_provider_visible_content())
-        .collect();
+fn provider_visible_entries<E: ProviderVisibleEntry>(mut messages: Vec<E>) -> Vec<E> {
+    messages.retain(|entry| entry.message().has_provider_visible_content());
     normalize_tool_call_entries(&mut messages);
     // 工具执行期间与崩溃修复前,assistant tool call 可以是合法的未结算尾部。
     // Provider 请求不应暴露该尾部,但它本身不代表持久化或写入侧损坏。
@@ -592,6 +589,19 @@ fn provider_visible_entries<E: ProviderVisibleEntry>(messages: Vec<E>) -> Vec<E>
 }
 
 fn normalize_tool_call_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
+    let needs_merge = messages.windows(2).any(|pair| {
+        pair[0].message().role == LlmRole::Assistant
+            && pair[1].message().role == LlmRole::Assistant
+            && pair[1]
+                .message()
+                .content
+                .iter()
+                .any(|c| matches!(c, LlmContent::ToolCall { .. }))
+    });
+    if !needs_merge {
+        return;
+    }
+
     let mut merged: Vec<E> = Vec::with_capacity(messages.len());
     for entry in messages.drain(..) {
         let has_tool_calls = entry.message().role == LlmRole::Assistant
@@ -613,78 +623,98 @@ fn normalize_tool_call_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
 }
 
 fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
-    use std::collections::HashSet;
-
-    let mut out: Vec<E> = Vec::with_capacity(messages.len());
-    // 未结算工具轮次:assistant 消息在 out 中的位置、全部 call_id、已收结果 id。
-    let mut pending: Option<(usize, HashSet<String>, HashSet<String>)> = None;
+    let mut keep: Vec<usize> = Vec::with_capacity(messages.len());
+    // 未结算工具轮次:assistant 消息在 keep 中的起始位置与 (call_id, answered) 表（复用缓冲）。
+    let mut pending_start: Option<usize> = None;
+    let mut pending_calls: Vec<(&str, bool)> = Vec::new();
     // 轮次未结算时到达的非 Tool 消息(典型:用户在工具执行中插话)。缓冲到该轮
     // 结算后移动到结果之后,保持「assistant tool_calls 后紧跟 tool results」的
     // 协议顺序;若该轮到结尾都未结算,则随截断一起丢弃(沿用旧语义)。
-    let mut buffered: Vec<E> = Vec::new();
+    let mut buffered: Vec<usize> = Vec::new();
+    let mut reordered = false;
 
-    for entry in std::mem::take(messages) {
-        if entry.message().role == LlmRole::Tool {
-            let tool_result_ids: Vec<String> = entry
-                .message()
-                .content
-                .iter()
-                .filter_map(|content| match content {
-                    LlmContent::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
-                    _ => None,
-                })
-                .collect();
-            let matches_pending = !tool_result_ids.is_empty()
-                && pending.as_mut().is_some_and(|(_, call_ids, answered)| {
-                    tool_result_ids
-                        .iter()
-                        .all(|id| call_ids.contains(id) && !answered.contains(id))
-                });
-            let Some((_, call_ids, answered)) = pending.as_mut().filter(|_| matches_pending) else {
+    for (index, entry) in messages.iter().enumerate() {
+        let message = entry.message();
+        if message.role == LlmRole::Tool {
+            let mut has_result = false;
+            let mut valid = pending_start.is_some();
+            if valid {
+                for content in &message.content {
+                    if let LlmContent::ToolResult { tool_call_id, .. } = content {
+                        has_result = true;
+                        let matched = pending_calls
+                            .iter()
+                            .any(|(id, answered)| *id == tool_call_id.as_str() && !*answered);
+                        if !matched {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !has_result || !valid {
                 // 协议异常(空结果、孤儿结果、重复结果)或新一轮 assistant 插断:
                 // 裁掉未结算的那一轮,保持 provider 请求合法。
-                let cut = pending.map(|(start, ..)| start).unwrap_or(out.len());
-                out.truncate(cut);
-                *messages = out;
-                return;
-            };
-            for tool_call_id in tool_result_ids {
-                answered.insert(tool_call_id);
+                let cut = pending_start.unwrap_or(keep.len());
+                keep.truncate(cut);
+                pending_start = None;
+                break;
             }
-            out.push(entry);
-            if call_ids.iter().all(|id| answered.contains(id)) {
-                pending = None;
-                out.append(&mut buffered);
+            for content in &message.content {
+                if let LlmContent::ToolResult { tool_call_id, .. } = content {
+                    for (id, answered) in &mut pending_calls {
+                        if *id == tool_call_id.as_str() {
+                            *answered = true;
+                        }
+                    }
+                }
+            }
+            keep.push(index);
+            if pending_calls.iter().all(|(_, answered)| *answered) {
+                pending_start = None;
+                pending_calls.clear();
+                if !buffered.is_empty() {
+                    reordered = true;
+                    keep.append(&mut buffered);
+                }
             }
             continue;
         }
 
-        if pending.is_some() {
-            buffered.push(entry);
+        if pending_start.is_some() {
+            buffered.push(index);
             continue;
         }
 
-        if entry.message().role == LlmRole::Assistant {
-            let call_ids: HashSet<String> = entry
-                .message()
-                .content
-                .iter()
-                .filter_map(|content| match content {
-                    LlmContent::ToolCall { call_id, .. } => Some(call_id.clone()),
-                    _ => None,
-                })
-                .collect();
-            if !call_ids.is_empty() {
-                pending = Some((out.len(), call_ids, HashSet::new()));
+        if message.role == LlmRole::Assistant {
+            pending_calls.clear();
+            for content in &message.content {
+                if let LlmContent::ToolCall { call_id, .. } = content
+                    && !pending_calls.iter().any(|(id, _)| *id == call_id.as_str())
+                {
+                    pending_calls.push((call_id.as_str(), false));
+                }
+            }
+            if !pending_calls.is_empty() {
+                pending_start = Some(keep.len());
             }
         }
-        out.push(entry);
+        keep.push(index);
     }
 
-    if let Some((start, ..)) = pending {
-        out.truncate(start);
+    if let Some(start) = pending_start {
+        keep.truncate(start);
     }
-    *messages = out;
+
+    if !reordered {
+        if keep.len() < messages.len() {
+            messages.truncate(keep.len());
+        }
+        return;
+    }
+
+    let mut slots: Vec<Option<E>> = messages.drain(..).map(Some).collect();
+    messages.extend(keep.into_iter().filter_map(|index| slots[index].take()));
 }
 
 /// 单次 LLM 调用的 token 使用统计。
@@ -825,10 +855,10 @@ pub enum LlmCachePolicy {
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
     pub messages: Vec<Arc<LlmMessage>>,
-    pub tools: Vec<ToolDefinition>,
+    pub tools: Arc<[ToolDefinition]>,
     /// 供支持原生 `defer_loading` 的 provider 静态附在顶层 `tools[]` 末尾的延迟工具定义；
     /// 非原生 provider 忽略本字段。
-    pub deferred_tools: Vec<ToolDefinition>,
+    pub deferred_tools: Arc<[ToolDefinition]>,
     pub max_output_tokens: Option<usize>,
     pub cache_policy: LlmCachePolicy,
 }
@@ -874,18 +904,18 @@ impl<'a> ProviderCallIdResolver<'a> {
 }
 
 impl LlmRequest {
-    pub fn new(messages: Vec<Arc<LlmMessage>>, tools: Vec<ToolDefinition>) -> Self {
+    pub fn new(messages: Vec<Arc<LlmMessage>>, tools: impl Into<Arc<[ToolDefinition]>>) -> Self {
         Self {
             messages,
-            tools,
-            deferred_tools: Vec::new(),
+            tools: tools.into(),
+            deferred_tools: Arc::from([]),
             max_output_tokens: None,
             cache_policy: LlmCachePolicy::FullConversation,
         }
     }
 
-    pub fn with_deferred_tools(mut self, deferred_tools: Vec<ToolDefinition>) -> Self {
-        self.deferred_tools = deferred_tools;
+    pub fn with_deferred_tools(mut self, deferred_tools: impl Into<Arc<[ToolDefinition]>>) -> Self {
+        self.deferred_tools = deferred_tools.into();
         self
     }
 
@@ -1226,7 +1256,7 @@ pub trait LlmProvider: Send + Sync {
     async fn count_input_tokens(
         &self,
         _messages: Vec<Arc<LlmMessage>>,
-        _tools: Vec<ToolDefinition>,
+        _tools: Arc<[ToolDefinition]>,
     ) -> Result<ProviderInputTokenCount, LlmError> {
         Err(LlmError::Unsupported {
             message: "input token counting is not supported by this provider".into(),

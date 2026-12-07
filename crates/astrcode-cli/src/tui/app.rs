@@ -219,16 +219,15 @@ impl App {
     }
 
     pub(super) fn sync_slash_filter(&mut self) {
-        let input = self.composer.text().to_string();
-        if input.starts_with('/') {
-            let filter = input
+        if let Some(rest) = self.composer.text().strip_prefix('/') {
+            let filter = rest
                 .trim_start_matches('/')
                 .split_whitespace()
                 .next()
-                .unwrap_or_default()
-                .to_string();
+                .unwrap_or_default();
             self.show_slash_palette = true;
-            self.slash_filter = filter;
+            self.slash_filter.clear();
+            self.slash_filter.push_str(filter);
         } else if self.show_slash_palette {
             self.close_slash();
         }

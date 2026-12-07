@@ -22,9 +22,12 @@ use astrcode_core::{
 use astrcode_protocol::http::{ConversationBlockDto, ToolCallStatusDto};
 use astrcode_storage::{SessionStore, StorageError};
 
-use super::projection::blocks::{
-    durable_block_from_payload, hydrate_attachments_to_dtos, persisted_transcript_blocks,
-    tool_call_status, tool_terminal_metadata,
+use super::projection::{
+    blocks::{
+        durable_block_from_payload, hydrate_attachments_to_dtos, persisted_transcript_blocks,
+        tool_call_status,
+    },
+    into_tool_terminal_metadata,
 };
 
 const CURSOR_PREFIX: &str = "timeline-v1:";
@@ -66,6 +69,19 @@ pub(in crate::http) struct ConversationTimelinePage {
     pub(in crate::http) has_older: bool,
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(in crate::http) enum TimelineBlockJson {
+    Raw(Box<serde_json::value::RawValue>),
+    Parsed(ConversationBlockDto),
+}
+
+pub(in crate::http) struct ConversationTimelineRawPage {
+    pub(in crate::http) items: Vec<TimelineBlockJson>,
+    pub(in crate::http) older_cursor: Option<TimelineCursor>,
+    pub(in crate::http) has_older: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(in crate::http) enum ConversationTimelineError {
     #[error("invalid conversation timeline cursor")]
@@ -86,6 +102,26 @@ pub(in crate::http) trait ConversationTimelineReader: Send + Sync {
         before: Option<&TimelineCursor>,
         budget: PageBudget,
     ) -> Result<ConversationTimelinePage, ConversationTimelineError>;
+
+    /// 返回可直接序列化的 timeline 块页；无需二次装饰的历史页可复用预序列化 JSON
+    /// 避免反序列化再序列化往返。
+    async fn page_before_raw(
+        &self,
+        session_id: &SessionId,
+        before: Option<&TimelineCursor>,
+        budget: PageBudget,
+    ) -> Result<ConversationTimelineRawPage, ConversationTimelineError> {
+        let page = self.page_before(session_id, before, budget).await?;
+        Ok(ConversationTimelineRawPage {
+            items: page
+                .items
+                .into_iter()
+                .map(TimelineBlockJson::Parsed)
+                .collect(),
+            older_cursor: page.older_cursor,
+            has_older: page.has_older,
+        })
+    }
 
     /// Eagerly drop any cached materialized rows for a deleted session.
     async fn invalidate_session(&self, _session_id: &SessionId) {}
@@ -507,7 +543,7 @@ fn apply_tool_settlement(
     };
     *status = tool_call_status(outcome);
     *text = result.content;
-    *metadata = tool_terminal_metadata(&result.metadata, result.duration_ms);
+    *metadata = into_tool_terminal_metadata(result.metadata, result.duration_ms);
     true
 }
 

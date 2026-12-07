@@ -36,7 +36,7 @@ pub(crate) fn apply(app: &mut App, event: &RuntimeStreamEvent) {
         RuntimeStreamEvent::BootstrapError(message) => {
             app.show_error(message);
         },
-        RuntimeStreamEvent::Notification(notification) => match notification {
+        RuntimeStreamEvent::Notification(notification) => match notification.as_ref() {
             RuntimeNotification::Event(event) => apply_event(app, event),
             RuntimeNotification::SessionResumed { session_id, state } => {
                 apply_session_resumed(app, session_id.as_str(), state);
@@ -193,7 +193,7 @@ fn apply_event(app: &mut App, event: &Event) {
             for line in lines {
                 app.scrollback_queue
                     .push(ScrollbackEntry::AssistantStreamText {
-                        text: line.spans.iter().map(|s| s.content.as_ref()).collect(),
+                        text: crate::tui::line_into_string(line),
                     });
             }
             // Only add blank separator when there's visible content (avoid gaps between tool

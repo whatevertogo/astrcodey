@@ -1993,7 +1993,7 @@ impl TurnHooks for ExtensionView {
                 },
             }
         }
-        Ok(ctx.tool_input().clone())
+        Ok(ctx.into_payload().into_tool_input())
     }
 
     /// 在同一份最终参数上组合所有 PreToolUse 准入决策。
@@ -2032,6 +2032,13 @@ impl TurnHooks for ExtensionView {
         } else {
             Ok(PreToolUseAdmission::Ask { requirements })
         }
+    }
+
+    fn has_post_tool_use_hooks(&self, tool_name: &str) -> bool {
+        self.index
+            .post_tool_use
+            .iter()
+            .any(|(_, _, target, _)| target.matches(tool_name))
     }
 
     /// PostToolUse 钩子分发。

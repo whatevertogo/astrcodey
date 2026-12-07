@@ -28,7 +28,7 @@ pub(crate) async fn stream_sse_request<H, F>(
     endpoint: String,
     mut headers: Vec<(String, String)>,
     retry: RetryPolicy,
-    body: serde_json::Value,
+    body: bytes::Bytes,
     tx: mpsc::UnboundedSender<LlmEvent>,
     make_handler: F,
 ) -> Result<(), LlmError>

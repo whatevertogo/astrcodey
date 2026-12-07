@@ -158,7 +158,7 @@ impl LlmProvider for LiveLlmProvider {
     async fn count_input_tokens(
         &self,
         messages: Vec<Arc<LlmMessage>>,
-        tools: Vec<ToolDefinition>,
+        tools: Arc<[ToolDefinition]>,
     ) -> Result<ProviderInputTokenCount, LlmError> {
         self.current().count_input_tokens(messages, tools).await
     }

@@ -99,18 +99,15 @@ pub(in crate::http) fn conversation_state_to_dto(
     }
 }
 
-pub(in crate::http) fn decorate_timeline_items(
+pub(in crate::http) fn decorate_latest_timeline_items(
     blocks: &mut [ConversationBlockDto],
-    session: &SessionReadModel,
-    is_latest_page: bool,
+    is_idle: bool,
+    pending_tool_approvals: &BTreeMap<ToolCallId, PendingToolApprovalView>,
 ) {
-    if !is_latest_page {
-        return;
-    }
-    if session.execution.unsettled_turn_id.is_none() {
+    if is_idle {
         finalize_orphaned_tool_blocks(blocks);
     }
-    apply_pending_tool_approvals(blocks, &session.execution.pending_tool_approvals);
+    apply_pending_tool_approvals(blocks, pending_tool_approvals);
 }
 
 fn finalize_orphaned_tool_blocks(blocks: &mut [ConversationBlockDto]) {

@@ -91,6 +91,7 @@ pub(crate) fn write_tool_result_file(
     if compressed {
         let mut encoder =
             zstd::stream::write::Encoder::new(temporary.as_file_mut(), ZSTD_COMPRESSION_LEVEL)?;
+        encoder.set_pledged_src_size(Some(content_bytes.len() as u64))?;
         encoder.write_all(content_bytes)?;
         encoder.finish()?;
     } else {
@@ -143,19 +144,36 @@ fn existing_artifact_matches(
     compressed: bool,
 ) -> std::io::Result<bool> {
     if !compressed {
-        return Ok(
-            fs::metadata(path)?.len() == expected.len() as u64 && fs::read(path)? == expected
-        );
+        if fs::metadata(path)?.len() != expected.len() as u64 {
+            return Ok(false);
+        }
+        let mut file = File::open(path)?;
+        return stream_bytes_equal(&mut file, expected);
     }
     let mut reader = match open_zstd_reader(path, expected.len() as u64) {
         Ok(reader) => reader,
         Err(_) => return Ok(false),
     };
-    let mut decoded = Vec::with_capacity(expected.len().min(64 * 1024));
-    match reader.read_to_end(&mut decoded) {
-        Ok(_) => Ok(decoded == expected),
+    match stream_bytes_equal(&mut reader, expected) {
+        Ok(matches) => Ok(matches),
         Err(error) if error.kind() == ErrorKind::InvalidData => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+fn stream_bytes_equal(reader: &mut impl Read, expected: &[u8]) -> std::io::Result<bool> {
+    let mut buf = [0u8; 16 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            return Ok(offset == expected.len());
+        }
+        let end = offset.saturating_add(read);
+        if end > expected.len() || buf[..read] != expected[offset..end] {
+            return Ok(false);
+        }
+        offset = end;
     }
 }
 
@@ -220,6 +238,10 @@ pub(crate) fn read_tool_result_file(
 }
 
 /// 流式解压 `.txt.zst` 并按 `byte_offset..byte_offset+max_bytes` 切片，内存占用仅 O(max_bytes)。
+///
+/// 新写入的 `.txt.zst` 在 zstd 帧头中携带精确未压缩长度（pledged source size），分页读取时
+/// 只需解压到 `byte_offset + max_bytes` 即可返回，无需排空整个压缩文件；无帧头长度的旧文件
+/// 保持流式排空以获取精确总长度。
 fn read_compressed_tool_result_file(
     path: &Path,
     artifact_id: &str,
@@ -231,6 +253,28 @@ fn read_compressed_tool_result_file(
             ErrorKind::InvalidInput,
             "max_bytes must be at least 4",
         ));
+    }
+
+    let pledged_total_bytes = read_zstd_pledged_size(path)?;
+    if let Some(pledged) = pledged_total_bytes {
+        if pledged > MAX_DECOMPRESSED_TOOL_RESULT_BYTES {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "decompressed zstd stream exceeds maximum size of \
+                     {MAX_DECOMPRESSED_TOOL_RESULT_BYTES} bytes"
+                ),
+            ));
+        }
+        let pledged_usize = usize::try_from(pledged).map_err(|_| {
+            std::io::Error::new(ErrorKind::InvalidData, "tool result artifact is too large")
+        })?;
+        if byte_offset > pledged_usize {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "byte_offset exceeds the artifact length",
+            ));
+        }
     }
 
     let mut reader = open_zstd_reader(path, MAX_DECOMPRESSED_TOOL_RESULT_BYTES)?;
@@ -267,18 +311,107 @@ fn read_compressed_tool_result_file(
     }
     validate_slice_start_boundary(byte_offset, &buffer)?;
 
-    // 3. 流式排空剩余字节以得到精确总长度，并触发 zstd 帧校验与 zip-bomb 上限检查。
-    loop {
-        let read = reader.read(&mut scratch)?;
+    // 3. 若确认为完整单帧且帧头携带精确总长度，直接返回切片；否则流式排空剩余字节。
+    let total_bytes = if let Some(pledged) = pledged_total_bytes
+        && let Ok(pledged_usize) = usize::try_from(pledged)
+        && total_bytes <= pledged_usize
+    {
+        pledged_usize
+    } else {
+        loop {
+            let read = reader.read(&mut scratch)?;
+            if read == 0 {
+                break;
+            }
+            total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
+                std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
+            })?;
+        }
+        total_bytes
+    };
+
+    build_tool_result_slice(artifact_id, total_bytes, byte_offset, buffer)
+}
+
+/// 仅当文件精确由单个完整 zstd 帧构成且帧头携带精确内容长度时返回 `Some(size)`；
+/// 多帧拼接、截断、含尾随字节或旧格式无帧长度时返回 `None`，由调用方回退全量流式排空。
+fn read_zstd_pledged_size(path: &Path) -> std::io::Result<Option<u64>> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    // Zstd frame headers are at most 18 bytes.
+    let mut header = [0u8; 18];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let read = file.read(&mut header[filled..])?;
         if read == 0 {
             break;
         }
-        total_bytes = total_bytes.checked_add(read).ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidData, "artifact length overflow")
-        })?;
+        filled += read;
+    }
+    let pledged = match zstd::zstd_safe::get_frame_content_size(&header[..filled]) {
+        Ok(Some(size)) => size,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    const ZSTD_FRAME_MAGIC: u32 = 0xFD2F_B528;
+    if filled < 5
+        || u32::from_le_bytes([header[0], header[1], header[2], header[3]]) != ZSTD_FRAME_MAGIC
+    {
+        return Ok(None);
     }
 
-    build_tool_result_slice(artifact_id, total_bytes, byte_offset, buffer)
+    // 按 RFC 8878 §3.1.1 解析首帧头长度与块头链，确认首帧严格覆盖整个文件（无多帧、无截断）。
+    let fhd = header[4];
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    let checksum_flag = (fhd & 0x04) != 0;
+    let dict_id_size = match fhd & 0x03 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let window_desc_size = usize::from(!single_segment);
+    let fcs_size = match (fcs_flag, single_segment) {
+        (0, false) => 0usize,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
+    let header_len = 5 + window_desc_size + dict_id_size + fcs_size;
+    if header_len > filled {
+        return Ok(None);
+    }
+
+    let mut pos = header_len as u64;
+    let mut block_header = [0u8; 3];
+    loop {
+        if pos.checked_add(3).is_none_or(|end| end > file_len) {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut block_header)?;
+        let raw = u32::from_le_bytes([block_header[0], block_header[1], block_header[2], 0]);
+        let last_block = (raw & 1) != 0;
+        let block_type = (raw >> 1) & 3;
+        let block_size = u64::from(raw >> 3);
+        let payload_len = match block_type {
+            0 | 2 => block_size,
+            1 => 1,
+            _ => return Ok(None),
+        };
+        pos = match pos.checked_add(3).and_then(|p| p.checked_add(payload_len)) {
+            Some(next) if next <= file_len => next,
+            _ => return Ok(None),
+        };
+        if last_block {
+            let expected_end = match pos.checked_add(if checksum_flag { 4 } else { 0 }) {
+                Some(end) => end,
+                None => return Ok(None),
+            };
+            return Ok((expected_end == file_len).then_some(pledged));
+        }
+    }
 }
 
 fn validate_slice_start_boundary(byte_offset: usize, buffer: &[u8]) -> std::io::Result<()> {
@@ -494,5 +627,91 @@ mod tests {
         // Reject mid-UTF-8-char offset inside compressed artifact.
         let cjk_offset = large_text.find('界').unwrap();
         assert!(read_tool_result_file(&zst_path, &first.artifact_id, cjk_offset + 1, 64).is_err());
+
+        // Newly written compressed artifacts carry exact pledged frame content size.
+        assert_eq!(
+            read_zstd_pledged_size(&zst_path).unwrap(),
+            Some(large_text.len() as u64)
+        );
+    }
+
+    #[test]
+    fn legacy_zstd_artifact_without_pledged_size_falls_back_to_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact_id = tool_result_artifact_id_for_format("shell", "call-legacy", 0, true);
+        let zst_path = dir.path().join(&artifact_id);
+        let payload = "legacy zstd line 0123456789\n".repeat(1024);
+
+        let mut file = File::create(&zst_path).unwrap();
+        let mut encoder =
+            zstd::stream::write::Encoder::new(&mut file, ZSTD_COMPRESSION_LEVEL).unwrap();
+        encoder.write_all(payload.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+
+        assert_eq!(read_zstd_pledged_size(&zst_path).unwrap(), None);
+        let page = read_tool_result_file(&zst_path, &artifact_id, 0, 128).unwrap();
+        assert_eq!(page.bytes, payload.len());
+        assert!(page.has_more);
+        assert_eq!(page.content, &payload[..128]);
+    }
+
+    #[test]
+    fn multi_frame_and_truncated_zstd_artifacts_fall_back_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact_id = tool_result_artifact_id_for_format("shell", "call-multi", 0, true);
+        let zst_path = dir.path().join(&artifact_id);
+        let frame1 = "frame-one-payload-0123456789\n".repeat(400);
+        let frame2 = "frame-two-payload-abcdefghij\n".repeat(400);
+
+        // Concatenate two valid zstd frames, each carrying its own pledged content size.
+        {
+            let mut file = File::create(&zst_path).unwrap();
+            for chunk in [&frame1, &frame2] {
+                let mut encoder =
+                    zstd::stream::write::Encoder::new(&mut file, ZSTD_COMPRESSION_LEVEL).unwrap();
+                encoder
+                    .set_pledged_src_size(Some(chunk.len() as u64))
+                    .unwrap();
+                encoder.write_all(chunk.as_bytes()).unwrap();
+                encoder.finish().unwrap();
+            }
+        }
+
+        // Multi-frame file must NOT trust frame 1's pledged size alone.
+        assert_eq!(read_zstd_pledged_size(&zst_path).unwrap(), None);
+        let combined_len = frame1.len() + frame2.len();
+        let page1 = read_tool_result_file(&zst_path, &artifact_id, 0, 128).unwrap();
+        assert_eq!(page1.bytes, combined_len);
+        assert!(page1.has_more);
+        let cross = read_tool_result_file(&zst_path, &artifact_id, frame1.len() - 16, 64).unwrap();
+        assert_eq!(cross.bytes, combined_len);
+        assert_eq!(
+            cross.content,
+            format!("{}{}", &frame1[frame1.len() - 16..], &frame2[..48])
+        );
+
+        // Truncated single-frame file must NOT skip draining and must surface an I/O error.
+        let trunc_id = tool_result_artifact_id_for_format("shell", "call-trunc", 0, true);
+        let trunc_path = dir.path().join(&trunc_id);
+        let payload = "truncated-frame-line-0123456789\n".repeat(1200);
+        {
+            let mut file = File::create(&trunc_path).unwrap();
+            let mut encoder =
+                zstd::stream::write::Encoder::new(&mut file, ZSTD_COMPRESSION_LEVEL).unwrap();
+            encoder
+                .set_pledged_src_size(Some(payload.len() as u64))
+                .unwrap();
+            encoder.write_all(payload.as_bytes()).unwrap();
+            encoder.finish().unwrap();
+        }
+        let disk_len = fs::metadata(&trunc_path).unwrap().len();
+        let truncated_file = fs::OpenOptions::new()
+            .write(true)
+            .open(&trunc_path)
+            .unwrap();
+        truncated_file.set_len(disk_len - 8).unwrap();
+
+        assert_eq!(read_zstd_pledged_size(&trunc_path).unwrap(), None);
+        assert!(read_tool_result_file(&trunc_path, &trunc_id, 0, 64).is_err());
     }
 }

@@ -53,12 +53,23 @@ fn block_index(event: &serde_json::Value, what: &str) -> Option<u64> {
     index
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct BlockStreamState {
     text: TextDeltaAccumulator,
     thinking: TextDeltaAccumulator,
     is_thinking: bool,
     signature: String,
+}
+
+impl Default for BlockStreamState {
+    fn default() -> Self {
+        Self {
+            text: TextDeltaAccumulator::non_retaining(),
+            thinking: TextDeltaAccumulator::default(),
+            is_thinking: false,
+            signature: String::new(),
+        }
+    }
 }
 
 fn emit_block_stream_delta(
@@ -400,7 +411,8 @@ pub(crate) fn process_sse_line(
 ) -> bool {
     // event: 行
     if let Some(ev_type) = line.strip_prefix("event:") {
-        *current_event_type = ev_type.trim().to_string();
+        current_event_type.clear();
+        current_event_type.push_str(ev_type.trim());
         return true;
     }
 

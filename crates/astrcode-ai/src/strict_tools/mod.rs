@@ -10,6 +10,8 @@ mod compile;
 mod traverse;
 mod validate;
 
+use std::borrow::Cow;
+
 use astrcode_core::{llm::LlmError, tool::ToolDefinition};
 use compile::{compile_openai_tool_schema, prepare_anthropic_tools};
 use validate::validate_strict_tools;
@@ -27,26 +29,28 @@ pub enum StrictToolProvider {
 /// though. OpenAI requires every object property to appear in `required`, while Anthropic permits
 /// optional properties but rejects several validation-only keywords. Compiling at this boundary
 /// avoids duplicating provider-specific schemas in every tool implementation.
-pub fn prepare_strict_tools(
-    tools: &mut [ToolDefinition],
+pub fn prepare_strict_tools<'a>(
+    tools: &'a [ToolDefinition],
     supports_strict_tool_use: bool,
     provider: StrictToolProvider,
-) -> Result<(), LlmError> {
-    if !supports_strict_tool_use {
-        return Ok(());
+) -> Result<Cow<'a, [ToolDefinition]>, LlmError> {
+    if !supports_strict_tool_use || !tools.iter().any(|tool| tool.strict) {
+        return Ok(Cow::Borrowed(tools));
     }
 
+    let mut owned = tools.to_vec();
     match provider {
         StrictToolProvider::OpenAi => {
-            for tool in tools.iter_mut().filter(|tool| tool.strict) {
+            for tool in owned.iter_mut().filter(|tool| tool.strict) {
                 compile_openai_tool_schema(&mut tool.parameters);
             }
+            validate_strict_tools(&owned, true, StrictToolProvider::OpenAi)?;
         },
         StrictToolProvider::Anthropic => {
-            prepare_anthropic_tools(tools)?;
+            prepare_anthropic_tools(&mut owned)?;
         },
     }
-    validate_strict_tools(tools, supports_strict_tool_use, provider)
+    Ok(Cow::Owned(owned))
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! 工具调用去重：同 step 复用只读并行结果，跨 step 检测死循环并注入提醒。
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io, sync::Arc};
+
+use astrcode_core::event::{CanonicalJson, Fnv1a64};
 
 use crate::tool_types::ToolExecutionOutcome;
 
@@ -15,17 +17,29 @@ pub(crate) enum SameStepCheck {
     Duplicate,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CallKey {
+    tool_name: Arc<str>,
+    args_hash: u64,
+    args_bytes: usize,
+    /// 规范化参数 JSON 的前 `MAX_REMINDER_ARGS_CHARS`
+    /// 个字符，既用于提醒文案也防止极低概率哈希碰撞。
+    args_preview: Arc<str>,
+    truncated: bool,
+}
+
 struct SameStepEntry {
     primary_call_id: String,
+    has_duplicate: bool,
     outcome: Option<ToolExecutionOutcome>,
 }
 
 /// 防止模型对相同 `(toolName, args)` 陷入死循环。
 pub(crate) struct ToolCallDeduplicator {
-    same_step_entries: HashMap<String, SameStepEntry>,
-    call_key_by_call_id: HashMap<String, String>,
-    step_call_keys: Vec<String>,
-    consecutive_key: Option<String>,
+    same_step_entries: HashMap<CallKey, SameStepEntry>,
+    call_key_by_call_id: HashMap<String, CallKey>,
+    step_call_keys: Vec<CallKey>,
+    consecutive_key: Option<CallKey>,
     consecutive_count: u32,
 }
 
@@ -66,16 +80,20 @@ impl ToolCallDeduplicator {
             .entry(call_id.to_string())
             .or_insert_with(|| key.clone());
 
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.same_step_entries.entry(key)
-        {
-            entry.insert(SameStepEntry {
-                primary_call_id: call_id.to_string(),
-                outcome: None,
-            });
-            SameStepCheck::Primary
-        } else {
-            tracing::debug!(call_id, tool_name, "same-step tool call deduplicated");
-            SameStepCheck::Duplicate
+        match self.same_step_entries.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(SameStepEntry {
+                    primary_call_id: call_id.to_string(),
+                    has_duplicate: false,
+                    outcome: None,
+                });
+                SameStepCheck::Primary
+            },
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().has_duplicate = true;
+                tracing::debug!(call_id, tool_name, "same-step tool call deduplicated");
+                SameStepCheck::Duplicate
+            },
         }
     }
 
@@ -93,6 +111,7 @@ impl ToolCallDeduplicator {
 
         if let Some(entry) = self.same_step_entries.get_mut(&key)
             && entry.primary_call_id == call_id
+            && entry.has_duplicate
         {
             entry.outcome = Some(outcome.clone());
         }
@@ -124,7 +143,7 @@ impl ToolCallDeduplicator {
             return;
         }
         for key in self.step_call_keys.drain(..) {
-            if self.consecutive_key.as_deref() == Some(key.as_str()) {
+            if self.consecutive_key.as_ref() == Some(&key) {
                 self.consecutive_count += 1;
             } else {
                 self.consecutive_key = Some(key);
@@ -137,7 +156,7 @@ impl ToolCallDeduplicator {
     pub(crate) fn check_reminder(&self) -> Option<String> {
         let count = self.consecutive_count;
         let key = self.consecutive_key.as_ref()?;
-        let (tool_name, args_json) = parse_call_key(key);
+        let tool_name = key.tool_name.as_ref();
 
         let reminder = match count {
             3 => "<system-reminder>You appear to be repeating the same tool call across multiple \
@@ -148,11 +167,12 @@ impl ToolCallDeduplicator {
                  {count} times in recent steps. Vary your strategy.</system-reminder>"
             ),
             n if n >= 8 => {
-                let preview = truncate_args_preview(args_json, MAX_REMINDER_ARGS_CHARS);
+                let suffix = if key.truncated { "...(truncated)" } else { "" };
                 format!(
                     "<system-reminder>Critical: `{tool_name}` has been invoked {count} \
-                     consecutive times with the same arguments: {preview}. Stop repeating this \
-                     call and change your approach.</system-reminder>"
+                     consecutive times with the same arguments: {}{suffix}. Stop repeating this \
+                     call and change your approach.</system-reminder>",
+                    key.args_preview
                 )
             },
             _ => return None,
@@ -162,46 +182,74 @@ impl ToolCallDeduplicator {
     }
 }
 
-fn truncate_args_preview(args_json: &str, max_chars: usize) -> String {
-    let mut chars = args_json.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}...(truncated)")
-    } else {
-        prefix
-    }
-}
-
 fn deduplication_error(reason: &str) -> ToolExecutionOutcome {
     ToolExecutionOutcome::failed(format!("Tool deduplication failed: {reason}"))
 }
 
-fn make_call_key(tool_name: &str, args: &serde_json::Value) -> String {
-    format!("{tool_name}:{}", normalize_json_value(args))
+/// 预览区最多收集 `MAX_REMINDER_ARGS_CHARS * 4 + 4` 字节（足以确保完整覆盖前 200 个 UTF-8 字符）。
+const PREVIEW_BYTE_CAP: usize = MAX_REMINDER_ARGS_CHARS * 4 + 4;
+
+/// 流式计算规范化 JSON 参数的哈希、字节数与前 `MAX_REMINDER_ARGS_CHARS` 字符预览，
+/// 避免克隆整棵 `serde_json::Value` 树或分配完整参数字符串。
+struct CanonicalKeyWriter {
+    hasher: Fnv1a64,
+    bytes: usize,
+    preview_buf: Vec<u8>,
 }
 
-fn normalize_json_value(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut sorted = serde_json::Map::new();
-            let mut keys: Vec<_> = map.keys().collect();
-            keys.sort();
-            for key in keys {
-                sorted.insert(key.clone(), normalize_json_value(&map[key]));
-            }
-            serde_json::Value::Object(sorted)
-        },
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(normalize_json_value).collect())
-        },
-        other => other.clone(),
+impl CanonicalKeyWriter {
+    fn new() -> Self {
+        Self {
+            hasher: Fnv1a64::new(),
+            bytes: 0,
+            preview_buf: Vec::new(),
+        }
+    }
+
+    fn finish_preview(&self) -> (String, bool) {
+        // `serde_json` 输出合法 UTF-8；仅在达到 `PREVIEW_BYTE_CAP` 时可能截断最后一个多字节字符。
+        let valid = match std::str::from_utf8(&self.preview_buf) {
+            Ok(text) => text,
+            Err(error) => {
+                std::str::from_utf8(&self.preview_buf[..error.valid_up_to()]).unwrap_or_default()
+            },
+        };
+        if let Some((cut, _)) = valid.char_indices().nth(MAX_REMINDER_ARGS_CHARS) {
+            (valid[..cut].to_owned(), true)
+        } else {
+            (valid.to_owned(), self.bytes > valid.len())
+        }
     }
 }
 
-/// call key 的展示解析。`split_once(':')` 假定工具名不含冒号；
-/// MCP 类命名（`mcp__server:tool`）会被截断，仅影响提醒文案中的工具名展示。
-fn parse_call_key(key: &str) -> (&str, &str) {
-    key.split_once(':').unwrap_or((key, "{}"))
+impl io::Write for CanonicalKeyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buf);
+        self.bytes = self.bytes.saturating_add(buf.len());
+        let remaining = PREVIEW_BYTE_CAP.saturating_sub(self.preview_buf.len());
+        if remaining > 0 {
+            self.preview_buf
+                .extend_from_slice(&buf[..remaining.min(buf.len())]);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn make_call_key(tool_name: &str, args: &serde_json::Value) -> CallKey {
+    let mut writer = CanonicalKeyWriter::new();
+    let _ = serde_json::to_writer(&mut writer, &CanonicalJson(args));
+    let (args_preview, truncated) = writer.finish_preview();
+    CallKey {
+        tool_name: Arc::from(tool_name),
+        args_hash: writer.hasher.finish(),
+        args_bytes: writer.bytes,
+        args_preview: Arc::from(args_preview),
+        truncated,
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ mod workspace;
 mod workspace_patch;
 
 use std::{
+    any::Any,
     collections::HashMap,
     future::Future,
     path::PathBuf,
@@ -46,7 +47,10 @@ use astrcode_extension_sdk::{
     },
     host::{
         HostOperation,
-        internal::{HostOp, HostOperationGroup, HostOperationSpec, OutboundNetworkService},
+        internal::{
+            HostOp, HostOperationGroup, HostOperationSpec, OutboundNetworkService,
+            ValidateHostRequest,
+        },
     },
     wire::{ErrorPayload, HostContextRequirement, WireErrorCode},
 };
@@ -64,43 +68,71 @@ use self::{
 
 pub(super) const HOST_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) fn parse_wire_request<'de, T>(
-    input: &'de Value,
-    capability: &str,
-) -> Result<T, ErrorPayload>
-where
-    T: serde::Deserialize<'de>,
-{
-    T::deserialize(input).map_err(|error| {
-        ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            format!("invalid {capability} request: {error}"),
-        )
-    })
+/// 宿主路由的统一请求/响应载荷：进程内走 `Typed` 零 serde 直传，S5R 子进程边界走 `Json`。
+pub(super) enum HostPayload {
+    Json(Value),
+    Typed(Box<dyn Any + Send>),
 }
 
-pub(super) fn parse_owned_wire_request<T>(input: Value, capability: &str) -> Result<T, ErrorPayload>
-where
-    T: serde::de::DeserializeOwned,
-{
-    serde_json::from_value(input).map_err(|error| {
-        ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            format!("invalid {capability} request: {error}"),
-        )
-    })
-}
+impl HostPayload {
+    pub(super) fn into_request<T: serde::de::DeserializeOwned + Send + 'static>(
+        self,
+        capability: &str,
+    ) -> Result<T, ErrorPayload> {
+        match self {
+            Self::Typed(boxed) => boxed.downcast::<T>().map(|value| *value).map_err(|_| {
+                ErrorPayload::new(
+                    WireErrorCode::InvalidInput,
+                    format!("invalid typed {capability} request payload"),
+                )
+            }),
+            Self::Json(value) => serde_json::from_value(value).map_err(|error| {
+                ErrorPayload::new(
+                    WireErrorCode::InvalidInput,
+                    format!("invalid {capability} request: {error}"),
+                )
+            }),
+        }
+    }
 
-pub(super) fn serialize_wire_response<T>(output: T, capability: &str) -> Result<Value, ErrorPayload>
-where
-    T: serde::Serialize,
-{
-    serde_json::to_value(output).map_err(|error| {
-        ErrorPayload::new(
-            WireErrorCode::SerializationFailed,
-            format!("failed to serialize {capability} response: {error}"),
-        )
-    })
+    pub(super) fn from_response<T: serde::Serialize + Send + 'static>(
+        output: T,
+        typed: bool,
+        capability: &str,
+    ) -> Result<Self, ErrorPayload> {
+        if typed {
+            Ok(Self::Typed(Box::new(output)))
+        } else {
+            serde_json::to_value(output)
+                .map(Self::Json)
+                .map_err(|error| {
+                    ErrorPayload::new(
+                        WireErrorCode::SerializationFailed,
+                        format!("failed to serialize {capability} response: {error}"),
+                    )
+                })
+        }
+    }
+
+    fn into_json(self, capability: &str) -> Result<Value, ErrorPayload> {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::Typed(_) => Err(ErrorPayload::new(
+                WireErrorCode::HostRuntimeFailed,
+                format!("internal mismatch: {capability} returned typed payload for JSON call"),
+            )),
+        }
+    }
+
+    fn into_typed(self, capability: &str) -> Result<Box<dyn Any + Send>, ErrorPayload> {
+        match self {
+            Self::Typed(value) => Ok(value),
+            Self::Json(_) => Err(ErrorPayload::new(
+                WireErrorCode::HostRuntimeFailed,
+                format!("internal mismatch: {capability} returned JSON payload for typed call"),
+            )),
+        }
+    }
 }
 
 /// 无返回值宿主操作的统一成功响应。
@@ -110,16 +142,26 @@ pub(super) const fn acknowledgement() -> astrcode_extension_sdk::wire::host::Ack
 
 /// 编译期锁死 `Op::Request` 与 `Op::Response` 的单次宿主操作分发管线。
 pub(super) async fn dispatch_op<Op, Fut>(
-    input: &Value,
+    input: HostPayload,
     handler: impl FnOnce(Op::Request) -> Fut,
-) -> Result<Value, ErrorPayload>
+) -> Result<HostPayload, ErrorPayload>
 where
     Op: HostOp,
     Fut: Future<Output = Result<Op::Response, ErrorPayload>>,
 {
     let name = Op::OPERATION.wire_name();
-    let request = parse_wire_request::<Op::Request>(input, name)?;
-    serialize_wire_response(handler(request).await?, name)
+    let typed = matches!(input, HostPayload::Typed(_));
+    let request = input.into_request::<Op::Request>(name)?;
+    if typed {
+        request.validate().map_err(|error| {
+            ErrorPayload::new(
+                WireErrorCode::InvalidInput,
+                format!("invalid {name} request: {error}"),
+            )
+        })?;
+    }
+    let output = handler(request).await?;
+    HostPayload::from_response(output, typed, name)
 }
 
 macro_rules! route_ops {
@@ -462,9 +504,9 @@ impl HostRouter {
         &self,
         group: HostOperationGroup,
         operation: HostOperation,
-        input: Value,
+        input: HostPayload,
         context: &InvokeContext,
-    ) -> Result<Value, ErrorPayload> {
+    ) -> Result<HostPayload, ErrorPayload> {
         match group {
             HostOperationGroup::Llm => {
                 self.llm
@@ -479,12 +521,12 @@ impl HostRouter {
             },
             HostOperationGroup::Session => self.session.invoke(operation, input, context).await,
             HostOperationGroup::Context => {
-                context::invoke(operation, &input, context, &self.session_state_writes).await
+                context::invoke(operation, input, context, &self.session_state_writes).await
             },
             HostOperationGroup::Storage => {
                 storage::invoke(
                     operation,
-                    &input,
+                    input,
                     context,
                     self.global_store_dir.as_deref(),
                     &self.session_state_writes,
@@ -500,13 +542,18 @@ impl HostRouter {
                     .await
             },
             HostOperationGroup::Service => {
-                let request: astrcode_extension_sdk::wire::service::ServiceInvokeRequest =
-                    parse_wire_request(&input, operation.wire_name())?;
-                let dispatcher = context
-                    .service_dispatcher
-                    .as_ref()
-                    .ok_or_else(|| backend_unavailable("service dispatcher is not published"))?;
-                dispatcher.invoke(request, context).await
+                route_ops!(
+                    operation,
+                    input,
+                    HostOperationGroup::Service,
+                    ServiceInvoke => astrcode_extension_sdk::host::internal::operations::ServiceInvoke => |request| async move {
+                        let dispatcher = context
+                            .service_dispatcher
+                            .as_ref()
+                            .ok_or_else(|| backend_unavailable("service dispatcher is not published"))?;
+                        dispatcher.invoke(request, context).await
+                    },
+                )
             },
             HostOperationGroup::ExtensionHttp => {
                 self.extension_http.invoke(operation, input, context).await
@@ -522,7 +569,9 @@ impl HostRouter {
         ctx: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
         let spec = capability::lookup(cap)?;
-        self.invoke_spec(spec, input, ctx).await
+        self.invoke_spec(spec, HostPayload::Json(input), ctx)
+            .await?
+            .into_json(spec.name)
     }
 
     /// Executes one already-resolved host operation without string table lookup.
@@ -532,15 +581,32 @@ impl HostRouter {
         input: Value,
         ctx: &InvokeContext,
     ) -> Result<Value, ErrorPayload> {
-        self.invoke_spec(operation.spec(), input, ctx).await
+        let spec = operation.spec();
+        self.invoke_spec(spec, HostPayload::Json(input), ctx)
+            .await?
+            .into_json(spec.name)
+    }
+
+    /// Executes one already-resolved host operation with typed in-process request/response
+    /// payloads.
+    pub(crate) async fn invoke_operation_typed(
+        &self,
+        operation: HostOperation,
+        input: Box<dyn Any + Send>,
+        ctx: &InvokeContext,
+    ) -> Result<Box<dyn Any + Send>, ErrorPayload> {
+        let spec = operation.spec();
+        self.invoke_spec(spec, HostPayload::Typed(input), ctx)
+            .await?
+            .into_typed(spec.name)
     }
 
     async fn invoke_spec(
         &self,
         spec: &'static HostOperationSpec,
-        input: Value,
+        input: HostPayload,
         ctx: &InvokeContext,
-    ) -> Result<Value, ErrorPayload> {
+    ) -> Result<HostPayload, ErrorPayload> {
         validate_invoke_spec(spec, ctx)?;
 
         // Boxing at the group boundary keeps the public invoke future independent of the
@@ -3495,6 +3561,84 @@ mod tests {
                 access.target_session_id.into(),
             ));
             Ok(SessionReactivation { reactivated: true })
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_dispatch_enforces_wire_request_validators() {
+        use astrcode_extension_sdk::host::{
+            HOST_SESSION_STATE_VALUE_MAX_BYTES, HOST_WORKSPACE_MAX_FILE_BYTES,
+            HOST_WORKSPACE_MAX_LINE_LIMIT, HOST_WORKSPACE_MAX_PATCH_BYTES,
+            HostSessionStateReadRequest, HostSessionStateWriteRequest,
+            HostWorkspaceApplyPatchRequest, HostWorkspaceReadRequest,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let router = HostRouter::from_backends(HostBackends::default());
+        let ctx = InvokeContext {
+            extension_id: "typed-guard-test".into(),
+            session_id: Some("session-1".into()),
+            working_dir: Some(temp.path().to_string_lossy().into_owned()),
+            session_store_dir: Some(temp.path().to_path_buf()),
+            tasks: Some(extension_tasks("typed-guard-test")),
+            declared_capabilities: vec![
+                ExtensionCapability::WorkspaceRead,
+                ExtensionCapability::WorkspaceWrite,
+            ],
+            ..Default::default()
+        };
+
+        let cases: Vec<(HostOperation, Box<dyn Any + Send>)> = vec![
+            (
+                HostOperation::SessionStateRead,
+                Box::new(HostSessionStateReadRequest {
+                    key: "../escape".into(),
+                }),
+            ),
+            (
+                HostOperation::SessionStateWrite,
+                Box::new(HostSessionStateWriteRequest {
+                    key: "valid_key".into(),
+                    content: "x".repeat(HOST_SESSION_STATE_VALUE_MAX_BYTES + 1),
+                }),
+            ),
+            (
+                HostOperation::WorkspaceApplyPatch,
+                Box::new(HostWorkspaceApplyPatchRequest {
+                    patch: "p".repeat(HOST_WORKSPACE_MAX_PATCH_BYTES + 1),
+                }),
+            ),
+            (
+                HostOperation::WorkspaceRead,
+                Box::new(HostWorkspaceReadRequest {
+                    path: "demo.txt".into(),
+                    max_bytes: Some(HOST_WORKSPACE_MAX_FILE_BYTES as u64 + 1),
+                    line_offset: 0,
+                    line_limit: None,
+                }),
+            ),
+            (
+                HostOperation::WorkspaceRead,
+                Box::new(HostWorkspaceReadRequest {
+                    path: "demo.txt".into(),
+                    max_bytes: None,
+                    line_offset: 0,
+                    line_limit: Some(HOST_WORKSPACE_MAX_LINE_LIMIT + 1),
+                }),
+            ),
+        ];
+
+        for (operation, payload) in cases {
+            let err = router
+                .invoke_operation_typed(operation, payload, &ctx)
+                .await
+                .expect_err("invalid typed request must be rejected");
+            assert_eq!(
+                err.code,
+                WireErrorCode::InvalidInput.as_str(),
+                "operation {} returned unexpected error: {err:?}",
+                operation.wire_name()
+            );
         }
     }
 }

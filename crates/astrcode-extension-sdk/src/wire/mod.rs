@@ -29,7 +29,7 @@ pub use custom_event::{
 pub use error::WireErrorCode;
 pub use operation::{
     HOST_OPERATION_SPECS, HostBackendRequirement, HostContextRequirement, HostOp, HostOperation,
-    HostOperationGroup, HostOperationSpec, operations,
+    HostOperationGroup, HostOperationSpec, ValidateHostRequest, operations,
 };
 pub use protocol::ErrorPayload;
 pub use stream::TerminalStream;
