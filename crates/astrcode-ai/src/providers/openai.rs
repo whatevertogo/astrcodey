@@ -224,14 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn chat_request_includes_prompt_cache_key() {
-        let p = provider(
+    fn request_body_forwards_prompt_cache_stream_usage_and_max_tokens() {
+        let chat_cached = provider(
             OpenAiApiMode::ChatCompletions,
             true,
             ThinkingConfig::default(),
             None,
         );
-        let body = p.build_request_body(
+        let cached_body = chat_cached.build_request_body(
             &[
                 Arc::new(LlmMessage::system("s")),
                 Arc::new(LlmMessage::user("hi")),
@@ -240,24 +240,65 @@ mod tests {
             Some(123),
         );
         assert!(
-            body["prompt_cache_key"]
+            cached_body["prompt_cache_key"]
                 .as_str()
                 .is_some_and(|k| k.starts_with("astrcode-"))
         );
-        assert_eq!(body["prompt_cache_retention"], "24h");
-        assert_eq!(body["max_tokens"], 123);
-    }
+        assert_eq!(cached_body["prompt_cache_retention"], "24h");
+        assert_eq!(cached_body["max_tokens"], 123);
 
-    #[test]
-    fn chat_request_includes_stream_usage_when_supported() {
-        let p = provider(
+        let chat_uncached = provider(
             OpenAiApiMode::ChatCompletions,
             false,
             ThinkingConfig::default(),
             None,
         );
-        let body = p.build_request_body(&[Arc::new(LlmMessage::user("hi"))], &[], None);
-        assert_eq!(body["stream_options"]["include_usage"], true);
+        let uncached_body = chat_uncached.build_request_body(
+            &[
+                Arc::new(LlmMessage::system("s")),
+                Arc::new(LlmMessage::user("hi")),
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(uncached_body["stream_options"]["include_usage"], true);
+        assert!(uncached_body.get("prompt_cache_key").is_none());
+
+        let resp_cached = provider(
+            OpenAiApiMode::Responses,
+            true,
+            ThinkingConfig::default(),
+            None,
+        );
+        let mut other = sample_tool();
+        other.name = "other".into();
+        let a = resp_cached.build_request_body(
+            &[
+                Arc::new(LlmMessage::system("s")),
+                Arc::new(LlmMessage::user("a")),
+            ],
+            &[sample_tool()],
+            None,
+        );
+        let b = resp_cached.build_request_body(
+            &[
+                Arc::new(LlmMessage::system("s")),
+                Arc::new(LlmMessage::user("b")),
+                Arc::new(LlmMessage::assistant("hist")),
+            ],
+            &[sample_tool()],
+            None,
+        );
+        let c = resp_cached.build_request_body(
+            &[
+                Arc::new(LlmMessage::system("s")),
+                Arc::new(LlmMessage::user("a")),
+            ],
+            &[other],
+            None,
+        );
+        assert_eq!(a["prompt_cache_key"], b["prompt_cache_key"]);
+        assert_ne!(a["prompt_cache_key"], c["prompt_cache_key"]);
     }
 
     #[test]
@@ -299,25 +340,6 @@ mod tests {
         assert!(body.get("max_output_tokens").is_none());
     }
 
-    #[test]
-    fn request_omits_prompt_cache_fields_when_unsupported() {
-        let p = provider(
-            OpenAiApiMode::ChatCompletions,
-            false,
-            ThinkingConfig::default(),
-            None,
-        );
-        let body = p.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("hi")),
-            ],
-            &[],
-            None,
-        );
-        assert!(body.get("prompt_cache_key").is_none());
-    }
-
     #[tokio::test]
     async fn generate_rejects_invalid_strict_schema_before_transport() {
         let mut provider = provider(
@@ -343,85 +365,6 @@ mod tests {
             Err(LlmError::Unsupported { message })
                 if message.contains("strict tool `read` schema at `$`")
         ));
-    }
-
-    #[test]
-    fn cache_key_identical_for_same_system() {
-        let p = provider(
-            OpenAiApiMode::Responses,
-            true,
-            ThinkingConfig::default(),
-            None,
-        );
-        let t = vec![sample_tool()];
-        let a = p.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("a")),
-            ],
-            &t,
-            None,
-        );
-        let b = p.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("b")),
-                Arc::new(LlmMessage::assistant("hist")),
-            ],
-            &t,
-            None,
-        );
-        assert_eq!(a["prompt_cache_key"], b["prompt_cache_key"]);
-    }
-
-    #[test]
-    fn cache_key_differs_when_tools_differ() {
-        let p = provider(
-            OpenAiApiMode::Responses,
-            true,
-            ThinkingConfig::default(),
-            None,
-        );
-        let messages = [
-            Arc::new(LlmMessage::system("s")),
-            Arc::new(LlmMessage::user("hi")),
-        ];
-        let mut other = sample_tool();
-        other.name = "other".into();
-
-        let a = p.build_request_body(&messages, &[sample_tool()], None);
-        let b = p.build_request_body(&messages, &[other], None);
-        assert_ne!(a["prompt_cache_key"], b["prompt_cache_key"]);
-    }
-
-    #[test]
-    fn responses_request_includes_reasoning_effort_when_thinking_enabled_with_effort() {
-        use astrcode_core::llm::thinking::{ThinkingCapability, ThinkingWireMapping};
-        let p = provider(
-            OpenAiApiMode::Responses,
-            false,
-            ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            },
-            Some(ThinkingCapability {
-                wire_mapping: ThinkingWireMapping::OpenAiResponses,
-                allowed_effort: Some(vec!["high".into()]),
-                budget_min: None,
-                budget_max: None,
-                can_disable: false,
-            }),
-        );
-        let body = p.build_request_body(
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("hi")),
-            ],
-            &[],
-            None,
-        );
-        assert_eq!(body["reasoning"]["effort"], "high");
     }
 
     fn count_tokens_provider(base_url: String) -> StandardProvider {

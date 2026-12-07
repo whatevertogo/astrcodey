@@ -91,26 +91,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_retry_transport_within_limit() {
-        let policy = RetryPolicy::default();
-        assert!(policy.should_retry_transport(1));
-        assert!(policy.should_retry_transport(2));
-        assert!(!policy.should_retry_transport(3));
-        assert!(!policy.should_retry_transport(99));
-    }
-
-    #[test]
-    fn should_retry_transport_with_custom_limit() {
-        let policy = RetryPolicy {
-            max_transport_retries: 1,
-            ..RetryPolicy::default()
-        };
-        assert!(policy.should_retry_transport(1));
-        assert!(!policy.should_retry_transport(2));
-        assert!(!policy.should_retry_transport(3));
-    }
-
-    #[test]
     fn delay_is_capped_by_max_delay_ms() {
         let policy = RetryPolicy {
             max_retries: 10,

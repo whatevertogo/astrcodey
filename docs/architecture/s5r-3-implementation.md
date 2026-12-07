@@ -43,9 +43,11 @@ HostRouter lookup, trusted `InvokeContext` scope check, backend availability, an
 
 ## Stable Rust policy
 
-The workspace uses edition 2024 with Rust 1.89 as its minimum supported version. The dated nightly
-toolchain remains pinned for reproducible formatting, linting, and tests, but repository sources
-must not contain `#![feature(...)]`. CI compiles all workspace targets and features on Rust 1.89 on
+The workspace uses edition 2024 with `resolver = "3"` and Rust 1.89 as its minimum supported version
+(inherited by every member via `rust-version.workspace = true`). `rust-toolchain.toml` pins a
+verified stable compiler for reproducible linting, tests, and production releases; a dated nightly
+toolchain is used exclusively for `rustfmt` (`rustfmt.toml` options), and repository sources must
+not contain `#![feature(...)]`. CI compiles all workspace targets and features on Rust 1.89 on
 Linux, macOS, and Windows; this stable lane is authoritative for dependencies too.
 
 ## Handler registration

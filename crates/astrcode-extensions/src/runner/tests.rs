@@ -434,6 +434,7 @@ enum CapabilityRegistration {
     BlockingPreTool,
     BlockingPostTool,
     ContinueAfterStop,
+    PublicHttp,
 }
 
 struct RegistrationProbeExtension {
@@ -1122,6 +1123,12 @@ impl Extension for RegistrationProbeExtension {
                     Arc::new(RegistrationProbeHandler),
                 );
             },
+            CapabilityRegistration::PublicHttp => {
+                reg.http_route(
+                    ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/status"),
+                    Arc::new(RegistrationProbeHandler),
+                );
+            },
         }
     }
 }
@@ -1185,6 +1192,13 @@ impl ContinueAfterStopHandler for RegistrationProbeHandler {
 impl LifecycleHandler for RegistrationProbeHandler {
     async fn handle(&self, _ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
         Ok(HookResult::Allow)
+    }
+}
+
+#[async_trait::async_trait]
+impl ExtensionHttpHandler for RegistrationProbeHandler {
+    async fn handle(&self, _ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
+        Ok(ExtensionHttpResponse::json(200, json!({ "ok": true })))
     }
 }
 
@@ -1346,6 +1360,11 @@ async fn privileged_registrations_require_their_declared_capabilities() {
             CapabilityRegistration::ContinueAfterStop,
             "continue_after_stop",
             ExtensionCapability::TurnContinuationControl,
+        ),
+        (
+            CapabilityRegistration::PublicHttp,
+            "http_route",
+            ExtensionCapability::PublicHttp,
         ),
     ];
 
@@ -1979,7 +1998,7 @@ async fn shutdown_stops_all_extensions_with_shutdown_reason() {
     assert_eq!(started.load(Ordering::SeqCst), 1);
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
     assert!(task_stopped.load(Ordering::SeqCst));
-    assert_eq!(runner.count().await, 0);
+    assert!(runner.registered_extension_ids().await.is_empty());
 }
 
 #[tokio::test]
@@ -2586,7 +2605,7 @@ async fn operation_timeout_bounds_advisory_hooks_and_stop() {
     let errors = runner.shutdown().await;
     assert_eq!(errors.len(), 1);
     assert!(errors[0].contains("timed out after 10ms"));
-    assert_eq!(runner.count().await, 0);
+    assert!(runner.registered_extension_ids().await.is_empty());
 }
 
 #[tokio::test]
@@ -2609,7 +2628,7 @@ async fn startup_timeout_drops_suspended_tasks_and_rolls_back_partial_start() {
         *stop_reason.lock().unwrap(),
         Some(StopReason::StartupFailed)
     );
-    assert_eq!(runner.count().await, 0);
+    assert!(runner.registered_extension_ids().await.is_empty());
 }
 
 #[tokio::test]
@@ -3245,28 +3264,6 @@ async fn authenticated_http_routes_are_capability_checked_and_extension_scoped()
             .expect("public lookup"),
         ExtensionHttpDispatchResult::NotFound
     ));
-}
-
-#[tokio::test]
-async fn http_route_registration_requires_public_http_capability() {
-    let runner = ExtensionRunner::new(Duration::from_secs(1));
-    let error = runner
-        .register(Arc::new(HttpProbeExtension {
-            id: "missing-http-capability",
-            capabilities: Vec::new(),
-            route: ExtensionHttpRoute::public(ExtensionHttpMethod::Get, "/status"),
-        }))
-        .await
-        .expect_err("route without public_http must fail");
-
-    assert!(matches!(
-        error,
-        ExtensionError::MissingCapability {
-            capability: ExtensionCapability::PublicHttp,
-            ..
-        }
-    ));
-    assert_eq!(runner.count().await, 0);
 }
 
 #[tokio::test]
@@ -4613,4 +4610,149 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
     ));
     assert_eq!(retry_calls_a.load(Ordering::SeqCst), 1);
     assert_eq!(retry_calls_b.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn duplicate_extension_tools_are_rejected_at_registration() {
+    struct DuplicateToolExtension {
+        id: &'static str,
+    }
+    struct NoopTool;
+
+    #[async_trait::async_trait]
+    impl ToolHandler for NoopTool {
+        async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+            Ok(ToolPlan::default())
+        }
+
+        async fn execute(
+            &self,
+            _ctx: ToolContext,
+        ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
+            Ok(astrcode_extension_sdk::tool::ToolResult::success("ok").into())
+        }
+    }
+
+    impl Extension for DuplicateToolExtension {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(self.id, &[])
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.tool(
+                astrcode_core::tool::ToolDefinition {
+                    name: "sharedTool".into(),
+                    description: "shared".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    strict: false,
+                    origin: astrcode_core::tool::ToolOrigin::Extension,
+                },
+                Arc::new(NoopTool),
+            );
+        }
+    }
+
+    let runner = ExtensionRunner::new(Duration::from_secs(5));
+    runner
+        .register(Arc::new(DuplicateToolExtension { id: "project" }))
+        .await
+        .unwrap();
+    let error = runner
+        .register(Arc::new(DuplicateToolExtension { id: "global" }))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExtensionError::ToolConflict {
+            extension_id,
+            tool_name,
+            conflicting_extension_id,
+        } if extension_id == "global"
+            && tool_name == "sharedTool"
+            && conflicting_extension_id == "project"
+    ));
+}
+
+#[tokio::test]
+async fn nonblocking_lifecycle_hook_does_not_block_dispatch() {
+    struct FireAndForgetExt {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<tokio::sync::Notify>,
+    }
+    struct FafHandler {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<tokio::sync::Notify>,
+    }
+
+    impl Extension for FireAndForgetExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest("test-faf", &[])
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.on_lifecycle(
+                LifecycleEvent::TurnEnd,
+                HookMode::NonBlocking,
+                0,
+                Arc::new(FafHandler {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    completed: Arc::clone(&self.completed),
+                }),
+            );
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LifecycleHandler for FafHandler {
+        async fn handle(&self, ctx: LifecycleContext) -> Result<HookResult, ExtensionError> {
+            assert_eq!(ctx.session_id().as_str(), "session");
+            assert_eq!(ctx.working_dir(), Path::new("D:/workspace"));
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.completed.notify_one();
+            Ok(HookResult::Allow)
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let runner = crate::testing::extension_runner_with_extensions(
+        Duration::from_secs(5),
+        None,
+        vec![Arc::new(FireAndForgetExt {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+        })],
+    )
+    .await
+    .unwrap();
+
+    let ctx = astrcode_extension_sdk::extension::internal::runtime_lifecycle_context(
+        runtime_hook_call(),
+        None,
+        0,
+    );
+    let hooks = runner.turn_hooks().await;
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        hooks.emit_lifecycle(LifecycleEvent::TurnEnd, ctx),
+    )
+    .await
+    .expect("non-blocking lifecycle dispatch must not await the handler")
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("non-blocking lifecycle handler should start");
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), completed.notified())
+        .await
+        .expect("non-blocking lifecycle handler should finish after release");
 }

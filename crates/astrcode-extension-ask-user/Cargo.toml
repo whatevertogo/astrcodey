@@ -2,8 +2,9 @@
 name = "astrcode-extension-ask-user"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 description = "First-party interactive ask-user tool extension"
 
 [dependencies]

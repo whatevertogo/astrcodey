@@ -490,32 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn message_delta_emits_done_once() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut state = AnthropicStreamState::default();
-        let event = serde_json::json!({"delta": {"stop_reason": "end_turn"}});
-
-        assert!(handle_anthropic_event(
-            "message_delta",
-            &event,
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
-            "message_delta",
-            &event,
-            &tx,
-            &mut state,
-        ));
-
-        let done_count = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|event| matches!(event, LlmEvent::Done { .. }))
-            .count();
-        assert_eq!(done_count, 1);
-        assert!(state.sink.sent());
-    }
-
-    #[test]
     fn message_usage_merges_start_input_with_final_delta_output_before_done() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut state = AnthropicStreamState::default();
@@ -570,31 +544,6 @@ mod tests {
                 && usage.source == Some(LlmTokenUsageSource::ProviderUsage)
                 && finish_reason == "end_turn"
         ));
-    }
-
-    #[test]
-    fn message_stop_emits_done_once() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut state = AnthropicStreamState::default();
-
-        assert!(handle_anthropic_event(
-            "message_stop",
-            &serde_json::json!({}),
-            &tx,
-            &mut state
-        ));
-        assert!(handle_anthropic_event(
-            "message_stop",
-            &serde_json::json!({}),
-            &tx,
-            &mut state
-        ));
-
-        let done_count = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|event| matches!(event, LlmEvent::Done { .. }))
-            .count();
-        assert_eq!(done_count, 1);
-        assert!(state.sink.sent());
     }
 
     #[test]

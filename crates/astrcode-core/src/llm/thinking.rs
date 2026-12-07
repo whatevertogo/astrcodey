@@ -35,13 +35,6 @@ impl ThinkingConfig {
         }
         self
     }
-
-    /// Returns `true` when thinking is meaningfully active (enabled with either
-    /// an effort level or budget constraint).
-    #[cfg(test)]
-    fn is_active(&self) -> bool {
-        self.enabled && (self.effort.is_some() || self.budget_tokens.is_some())
-    }
 }
 
 // ── Wire Mapping ───────────────────────────────────────────────────────
@@ -243,35 +236,6 @@ mod tests {
         let issues = validate_thinking(&config, &cap);
         assert!(!issues.is_empty());
         assert!(issues.iter().any(|i| i.contains("below minimum")));
-    }
-
-    #[test]
-    fn is_active_requires_enabled_plus_effort_or_budget() {
-        assert!(!ThinkingConfig::default().is_active());
-        assert!(
-            !ThinkingConfig {
-                enabled: true,
-                effort: None,
-                budget_tokens: None,
-            }
-            .is_active()
-        );
-        assert!(
-            ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            }
-            .is_active()
-        );
-        assert!(
-            ThinkingConfig {
-                enabled: true,
-                effort: None,
-                budget_tokens: Some(4096),
-            }
-            .is_active()
-        );
     }
 
     #[test]

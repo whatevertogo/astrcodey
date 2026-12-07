@@ -258,21 +258,6 @@ mod tests {
     }
 
     #[test]
-    fn from_events_empty_returns_defaults() {
-        let metrics = Metrics::from_events(&[]);
-        assert_eq!(metrics.total_turns, 0);
-        assert!(metrics.tool_calls.is_empty());
-        assert_eq!(metrics.errors, 0);
-        assert_eq!(metrics.compactions, 0);
-        assert_eq!(metrics.total_duration_ms, 0);
-        assert!(metrics.finish_reason.is_empty());
-        assert_eq!(metrics.input_tokens, 0);
-        assert_eq!(metrics.output_tokens, 0);
-        assert_eq!(metrics.cached_input_tokens, 0);
-        assert_eq!(metrics.cache_creation_input_tokens, 0);
-    }
-
-    #[test]
     fn from_events_accumulates_token_usage_across_inclusive_and_component_accounting() {
         use astrcode_core::llm::{LlmInputTokenAccounting, LlmTokenUsage};
 

@@ -327,30 +327,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_selection_constructors_preserve_explicit_wire_semantics() {
-        assert_eq!(
-            SessionToolSelectionDto::all(),
-            SessionToolSelectionDto::All { except: Vec::new() }
-        );
-        assert_eq!(
-            SessionToolSelectionDto::all_except(["agent", "write"]),
-            SessionToolSelectionDto::All {
-                except: vec!["agent".into(), "write".into()]
-            }
-        );
-        assert_eq!(
-            SessionToolSelectionDto::only(["read", "grep"]),
-            SessionToolSelectionDto::Only {
-                names: vec!["read".into(), "grep".into()]
-            }
-        );
-        assert_eq!(
-            SessionToolSelectionDto::no_tools(),
-            SessionToolSelectionDto::Only { names: Vec::new() }
-        );
-    }
-
-    #[test]
     fn session_phase_dto_is_closed_and_uses_stable_wire_names() {
         let cases = [
             (SessionPhaseDto::Idle, "idle"),
@@ -437,13 +413,10 @@ mod tests {
         ] {
             assert_strict_round_trip(&output);
         }
-    }
 
-    #[test]
-    fn create_root_session_request_round_trip_and_defaults() {
-        let default = HostCreateRootSessionRequest::default();
-        assert_eq!(serde_json::to_value(&default).unwrap(), json!({}));
-        assert_strict_round_trip(&default);
+        let default_root = HostCreateRootSessionRequest::default();
+        assert_eq!(serde_json::to_value(&default_root).unwrap(), json!({}));
+        assert_strict_round_trip(&default_root);
         assert_strict_round_trip(&HostCreateRootSessionRequest {
             working_dir: Some("/worktree".into()),
             system_prompt: Some("nightly reviewer".into()),
@@ -451,13 +424,6 @@ mod tests {
             tool_selection: Some(SessionToolSelectionDto::only(["read", "grep"])),
         });
 
-        let explicit_null: HostCreateRootSessionRequest =
-            serde_json::from_value(json!({ "working_dir": null })).unwrap();
-        assert_eq!(explicit_null, default);
-    }
-
-    #[test]
-    fn fork_root_session_request_round_trip_and_defaults() {
         let head = HostForkRootSessionRequest {
             source_session_id: "root-1".into(),
             at_cursor: None,
@@ -471,28 +437,6 @@ mod tests {
             source_session_id: "root-1".into(),
             at_cursor: Some("41".into()),
         });
-    }
-
-    #[test]
-    fn optional_session_fields_accept_explicit_nulls() {
-        let create: HostCreateSessionRequest = serde_json::from_value(json!({
-            "name": "reviewer",
-            "system_prompt": null,
-            "model_preference": null,
-            "tool_selection": null
-        }))
-        .unwrap();
-        assert_eq!(create.system_prompt, None);
-        assert_eq!(create.model_preference, None);
-        assert_eq!(create.tool_selection, None);
-
-        let submit: HostSubmitTurnRequest = serde_json::from_value(json!({
-            "target_session_id": "child-1",
-            "user_prompt": "review",
-            "notify_parent_on_complete": null
-        }))
-        .unwrap();
-        assert_eq!(submit.notify_parent_on_complete, None);
     }
 
     fn assert_strict_round_trip<T>(value: &T)

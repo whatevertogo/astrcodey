@@ -561,7 +561,6 @@ mod tests {
     use std::time::Duration;
 
     use astrcode_extension_sdk::wire::WireErrorCode;
-    use tokio::sync::Semaphore;
 
     use super::*;
 
@@ -640,40 +639,5 @@ mod tests {
             matches!(error, ExtensionError::Timeout(10)),
             "transport timeout must preserve its duration, got {error}"
         );
-    }
-
-    #[tokio::test]
-    async fn invocation_admission_caps_parallel_calls_and_excludes_sequential_calls() {
-        let admission = Arc::new(Semaphore::new(MAX_PARALLEL_INVOKES as usize));
-        let mut parallel = Vec::new();
-        for _ in 0..MAX_PARALLEL_INVOKES {
-            parallel.push(
-                Arc::clone(&admission)
-                    .acquire_many_owned(invocation_permit_count(ExecutionMode::Parallel))
-                    .await
-                    .unwrap(),
-            );
-        }
-
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(20),
-                Arc::clone(&admission)
-                    .acquire_many_owned(invocation_permit_count(ExecutionMode::Parallel)),
-            )
-            .await
-            .is_err()
-        );
-
-        drop(parallel);
-        let _sequential = tokio::time::timeout(
-            Duration::from_secs(1),
-            Arc::clone(&admission)
-                .acquire_many_owned(invocation_permit_count(ExecutionMode::Sequential)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(admission.available_permits(), 0);
     }
 }

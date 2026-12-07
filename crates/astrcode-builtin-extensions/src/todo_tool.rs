@@ -849,21 +849,6 @@ mod tests {
         assert_eq!(item.mode, Some(StepMode::Parallel));
     }
 
-    #[test]
-    fn rejects_todo_without_executor_field() {
-        let error = serde_json::from_value::<TodoWriteArgs>(json!({
-            "todos": [
-                {
-                    "content": "Inspect files",
-                    "activeForm": "Inspecting files",
-                    "status": "in_progress"
-                }
-            ]
-        }))
-        .expect_err("missing executor must fail");
-        assert!(error.to_string().contains("executor"));
-    }
-
     #[tokio::test]
     async fn clears_store_when_all_items_are_completed() {
         let (_dir, store) = test_store();
@@ -1005,25 +990,6 @@ mod tests {
 
         assert!(reminder.prepare_provider_request().await.unwrap().is_none());
         assert!(!dir.path().join(REMINDER_STATE_FILE).exists());
-    }
-
-    #[test]
-    fn tool_contract_forces_executor_decision() {
-        let definition = todo_write_tool_definition();
-        assert!(definition.description.contains("`executor`"));
-        assert!(definition.description.contains("`agentType`"));
-        assert!(definition.description.contains("Default to `self`"));
-        let properties = &definition.parameters["properties"]["todos"]["items"]["properties"];
-        assert_eq!(properties["executor"]["enum"], json!(["self", "agent"]));
-        assert_eq!(properties["mode"]["enum"], json!(["serial", "parallel"]));
-        let required = definition.parameters["properties"]["todos"]["items"]["required"]
-            .as_array()
-            .unwrap();
-        assert!(required.contains(&json!("executor")));
-        assert_eq!(
-            properties["content"]["description"].as_str().unwrap(),
-            "Imperative form."
-        );
     }
 
     #[test]

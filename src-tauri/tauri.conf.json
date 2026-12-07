@@ -1,7 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicoverbruggen/tauri-v2-schema/main/schema.json",
   "productName": "AstrCode",
-  "version": "0.3.21",
   "identifier": "com.astrcode.desktop",
   "build": {
     "frontendDist": "../frontend/dist",

@@ -2,7 +2,9 @@
 name = "astrcode-runtime"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Application kernel: session lifecycle, turn scheduling, config management, and runtime event bus"
 
 [features]

@@ -2,7 +2,9 @@
 name = "astrcode-session-projection"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Pure session read-model projection derived from AstrCode events"
 
 [dependencies]

@@ -1,0 +1,96 @@
+name: Tag Merged Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tag-release-main
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tag:
+    name: Tag merged release
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether Cargo.toml introduces an untagged release version
+        id: check
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          print(data["workspace"]["package"]["version"])
+          PY
+          )
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists; skipping."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ ! -f CHANGELOG.md ]] || ! grep -Fq "## [${VERSION}]" CHANGELOG.md; then
+            echo "::notice::Version ${VERSION} has no CHANGELOG.md section (## [${VERSION}]); skipping automatic tagging."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "Detected merged release ${TAG}"
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
+
+      - uses: ./.github/actions/setup-rust
+        if: steps.check.outputs.should_release == 'true'
+
+      - uses: taiki-e/install-action@v2
+        if: steps.check.outputs.should_release == 'true'
+        with:
+          tool: git-cliff
+
+      - name: Verify release metadata and push annotated tag
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bash scripts/bump-release-version.sh --check "${VERSION}"
+
+          git-cliff --config cliff.toml --unreleased --tag "${TAG}" --strip header > "${RUNNER_TEMP}/tag-notes.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" --cleanup=verbatim \
+            -m "Release ${TAG}" \
+            -m "$(cat "${RUNNER_TEMP}/tag-notes.md")"
+          git push origin "${TAG}"
+
+  publish-release:
+    name: Build and publish release
+    needs: tag
+    if: needs.tag.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    secrets: inherit

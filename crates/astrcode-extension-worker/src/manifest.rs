@@ -566,13 +566,11 @@ mod tests {
     use astrcode_extension_sdk::{
         builder::{command, command_handler, manifest, tool, tool_handler},
         extension::{
-            CommandDiscovery, CommandDiscoveryContext, CommandDiscoveryHandler,
             ExtensionCapability, PreToolUseContext, PreToolUseHandler, PreToolUseResult,
             ToolDiscovery, ToolDiscoveryContext, ToolDiscoveryHandler,
         },
         tool::{ToolPlan, ToolResult},
     };
-    use serde_json::json;
 
     use super::*;
 
@@ -695,16 +693,6 @@ mod tests {
                 Ok(ToolDiscovery::default())
             }
         }
-        #[async_trait::async_trait]
-        impl CommandDiscoveryHandler for DiscoveryHandler {
-            async fn discover(
-                &self,
-                _ctx: CommandDiscoveryContext,
-            ) -> Result<CommandDiscovery, astrcode_extension_sdk::extension::ExtensionError>
-            {
-                Ok(CommandDiscovery::default())
-            }
-        }
 
         struct UnsupportedExt;
         impl Extension for UnsupportedExt {
@@ -723,6 +711,5 @@ mod tests {
                 .code_enum(),
             Some(WireErrorCode::Unsupported)
         );
-        let _ = json!({});
     }
 }

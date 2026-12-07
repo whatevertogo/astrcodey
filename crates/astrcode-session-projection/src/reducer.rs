@@ -201,13 +201,6 @@ impl SessionReadModelProjection {
         }
     }
 
-    #[cfg(test)]
-    pub fn snapshot(&self) -> Result<SessionReadModel, ProjectionError> {
-        self.model
-            .clone()
-            .ok_or_else(|| ProjectionError::MissingSessionStarted(self.session_id.clone()))
-    }
-
     pub fn into_model(self) -> Result<SessionReadModel, ProjectionError> {
         self.model
             .ok_or(ProjectionError::MissingSessionStarted(self.session_id))
@@ -282,21 +275,6 @@ impl SessionSummaryProjection {
         self.updated_at = Some(event.timestamp);
         self.last_seq = event.seq;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn snapshot(&self) -> Result<SessionSummary, ProjectionError> {
-        let mut summary = self
-            .summary
-            .clone()
-            .ok_or_else(|| ProjectionError::MissingSessionStarted(self.session_id.clone()))?;
-        finalize_summary(
-            &mut summary,
-            self.updated_at,
-            self.last_seq,
-            self.execution.phase,
-        );
-        Ok(summary)
     }
 
     pub fn into_summary(self) -> Result<SessionSummary, ProjectionError> {

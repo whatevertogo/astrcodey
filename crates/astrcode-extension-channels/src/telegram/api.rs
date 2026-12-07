@@ -63,16 +63,7 @@ impl HttpTelegramApi {
         Self::with_base_url(TELEGRAM_API_BASE.to_owned())
     }
 
-    #[cfg(test)]
     pub(crate) fn with_base_url(api_base: String) -> Self {
-        Self {
-            api_base: api_base.trim_end_matches('/').to_owned(),
-            client: reqwest::Client::new(),
-        }
-    }
-
-    #[cfg(not(test))]
-    fn with_base_url(api_base: String) -> Self {
         Self {
             api_base: api_base.trim_end_matches('/').to_owned(),
             client: reqwest::Client::new(),

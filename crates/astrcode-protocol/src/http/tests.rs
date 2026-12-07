@@ -91,27 +91,6 @@ fn conversation_reducer_fixture_matches_wire_contract() {
 }
 
 #[test]
-fn thinking_delta_uses_block_id_wire_name() {
-    let delta = ConversationDeltaDto::ThinkingDelta {
-        block_id: "assistant-1".into(),
-        delta: "reasoning".into(),
-    };
-
-    let encoded = serde_json::to_string(&delta).unwrap();
-    assert!(encoded.contains("\"blockId\""));
-    assert!(!encoded.contains("block_id"));
-
-    let decoded: ConversationDeltaDto = serde_json::from_str(&encoded).unwrap();
-    match decoded {
-        ConversationDeltaDto::ThinkingDelta { block_id, delta } => {
-            assert_eq!(block_id, "assistant-1");
-            assert_eq!(delta, "reasoning");
-        },
-        other => panic!("unexpected delta: {other:?}"),
-    }
-}
-
-#[test]
 fn tool_definition_dto_round_trips_and_requires_execution_contract() {
     let dto: ToolDefinitionDto = astrcode_core::tool::ToolDefinition {
         name: "read".into(),

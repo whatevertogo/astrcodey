@@ -278,255 +278,159 @@ mod tests {
 
     // ─── Thinking wire mapping tests ─────────────────────────────────
 
+    fn openai_thinking_config<'a>(
+        api_mode: OpenAiApiMode,
+        model_id: &'a str,
+        thinking: &'a astrcode_core::llm::thinking::ThinkingConfig,
+        thinking_capability: Option<&'a astrcode_core::llm::thinking::ThinkingCapability>,
+    ) -> OpenAiRequestConfig<'a> {
+        OpenAiRequestConfig {
+            api_mode,
+            model_id,
+            max_output_tokens: 1024,
+            supports_stream_usage: false,
+            supports_prompt_cache_key: false,
+            supports_strict_tool_use: false,
+            prompt_cache_retention: None,
+            thinking,
+            thinking_capability,
+        }
+    }
+
     #[test]
-    fn responses_thinking_emits_reasoning_effort_when_capability_maps_and_enabled_with_effort() {
+    fn responses_thinking_wire_mapping() {
         use astrcode_core::llm::thinking::{
             ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
         };
-        let thinking_capability = ThinkingCapability {
+        let cap = ThinkingCapability {
             wire_mapping: ThinkingWireMapping::OpenAiResponses,
             allowed_effort: Some(vec!["high".into()]),
             budget_min: None,
             budget_max: None,
             can_disable: false,
         };
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::Responses,
-            model_id: "o3-mini",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
+        let enabled_effort = ThinkingConfig {
+            enabled: true,
+            effort: Some("high".into()),
+            budget_tokens: None,
         };
-        let body = build_responses_request_body(config, &[], &[]);
+        let disabled = ThinkingConfig::default();
+        let enabled_no_effort = ThinkingConfig {
+            enabled: true,
+            effort: None,
+            budget_tokens: None,
+        };
+
+        let body = build_responses_request_body(
+            openai_thinking_config(
+                OpenAiApiMode::Responses,
+                "o3-mini",
+                &enabled_effort,
+                Some(&cap),
+            ),
+            &[],
+            &[],
+        );
         assert_eq!(body["reasoning"]["effort"], "high");
+
+        for (label, thinking, cap_ref) in [
+            ("no capability", &enabled_effort, None),
+            ("disabled", &disabled, Some(&cap)),
+            ("no effort", &enabled_no_effort, Some(&cap)),
+        ] {
+            let body = build_responses_request_body(
+                openai_thinking_config(OpenAiApiMode::Responses, "o3-mini", thinking, cap_ref),
+                &[],
+                &[],
+            );
+            assert!(
+                body.get("reasoning").is_none(),
+                "reasoning should be omitted for {label}"
+            );
+        }
     }
 
     #[test]
-    fn responses_thinking_omitted_when_no_capability() {
-        use astrcode_core::llm::thinking::ThinkingConfig;
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::Responses,
-            model_id: "o3-mini",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            },
-            thinking_capability: None,
-        };
-        let body = build_responses_request_body(config, &[], &[]);
-        assert!(
-            body.get("reasoning").is_none(),
-            "reasoning should be omitted when no capability"
-        );
-    }
-
-    #[test]
-    fn responses_thinking_omitted_when_disabled_even_with_capability() {
+    fn chat_thinking_wire_mapping() {
         use astrcode_core::llm::thinking::{
             ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
         };
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::OpenAiResponses,
-            allowed_effort: Some(vec!["high".into()]),
-            budget_min: None,
-            budget_max: None,
-            can_disable: false,
-        };
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::Responses,
-            model_id: "o3-mini",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: false,
-                effort: None,
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_responses_request_body(config, &[], &[]);
-        assert!(
-            body.get("reasoning").is_none(),
-            "reasoning should be omitted when thinking disabled"
-        );
-    }
-
-    #[test]
-    fn responses_thinking_omitted_when_no_effort_even_if_enabled() {
-        use astrcode_core::llm::thinking::{
-            ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
-        };
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::OpenAiResponses,
-            allowed_effort: Some(vec!["high".into()]),
-            budget_min: None,
-            budget_max: None,
-            can_disable: false,
-        };
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::Responses,
-            model_id: "o3-mini",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: None,
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_responses_request_body(config, &[], &[]);
-        assert!(
-            body.get("reasoning").is_none(),
-            "reasoning should be omitted when effort is not set"
-        );
-    }
-
-    #[test]
-    fn chat_emits_thinking_enabled_for_deepseek_when_capability_maps() {
-        use astrcode_core::llm::thinking::{
-            ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
-        };
-        let thinking_capability = ThinkingCapability {
+        let toggle_cap = ThinkingCapability {
             wire_mapping: ThinkingWireMapping::OpenAiChat,
             allowed_effort: Some(vec![]),
             budget_min: None,
             budget_max: None,
             can_disable: true,
         };
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::ChatCompletions,
-            model_id: "deepseek-chat",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: None,
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_chat_request_body(config, &[], &[]);
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "toggle-only should not emit reasoning_effort"
-        );
-    }
-
-    #[test]
-    fn chat_emits_thinking_disabled_only_when_capability_maps_openai_chat() {
-        use astrcode_core::llm::thinking::{
-            ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
-        };
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::OpenAiChat,
-            allowed_effort: Some(vec![]),
-            budget_min: None,
-            budget_max: None,
-            can_disable: true,
-        };
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::ChatCompletions,
-            model_id: "deepseek-chat",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: false,
-                effort: None,
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_chat_request_body(config, &[], &[]);
-        assert_eq!(body["thinking"]["type"], "disabled");
-    }
-
-    #[test]
-    fn chat_omits_thinking_when_no_capability() {
-        use astrcode_core::llm::thinking::ThinkingConfig;
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::ChatCompletions,
-            model_id: "generic-model",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            },
-            thinking_capability: None,
-        };
-        let body = build_chat_request_body(config, &[], &[]);
-        assert!(
-            body.get("thinking").is_none(),
-            "thinking should be omitted for unknown capability"
-        );
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "reasoning_effort should be omitted for unknown capability"
-        );
-    }
-
-    #[test]
-    fn chat_emits_reasoning_effort_when_openai_chat_capability_with_effort() {
-        use astrcode_core::llm::thinking::{
-            ThinkingCapability, ThinkingConfig, ThinkingWireMapping,
-        };
-        let thinking_capability = ThinkingCapability {
+        let effort_cap = ThinkingCapability {
             wire_mapping: ThinkingWireMapping::OpenAiChat,
             allowed_effort: Some(vec!["low".into(), "medium".into(), "high".into()]),
             budget_min: None,
             budget_max: None,
             can_disable: true,
         };
-        let config = OpenAiRequestConfig {
-            api_mode: OpenAiApiMode::ChatCompletions,
-            model_id: "deepseek-chat",
-            max_output_tokens: 1024,
-            supports_stream_usage: false,
-            supports_prompt_cache_key: false,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: Some("low".into()),
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
+
+        let enabled = ThinkingConfig {
+            enabled: true,
+            effort: None,
+            budget_tokens: None,
         };
-        let body = build_chat_request_body(config, &[], &[]);
+        let body = build_chat_request_body(
+            openai_thinking_config(
+                OpenAiApiMode::ChatCompletions,
+                "deepseek-chat",
+                &enabled,
+                Some(&toggle_cap),
+            ),
+            &[],
+            &[],
+        );
         assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["reasoning_effort"], "low");
+        assert!(body.get("reasoning_effort").is_none());
+
+        let disabled = ThinkingConfig::default();
+        let disabled_body = build_chat_request_body(
+            openai_thinking_config(
+                OpenAiApiMode::ChatCompletions,
+                "deepseek-chat",
+                &disabled,
+                Some(&toggle_cap),
+            ),
+            &[],
+            &[],
+        );
+        assert_eq!(disabled_body["thinking"]["type"], "disabled");
+
+        let with_effort = ThinkingConfig {
+            enabled: true,
+            effort: Some("low".into()),
+            budget_tokens: None,
+        };
+        let generic_body = build_chat_request_body(
+            openai_thinking_config(
+                OpenAiApiMode::ChatCompletions,
+                "generic-model",
+                &with_effort,
+                None,
+            ),
+            &[],
+            &[],
+        );
+        assert!(generic_body.get("thinking").is_none());
+        assert!(generic_body.get("reasoning_effort").is_none());
+
+        let effort_body = build_chat_request_body(
+            openai_thinking_config(
+                OpenAiApiMode::ChatCompletions,
+                "deepseek-chat",
+                &with_effort,
+                Some(&effort_cap),
+            ),
+            &[],
+            &[],
+        );
+        assert_eq!(effort_body["thinking"]["type"], "enabled");
+        assert_eq!(effort_body["reasoning_effort"], "low");
     }
 
     #[test]

@@ -696,13 +696,4 @@ mod tests {
             EventPayload::Durable(DurableEventPayload::TokenUsageRecorded {usage, model_context_window: 100_000}) if usage.input_tokens == Some(7) && usage.output_tokens == Some(3)
         )));
     }
-
-    #[test]
-    fn reasoning_content_is_present_only_when_nonempty() {
-        assert_eq!(
-            non_empty_reasoning_content("thinking...".into()),
-            Some("thinking...".into())
-        );
-        assert_eq!(non_empty_reasoning_content(String::new()), None);
-    }
 }

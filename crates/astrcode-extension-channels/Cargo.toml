@@ -2,7 +2,9 @@
 name = "astrcode-extension-channels"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Bundled external messaging channel extensions (Telegram, QQ OneBot v11, QQ Official Bot)"
 
 [dependencies]

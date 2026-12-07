@@ -1,51 +1,58 @@
 # AstrCode 发布指南
 
-本文记录发版前检查、版本同步和发布 workflow。目标是保证 CLI、桌面壳、npm 包、Cargo lockfile、GitHub tag 和 release notes 使用同一个版本号。
+本文记录 AstrCode 的版本策略、Release PR 流程、元数据和锁文件同步规则以及多平台分发链路。
 
-## 1. 发布入口
+## 1. 版本策略（SemVer）
 
-优先使用 GitHub Actions 的 `Release` workflow 手动发版：
+- **主仓 Rust Workspace / CLI / Desktop / npm**：共享根 `Cargo.toml` 中 `[workspace.package].version` 作为唯一版本号来源。
+  - 在 `0.x.y` 阶段遵循 Cargo 语义化版本约定：**破坏性变更**（协议/存储格式/配置/公开行为不兼容，Conventional Commits 中使用 `feat!:` / `fix!:` 或 `BREAKING CHANGE:` footer）升级 `minor`（`0.x.0`）；其余向后兼容的修复与演进升级 `patch`（`0.x.y`）。
+  - 达到 `1.0.0` 后遵循标准 SemVer（breaking → `major`，`feat` → `minor`，`fix`/`perf` → `patch`）。
+- **crates.io 发布策略**：当前全仓 27 个 workspace 成员统一通过 `[workspace.package].publish = false`（`publish.workspace = true`）显式禁用 crates.io 发布，仅以预编译二进制、桌面安装包与 npm 包分发。
+- **Python SDK（`sdks/python`）**：`astrcode-s5r` 维护与 S5R 3.0 协议绑定的独立版本线（当前 `0.1.x`），不随主应用发版联动；其版本号唯一来源为 `sdks/python/pyproject.toml`（`s5r.__version__` 动态读取）。
+- **测试 Fixture**：`crates/astrcode-extensions/tests/s5r-guest` 固定为 `version = "0.0.0"`，不参与主产品版本号递增（其 `Cargo.lock` 中引用的本地 `astrcode-*` 路径依赖版本由 `cargo update --workspace` 同步刷新）。
 
-1. 打开 `Release` workflow。
-2. 选择 `workflow_dispatch`。
-3. 选择 `patch`、`minor` 或 `major`。
+## 2. 标准发版流程（Release PR 模式）
 
-该 workflow 会计算下一个版本，调用 `scripts/bump-release-version.sh` 同步元数据，提交版本 bump，创建 tag，再构建 CLI、桌面包、npm 包和 GitHub Release。
+推荐始终通过 **Prepare Release PR → 审核合并 → 自动打 Tag 与发布** 完成发版：
 
-不要手动创建 tag，除非已经确认仓库里的所有版本文件都等于该 tag 去掉 `v` 后的版本号。tag push 路径只会校验版本一致性，不会自动修改版本文件。
+1. **创建 Release PR（`Prepare Release PR` workflow，`.github/workflows/weekly-release.yml`）**
+   - 每周一 UTC 08:00（北京时间 16:00）自动触发，或通过 GitHub Actions `workflow_dispatch` 手动触发（可选 `auto` / `patch` / `minor` / `major`）。
+   - 使用 `scripts/next-release-version.py` 基于严格 SemVer 排序（不依赖 tag 时间戳）找到最新 `v*` tag，并校验 `Cargo.toml` 版本与其一致。
+   - 检查 `main` 当前 `HEAD` 的 `CI` workflow 是否已经全绿（未通过时定时任务自动跳过，手动触发报错中止，避免从红盘切版）。
+   - 调用 `scripts/bump-release-version.sh <version>` 同步元数据，并用 `git-cliff --config cliff.toml` 更新 `CHANGELOG.md`。
+   - 推送分支 `release/v<version>` 并自动创建或更新指向 `main` 的 Release PR（标题 `chore(release): prepare v<version>`）。
+   - > 仓库设置提示：若使用默认 `GITHUB_TOKEN` 创建 PR，需在仓库 `Settings → Actions → General → Workflow permissions` 中开启 **Allow GitHub Actions to create and approve pull requests**（或配置 `RELEASE_PR_TOKEN` secret）。
+2. **人工审核与合并**
+   - 审核 Release PR 中的目标版本号（确认 `patch` / `minor` 语义是否正确）和 `CHANGELOG.md` 变更摘要，等待 PR 上的 `CI` 门禁通过后合并至 `main`。
+3. **自动打 Tag 与发布（`Tag Merged Release` → `Release`）**
+   - 合并至 `main` 后，`.github/workflows/tag-release.yml` 检测到 `Cargo.toml` 引入了尚未打 tag 且在 `CHANGELOG.md` 中存在 `## [<version>]` 条目的新版本。
+   - 运行 `scripts/bump-release-version.sh --check <version>` 严格校验元数据与锁文件一致性。
+   - 使用 `git-cliff` 生成注释并通过 `git tag -a v<version> --cleanup=verbatim` 保留完整 Markdown 标题后推送 tag，再经 `workflow_call` 调用 `.github/workflows/release.yml` 构建并发布。
+4. **已有 Tag 恢复/重跑**
+   - 若某次发布的构建或 npm 上传中途失败，可在 GitHub Actions 手动运行 `Release` workflow 并传入已有 `tag`（如 `v0.4.0`）。npm 发布步骤会先检查目标版本是否已存在，支持安全幂等重试。
 
-## 2. 同步的版本文件
+## 3. 同步的版本文件
 
-`scripts/bump-release-version.sh <version>` 会同步：
+`scripts/bump-release-version.sh <version>` 与 `--check <version>` 共同维护以下文件：
 
-| 文件 | 内容 |
-|------|------|
-| `Cargo.toml` | `[workspace.package].version` |
-| `Cargo.lock` | workspace 内 `astrcode*` 包版本 |
-| `src-tauri/tauri.conf.json` | 桌面应用版本 |
-| `frontend/package.json` / `frontend/package-lock.json` | 桌面前端包版本 |
-| `npm/astrcode/package.json` | npm 主包版本和平台包依赖版本 |
-| `crates/astrcode-extensions/tests/s5r-guest/Cargo.toml` | s5r fixture 包版本 |
-| `crates/astrcode-extensions/tests/s5r-guest/Cargo.lock` | s5r fixture 相关本地包版本 |
+| 文件 | 同步方式 |
+|------|----------|
+| `Cargo.toml` | `[workspace.package].version`（全部 27 个 crate 通过 `version.workspace = true` 继承） |
+| `Cargo.lock` | `cargo update --workspace`（仅更新本地 workspace 包，不触碰第三方依赖） |
+| `crates/astrcode-extensions/tests/s5r-guest/Cargo.lock` | `cargo update --manifest-path ... --workspace`（刷新本地 `astrcode-*` 路径依赖版本） |
+| `src-tauri/tauri.conf.json` | 省略 `"version"` 字段，由 Tauri v2 自动继承 `src-tauri/Cargo.toml` |
+| `frontend/package.json` / `frontend/package-lock.json` | `npm version <version> --no-git-tag-version --allow-same-version --prefix frontend` |
+| `npm/astrcode/package.json` | 主包 `version` 及所有平台 `optionalDependencies` 版本 |
 
-脚本只改 AstrCode 自身包的 lockfile 版本，不重新解析第三方依赖，避免发版 bump 带来无关 lockfile churn。
+`CHANGELOG.md` 与 GitHub Release Notes 统一由根目录 [`cliff.toml`](../cliff.toml) 驱动的 `git-cliff` 生成，覆盖 `feat`、`fix`、`perf`、`refactor`、breaking changes 及其他未分类提交。
 
-## 3. Release Notes
+## 4. 工具链与锁定构建策略
 
-`release.yml` 会根据上一个 `v*` tag 到当前 HEAD 的 commit 生成 release notes：
+- **构建/测试/发布工具链**：根目录 `rust-toolchain.toml` 固定在已验证的 **stable** 版本（当前 `1.100.1`），所有 CI 构建、测试、Clippy 以及 `release.yml` 的 CLI / 桌面端正式产物均使用该 stable 工具链，并统一启用 `--locked`（含 `frontend/scripts/prepare-sidecar.mjs --release`）。
+- **格式化工具链**：`rustfmt.toml` 使用了若干 nightly 格式化选项，因此仅在 `ci.yml` 的 `Rust fmt` job 中单独指定 `RUSTFMT_TOOLCHAIN`（本地格式化可执行 `cargo +nightly-2026-07-27 fmt --all`）。
+- **MSRV 与 Resolver**：根 `Cargo.toml` 启用 `resolver = "3"`（MSRV-aware）并声明 `rust-version = "1.89"`，全部 27 个 workspace 成员均通过 `rust-version.workspace = true` 显式继承，由 CI `msrv` job 在三端验证。
 
-- `feat*` 进入 Features
-- `fix*` 进入 Bug Fixes
-- `refactor*` 进入 Refactors
-- 其它非 `chore/docs/ci/test/style` commit 进入 Other
-
-安装命令固定为：
-
-```bash
-npm install -g @whatevertogo/astrcode@<version>
-```
-
-## 4. npm 分发
+## 5. npm 分发
 
 `scripts/prepare-npm-packages.sh` 从 CI 构建产物生成平台包：
 
@@ -56,27 +63,20 @@ npm install -g @whatevertogo/astrcode@<version>
 - `@whatevertogo/astrcode-win32-x64`
 - `@whatevertogo/astrcode-win32-arm64`
 
-主包 `@whatevertogo/astrcode` 通过 optional dependencies 选择对应平台包。主包和平台包 license 都必须保持 `AGPL-3.0-only`。
-
-## 5. 发版前检查
-
-发布前至少确认：
+主包 `@whatevertogo/astrcode` 通过 `optionalDependencies` 选择对应平台包。主包和平台包许可证统一为 `AGPL-3.0-only`。安装命令：
 
 ```bash
-cargo fmt --all -- --check
-python3 scripts/check-deps.py
-cargo check --workspace --all-features --exclude astrcode-desktop
-bash -n scripts/bump-release-version.sh scripts/prepare-npm-packages.sh
-git diff --check
+npm install -g @whatevertogo/astrcode@<version>
 ```
 
-正式发版前建议确认当前 HEAD 的 CI 全绿，包括 clippy、tests、cargo audit、cargo deny、frontend lint/typecheck/format/contract/build 和多平台 release binary build。
+## 6. 发版前本地自检
 
-## 6. Weekly Release
-
-`Weekly Release` workflow 每周一运行。它会先检查上一个 `v*` tag 到 `HEAD` 是否有新提交：
-
-- 没有新提交：跳过。
-- 有新提交：计算 patch/minor/major 版本，调用同一版本同步脚本，提交 bump，打 tag，触发 `Release` workflow。
-
-因此 weekly release 不会发布空版本，也不会再出现 tag 版本与仓库版本文件不一致。
+```bash
+cargo +nightly-2026-07-27 fmt --all -- --check
+python3 scripts/check-deps.py
+python3 -m unittest discover -s scripts/tests
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-features
+bash -n scripts/bump-release-version.sh scripts/prepare-npm-packages.sh
+bash scripts/bump-release-version.sh --check "$(python3 scripts/next-release-version.py --format version --allow-version-mismatch)"
+```

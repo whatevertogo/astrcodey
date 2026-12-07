@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 default-members = ["crates/astrcode-cli"]
 members = [
     "crates/astrcode-infra",
@@ -36,6 +36,7 @@ version = "0.3.21"
 edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
+publish = false
 
 [workspace.dependencies]
 # Base tokio: enable features per crate to avoid pulling unused subsystems.

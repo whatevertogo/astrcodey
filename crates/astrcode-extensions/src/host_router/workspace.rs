@@ -282,16 +282,6 @@ where
     serialize_wire_response(output, wire_name)
 }
 
-#[cfg(test)]
-fn read(
-    root: &str,
-    request: HostWorkspaceReadRequest,
-    capability: &'static str,
-    observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
-) -> Result<HostWorkspaceReadOutput, ErrorPayload> {
-    read_with_access(root, request, capability, observations, false)
-}
-
 fn read_with_access(
     root: &str,
     request: HostWorkspaceReadRequest,
@@ -611,15 +601,6 @@ fn image_media_type(path: &Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
-fn list(
-    root: &str,
-    request: HostWorkspaceListRequest,
-    capability: &'static str,
-) -> Result<HostWorkspaceListOutput, ErrorPayload> {
-    list_with_access(root, request, capability, false)
-}
-
 fn list_with_access(
     root: &str,
     request: HostWorkspaceListRequest,
@@ -694,15 +675,6 @@ fn list_with_access(
         returned_entries,
         truncated,
     })
-}
-
-#[cfg(test)]
-fn grep(
-    root: &str,
-    request: HostWorkspaceGrepRequest,
-    capability: &'static str,
-) -> Result<HostWorkspaceGrepOutput, ErrorPayload> {
-    grep_with_access(root, request, capability, false)
 }
 
 fn grep_with_access(
@@ -954,15 +926,6 @@ fn grep_entry_bytes(entry: &HostWorkspaceGrepEntry) -> usize {
         HostWorkspaceGrepEntry::File { path } => path.len(),
         HostWorkspaceGrepEntry::Count { path, .. } => path.len().saturating_add(20),
     }
-}
-
-#[cfg(test)]
-fn glob(
-    root: &str,
-    request: HostWorkspaceGlobRequest,
-    capability: &'static str,
-) -> Result<HostWorkspaceGlobOutput, ErrorPayload> {
-    glob_with_access(root, request, capability, false)
 }
 
 fn glob_with_access(
@@ -1259,16 +1222,6 @@ fn segment_has_literal(segment: &str) -> bool {
     false
 }
 
-#[cfg(test)]
-fn write(
-    root: &str,
-    request: HostWorkspaceWriteRequest,
-    capability: &'static str,
-    observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
-) -> Result<HostWorkspaceWriteOutput, ErrorPayload> {
-    write_with_access(root, request, capability, observations, false)
-}
-
 fn write_with_access(
     root: &str,
     request: HostWorkspaceWriteRequest,
@@ -1316,16 +1269,6 @@ fn write_with_access(
             content,
         ),
     })
-}
-
-#[cfg(test)]
-fn edit(
-    root: &str,
-    request: HostWorkspaceEditRequest,
-    capability: &'static str,
-    observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
-) -> Result<HostWorkspaceEditOutput, ErrorPayload> {
-    edit_with_access(root, request, capability, observations, false)
 }
 
 fn edit_with_access(
@@ -1998,6 +1941,57 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    fn read(
+        root: &str,
+        request: HostWorkspaceReadRequest,
+        capability: &'static str,
+        observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
+    ) -> Result<HostWorkspaceReadOutput, ErrorPayload> {
+        read_with_access(root, request, capability, observations, false)
+    }
+
+    fn list(
+        root: &str,
+        request: HostWorkspaceListRequest,
+        capability: &'static str,
+    ) -> Result<HostWorkspaceListOutput, ErrorPayload> {
+        list_with_access(root, request, capability, false)
+    }
+
+    fn grep(
+        root: &str,
+        request: HostWorkspaceGrepRequest,
+        capability: &'static str,
+    ) -> Result<HostWorkspaceGrepOutput, ErrorPayload> {
+        grep_with_access(root, request, capability, false)
+    }
+
+    fn glob(
+        root: &str,
+        request: HostWorkspaceGlobRequest,
+        capability: &'static str,
+    ) -> Result<HostWorkspaceGlobOutput, ErrorPayload> {
+        glob_with_access(root, request, capability, false)
+    }
+
+    fn write(
+        root: &str,
+        request: HostWorkspaceWriteRequest,
+        capability: &'static str,
+        observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
+    ) -> Result<HostWorkspaceWriteOutput, ErrorPayload> {
+        write_with_access(root, request, capability, observations, false)
+    }
+
+    fn edit(
+        root: &str,
+        request: HostWorkspaceEditRequest,
+        capability: &'static str,
+        observations: Option<&std::sync::Arc<dyn FileObservationStore>>,
+    ) -> Result<HostWorkspaceEditOutput, ErrorPayload> {
+        edit_with_access(root, request, capability, observations, false)
+    }
 
     fn glob_request(pattern: &str) -> HostWorkspaceGlobRequest {
         HostWorkspaceGlobRequest {

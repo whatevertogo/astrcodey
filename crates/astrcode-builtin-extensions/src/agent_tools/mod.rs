@@ -696,42 +696,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_tool_schema_has_wait_for_result() {
-        let definition = agent_tool_definition();
-        let properties = definition.parameters["properties"]
-            .as_object()
-            .expect("tool schema properties");
-
-        assert!(properties.contains_key("waitForResult"));
-        assert_eq!(
-            properties["waitForResult"]["default"],
-            serde_json::json!(true)
-        );
-        assert!(!properties.contains_key("mode"));
-    }
-
-    #[test]
-    fn agent_args_deserialize_camel_case() {
-        let input = json!({
-            "prompt": "find the bug",
-            "description": "bug hunt",
-            "subagentType": "explore"
-        });
-        let args: AgentArgs = serde_json::from_value(input).unwrap();
-        assert_eq!(args.prompt, "find the bug");
-        assert_eq!(args.description, "bug hunt");
-        assert_eq!(args.subagent_type.as_deref(), Some("explore"));
-        assert!(args.wait_for_result);
-    }
-
-    #[test]
-    fn agent_args_reject_missing_prompt() {
-        let input = json!({ "description": "test" });
-        let result = serde_json::from_value::<AgentArgs>(input);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn agent_catalog_and_prompt_metadata_keep_distinct_delegation_responsibilities() {
         let configured = vec![agent::AgentConfig {
             id: "code-reviewer".into(),

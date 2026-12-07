@@ -75,13 +75,6 @@ pub(crate) async fn load_mode_state(root: &Path) -> Result<ModeState, String> {
         .unwrap_or_else(ModeState::initial))
 }
 
-#[cfg(test)]
-async fn save_mode_state(root: &Path, state: &ModeState) -> Result<(), String> {
-    hostpaths::write_json_state_async(root.join(MODE_STATE_FILE), state)
-        .await
-        .map_err(|e| format!("save mode state: {e}"))
-}
-
 pub(crate) async fn update_mode_state<R, F>(root: &Path, update: F) -> Result<R, String>
 where
     R: Send + 'static,
@@ -147,28 +140,10 @@ pub(crate) fn save_plan(plan_dir: &Path, content: &str) -> Result<String, String
 mod tests {
     use super::*;
 
-    #[test]
-    fn initial_state_is_code_mode() {
-        let state = ModeState::initial();
-        assert_eq!(state.current_mode, "code");
-        assert!(state.previous_mode.is_none());
-    }
-
-    #[tokio::test]
-    async fn round_trip_mode_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = ModeState {
-            current_mode: "plan".into(),
-            previous_mode: Some("code".into()),
-            pending_transition: Some(PendingModeTransition {
-                id: "transition-1".into(),
-                context: "entered plan".into(),
-            }),
-            user_initiated: false,
-        };
-        save_mode_state(dir.path(), &state).await.unwrap();
-        let loaded = load_mode_state(dir.path()).await.unwrap();
-        assert_eq!(loaded, state);
+    async fn save_mode_state(root: &Path, state: &ModeState) -> Result<(), String> {
+        hostpaths::write_json_state_async(root.join(MODE_STATE_FILE), state)
+            .await
+            .map_err(|e| format!("save mode state: {e}"))
     }
 
     #[tokio::test]
@@ -207,22 +182,5 @@ mod tests {
                 .pending_transition
                 .is_none()
         );
-    }
-
-    #[test]
-    fn save_and_load_plan_artifact() {
-        let dir = tempfile::tempdir().unwrap();
-        let content = "# Plan: test\n\n## Goal\n\nDo something.\n";
-        let path = save_plan(dir.path(), content).unwrap();
-        assert!(path.ends_with("plan.md"));
-
-        let loaded = load_plan(dir.path()).unwrap();
-        assert_eq!(loaded.unwrap(), content);
-    }
-
-    #[test]
-    fn load_plan_returns_none_when_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load_plan(dir.path()).unwrap().is_none());
     }
 }

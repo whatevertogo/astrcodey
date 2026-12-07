@@ -1,0 +1,44 @@
+name: Setup Rust Toolchain
+description: Install the Rust toolchain declared in rust-toolchain.toml (or an explicit override) via dtolnay/rust-toolchain.
+
+inputs:
+  toolchain:
+    description: Optional toolchain override (defaults to channel in rust-toolchain.toml)
+    required: false
+    default: ""
+  components:
+    description: Optional comma-separated rustup components
+    required: false
+    default: ""
+  targets:
+    description: Optional comma-separated rustup targets
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Rust toolchain channel
+      id: resolve
+      shell: bash
+      env:
+        OVERRIDE: ${{ inputs.toolchain }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${OVERRIDE}" ]]; then
+          CHANNEL="${OVERRIDE}"
+        else
+          CHANNEL=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
+          if [[ -z "${CHANNEL}" ]]; then
+            echo "error: failed to read toolchain.channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+        fi
+        echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
+        echo "Resolved Rust toolchain: ${CHANNEL}"
+
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.resolve.outputs.channel }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}

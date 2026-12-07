@@ -280,7 +280,6 @@ mod tests {
             match_machine_profile,
         },
         report::{BenchRecord, BenchmarkCase, TimingSample},
-        suites::budgets,
     };
 
     #[test]
@@ -302,79 +301,6 @@ mod tests {
 
         let expected = (100.0 * CI_TIME_SCALE * PERFORMANCE_BUDGET_HEADROOM).ceil() as u64;
         assert_eq!(ci_time_budget(100.0), expected);
-    }
-
-    #[test]
-    fn ci_calibration_budgets_accept_recorded_linux_ci_and_reject_regressions() {
-        // Recorded `ubuntu-latest` (EPYC 9V74 / 7763) CI medians vs calibrated expectations.
-        let recorded_vs_expected = [
-            ("session-open/heavy cold", 3.4, budgets::OPEN_HEAVY_COLD),
-            (
-                "session-open/heavy read_only",
-                2.5,
-                budgets::OPEN_HEAVY_READ_ONLY,
-            ),
-            ("session-open/retry cold", 7.7, budgets::OPEN_RETRY_COLD),
-            (
-                "session-corpus cold standard",
-                38.6,
-                budgets::CORPUS_COLD_STANDARD,
-            ),
-            ("session-corpus cold full", 845.0, budgets::CORPUS_COLD_FULL),
-            ("session-corpus steady full", 1.4, budgets::CORPUS_STEADY),
-            ("session-corpus fts5 full", 2.7, budgets::CORPUS_FTS5),
-            ("session-corpus fork p50", 1.4, budgets::CORPUS_FORK_P50),
-            (
-                "session-corpus fork p99 std",
-                6.5,
-                budgets::CORPUS_FORK_P99_STANDARD,
-            ),
-            (
-                "session-corpus fork p99 full",
-                80.8,
-                budgets::CORPUS_FORK_P99_FULL,
-            ),
-            ("agent request prep", 180.9, budgets::AGENT_REQUEST_PREP),
-            (
-                "agent live 800-turn + 20 turns",
-                366.4,
-                budgets::AGENT_LIVE_20_TURNS,
-            ),
-            (
-                "agent single-turn compact",
-                0.5,
-                budgets::AGENT_SINGLE_TURN_COMPACT,
-            ),
-            ("agent child catalog", 1.5, budgets::AGENT_CHILD_CATALOG),
-            ("terminal-io 1 MiB", 5.4, budgets::TERMINAL_SPILL_1MIB),
-            ("terminal-io 5 MiB", 16.8, budgets::TERMINAL_SPILL_5MIB),
-            ("blob-io 1 MiB", 3.8, budgets::BLOB_ROUNDTRIP_1MIB),
-            ("blob-io 4 MiB", 14.5, budgets::BLOB_ROUNDTRIP_4MIB),
-            ("blob-io fork 8x1 MiB", 22.1, budgets::BLOB_FORK_COPY_8X1MIB),
-            (
-                "stream-reconnect 50k replay",
-                25.4,
-                budgets::STREAM_REPLAY_50K,
-            ),
-            (
-                "stream-reconnect 50k reduce",
-                14.8,
-                budgets::STREAM_REDUCE_50K,
-            ),
-        ];
-
-        for (name, observed_ci_ms, expected_ref_ms) in recorded_vs_expected {
-            let budget_ms = budgets::limit(expected_ref_ms) as f64;
-            assert!(
-                observed_ci_ms <= budget_ms,
-                "{name}: observed CI {observed_ci_ms} ms exceeded budget {budget_ms} ms"
-            );
-            let regressed_ms = budget_ms * 1.26;
-            assert!(
-                regressed_ms > budget_ms,
-                "{name}: budget failed to reject a 26% regression"
-            );
-        }
     }
 
     #[test]

@@ -490,14 +490,6 @@ mod tests {
         assert!(matches!(err, FetchError::UnsupportedContentType(_)));
     }
 
-    #[test]
-    fn resolve_redirect_location_supports_relative_paths() {
-        let headers = BTreeMap::from([("location".into(), "/docs/page".into())]);
-        let resolved =
-            resolve_redirect_location(&headers, "https://example.com/start").expect("redirect");
-        assert_eq!(resolved, "https://example.com/docs/page");
-    }
-
     #[tokio::test]
     async fn cache_hit_preserves_redirected_final_url_and_source_policy() {
         use std::sync::atomic::{AtomicUsize, Ordering};

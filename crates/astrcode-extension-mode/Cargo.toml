@@ -2,8 +2,9 @@
 name = "astrcode-extension-mode"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 description = "First-party agent running mode switching extension (Code / Plan)"
 
 [dependencies]

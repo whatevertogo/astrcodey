@@ -2,7 +2,9 @@
 name = "astrcode-extension-lsp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "First-party LSP code intelligence extension implemented purely through Extension Host capabilities"
 
 [dependencies]

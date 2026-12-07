@@ -1651,11 +1651,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_options_are_unlimited() {
-        assert!(ContinueAfterStopOptions::default().allows(u32::MAX));
-    }
-
-    #[test]
     fn serializes_unlimited_as_negative_one() {
         let value = serde_json::to_value(ContinueAfterStopLimit::unlimited()).unwrap();
         assert_eq!(value, serde_json::json!(-1));

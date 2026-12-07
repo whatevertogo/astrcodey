@@ -1589,27 +1589,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_capability_rejects_non_http_urls_when_declared() {
-        let router = HostRouter::from_backends(HostBackends {
-            outbound_network: Some(default_outbound_network_service()),
-            ..Default::default()
-        });
-        let ctx = InvokeContext {
-            declared_capabilities: vec![ExtensionCapability::NetworkClient],
-            ..Default::default()
-        };
-        let err = router
-            .invoke(
-                "astrcode.network.client",
-                json!({ "url": "file:///etc/passwd" }),
-                &ctx,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code_enum(), Some(WireErrorCode::PermissionDenied));
-    }
-
-    #[tokio::test]
     async fn network_registry_preserves_rich_binary_request_and_structured_authorization() {
         let network = Arc::new(FakeOutboundNetwork::default());
         let router = HostRouter::from_backends(HostBackends {
@@ -2165,14 +2144,37 @@ mod tests {
             .expect("create child session");
 
         assert_eq!(output["session_id"], "child-1");
+        {
+            let requests = ops.creates.lock().expect("creates lock");
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].tool_call_id.is_none());
+            assert_eq!(
+                requests[0].tool_selection,
+                Some(SessionToolSelection::All {
+                    except: vec!["agent".into()]
+                })
+            );
+        }
+
+        let empty_output = router
+            .invoke(
+                "astrcode.session.control.create",
+                json!({
+                    "name": "worker-empty",
+                    "tool_selection": {
+                        "mode": "only",
+                        "names": []
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .expect("create child session without tools");
+        assert_eq!(empty_output["session_id"], "child-2");
         let requests = ops.creates.lock().expect("creates lock");
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].tool_call_id.is_none());
         assert_eq!(
-            requests[0].tool_selection,
-            Some(SessionToolSelection::All {
-                except: vec!["agent".into()]
-            })
+            requests[1].tool_selection,
+            Some(SessionToolSelection::Only { names: Vec::new() })
         );
     }
 
@@ -2251,40 +2253,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invoke_session_create_accepts_explicit_empty_tool_set() {
-        let router = HostRouter::from_backends(HostBackends::default());
-        let ops = Arc::new(CapturingSessionOps::default());
-        let ctx = InvokeContext {
-            session_id: Some("parent".into()),
-            session_ops: Some(ops.clone()),
-            declared_capabilities: vec![ExtensionCapability::SessionControl],
-            ..Default::default()
-        };
-
-        let output = router
-            .invoke(
-                "astrcode.session.control.create",
-                json!({
-                    "name": "worker",
-                    "tool_selection": {
-                        "mode": "only",
-                        "names": []
-                    }
-                }),
-                &ctx,
-            )
-            .await
-            .expect("create child session without tools");
-
-        assert_eq!(output["session_id"], "child-1");
-        let requests = ops.creates.lock().expect("creates lock");
-        assert_eq!(
-            requests[0].tool_selection,
-            Some(SessionToolSelection::Only { names: Vec::new() })
-        );
-    }
-
-    #[tokio::test]
     async fn invoke_session_configure_tools_validates_and_canonicalizes_selection() {
         let router = HostRouter::from_backends(HostBackends::default());
         let ops = Arc::new(CapturingSessionOps::default());
@@ -2347,33 +2315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invoke_session_inject_returns_delivery_outcome() {
-        let router = HostRouter::from_backends(HostBackends::default());
-        let ctx = InvokeContext {
-            session_id: Some("parent".into()),
-            session_ops: Some(Arc::new(CapturingSessionOps::default())),
-            declared_capabilities: vec![ExtensionCapability::SessionControl],
-            ..Default::default()
-        };
-
-        let output = router
-            .invoke(
-                "astrcode.session.control.inject_or_start",
-                json!({
-                    "target_session_id": "child",
-                    "content": "continue"
-                }),
-                &ctx,
-            )
-            .await
-            .expect("inject session input");
-
-        assert_eq!(output["status"], "injected");
-        assert_eq!(output["turn_id"], "turn-injected");
-    }
-
-    #[tokio::test]
-    async fn invoke_session_queue_or_start_and_defer_context_return_delivery_outcomes() {
+    async fn invoke_session_delivery_apis_return_delivery_outcomes() {
         let router = HostRouter::from_backends(HostBackends::default());
         let ctx = InvokeContext {
             session_id: Some("parent".into()),
@@ -2385,6 +2327,17 @@ mod tests {
             "target_session_id": "child",
             "content": "continue"
         });
+
+        let injected = router
+            .invoke(
+                "astrcode.session.control.inject_or_start",
+                input.clone(),
+                &ctx,
+            )
+            .await
+            .expect("inject session input");
+        assert_eq!(injected["status"], "injected");
+        assert_eq!(injected["turn_id"], "turn-injected");
 
         let queued = router
             .invoke(

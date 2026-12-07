@@ -13,7 +13,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: nightly-2026-07-27
 
 jobs:
   # ── Impact Analysis & Architecture Guard ──────────────────────────
@@ -78,11 +77,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: [impact]
     if: needs.impact.outputs.run_rust_fmt == 'true'
+    # rustfmt.toml uses nightly-only formatting options; all builds/tests/releases use rust-toolchain.toml (stable).
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-07-27
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -97,9 +99,8 @@ jobs:
       needs.impact.outputs.run_rust == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - name: Install Linux desktop dependencies
         if: needs.impact.outputs.needs_desktop == 'true'
@@ -111,7 +112,7 @@ jobs:
         if: needs.impact.outputs.needs_desktop == 'true'
         run: node frontend/scripts/prepare-sidecar.mjs --stub
       - name: Run Clippy
-        run: cargo clippy ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features -- -D warnings
 
   test:
     name: Test
@@ -124,9 +125,7 @@ jobs:
       needs.impact.outputs.run_rust == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: ./.github/actions/setup-rust
       - name: Install Linux desktop dependencies
         if: needs.impact.outputs.needs_desktop == 'true'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -141,7 +140,7 @@ jobs:
         run: node frontend/scripts/prepare-sidecar.mjs --stub
       - name: Build s5r guest binary (E2E)
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
-        run: cargo build --release --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml
+        run: cargo build --release --locked --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml
       - name: Run S5R 3.0 worker conformance
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
         run: >-
@@ -157,7 +156,7 @@ jobs:
       - name: Install Parquet reader for SWE-bench tests
         run: python -m pip install pyarrow
       - name: Run unit and integration tests (nextest)
-        run: cargo nextest run --no-tests=pass --all-features ${{ needs.impact.outputs.rust_pkg_args }}
+        run: cargo nextest run --locked --no-tests=pass --all-features ${{ needs.impact.outputs.rust_pkg_args }}
       - name: Run doctests
         if: needs.impact.outputs.rust_doc_pkg_args != ''
         run: cargo test --doc --all-features ${{ needs.impact.outputs.rust_doc_pkg_args }}
@@ -181,9 +180,7 @@ jobs:
     if: needs.impact.outputs.run_audit == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: ./.github/actions/setup-rust
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -219,10 +216,10 @@ jobs:
       - name: Prepare desktop sidecar stub
         if: needs.impact.outputs.needs_desktop == 'true'
         run: node frontend/scripts/prepare-sidecar.mjs --stub
-      - run: cargo check ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
+      - run: cargo check --locked ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
       - name: Check s5r guest crate on MSRV
         if: needs.impact.outputs.needs_s5r_conformance == 'true'
-        run: cargo check --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml --all-targets
+        run: cargo check --locked --manifest-path crates/astrcode-extensions/tests/s5r-guest/Cargo.toml --all-targets
 
   check:
     name: Check (${{ matrix.os }})
@@ -240,16 +237,14 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
       - name: Prepare desktop sidecar stub
         if: needs.impact.outputs.needs_desktop == 'true'
         run: node frontend/scripts/prepare-sidecar.mjs --stub
-      - run: cargo check ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
+      - run: cargo check --locked ${{ needs.impact.outputs.rust_pkg_args }} --all-targets --all-features
 
   # ── Python SDK ────────────────────────────────────────────────────
 
@@ -278,9 +273,7 @@ jobs:
     if: needs.impact.outputs.run_python_conformance == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: ./.github/actions/setup-rust
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -374,9 +367,8 @@ jobs:
             binary: astrcode.exe
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
@@ -389,7 +381,7 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:

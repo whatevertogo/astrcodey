@@ -68,7 +68,7 @@ function killRunningSidecar() {
 
 function runCargoBuild({ release, targetTriple }) {
   const args = ['build', '-p', 'astrcode-server', '--bin', SIDECAR_BIN]
-  if (release) args.push('--release')
+  if (release) args.push('--release', '--locked')
   if (process.env.CARGO_BUILD_TARGET || process.env.TARGET) {
     args.push('--target', targetTriple)
   }

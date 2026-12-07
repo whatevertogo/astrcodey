@@ -122,11 +122,6 @@ pub(crate) struct StandardAccumulator {
 }
 
 impl StandardAccumulator {
-    #[cfg(test)]
-    fn text(&self) -> &str {
-        self.text.accumulated()
-    }
-
     pub(crate) fn has_started_tool_call(&self) -> bool {
         self.saw_tool_call
     }
@@ -973,7 +968,6 @@ mod accumulator_tests {
             .collect();
         assert_eq!(thinking, "The user");
         assert_eq!(content, "说实话，逗人开心");
-        assert_eq!(acc.text(), "说实话，逗人开心");
     }
 
     #[test]
@@ -1275,70 +1269,31 @@ mod accumulator_tests {
     }
 
     #[test]
-    fn responses_completed_emits_done_once() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut acc = StandardAccumulator::default();
-        let event = serde_json::json!({"type": "response.completed"});
-        acc.ingest_responses(&event, &tx);
-        acc.ingest_responses(&event, &tx);
-        let count = drain_events(&mut rx)
-            .into_iter()
-            .filter(|e| matches!(e, LlmEvent::Done { .. }))
-            .count();
-        assert_eq!(count, 1);
-        assert!(acc.done_sent());
-    }
-
-    #[test]
-    fn responses_output_item_added_without_id_is_skipped() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut acc = StandardAccumulator::default();
-
-        acc.ingest_responses(
-            &serde_json::json!({
+    fn responses_events_without_item_id_are_skipped() {
+        let payloads = [
+            serde_json::json!({
                 "type": "response.output_item.added",
                 "item": {"type": "function_call", "call_id": "c1", "name": "read"}
             }),
-            &tx,
-        );
-
-        assert!(
-            rx.try_recv().is_err(),
-            "缺 item id 时不应发出带空 id 的伪造事件"
-        );
-    }
-
-    #[test]
-    fn responses_arguments_delta_without_item_id_is_skipped() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut acc = StandardAccumulator::default();
-
-        acc.ingest_responses(
-            &serde_json::json!({
+            serde_json::json!({
                 "type": "response.function_call_arguments.delta",
                 "delta": "{\"path\""
             }),
-            &tx,
-        );
-
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn responses_arguments_done_without_item_id_is_skipped() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut acc = StandardAccumulator::default();
-
-        acc.ingest_responses(
-            &serde_json::json!({
+            serde_json::json!({
                 "type": "response.function_call_arguments.done",
                 "call_id": "c1",
                 "name": "read",
                 "arguments": "{}"
             }),
-            &tx,
-        );
-
-        assert!(rx.try_recv().is_err());
+        ];
+        for payload in payloads {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut acc = StandardAccumulator::default();
+            acc.ingest_responses(&payload, &tx);
+            assert!(
+                rx.try_recv().is_err(),
+                "missing item id must not emit synthetic event for {payload}"
+            );
+        }
     }
 }

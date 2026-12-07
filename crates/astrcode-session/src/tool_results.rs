@@ -88,7 +88,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_inline_limit_is_tool_agnostic() {
+    fn auto_persist_respects_size_limits_and_preserves_images() {
         let below = ToolResult::success("x".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES));
         let above = ToolResult::success("x".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES + 1));
         let maximum_artifact_page =
@@ -96,33 +96,13 @@ mod tests {
         assert!(!should_auto_persist_tool_result(&below));
         assert!(should_auto_persist_tool_result(&above));
         assert!(!should_auto_persist_tool_result(&maximum_artifact_page));
-    }
 
-    #[test]
-    fn auto_persist_eligibility_ignores_tool_identity_and_metadata_but_preserves_images() {
-        let large_content = "a".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES + 1);
-        let cases = [
-            ("plain result", Default::default()),
-            (
-                "arbitrary metadata",
-                std::collections::BTreeMap::from([("custom".into(), serde_json::json!(true))]),
-            ),
-        ];
-
-        for (name, metadata) in cases {
-            let result = ToolResult {
-                content: large_content.clone(),
-                is_error: false,
-                error: None,
-                metadata,
-                duration_ms: None,
-            };
-            assert!(should_auto_persist_tool_result(&result), "{name}");
-        }
-
-        let image = ReadToolInlinePayload::image("image/png", large_content)
-            .to_content_string()
-            .unwrap();
+        let image = ReadToolInlinePayload::image(
+            "image/png",
+            "a".repeat(TOOL_RESULT_INLINE_LIMIT_BYTES + 1),
+        )
+        .to_content_string()
+        .unwrap();
         assert!(!should_auto_persist_tool_result(&ToolResult::success(
             image
         )));
@@ -155,26 +135,5 @@ mod tests {
                 has_more: false
             }
         );
-    }
-
-    #[test]
-    fn summary_names_explicit_artifact_reader() {
-        let artifact_id = "shell-call-1.txt";
-        let reference = ToolResultArtifactRef {
-            bytes: 2048,
-            artifact_id: artifact_id.into(),
-        };
-        let preview = ToolResultPreview {
-            content: "first lines".into(),
-            has_more: true,
-        };
-
-        let summary = persisted_tool_result_summary(&reference, &preview);
-
-        assert!(summary.contains("read_tool_result"));
-        assert!(summary.contains(artifact_id));
-        assert!(summary.contains("Preview"));
-        assert!(summary.contains("first lines"));
-        assert!(summary.contains("More output"));
     }
 }

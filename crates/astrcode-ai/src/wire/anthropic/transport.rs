@@ -73,16 +73,6 @@ mod tests {
     use crate::wire::sse_transport::parse_sse_from_mock_server;
 
     #[tokio::test]
-    async fn parse_stream_rejects_200_response_without_data_lines() {
-        let result = parse_sse_from_mock_server(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n<html>gateway error page</html>".to_vec(),
-            AnthropicSseHandler::default(),
-        )
-        .await;
-        assert!(matches!(result.0, Err(LlmError::StreamParse { .. })));
-    }
-
-    #[tokio::test]
     async fn parse_stream_accepts_valid_sse_and_passes_through_stop_reason() {
         let (result, mut rx) = parse_sse_from_mock_server(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\

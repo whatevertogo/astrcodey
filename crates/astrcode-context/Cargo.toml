@@ -2,7 +2,9 @@
 name = "astrcode-context"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "LLM context window management: token estimation and summary compaction"
 
 [dependencies]

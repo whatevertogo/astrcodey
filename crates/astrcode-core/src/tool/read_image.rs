@@ -137,6 +137,11 @@ mod tests {
         assert_eq!(value["type"], "image");
         assert_eq!(value["mediaType"], "image/png");
         assert_eq!(value["source"]["inline"], "aGVsbG8=");
+        assert_eq!(
+            ReadToolInlinePayload::parse_image(&json),
+            Some(("aGVsbG8=".into(), "image/png".into()))
+        );
+        assert!(ReadToolInlinePayload::parse_image("line 1\nline 2").is_none());
 
         let blob_ref = SessionBlobRef {
             blob_id: format!("sha256-{}", "b".repeat(64)),
@@ -153,21 +158,6 @@ mod tests {
             ReadToolInlinePayload::estimated_base64_len(&blob_json),
             Some(16)
         );
-    }
-
-    #[test]
-    fn parse_image_extracts_base64_and_media_type() {
-        let json = ReadToolInlinePayload::image("image/png", "aGVsbG8=")
-            .to_content_string()
-            .expect("serialize");
-        let (data, media) = ReadToolInlinePayload::parse_image(&json).expect("image");
-        assert_eq!(data, "aGVsbG8=");
-        assert_eq!(media, "image/png");
-    }
-
-    #[test]
-    fn parse_image_rejects_plain_text() {
-        assert!(ReadToolInlinePayload::parse_image("line 1\nline 2").is_none());
     }
 
     #[test]

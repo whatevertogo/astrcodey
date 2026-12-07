@@ -926,8 +926,13 @@ fn build_panel(app: &App, theme: &Theme) -> Panel {
                 theme.dim,
             )));
         }
-        for i in window_start..window_end {
-            let item = &picker.items[i];
+        for (i, item) in picker
+            .items
+            .iter()
+            .enumerate()
+            .take(window_end)
+            .skip(window_start)
+        {
             let marker = if i == selected { "▸" } else { " " };
             let style = if i == selected {
                 theme.popup_selected
@@ -976,8 +981,13 @@ fn build_panel(app: &App, theme: &Theme) -> Panel {
             )));
         }
         let now = jiff::Timestamp::now();
-        for i in window_start..window_end {
-            let entry = &picker.items[i];
+        for (i, entry) in picker
+            .items
+            .iter()
+            .enumerate()
+            .take(window_end)
+            .skip(window_start)
+        {
             let marker = if i == selected { "▸" } else { " " };
             let id_short = entry.session_id.get(..8).unwrap_or(&entry.session_id);
             let rel = store::session_picker::format_relative_time(&entry.last_active_at, now);

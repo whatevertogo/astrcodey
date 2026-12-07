@@ -1,179 +1,172 @@
-name: Weekly Release
+name: Prepare Release PR
 
 on:
   schedule:
-    # 每周一 UTC 08:00（北京时间 16:00）
+    # Every Monday 08:00 UTC (16:00 Asia/Shanghai)
     - cron: "0 8 * * 1"
   workflow_dispatch:
     inputs:
       version_bump:
-        description: "Version bump type (patch/minor/major)"
+        description: "Version bump mode (auto inspects conventional commits)"
+        required: true
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+        default: auto
+      skip_ci_check:
+        description: "Skip requiring green CI on main HEAD (emergency only)"
         required: false
-        default: "patch"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: prepare-release-pr
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  prepare-release:
-    name: Prepare weekly release
+  prepare-release-pr:
+    name: Prepare release PR
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ steps.version.outputs.new_version }}
-      tag: ${{ steps.version.outputs.tag }}
-      has_changes: ${{ steps.check.outputs.has_changes }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: main
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Compute next release version
+        id: version
+        env:
+          BUMP_MODE: ${{ inputs.version_bump || 'auto' }}
+        run: |
+          python3 scripts/next-release-version.py \
+            --bump "${BUMP_MODE}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Verify main CI is green
+        id: ci_gate
+        if: steps.version.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          SKIP_CI_CHECK: ${{ inputs.skip_ci_check || false }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${SKIP_CI_CHECK}" == "true" ]]; then
+            echo "::warning::Skipping main CI gate check per manual override."
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          PASSED=$(gh run list \
+            --workflow ci.yml \
+            --branch main \
+            --commit "${HEAD_SHA}" \
+            --status completed \
+            --json conclusion \
+            --jq '[.[] | select(.conclusion == "success")] | length')
+
+          echo "Successful CI runs on main (${HEAD_SHA}): ${PASSED}"
+          if [[ "${PASSED}" -gt 0 ]]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ "${EVENT_NAME}" == "schedule" ]]; then
+            echo "::warning::Skipping scheduled Release PR because CI has not passed on main (${HEAD_SHA})."
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "::error::CI has not succeeded on main (${HEAD_SHA}). Wait for CI to pass or re-run with skip_ci_check=true." >&2
+          exit 1
+
+      - uses: ./.github/actions/setup-rust
+        if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
+
       - uses: actions/setup-node@v6
+        if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
         with:
           node-version-file: .node-version
 
-      - name: Check for changes since last release
-        id: check
-        run: |
-          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1 || true)
-          if [ -z "$LAST_TAG" ]; then
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            echo "No previous tag found, will create first release"
-          else
-            COMMITS=$(git rev-list "${LAST_TAG}..HEAD" --count)
-            echo "Commits since ${LAST_TAG}: ${COMMITS}"
-            if [ "$COMMITS" -gt 0 ]; then
-              echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "has_changes=false" >> "$GITHUB_OUTPUT"
-              echo "No changes since last release, skipping"
-            fi
-          fi
+      - uses: taiki-e/install-action@v2
+        if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
+        with:
+          tool: git-cliff
 
-      - name: Calculate next version
-        if: steps.check.outputs.has_changes == 'true'
-        id: version
+      - name: Bump release metadata and update CHANGELOG.md
+        if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.next_version }}
+          TAG: ${{ steps.version.outputs.next_tag }}
         run: |
-          BUMP="${{ github.event.inputs.version_bump || 'patch' }}"
-          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1 || true)
-          if [ -z "$LAST_TAG" ]; then
-            NEW_VERSION="0.1.0"
-          else
-            CURRENT="${LAST_TAG#v}"
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-            case "$BUMP" in
-              major) NEW_VERSION="$((MAJOR+1)).0.0" ;;
-              minor) NEW_VERSION="${MAJOR}.$((MINOR+1)).0" ;;
-              patch) NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH+1))" ;;
-              *) NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH+1))" ;;
-            esac
-          fi
-          echo "new_version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${NEW_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Next version: v${NEW_VERSION} (bump: ${BUMP})"
-
-      - name: Bump release metadata
-        if: steps.check.outputs.has_changes == 'true'
-        run: |
-          VERSION="${{ steps.version.outputs.new_version }}"
+          set -euo pipefail
           bash scripts/bump-release-version.sh "${VERSION}"
-          cargo check --workspace --exclude astrcode-desktop
+          git-cliff --config cliff.toml --tag "${TAG}" --output CHANGELOG.md
+          git-cliff --config cliff.toml --unreleased --tag "${TAG}" --strip header > "${RUNNER_TEMP}/release-notes.md"
+          bash scripts/bump-release-version.sh --check "${VERSION}"
 
-      - name: Generate release notes
-        if: steps.check.outputs.has_changes == 'true'
+      - name: Push release branch and open or update PR
+        if: steps.version.outputs.has_changes == 'true' && steps.ci_gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.next_version }}
+          TAG: ${{ steps.version.outputs.next_tag }}
+          BUMP_USED: ${{ steps.version.outputs.bump_used }}
+          COMMIT_COUNT: ${{ steps.version.outputs.commit_count }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          LAST_TAG=$(git tag --sort=-creatordate | grep '^v' | head -1 || true)
+          set -euo pipefail
+          BRANCH="release/${TAG}"
+          git checkout -B "${BRANCH}"
 
-          {
-            echo "## $TAG"
-            echo ""
-            echo "Released: $(date -u +%Y-%m-%d)"
-            echo ""
-
-            # Features
-            FEATURES=$(git log "${LAST_TAG:+${LAST_TAG}..}HEAD" --pretty=format:"%s (%h)" --no-merges | grep -iE '^feat' || true)
-            if [ -n "$FEATURES" ]; then
-              echo "### ✨ Features"
-              echo ""
-              echo "$FEATURES" | sed 's/^/- /'
-              echo ""
-            fi
-
-            # Fixes
-            FIXES=$(git log "${LAST_TAG:+${LAST_TAG}..}HEAD" --pretty=format:"%s (%h)" --no-merges | grep -iE '^fix' || true)
-            if [ -n "$FIXES" ]; then
-              echo "### 🐛 Bug Fixes"
-              echo ""
-              echo "$FIXES" | sed 's/^/- /'
-              echo ""
-            fi
-
-            # Refactors
-            REFACTORS=$(git log "${LAST_TAG:+${LAST_TAG}..}HEAD" --pretty=format:"%s (%h)" --no-merges | grep -iE '^refactor' || true)
-            if [ -n "$REFACTORS" ]; then
-              echo "### 🔧 Refactors"
-              echo ""
-              echo "$REFACTORS" | sed 's/^/- /'
-              echo ""
-            fi
-
-            # Other
-            OTHER=$(git log "${LAST_TAG:+${LAST_TAG}..}HEAD" --pretty=format:"%s (%h)" --no-merges | grep -viE '^(feat|fix|refactor|chore|docs|ci|test|style)' || true)
-            if [ -n "$OTHER" ]; then
-              echo "### 📝 Other"
-              echo ""
-              echo "$OTHER" | sed 's/^/- /'
-              echo ""
-            fi
-
-            # PR list
-            PRS=$(git log "${LAST_TAG:+${LAST_TAG}..}HEAD" --pretty=format:"%s" --merges | grep -oP '#\d+' | sort -u || true)
-            if [ -n "$PRS" ]; then
-              echo "### Pull Requests"
-              echo ""
-              echo "$PRS" | while read pr; do
-                echo "- ${pr}"
-              done
-              echo ""
-            fi
-
-            # Contributors
-            CONTRIBUTORS=$(git log "${LAST_TAG:+${LAST_TAG}..}HEAD" --pretty=format:"%an" | sort -u)
-            if [ -n "$CONTRIBUTORS" ]; then
-              echo "### Contributors"
-              echo ""
-              echo "$CONTRIBUTORS" | sed 's/^/- @/'
-              echo ""
-            fi
-
-            echo "---"
-            echo ""
-            echo "**Install:** \`npm install -g @whatevertogo/astrcode@${TAG#v}\`"
-          } > "${RUNNER_TEMP}/release-notes.md"
-
-          cat "${RUNNER_TEMP}/release-notes.md"
-
-      - name: Create and push tag
-        if: steps.check.outputs.has_changes == 'true'
-        run: |
-          TAG="${{ steps.version.outputs.tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "chore: bump version to ${TAG#v}" || echo "No changes to commit"
-          git tag -a "$TAG" -m "Release $TAG" -m "$(cat "${RUNNER_TEMP}/release-notes.md")"
-          git push origin HEAD:${{ github.ref_name }}
-          git push origin "$TAG"
+          git add Cargo.toml Cargo.lock \
+            crates/astrcode-extensions/tests/s5r-guest/Cargo.lock \
+            src-tauri/tauri.conf.json \
+            npm/astrcode/package.json \
+            frontend/package.json \
+            frontend/package-lock.json \
+            CHANGELOG.md
 
-  publish-release:
-    name: Build and publish release
-    needs: prepare-release
-    if: needs.prepare-release.outputs.has_changes == 'true'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release.yml
-    with:
-      tag: ${{ needs.prepare-release.outputs.tag }}
-    secrets: inherit
+          if git diff --cached --quiet; then
+            echo "No release metadata changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore(release): prepare ${TAG}"
+          git push origin "HEAD:refs/heads/${BRANCH}" --force
+
+          {
+            echo "Automated release preparation for **${TAG}** (\`${BUMP_USED}\` bump across ${COMMIT_COUNT} commits)."
+            echo ""
+            echo "Review the version number and changelog below. Merging this PR into \`main\` automatically tags \`${TAG}\` and publishes CLI binaries, Tauri desktop installers, npm packages, and the GitHub Release."
+            echo ""
+            cat "${RUNNER_TEMP}/release-notes.md"
+          } > "${RUNNER_TEMP}/pr-body.md"
+
+          EXISTING_PR=$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr edit "${EXISTING_PR}" \
+              --title "chore(release): prepare ${TAG}" \
+              --body-file "${RUNNER_TEMP}/pr-body.md"
+            echo "Updated Release PR #${EXISTING_PR}"
+          else
+            gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(release): prepare ${TAG}" \
+              --body-file "${RUNNER_TEMP}/pr-body.md"
+          fi

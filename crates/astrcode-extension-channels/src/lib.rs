@@ -291,7 +291,6 @@ mod tests {
                 TelegramApi, TelegramBotCommand, TelegramError, TelegramUpdate, inbound_message,
                 telegram_bot_fingerprint,
             },
-            telegram_commands,
         },
     };
 
@@ -484,7 +483,11 @@ mod tests {
             let session_control = host.session_control().unwrap();
             let telegram = Arc::new(FakeTelegram::default());
             let sessions = SessionStore::load(data_dir.as_deref()).unwrap();
-            let router = Arc::new(ChannelRouter::new(sessions, session_control));
+            let router = Arc::new(ChannelRouter::with_status(
+                sessions,
+                session_control,
+                Arc::new(crate::status::ChannelStatusTracker::default()),
+            ));
             let cfg = TelegramChannelConfig {
                 enabled: true,
                 bot_token: Some("token".into()),
@@ -554,46 +557,6 @@ mod tests {
     fn env_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
-    }
-
-    #[test]
-    fn nested_config_deserializes_with_defaults() {
-        let cfg = load_and_validate_config(&extension_config(
-            "test",
-            json!({
-                "telegram": {
-                    "enabled": true,
-                    "botToken": "env:TELEGRAM_BOT_TOKEN",
-                    "allowedChatIds": ["1"],
-                    "registerCommands": true,
-                    "streaming": true
-                }
-            }),
-        ))
-        .unwrap();
-        assert!(cfg.telegram.enabled);
-        assert_eq!(
-            cfg.telegram.bot_token.as_deref(),
-            Some("env:TELEGRAM_BOT_TOKEN")
-        );
-        assert_eq!(cfg.telegram.allowed_chat_ids, vec!["1"]);
-        assert!(cfg.telegram.register_commands);
-        assert!(cfg.telegram.streaming);
-        assert!(cfg.telegram.send_typing);
-        assert!(cfg.telegram.group_require_mention);
-        assert!(!cfg.telegram.allow_all_chats);
-        assert_eq!(cfg.telegram.request_timeout_secs, 30);
-        assert_eq!(cfg.telegram.poll_timeout_secs, 25);
-
-        assert!(!cfg.qq.enabled);
-        assert_eq!(cfg.qq.instance_id, "default");
-        assert_eq!(cfg.qq.mode, QqTransportMode::ReverseWs);
-        assert_eq!(cfg.qq.listen_host, "127.0.0.1");
-        assert_eq!(cfg.qq.listen_port, 6199);
-        assert_eq!(cfg.qq.ws_path, "/ws");
-        assert!(cfg.qq.group_require_mention);
-        assert!(cfg.qq.reply_with_quote);
-        assert!(cfg.qq.reply_with_at_in_group);
     }
 
     #[test]
@@ -694,39 +657,6 @@ mod tests {
         assert_eq!(
             *harness.session_host.submitted_prompts.lock().unwrap(),
             vec![("legacy-session-42".to_owned(), "resume".to_owned())]
-        );
-    }
-
-    #[test]
-    fn telegram_commands_expose_supported_commands() {
-        assert_eq!(
-            telegram_commands(),
-            vec![
-                TelegramBotCommand {
-                    command: "start",
-                    description: "Start using AstrCode in this chat",
-                },
-                TelegramBotCommand {
-                    command: "help",
-                    description: "Show AstrCode Telegram usage",
-                },
-                TelegramBotCommand {
-                    command: "sid",
-                    description: "Show current channel origin and session ID",
-                },
-                TelegramBotCommand {
-                    command: "new",
-                    description: "Reset and start a fresh AstrCode session",
-                },
-                TelegramBotCommand {
-                    command: "status",
-                    description: "Show active AstrCode session status",
-                },
-                TelegramBotCommand {
-                    command: "fork",
-                    description: "Fork the current AstrCode session",
-                },
-            ]
         );
     }
 

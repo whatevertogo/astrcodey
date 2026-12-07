@@ -786,26 +786,22 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_appends_messages() {
+    fn endpoint_urls_normalize_base_paths() {
         assert_eq!(
             endpoint_url("https://api.anthropic.com/v1"),
             "https://api.anthropic.com/v1/messages"
         );
-    }
-
-    #[test]
-    fn endpoint_auto_adds_v1_for_bare_base() {
         assert_eq!(
             endpoint_url("https://open.bigmodel.cn/api/anthropic"),
             "https://open.bigmodel.cn/api/anthropic/v1/messages"
         );
-    }
-
-    #[test]
-    fn endpoint_preserves_full_messages_url() {
         assert_eq!(
             endpoint_url("https://custom.proxy/messages"),
             "https://custom.proxy/messages"
+        );
+        assert_eq!(
+            count_tokens_endpoint("https://custom.proxy/v1/messages/count_tokens"),
+            "https://custom.proxy/v1/messages/count_tokens"
         );
     }
 
@@ -876,179 +872,117 @@ mod tests {
         }
     }
 
-    #[test]
-    fn count_tokens_endpoint_preserves_full_count_tokens_url() {
-        assert_eq!(
-            count_tokens_endpoint("https://custom.proxy/v1/messages/count_tokens"),
-            "https://custom.proxy/v1/messages/count_tokens"
-        );
-    }
-
-    #[test]
-    fn convert_messages_extracts_system() {
-        let messages = vec![
-            Arc::new(LlmMessage::system("You are helpful")),
-            Arc::new(LlmMessage::user("hello")),
-        ];
-        let converted =
-            convert_messages(&messages, LlmCachePolicy::FullConversation, &HashSet::new());
-        let sys = converted.system_blocks;
-        let api_messages = converted.api_messages;
-        assert_eq!(sys.len(), 1);
-        assert_eq!(sys[0]["text"], "You are helpful");
-        assert_eq!(api_messages.len(), 1);
-        assert_eq!(api_messages[0]["role"], "user");
-    }
-
     // ─── Thinking wire mapping tests ─────────────────────────────────
 
     #[test]
-    fn anthropic_adaptive_thinking_emits_type_adaptive_and_effort() {
+    fn anthropic_thinking_wire_mapping_covers_adaptive_budget_and_count_tokens() {
         use astrcode_core::llm::thinking::{ThinkingCapability, ThinkingWireMapping};
-        let thinking_capability = ThinkingCapability {
+        let adaptive_cap = ThinkingCapability {
             wire_mapping: ThinkingWireMapping::AnthropicAdaptive,
             allowed_effort: Some(vec!["high".into()]),
             budget_min: None,
             budget_max: None,
             can_disable: true,
         };
-        let config = AnthropicRequestConfig {
-            model_id: "claude-opus-4-6",
-            max_output_tokens: 8192,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            cache_policy: LlmCachePolicy::FullConversation,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
+        let budget_cap = ThinkingCapability {
+            wire_mapping: ThinkingWireMapping::AnthropicBudget,
+            allowed_effort: Some(vec![]),
+            budget_min: Some(1024),
+            budget_max: Some(64000),
+            can_disable: true,
         };
-        let body = build_request_body(config, &[], &[], &[], false).unwrap();
+        let make_config =
+            |model_id, max_output_tokens, thinking, thinking_capability| AnthropicRequestConfig {
+                model_id,
+                max_output_tokens,
+                supports_strict_tool_use: false,
+                prompt_cache_retention: None,
+                cache_policy: LlmCachePolicy::FullConversation,
+                thinking,
+                thinking_capability,
+            };
+
+        let adaptive_enabled = ThinkingConfig {
+            enabled: true,
+            effort: Some("high".into()),
+            budget_tokens: None,
+        };
+        let body = build_request_body(
+            make_config(
+                "claude-opus-4-6",
+                8192,
+                &adaptive_enabled,
+                Some(&adaptive_cap),
+            ),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
-    }
 
-    #[test]
-    fn anthropic_budget_thinking_emits_type_enabled_and_budget_tokens() {
-        use astrcode_core::llm::thinking::{ThinkingCapability, ThinkingWireMapping};
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::AnthropicBudget,
-            allowed_effort: Some(vec![]),
-            budget_min: Some(1024),
-            budget_max: Some(64000),
-            can_disable: true,
-        };
-        let config = AnthropicRequestConfig {
-            model_id: "claude-sonnet-4-6",
-            max_output_tokens: 8192,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            cache_policy: LlmCachePolicy::FullConversation,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: None,
-                budget_tokens: Some(4096),
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_request_body(config, &[], &[], &[], false).unwrap();
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["thinking"]["budget_tokens"], 4096);
-    }
+        let count_body = build_count_tokens_body(
+            make_config(
+                "claude-opus-4-6",
+                8192,
+                &adaptive_enabled,
+                Some(&adaptive_cap),
+            ),
+            &[],
+            &[],
+        );
+        assert!(count_body.get("thinking").is_none());
+        assert!(count_body.get("max_tokens").is_none());
 
-    #[test]
-    fn anthropic_budget_rejects_when_budget_equals_or_exceeds_max_output_tokens() {
-        use astrcode_core::llm::thinking::{ThinkingCapability, ThinkingWireMapping};
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::AnthropicBudget,
-            allowed_effort: Some(vec![]),
-            budget_min: Some(1024),
-            budget_max: Some(64000),
-            can_disable: true,
+        let disabled = ThinkingConfig::default();
+        let disabled_body = build_request_body(
+            make_config("claude-opus-4-6", 8192, &disabled, Some(&adaptive_cap)),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(disabled_body.get("thinking").is_none());
+
+        let budget_enabled = ThinkingConfig {
+            enabled: true,
+            effort: None,
+            budget_tokens: Some(4096),
         };
-        let config = AnthropicRequestConfig {
-            model_id: "claude-sonnet-4-6",
-            max_output_tokens: 4096,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            cache_policy: LlmCachePolicy::FullConversation,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: None,
-                budget_tokens: Some(4096),
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let result = build_request_body(config, &[], &[], &[], false);
+        let budget_body = build_request_body(
+            make_config(
+                "claude-sonnet-4-6",
+                8192,
+                &budget_enabled,
+                Some(&budget_cap),
+            ),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(budget_body["thinking"]["type"], "enabled");
+        assert_eq!(budget_body["thinking"]["budget_tokens"], 4096);
+
+        let rejected = build_request_body(
+            make_config(
+                "claude-sonnet-4-6",
+                4096,
+                &budget_enabled,
+                Some(&budget_cap),
+            ),
+            &[],
+            &[],
+            &[],
+            false,
+        );
         assert!(
-            result.is_err(),
+            rejected.is_err(),
             "budget >= max_output_tokens should be rejected"
-        );
-    }
-
-    #[test]
-    fn anthropic_thinking_omitted_when_disabled() {
-        use astrcode_core::llm::thinking::{ThinkingCapability, ThinkingWireMapping};
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::AnthropicAdaptive,
-            allowed_effort: Some(vec!["high".into()]),
-            budget_min: None,
-            budget_max: None,
-            can_disable: true,
-        };
-        let config = AnthropicRequestConfig {
-            model_id: "claude-opus-4-6",
-            max_output_tokens: 8192,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            cache_policy: LlmCachePolicy::FullConversation,
-            thinking: &ThinkingConfig {
-                enabled: false,
-                effort: None,
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_request_body(config, &[], &[], &[], false).unwrap();
-        assert!(
-            body.get("thinking").is_none(),
-            "thinking should be omitted when disabled"
-        );
-    }
-
-    #[test]
-    fn anthropic_count_tokens_omits_thinking() {
-        use astrcode_core::llm::thinking::{ThinkingCapability, ThinkingWireMapping};
-        let thinking_capability = ThinkingCapability {
-            wire_mapping: ThinkingWireMapping::AnthropicAdaptive,
-            allowed_effort: Some(vec!["high".into()]),
-            budget_min: None,
-            budget_max: None,
-            can_disable: true,
-        };
-        let config = AnthropicRequestConfig {
-            model_id: "claude-opus-4-6",
-            max_output_tokens: 8192,
-            supports_strict_tool_use: false,
-            prompt_cache_retention: None,
-            cache_policy: LlmCachePolicy::FullConversation,
-            thinking: &ThinkingConfig {
-                enabled: true,
-                effort: Some("high".into()),
-                budget_tokens: None,
-            },
-            thinking_capability: Some(&thinking_capability),
-        };
-        let body = build_count_tokens_body(config, &[], &[]);
-        assert!(
-            body.get("thinking").is_none(),
-            "count tokens body should omit thinking"
-        );
-        assert!(
-            body.get("max_tokens").is_none(),
-            "count tokens body should omit max_tokens"
         );
     }
 

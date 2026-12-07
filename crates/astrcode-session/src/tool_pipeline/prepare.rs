@@ -550,7 +550,11 @@ mod tests {
             .register(Arc::new(RecordingPlanTool(Arc::clone(&observations))))
             .unwrap();
         let registry = Arc::new(registry);
-        let visible_tools = registry.list_definitions();
+        let visible_tools: Vec<_> = registry
+            .list_tool_snapshots()
+            .into_iter()
+            .map(|s| s.definition)
+            .collect();
         let cancellation = CancellationToken::new();
         let state = session.read_model().await.unwrap();
         let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
@@ -682,7 +686,11 @@ mod tests {
             .register(Arc::new(RecordingPlanTool(Arc::clone(&observations))))
             .unwrap();
         let registry = Arc::new(registry);
-        let visible_tools = registry.list_definitions();
+        let visible_tools: Vec<_> = registry
+            .list_tool_snapshots()
+            .into_iter()
+            .map(|s| s.definition)
+            .collect();
         let state = session.read_model().await.unwrap();
         let (runtime_generation, _) = runtime_services.pin_turn_generation().await.unwrap();
         let (llm, model_selection) = runtime_generation

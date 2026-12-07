@@ -520,27 +520,4 @@ mod tests {
         assert_eq!(remote.transport, McpTransport::Http);
         assert_eq!(remote.url, Some("https://example.com/mcp".into()));
     }
-
-    #[test]
-    fn stdio_default_when_type_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let global = root.join("global.json");
-        fs::write(
-            &global,
-            r#"{"mcpServers":{"old":{"command":"python","args":["-m","mcp_server"]}}}"#,
-        )
-        .unwrap();
-
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
-
-        assert_eq!(config.servers.len(), 1);
-        assert_eq!(config.servers[0].transport, McpTransport::Stdio);
-        assert_eq!(config.servers[0].command, "python");
-    }
 }

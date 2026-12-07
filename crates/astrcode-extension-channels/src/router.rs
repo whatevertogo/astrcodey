@@ -245,15 +245,6 @@ pub(crate) struct ChannelRouter {
 }
 
 impl ChannelRouter {
-    #[cfg(test)]
-    pub(crate) fn new(sessions: SessionStore, session_control: SessionControlClient) -> Self {
-        Self::with_status(
-            sessions,
-            session_control,
-            Arc::new(ChannelStatusTracker::default()),
-        )
-    }
-
     pub(crate) fn with_status(
         sessions: SessionStore,
         session_control: SessionControlClient,

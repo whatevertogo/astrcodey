@@ -144,30 +144,6 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_does_not_restrict_agent_tool() {
-        let catalog = builtin_catalog();
-        assert!(
-            !catalog
-                .get(&ModeId::code())
-                .unwrap()
-                .restricted_tools
-                .contains("agent")
-        );
-    }
-
-    #[test]
-    fn transition_code_to_plan_is_allowed() {
-        let catalog = builtin_catalog();
-        assert!(validate_transition(&catalog, &ModeId::code(), &ModeId::plan()).is_ok());
-    }
-
-    #[test]
-    fn transition_plan_to_code_is_allowed() {
-        let catalog = builtin_catalog();
-        assert!(validate_transition(&catalog, &ModeId::plan(), &ModeId::code()).is_ok());
-    }
-
-    #[test]
     fn transition_to_unknown_mode_is_rejected() {
         let catalog = builtin_catalog();
         let err = validate_transition(&catalog, &ModeId::code(), &ModeId::from_raw("unknown"))

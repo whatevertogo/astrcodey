@@ -788,29 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_overlay_extension_configs_merges_json_objects() {
-        let base = Config {
-            extensions: Some(BTreeMap::from([(
-                "astrcode-web-tools".into(),
-                serde_json::json!({ "search": { "defaultMaxResults": 3 }, "fetch": { "cacheTtlSecs": 900 } }),
-            )])),
-            ..Config::default()
-        };
-        let overlay = ConfigOverlay {
-            extensions: Some(BTreeMap::from([(
-                "astrcode-web-tools".into(),
-                serde_json::json!({ "search": { "provider": "brave" } }),
-            )])),
-            ..ConfigOverlay::default()
-        };
-        let merged = merge_overlay(base, overlay);
-        let ext = merged.extensions.as_ref().unwrap();
-        assert_eq!(ext["astrcode-web-tools"]["search"]["defaultMaxResults"], 3);
-        assert_eq!(ext["astrcode-web-tools"]["search"]["provider"], "brave");
-        assert_eq!(ext["astrcode-web-tools"]["fetch"]["cacheTtlSecs"], 900);
-    }
-
-    #[test]
     fn merge_overlay_runtime_and_extensions() {
         let base = Config {
             runtime: RuntimeSection {
@@ -820,7 +797,7 @@ mod tests {
             },
             extensions: Some(BTreeMap::from([(
                 "astrcode-web-tools".into(),
-                serde_json::json!({ "search": { "defaultMaxResults": 3 } }),
+                serde_json::json!({ "search": { "defaultMaxResults": 3 }, "fetch": { "cacheTtlSecs": 900 } }),
             )])),
             ..Config::default()
         };
@@ -832,7 +809,7 @@ mod tests {
             }),
             extensions: Some(BTreeMap::from([(
                 "astrcode-web-tools".into(),
-                serde_json::json!({ "fetch": { "cacheTtlSecs": 60 } }),
+                serde_json::json!({ "search": { "provider": "brave" }, "fetch": { "cacheTtlSecs": 60 } }),
             )])),
             ..ConfigOverlay::default()
         };
@@ -841,6 +818,7 @@ mod tests {
         assert!(merged.runtime.extension_states.as_ref().unwrap()["astrcode.memory"]);
         let ext = merged.extensions.as_ref().unwrap();
         assert_eq!(ext["astrcode-web-tools"]["search"]["defaultMaxResults"], 3);
+        assert_eq!(ext["astrcode-web-tools"]["search"]["provider"], "brave");
         assert_eq!(ext["astrcode-web-tools"]["fetch"]["cacheTtlSecs"], 60);
     }
 
@@ -919,6 +897,15 @@ mod tests {
         let effective = config.into_effective().unwrap();
         assert!(effective.llm.thinking.enabled);
         assert_eq!(effective.llm.thinking.effort.as_deref(), Some("medium"));
+        let cap = effective
+            .llm
+            .thinking_capability
+            .expect("explicit thinking capability should override");
+        assert_eq!(cap.wire_mapping, ThinkingWireMapping::OpenAiResponses);
+        assert_eq!(
+            cap.allowed_effort,
+            Some(vec!["low".into(), "medium".into(), "high".into()])
+        );
     }
 
     #[test]

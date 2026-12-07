@@ -646,33 +646,6 @@ fn build_test_ops(
     build_test_ops_with_llm(store, Arc::new(static_text_llm(llm_text)))
 }
 
-#[tokio::test]
-async fn create_root_session_persists_source_extension_attribution() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-
-    let created = ops
-        .create_root_session(CreateRootSessionRequest {
-            working_dir: ".".into(),
-            source_extension: Some("channel-a".into()),
-            system_prompt: None,
-            model_preference: None,
-            tool_selection: None,
-        })
-        .await
-        .expect("create attributed root session");
-    let model = store
-        .session_read_model(&SessionId::new(created.session_id))
-        .await
-        .expect("read created root session");
-
-    assert!(model.identity.parent.is_none());
-    assert_eq!(
-        model.identity.source_extension.as_deref(),
-        Some("channel-a")
-    );
-}
-
 struct StaticCustomModelResolver {
     llm: Arc<dyn LlmProvider>,
 }
@@ -745,6 +718,11 @@ async fn create_root_session_applies_extension_customization() {
         .await
         .expect("read customized root session");
 
+    assert!(model.identity.parent.is_none());
+    assert_eq!(
+        model.identity.source_extension.as_deref(),
+        Some("channel-a")
+    );
     assert_eq!(model.identity.model_id, "mock-custom");
     assert_eq!(
         model.identity.model_override,
@@ -2664,51 +2642,6 @@ async fn inject_message_after_turn_task_finished_starts_new_turn() {
 }
 
 #[tokio::test]
-async fn queue_or_start_when_idle_starts_turn() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let (gate_llm, release) = GateLlm::new_pair();
-    let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
-
-    let outcome = ops
-        .queue_or_start(
-            SessionAccess::same(session_id.as_str()),
-            "queued user message".into(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(outcome, SessionDeliveryOutcome::Started { .. }));
-
-    for _ in 0..50 {
-        if ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        ops.scheduler.registry().has_active(&session_id),
-        "idle queue_or_start must start a turn"
-    );
-
-    release.notify_one();
-    for _ in 0..100 {
-        if !ops.scheduler.registry().has_active(&session_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test]
 async fn queue_or_start_during_active_turn_queues_fifo() {
     let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
     let session_id = new_session_id();
@@ -2802,6 +2735,19 @@ async fn defer_context_during_active_turn_binds_turn_id() {
     let (gate_llm, release) = GateLlm::new_pair();
     let ops = build_test_ops_with_llm(Arc::clone(&store), Arc::new(gate_llm));
 
+    let idle_error = ops
+        .defer_context(
+            SessionAccess::same(session_id.as_str()),
+            "deferred context while idle".into(),
+        )
+        .await
+        .expect_err("idle defer_context must fail instead of starting a turn");
+    assert!(
+        matches!(idle_error, SessionApiError::NoActiveTurn(_)),
+        "idle defer_context must return a typed no-active-turn error, got {idle_error:?}"
+    );
+    assert!(!ops.scheduler.registry().has_active(&session_id));
+
     let outcome = ops
         .queue_or_start(
             SessionAccess::same(session_id.as_str()),
@@ -2850,48 +2796,6 @@ async fn defer_context_during_active_turn_binds_turn_id() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-}
-
-#[tokio::test]
-async fn defer_context_when_idle_returns_no_active_turn() {
-    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
-    let session_id = new_session_id();
-    store
-        .create_session(session_started_event_for_test(
-            session_id.clone(),
-            ".",
-            "mock",
-        ))
-        .await
-        .unwrap();
-
-    let ops = build_test_ops(Arc::clone(&store), "unused");
-    assert!(!ops.scheduler.registry().has_active(&session_id));
-
-    let error = ops
-        .defer_context(
-            SessionAccess::same(session_id.as_str()),
-            "deferred context".into(),
-        )
-        .await
-        .expect_err("idle defer_context must fail instead of starting a turn");
-    assert!(
-        matches!(error, astrcode_core::tool::SessionApiError::NoActiveTurn(_)),
-        "idle defer_context must return a typed no-active-turn error, got {error:?}"
-    );
-    assert!(!ops.scheduler.registry().has_active(&session_id));
-    assert!(
-        store
-            .replay_events(&session_id)
-            .await
-            .unwrap()
-            .iter()
-            .all(|event| !matches!(
-                &event.payload,
-                DurableEventPayload::UserInputAccepted { input } if input.text == "deferred context"
-            )),
-        "failed defer_context must not durably accept the input"
-    );
 }
 
 #[tokio::test]

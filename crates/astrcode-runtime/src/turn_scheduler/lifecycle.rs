@@ -12,8 +12,6 @@ use astrcode_session::{
 };
 use astrcode_session_projection::{AgentSessionStatus, SessionReadModel};
 
-#[cfg(any(test, feature = "testing"))]
-use super::CompletedRecycleOutcome;
 use super::{
     ABORT_WAIT_EXTRA_MS, ABORT_WAIT_POLL_MS, FORCE_KILL_GRACE_MS, TurnScheduleError, TurnScheduler,
 };
@@ -171,28 +169,6 @@ impl TurnScheduler {
         self.repair_stale_locked(session_id).await
     }
 
-    /// completion 已产出但 task 可能尚未退出；只按 turn identity 非破坏性移除。
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) async fn release_completed_execution(
-        &self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        finalization: Option<&TurnFinalization>,
-    ) {
-        let operation = self.delivery_gates.lock(session_id).await;
-        if let Err(error) = self
-            .release_completed_execution_in_operation(&operation, turn_id, finalization)
-            .await
-        {
-            tracing::error!(
-                %session_id,
-                %turn_id,
-                %error,
-                "failed to settle completed execution; registry ownership retained"
-            );
-        }
-    }
-
     pub(crate) async fn release_completed_execution_in_operation(
         &self,
         operation: &SessionOperationGuard,
@@ -280,37 +256,6 @@ impl TurnScheduler {
     pub async fn recycle_session(&self, session_id: &SessionId) -> Result<(), TurnScheduleError> {
         self.close_session_tree(session_id.clone(), SessionTreeCloseAction::Recycle)
             .await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) async fn recycle_completed_session(
-        &self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        finalization: Option<&TurnFinalization>,
-    ) -> Result<CompletedRecycleOutcome, TurnScheduleError> {
-        let operation = self.begin_session_operation(session_id).await?;
-        self.recycle_completed_session_in_operation(operation, turn_id, finalization)
-            .await
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    async fn recycle_completed_session_in_operation(
-        &self,
-        operation: SessionOperationGuard,
-        turn_id: &TurnId,
-        finalization: Option<&TurnFinalization>,
-    ) -> Result<CompletedRecycleOutcome, TurnScheduleError> {
-        let session_id = operation.session_id().clone();
-        self.sync_durable_events_required(&session_id).await?;
-        if !self
-            .settle_finished_execution_locked(&session_id, turn_id, finalization)
-            .await?
-        {
-            return Ok(CompletedRecycleOutcome::StaleCompletion);
-        }
-        self.recycle_settled_session_in_operation(operation).await?;
-        Ok(CompletedRecycleOutcome::Recycled)
     }
 
     pub(crate) async fn recycle_settled_session_in_operation(
