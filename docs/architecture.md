@@ -316,12 +316,12 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 
 - **进程内直连（`astrcode-cli`）**：`tui` 与 `exec` 模式通过 `InProcessClient` 直接在同进程内驱动 `ServerApp::command_handle()` 并订阅 `NotificationStream` 广播通道，无需独立 RPC 客户端 crate 或跨进程序列化，且不依赖 `astrcode-extension-sdk`
 - **`astrcode-protocol`**：wire types（commands / events / framing / HTTP DTO）独立 crate
-- **外部协议入口（`astrcode-server`）**：提供 HTTP/SSE（`astrcode server` / `astrcode-http-server`）、stdio JSON-RPC（`astrcode-server`）以及 ACP stdio（`astrcode acp`）
+- **外部协议入口（`astrcode-server`）**：提供 HTTP/SSE 与 WebSocket ACP（`GET /api/acp`，由 `astrcode server` 与桌面端 sidecar `astrcode-http-server` 共同暴露）以及独立 ACP stdio（`astrcode acp`）；ACP v1 支持会话全生命周期（`new`/`list`/`load`/`resume`/`close`/`delete`）、模式与模型配置（`set_mode`/`set_config_option`）、图片与内嵌资源输入、工具权限交互（`session/request_permission`）及流式增量更新（`ToolCall`/`Plan`/`UsageUpdate`/`AvailableCommandsUpdate`/`SessionInfoUpdate`/按客户端能力协商的 `Notice` 与 `CompactionUpdate`）
 
 ### Desktop GUI (Tauri)
 
 - **Sidecar 模式**：嵌入 `astrcode-http-server` 作为 sidecar 进程
-- **通信方式**：HTTP API + SSE（本地动态端口），通过 `tauri-plugin-http` 绕过 webkit2gtk 网络栈
+- **通信方式**：HTTP API + SSE + WebSocket ACP（`/api/acp`，本地动态端口，发现文件 `~/.astrcode/run.json`），前端通过 `tauri-plugin-http` 绕过 webkit2gtk 网络栈
 - **技术栈**：Tauri v2 + React 19 + TypeScript + Tailwind CSS v4
 - **状态管理**：Zustand
 

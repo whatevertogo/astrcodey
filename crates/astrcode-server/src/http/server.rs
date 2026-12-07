@@ -23,16 +23,17 @@ use super::{
         sqlite::SqliteConversationTimeline,
     },
     routes::{
-        config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
+        acp, config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
     },
     stream,
 };
 use crate::bootstrap::ServerApp;
 
-const MAX_PROMPT_HTTP_BODY_BYTES: usize = astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
-    + astrcode_core::message_attachment::MAX_ATTACHMENTS
-        * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
-    + 64 * 1024;
+pub(in crate::http) const MAX_PROMPT_HTTP_BODY_BYTES: usize =
+    astrcode_runtime::turn_scheduler::MAX_PROMPT_TEXT_BYTES
+        + astrcode_core::message_attachment::MAX_ATTACHMENTS
+            * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
+        + 64 * 1024;
 const RUN_INFO_TEMPFILE_PREFIX: &str = ".run.json.";
 
 /// HTTP server startup and runtime errors.
@@ -74,12 +75,13 @@ fn build_conversation_timeline(
 fn router_parts(server_app: Arc<ServerApp>) -> Router {
     let conversation_timeline =
         build_conversation_timeline(Arc::clone(server_app.runtime().event_store()));
+    let allowed_origins = collect_allowed_origins();
     let state = HttpState {
         app: server_app,
         conversation_timeline,
+        allowed_origins: Arc::from(allowed_origins.clone()),
     };
 
-    let allowed_origins = collect_allowed_origins();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([
@@ -213,6 +215,7 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             "/api/ui-kit/astrcode-bridge.js",
             get(ui_kit::serve_bridge_js),
         )
+        .route("/api/acp", get(acp::upgrade_acp_websocket))
         .route("/api/models/current", get(models::get_current_model))
         .route("/api/models", get(models::list_models))
         .route("/api/models/test", post(models::test_model))

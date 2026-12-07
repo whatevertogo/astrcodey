@@ -13,7 +13,7 @@ use astrcode_core::{
     llm,
     permission::ApprovalDecision,
     tool::SessionToolSelection,
-    types::{SessionId, ToolCallId, TurnId},
+    types::{SessionId, ToolCallId},
     user_input::UserInput,
 };
 use astrcode_extension_sdk::extension::{
@@ -37,9 +37,9 @@ use crate::{
         AvailableModelsSnapshot, CommandInvocation, CommandList, HOST_SESSION_COMMAND_PRIORITY,
         HandlerError, InteractiveCommandSurface, KeybindingSummary, ParsedSlashCommand,
         PromptSubmission, SessionCommandEntry, SessionCommandSource, SlashCommandSummary,
-        StatusItemSummary, parse_slash_command,
+        StatusItemSummary, TrackedPromptSubmission, parse_slash_command,
     },
-    turn_scheduler::{DeliveryOutcome, InputDelivery, TurnCompletion, TurnScheduler},
+    turn_scheduler::{DeliveryOutcome, InputDelivery, TurnScheduler},
 };
 
 const RECAP_PROMPT: &str = "The user stepped away and is coming back. Write exactly 1-3 short \
@@ -491,11 +491,69 @@ impl SessionCommandService {
         &self,
         session_id: SessionId,
         input: UserInput,
-    ) -> Result<(TurnId, tokio::sync::oneshot::Receiver<TurnCompletion>), HandlerError> {
-        self.scheduler()
-            .start_tracked_with_completion(session_id, input)
-            .await
-            .map_err(HandlerError::from)
+    ) -> Result<TrackedPromptSubmission, HandlerError> {
+        let input = prepare_input(input).await?;
+        let operation = self
+            .scheduler()
+            .begin_session_operation(&session_id)
+            .await?;
+
+        if input.attachments.is_empty()
+            && let Some(command) =
+                parse_slash_command(&input.text).filter(ParsedSlashCommand::has_name)
+        {
+            match self
+                .dispatch_command_in_operation(
+                    &operation,
+                    command,
+                    CommandTransport::NonInteractive,
+                )
+                .await
+            {
+                Ok(CommandDispatch::Completed(CommandInvocation::Display {
+                    content,
+                    is_error,
+                })) => {
+                    return Ok(TrackedPromptSubmission::Handled {
+                        message: content,
+                        is_error,
+                    });
+                },
+                Ok(CommandDispatch::Completed(CommandInvocation::Handled { message })) => {
+                    return Ok(TrackedPromptSubmission::Handled {
+                        message,
+                        is_error: false,
+                    });
+                },
+                Ok(CommandDispatch::Completed(CommandInvocation::Started { .. })) => {
+                    return Err(HandlerError::InvalidRequest(
+                        "command unexpectedly returned Started without turn payload".into(),
+                    ));
+                },
+                Ok(CommandDispatch::StartTurn(command_input)) => {
+                    let (turn_id, completion) = self
+                        .scheduler()
+                        .start_tracked_with_completion_in_operation(operation, command_input)
+                        .await?;
+                    return Ok(TrackedPromptSubmission::Started {
+                        turn_id,
+                        completion,
+                    });
+                },
+                // 未注册的斜杠命令按普通文本透传给模型。
+                Err(HandlerError::UnknownCommand(_)) => {},
+                Err(error) => return Err(error),
+            }
+        }
+
+        let (turn_id, completion) = self
+            .scheduler()
+            .start_tracked_with_completion_in_operation(operation, input)
+            .await?;
+        Ok(TrackedPromptSubmission::Started {
+            turn_id,
+            completion,
+        })
     }
 
     pub async fn inject_input(

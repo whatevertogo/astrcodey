@@ -9,7 +9,7 @@ use astrcode_protocol::http::ConversationErrorEnvelopeDto;
 use astrcode_storage::StorageError;
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 
@@ -30,6 +30,7 @@ pub(crate) struct HttpState {
     pub(crate) app: Arc<ServerApp>,
     pub(in crate::http) conversation_timeline:
         Arc<dyn conversation_timeline::ConversationTimelineReader>,
+    pub(in crate::http) allowed_origins: Arc<[HeaderValue]>,
 }
 
 pub(crate) fn error_response(

@@ -4392,3 +4392,640 @@ async fn runtime_with_event_store(
         std::env::temp_dir(),
     ))
 }
+
+type TestWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn spawn_http_server_for_ws(
+    server_app: Arc<ServerApp>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app_router(Arc::clone(&server_app));
+    let shutdown_token = server_app.runtime().shutdown_token().clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown_token.cancelled().await;
+            })
+            .await;
+    });
+    (addr, handle)
+}
+
+async fn send_ws_jsonrpc(ws: &mut TestWsStream, payload: serde_json::Value) {
+    use futures_util::SinkExt as _;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        payload.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn recv_ws_json(ws: &mut TestWsStream) -> serde_json::Value {
+    use futures_util::StreamExt as _;
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for ACP WebSocket message")
+        .expect("ACP WebSocket stream ended unexpectedly")
+        .expect("ACP WebSocket read error");
+    let text = frame.into_text().expect("expected UTF-8 text frame");
+    serde_json::from_str(&text).expect("valid JSON-RPC frame")
+}
+
+async fn recv_ws_until_id(
+    ws: &mut TestWsStream,
+    id: i64,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut notifications = Vec::new();
+    loop {
+        let msg = recv_ws_json(ws).await;
+        if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
+            return (msg, notifications);
+        }
+        notifications.push(msg);
+    }
+}
+
+async fn call_ws_jsonrpc(
+    ws: &mut TestWsStream,
+    id: i64,
+    method: &str,
+    params: impl serde::Serialize,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    send_ws_jsonrpc(
+        ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }),
+    )
+    .await;
+    recv_ws_until_id(ws, id).await
+}
+
+#[tokio::test]
+async fn acp_websocket_runs_full_turn_and_shares_sessions_with_http_server() {
+    use agent_client_protocol::{
+        schema::ProtocolVersion,
+        v1::schema::{
+            ContentBlock, InitializeRequest, InitializeResponse, NewSessionRequest,
+            NewSessionResponse, PromptRequest, PromptResponse, SessionNotification, SessionUpdate,
+            StopReason, TextContent,
+        },
+    };
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let ws_url = format!("ws://{addr}/api/acp");
+
+    let (mut ws, _response) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // 1. Initialize over WebSocket
+    let (init_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+    let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
+    assert_eq!(init.protocol_version, ProtocolVersion::V1);
+    assert_eq!(init.agent_info.as_ref().unwrap().name, "astrcode");
+
+    // 2. Create a session via ACP and confirm the HTTP API sees the exact same session
+    let (created_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        2,
+        "session/new",
+        NewSessionRequest::new(std::env::temp_dir()),
+    )
+    .await;
+    let created: NewSessionResponse =
+        serde_json::from_value(created_msg["result"].clone()).unwrap();
+    let acp_session_id = created.session_id.to_string();
+
+    let sessions_resp = app_router(Arc::clone(&server_app))
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions_resp.status(), StatusCode::OK);
+    let listed: SessionListResponseDto =
+        serde_json::from_slice(&body_bytes(sessions_resp).await).unwrap();
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .any(|s| s.session_id == acp_session_id),
+        "ACP session {acp_session_id} should be visible on the shared HTTP server"
+    );
+
+    // 3. Submit a prompt and receive streaming session/update notifications + PromptResponse
+    let (prompt_msg, notifs) = call_ws_jsonrpc(
+        &mut ws,
+        3,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("hello over ws"))],
+        ),
+    )
+    .await;
+    let prompt_response: PromptResponse =
+        serde_json::from_value(prompt_msg["result"].clone()).unwrap();
+    let streamed_text: String = notifs
+        .into_iter()
+        .filter(|msg| msg.get("method").and_then(|v| v.as_str()) == Some("session/update"))
+        .filter_map(|msg| serde_json::from_value::<SessionNotification>(msg["params"].clone()).ok())
+        .filter_map(|notif| match notif.update {
+            SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                ContentBlock::Text(text) => Some(text.text),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompt_response.stop_reason, StopReason::EndTurn);
+    assert_eq!(streamed_text, "hello from http");
+
+    // 4. Closing one ACP client must NOT shut down the shared server; a second client can connect
+    ws.close(None).await.unwrap();
+    drop(ws);
+
+    assert!(
+        !server_app.runtime().shutdown_token().is_cancelled(),
+        "disconnecting an ACP WebSocket client must not shut down the server"
+    );
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (init2, _) = call_ws_jsonrpc(
+        &mut ws2,
+        10,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+    assert!(init2.get("result").is_some());
+
+    server_app.shutdown().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn acp_websocket_enforces_origin_allowlist() {
+    use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
+    use tokio_tungstenite::tungstenite::{ClientRequestBuilder, Error as WsError, http::Uri};
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let uri: Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+
+    // Unique RFC 2606 `.invalid` origin cannot collide with any host `ASTRCODE_CORS_ORIGINS`.
+    let disallowed_origin = format!("https://disallowed-{}.invalid", uuid::Uuid::new_v4());
+    let evil_req = ClientRequestBuilder::new(uri.clone()).with_header("Origin", disallowed_origin);
+    let err = tokio_tungstenite::connect_async(evil_req)
+        .await
+        .expect_err("disallowed Origin must be rejected");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status().as_u16(), 403),
+        other => panic!("expected HTTP 403 rejection, got {other:?}"),
+    }
+
+    // Allowed desktop origin must upgrade and speak ACP
+    let allowed_req = ClientRequestBuilder::new(uri).with_header("Origin", "tauri://localhost");
+    let (mut ws, _) = tokio_tungstenite::connect_async(allowed_req).await.unwrap();
+    let (init, _) = call_ws_jsonrpc(
+        &mut ws,
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+    assert!(init.get("result").is_some());
+
+    server_app.shutdown().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn acp_websocket_rejects_binary_frames_and_closes_on_server_shutdown() {
+    use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeRequest};
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let ws_url = format!("ws://{addr}/api/acp");
+
+    // Binary frame terminates that connection cleanly without affecting the server
+    let (mut bad_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    bad_ws
+        .send(Message::Binary(vec![0xff, 0xfe].into()))
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = bad_ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "binary frame should terminate ACP WebSocket"
+    );
+
+    // Subsequent connection works and receives a clean Close(Going Away) frame on server shutdown
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = call_ws_jsonrpc(
+        &mut ws,
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+
+    server_app.shutdown().await;
+    let close_code = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = ws.next().await {
+            if let Ok(Message::Close(Some(close))) = frame {
+                return Some(close.code);
+            }
+        }
+        None
+    })
+    .await
+    .expect("server shutdown should close active ACP WebSocket connection");
+    assert_eq!(
+        close_code,
+        Some(CloseCode::Away),
+        "server shutdown should send a clean WebSocket Close(1001 Away) handshake"
+    );
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() {
+    use agent_client_protocol::{
+        schema::ProtocolVersion,
+        v1::schema::{
+            CloseSessionRequest, ContentBlock, DeleteSessionRequest, EmbeddedResource,
+            EmbeddedResourceResource, InitializeRequest, InitializeResponse, ListSessionsRequest,
+            ListSessionsResponse, LoadSessionRequest, NewSessionRequest, NewSessionResponse,
+            PromptRequest, PromptResponse, ResumeSessionRequest, SessionNotification,
+            SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+            TextContent, TextResourceContents,
+        },
+    };
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let ws_url = format!("ws://{addr}/api/acp");
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // 1. Initialize advertises rich stable ACP v1 capabilities
+    let (init_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+    let init: InitializeResponse = serde_json::from_value(init_msg["result"].clone()).unwrap();
+    assert!(init.agent_capabilities.load_session);
+    assert!(init.agent_capabilities.prompt_capabilities.image);
+    assert!(init.agent_capabilities.prompt_capabilities.embedded_context);
+    assert!(init.agent_capabilities.session_capabilities.list.is_some());
+    assert!(
+        init.agent_capabilities
+            .session_capabilities
+            .delete
+            .is_some()
+    );
+    assert!(
+        init.agent_capabilities
+            .session_capabilities
+            .resume
+            .is_some()
+    );
+    assert!(init.agent_capabilities.session_capabilities.close.is_some());
+
+    // 2. session/new returns modes and emits available_commands_update
+    let cwd = std::env::temp_dir();
+    let (created_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        2,
+        "session/new",
+        NewSessionRequest::new(cwd.clone()),
+    )
+    .await;
+    let created: NewSessionResponse =
+        serde_json::from_value(created_msg["result"].clone()).unwrap();
+    let modes = created
+        .modes
+        .expect("bundled mode extension should expose modes");
+    assert_eq!(modes.current_mode_id.0.as_ref(), "code");
+    assert!(
+        modes
+            .available_modes
+            .iter()
+            .any(|m| m.id.0.as_ref() == "plan")
+    );
+
+    let cmds_msg = recv_ws_json(&mut ws).await;
+    assert_eq!(cmds_msg["method"], "session/update");
+    let cmds_notif: SessionNotification =
+        serde_json::from_value(cmds_msg["params"].clone()).unwrap();
+    let SessionUpdate::AvailableCommandsUpdate(cmds_update) = cmds_notif.update else {
+        panic!("expected AvailableCommandsUpdate after session/new");
+    };
+    assert!(
+        cmds_update
+            .available_commands
+            .iter()
+            .any(|c| c.name == "compact")
+    );
+    assert!(
+        cmds_update
+            .available_commands
+            .iter()
+            .any(|c| c.name == "mode")
+    );
+
+    // 3. session/prompt accepts embedded text resource + text and emits session_info_update
+    let (prompt_msg, prompt_notifs) = call_ws_jsonrpc(
+        &mut ws,
+        3,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![
+                ContentBlock::Text(TextContent::new("summarize note")),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    EmbeddedResourceResource::TextResourceContents(
+                        TextResourceContents::new("hello resource", "file:///tmp/note.txt")
+                            .mime_type(Some("text/plain".into())),
+                    ),
+                )),
+            ],
+        ),
+    )
+    .await;
+    let prompt_resp: PromptResponse = serde_json::from_value(prompt_msg["result"].clone()).unwrap();
+    assert_eq!(prompt_resp.stop_reason, StopReason::EndTurn);
+    assert!(prompt_notifs.iter().any(|n| {
+        n.get("method").and_then(|v| v.as_str()) == Some("session/update")
+            && n["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && n["params"]["update"]["title"] == "summarize note"
+    }));
+
+    // Second turn must not overwrite the session's initial title
+    let (second_prompt_msg, second_notifs) = call_ws_jsonrpc(
+        &mut ws,
+        31,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("follow-up question"))],
+        ),
+    )
+    .await;
+    let second_resp: PromptResponse =
+        serde_json::from_value(second_prompt_msg["result"].clone()).unwrap();
+    assert_eq!(second_resp.stop_reason, StopReason::EndTurn);
+    assert!(second_notifs.iter().any(|n| {
+        n["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && n["params"]["update"].get("title").is_none()
+            && n["params"]["update"].get("updatedAt").is_some()
+    }));
+
+    // 4. session/list returns the session filtered by cwd
+    let (list_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        4,
+        "session/list",
+        ListSessionsRequest::new().cwd(cwd.clone()),
+    )
+    .await;
+    let listed: ListSessionsResponse = serde_json::from_value(list_msg["result"].clone()).unwrap();
+    assert!(listed.sessions.iter().any(
+        |s| s.session_id == created.session_id && s.title.as_deref() == Some("summarize note")
+    ));
+
+    // 5. session/set_mode switches mode to plan and emits current_mode_update
+    let (mode_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        5,
+        "session/set_mode",
+        SetSessionModeRequest::new(created.session_id.clone(), "plan"),
+    )
+    .await;
+    assert!(mode_msg.get("result").is_some());
+    let mode_notif_msg = recv_ws_json(&mut ws).await;
+    assert_eq!(
+        mode_notif_msg["params"]["update"]["sessionUpdate"],
+        "current_mode_update"
+    );
+    assert_eq!(mode_notif_msg["params"]["update"]["currentModeId"], "plan");
+
+    // Invalid mode returns invalid_params
+    let (bad_mode_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        6,
+        "session/set_mode",
+        SetSessionModeRequest::new(created.session_id.clone(), "nonexistent"),
+    )
+    .await;
+    assert_eq!(bad_mode_msg["error"]["code"], -32602);
+
+    // Slash command through session/prompt executes directly without starting an LLM turn
+    let (cmd_prompt_msg, cmd_notifs) = call_ws_jsonrpc(
+        &mut ws,
+        61,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("/mode code"))],
+        ),
+    )
+    .await;
+    let cmd_resp: PromptResponse =
+        serde_json::from_value(cmd_prompt_msg["result"].clone()).unwrap();
+    assert_eq!(cmd_resp.stop_reason, StopReason::EndTurn);
+    assert!(
+        cmd_notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+    );
+
+    // Unknown config option returns invalid_params
+    let (bad_cfg_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        62,
+        "session/set_config_option",
+        SetSessionConfigOptionRequest::new(created.session_id.clone(), "unknown_option", "value"),
+    )
+    .await;
+    assert_eq!(bad_cfg_msg["error"]["code"], -32602);
+
+    // 6. session/load on a second connection replays history BEFORE LoadSessionResponse
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = call_ws_jsonrpc(
+        &mut ws2,
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+
+    let (load_msg, replayed_notifs) = call_ws_jsonrpc(
+        &mut ws2,
+        2,
+        "session/load",
+        LoadSessionRequest::new(created.session_id.clone(), cwd.clone()),
+    )
+    .await;
+    assert!(load_msg.get("result").is_some());
+    assert!(
+        replayed_notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "user_message_chunk"),
+        "session/load should replay user messages before responding"
+    );
+    assert!(
+        replayed_notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "agent_message_chunk"),
+        "session/load should replay assistant messages before responding"
+    );
+
+    // 7. session/resume succeeds without replaying message chunks
+    let (resume_msg, resume_pre_notifs) = call_ws_jsonrpc(
+        &mut ws2,
+        3,
+        "session/resume",
+        ResumeSessionRequest::new(created.session_id.clone(), cwd),
+    )
+    .await;
+    assert!(resume_msg.get("result").is_some());
+    assert!(
+        !resume_pre_notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "user_message_chunk"),
+        "session/resume must not replay message history"
+    );
+
+    // 8. session/close and session/delete remove the session
+    let (close_msg, _) = call_ws_jsonrpc(
+        &mut ws2,
+        4,
+        "session/close",
+        CloseSessionRequest::new(created.session_id.clone()),
+    )
+    .await;
+    assert!(close_msg.get("result").is_some());
+
+    let (del_msg, _) = call_ws_jsonrpc(
+        &mut ws2,
+        5,
+        "session/delete",
+        DeleteSessionRequest::new(created.session_id.clone()),
+    )
+    .await;
+    assert!(del_msg.get("result").is_some());
+
+    let (list_after_msg, _) =
+        call_ws_jsonrpc(&mut ws2, 6, "session/list", ListSessionsRequest::new()).await;
+    let list_after: ListSessionsResponse =
+        serde_json::from_value(list_after_msg["result"].clone()).unwrap();
+    assert!(
+        !list_after
+            .sessions
+            .iter()
+            .any(|s| s.session_id == created.session_id)
+    );
+
+    server_app.shutdown().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop() {
+    use agent_client_protocol::{
+        schema::ProtocolVersion,
+        v1::schema::{
+            CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest,
+            NewSessionResponse, PromptRequest, PromptResponse, StopReason, TextContent,
+        },
+    };
+
+    let runtime = runtime(Arc::new(PendingLlm)).await;
+    let server_app = ServerApp::new(Arc::clone(&runtime));
+    let (addr, server_handle) = spawn_http_server_for_ws(Arc::clone(&server_app)).await;
+    let ws_url = format!("ws://{addr}/api/acp");
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = call_ws_jsonrpc(
+        &mut ws,
+        1,
+        "initialize",
+        InitializeRequest::new(ProtocolVersion::V1),
+    )
+    .await;
+
+    let (created_msg, _) = call_ws_jsonrpc(
+        &mut ws,
+        2,
+        "session/new",
+        NewSessionRequest::new(std::env::temp_dir()),
+    )
+    .await;
+    let created: NewSessionResponse =
+        serde_json::from_value(created_msg["result"].clone()).unwrap();
+
+    // Start an in-flight prompt backed by PendingLlm, then cancel on the SAME connection
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": PromptRequest::new(
+                created.session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new("hang until cancelled"))],
+            ),
+        }),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send_ws_jsonrpc(
+        &mut ws,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": CancelNotification::new(created.session_id.clone()),
+        }),
+    )
+    .await;
+
+    let (prompt_msg, _) = recv_ws_until_id(&mut ws, 3).await;
+    let prompt_resp: PromptResponse = serde_json::from_value(prompt_msg["result"].clone()).unwrap();
+    assert_eq!(prompt_resp.stop_reason, StopReason::Cancelled);
+
+    server_app.shutdown().await;
+    let _ = server_handle.await;
+}

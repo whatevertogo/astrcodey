@@ -537,19 +537,19 @@ Feature：
 目标：
 
 - lib：`astrcode_server`
-- bin：`astrcode-http-server`，HTTP/SSE server 入口（亦用作桌面端 sidecar）。
+- bin：`astrcode-http-server`，HTTP/SSE 与 WebSocket ACP（`/api/acp`）server 入口（亦用作桌面端 sidecar）。
 
 主要模块：
 
 - `bootstrap`：桥接 `astrcode-runtime` 引导与网关级 `ServerApp` 门面，暴露 `SessionCommandService` 与 `RuntimeEventBus`。
 - `protocol_mapping`：将内核模型/命令面映射为 HTTP DTO。
-- `acp`：Agent Client Protocol stdio 网关与通知流转换。
-- `http`：Axum HTTP server、认证、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、REST routes 与 conversation projection。
+- `acp`：Agent Client Protocol v1 网关核心（`serve_acp_connection` 供 stdio 与 WebSocket 复用，`run_acp_server` 供独立 stdio 使用），覆盖会话生命周期（`new`/`list`/`load`/`resume`/`close`/`delete`）、模式/模型配置、多模态 prompt、工具审批桥接、历史回放与富 `SessionUpdate` 事件映射。
+- `http`：Axum HTTP server、认证、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、WebSocket ACP（`GET /api/acp`）、REST routes 与 conversation projection。
 - `test_support`：`testing` feature 下的测试辅助。
 
 依赖边界：依赖 `astrcode-runtime`、`astrcode-protocol`、`astrcode-infra`（启用 `log` feature），以及 `astrcode-core`、`astrcode-context`、`astrcode-session`、`astrcode-session-projection`、`astrcode-storage`、`astrcode-extensions`、`astrcode-extension-sdk`、`astrcode-bundled-extensions`。
 
-测试线索：`tests/http_routes.rs` 覆盖 HTTP 路由与 SSE 端到端契约；模块内测试覆盖协议映射、HTTP projection 与 ACP 转换。
+测试线索：`tests/http_routes.rs` 覆盖 HTTP 路由、SSE 与 WebSocket ACP 端到端契约；模块内测试覆盖协议映射、HTTP projection 与 ACP 转换。
 
 ## `astrcode-cli`
 
