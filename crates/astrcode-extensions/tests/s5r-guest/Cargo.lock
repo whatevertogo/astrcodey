@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "astrcode-core"
-version = "0.3.21"
+version = "0.4.0"
 dependencies = [
  "astrcode-infra",
  "async-trait",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-sdk"
-version = "0.3.21"
+version = "0.4.0"
 dependencies = [
  "astrcode-core",
  "async-trait",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-extension-worker"
-version = "0.3.21"
+version = "0.4.0"
 dependencies = [
  "astrcode-extension-sdk",
  "astrcode-s5r-runtime",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-infra"
-version = "0.3.21"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "libc",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "astrcode-s5r-runtime"
-version = "0.3.21"
+version = "0.4.0"
 dependencies = [
  "astrcode-extension-sdk",
  "async-trait",
