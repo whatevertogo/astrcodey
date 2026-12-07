@@ -226,7 +226,7 @@ impl SqliteConversationTimeline {
             _ => None,
         };
 
-        let mut reset_on_first_chunk = next_cursor.is_none();
+        let mut resync_restarts = 0u8;
         loop {
             let mut chunk = match next_cursor {
                 None => {
@@ -245,16 +245,21 @@ impl SqliteConversationTimeline {
                 break;
             }
             let chunk_last_seq = chunk.last().map(|event| event.seq);
-            let reset_this_chunk = std::mem::take(&mut reset_on_first_chunk);
+            let expected_base = next_cursor;
             let db = Arc::clone(&self.db);
             let sid = session_id.clone();
             let created_ns = head.session_created_ns.clone();
             let applied = match tokio::task::spawn_blocking(move || {
-                db.apply_event_chunk(&sid, &created_ns, reset_this_chunk, &chunk)
+                db.apply_event_chunk(&sid, &created_ns, expected_base, &chunk)
             })
             .await
             {
                 Ok(Ok(seq)) => seq,
+                Ok(Err(DbOpError::NeedsFullResync)) if resync_restarts == 0 => {
+                    resync_restarts += 1;
+                    next_cursor = None;
+                    continue;
+                },
                 Ok(Err(error)) => {
                     return match error.into_timeline_error() {
                         Some(timeline_error) => Err(timeline_error),
@@ -284,7 +289,7 @@ impl DbOpError {
         match self {
             Self::MissingToolDeclaration => Some(ConversationTimelineError::MissingToolDeclaration),
             Self::Encode(error) => Some(ConversationTimelineError::Encode(error)),
-            Self::Unavailable => None,
+            Self::NeedsFullResync | Self::Unavailable => None,
         }
     }
 }

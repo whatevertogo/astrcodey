@@ -119,6 +119,7 @@ impl ProjectedSessionState {
 
 enum SqlOpError {
     MissingToolDeclaration,
+    NeedsFullResync,
     Encode(serde_json::Error),
     Sqlite(rusqlite::Error),
 }
@@ -143,6 +144,7 @@ type RowCollector<T> = fn(rusqlite::Rows<'_>, PageBudget) -> Result<(Vec<T>, boo
 
 pub(super) enum DbOpError {
     MissingToolDeclaration,
+    NeedsFullResync,
     Encode(serde_json::Error),
     Unavailable,
 }
@@ -267,6 +269,9 @@ impl SqliteTimelineDb {
                 Err(SqlOpError::MissingToolDeclaration) => {
                     return Err(DbOpError::MissingToolDeclaration);
                 },
+                Err(SqlOpError::NeedsFullResync) => {
+                    return Err(DbOpError::NeedsFullResync);
+                },
                 Err(SqlOpError::Encode(error)) => return Err(DbOpError::Encode(error)),
                 Err(SqlOpError::Sqlite(error))
                     if attempt == 0 && is_recoverable_sqlite_error(&error) =>
@@ -337,6 +342,9 @@ impl SqliteTimelineDb {
                 Err(SqlOpError::MissingToolDeclaration) => {
                     return Err(DbOpError::MissingToolDeclaration);
                 },
+                Err(SqlOpError::NeedsFullResync) => {
+                    return Err(DbOpError::NeedsFullResync);
+                },
                 Err(SqlOpError::Encode(error)) => return Err(DbOpError::Encode(error)),
                 Err(SqlOpError::Sqlite(error))
                     if attempt == 0 && is_recoverable_sqlite_error(&error) =>
@@ -379,23 +387,30 @@ impl SqliteTimelineDb {
         &self,
         session_id: &SessionId,
         session_created_ns: &str,
-        reset_session: bool,
+        expected_projected_seq: Option<u64>,
         events: &[StoredEvent],
     ) -> Result<Option<u64>, DbOpError> {
         self.with_writer("project timeline chunk", |conn| {
             let tx = conn.transaction().map_err(SqlOpError::Sqlite)?;
-            let mut current_projected_seq: Option<u64> = if reset_session {
-                delete_session_tx(&tx, session_id.as_str()).map_err(SqlOpError::Sqlite)?;
-                None
-            } else {
-                tx.query_row(
-                    "SELECT projected_seq FROM timeline_sessions WHERE session_id = ?1",
-                    params![session_id.as_str()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(SqlOpError::Sqlite)?
-                .and_then(|seq| u64::try_from(seq).ok())
+            let mut current_projected_seq: Option<u64> = match expected_projected_seq {
+                None => {
+                    delete_session_tx(&tx, session_id.as_str()).map_err(SqlOpError::Sqlite)?;
+                    None
+                },
+                Some(expected_seq) => {
+                    // 增量分片要求前置投影状态仍在同一次会话实例上连续存在；若写前发生损坏重建
+                    // 或并发清库导致会话行丢失/落后，立即中止并要求调用方从头全量重同步。
+                    let Some(existing) = read_session_state(&tx, session_id.as_str())? else {
+                        return Err(SqlOpError::NeedsFullResync);
+                    };
+                    if existing.event_format_version != EVENT_FORMAT_VERSION
+                        || existing.session_created_ns != session_created_ns
+                        || existing.projected_seq < expected_seq
+                    {
+                        return Err(SqlOpError::NeedsFullResync);
+                    }
+                    Some(existing.projected_seq)
+                },
             };
 
             let mut last_applied_seq = current_projected_seq;

@@ -40,6 +40,7 @@ struct CountingStore {
     inner: InMemoryEventStore,
     replay_calls: AtomicUsize,
     uncertain_durability: AtomicBool,
+    on_replay_from_limited: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CountingStore {
@@ -48,7 +49,12 @@ impl CountingStore {
             inner: InMemoryEventStore::new(),
             replay_calls: AtomicUsize::new(0),
             uncertain_durability: AtomicBool::new(false),
+            on_replay_from_limited: parking_lot::Mutex::new(None),
         }
+    }
+
+    fn set_on_replay_from_limited(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_replay_from_limited.lock() = Some(Box::new(hook));
     }
 
     fn replay_calls(&self) -> usize {
@@ -103,6 +109,9 @@ impl EventReader for CountingStore {
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         self.check_durability(session_id)?;
+        if let Some(hook) = self.on_replay_from_limited.lock().take() {
+            hook();
+        }
         self.replay_calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .replay_from_limited(session_id, cursor, max_events)
@@ -907,4 +916,167 @@ async fn sqlite_timeline_respects_confirmed_watermark_and_blocks_uncertain_durab
         caught_up.items.last(),
         Some(ConversationBlockDto::User { text, .. }) if text == "unconfirmed message"
     ));
+}
+
+fn assert_pages_equal(
+    actual: &[(Vec<ConversationBlockDto>, Option<TimelineCursor>, bool)],
+    expected: &[(Vec<ConversationBlockDto>, Option<TimelineCursor>, bool)],
+    context: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: page count mismatch"
+    );
+    for (idx, ((a_items, a_cur, a_more), (e_items, e_cur, e_more))) in
+        actual.iter().zip(expected.iter()).enumerate()
+    {
+        assert_eq!(
+            serde_json::to_value(a_items).unwrap(),
+            serde_json::to_value(e_items).unwrap(),
+            "{context}: items mismatch on page {idx}"
+        );
+        assert_eq!(a_cur, e_cur, "{context}: cursor mismatch on page {idx}");
+        assert_eq!(
+            a_more, e_more,
+            "{context}: has_older mismatch on page {idx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn incremental_chunk_corruption_rebuild_resyncs_from_start_without_dropping_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(FILE_NAME);
+    let session_id = SessionId::new("incremental-corrupt-resync");
+    let store = Arc::new(CountingStore::new());
+    seed_user_session(&store, &session_id, "user-1").await;
+    let call_id = ToolCallId::from("call-1".to_owned());
+    store
+        .append_events(vec![
+            DurableEvent::session(
+                session_id.clone(),
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: "user-2".into(),
+                    attachments: Vec::new(),
+                    accepted_seq: None,
+                },
+            ),
+            DurableEvent::session(
+                session_id.clone(),
+                DurableEventPayload::ToolCallRequested {
+                    call_id: call_id.clone(),
+                    provider_call_id: "provider-call-1".into(),
+                    tool_name: "read".into(),
+                    arguments: r#"{"path":"README.md"}"#.into(),
+                },
+            ),
+            DurableEvent::session(
+                session_id.clone(),
+                DurableEventPayload::ToolCallSettled {
+                    call_id,
+                    outcome: ToolCallOutcome::Completed,
+                    result: ToolResult::success("ok"),
+                },
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let budget = PageBudget {
+        max_items: 2,
+        max_bytes: MAX_PAGE_BYTES,
+    };
+    let sqlite = SqliteConversationTimeline::open_in_projects_dir(dir.path(), store.clone());
+    let jsonl = EventLogConversationTimeline::new(store.clone());
+
+    let initial_sqlite = collect_all_pages(&sqlite, &session_id, budget).await;
+    let initial_jsonl = collect_all_pages(&jsonl, &session_id, budget).await;
+    assert_pages_equal(&initial_sqlite, &initial_jsonl, "initial sync");
+
+    // Append one incremental tail event, then drop `timeline_items` while leaving
+    // `timeline_sessions` intact so `sync_session` enters incremental `apply_event_chunk` and
+    // triggers a recoverable SQLite error + `rebuild_after_corruption` on attempt 0.
+    store
+        .append_event(DurableEvent::session(
+            session_id.clone(),
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: "user-3".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+        ))
+        .await
+        .unwrap();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE timeline_items;").unwrap();
+    }
+
+    let expected = collect_all_pages(&jsonl, &session_id, budget).await;
+    let recovered = collect_all_pages(&sqlite, &session_id, budget).await;
+    assert_pages_equal(
+        &recovered,
+        &expected,
+        "incremental corruption rebuild must resync full history from seq 0",
+    );
+
+    // Steady-state reads must now be served directly from the healed SQLite DB with 0 JSONL reads.
+    store.reset_replay_calls();
+    let steady = collect_all_pages(&sqlite, &session_id, budget).await;
+    assert_pages_equal(&steady, &expected, "steady-state after incremental resync");
+    assert_eq!(store.replay_calls(), 0);
+}
+
+#[tokio::test]
+async fn multi_chunk_initial_sync_corruption_on_second_chunk_resyncs_completely() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(FILE_NAME);
+    let session_id = SessionId::new("multi-chunk-corrupt-resync");
+    let store = Arc::new(CountingStore::new());
+    seed_user_session(&store, &session_id, "msg-0").await;
+
+    let extra_events: Vec<DurableEvent> = (1..(EVENT_CHUNK + 20))
+        .map(|idx| {
+            DurableEvent::session(
+                session_id.clone(),
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: format!("msg-{idx}"),
+                    attachments: Vec::new(),
+                    accepted_seq: None,
+                },
+            )
+        })
+        .collect();
+    store.append_events(extra_events).await.unwrap();
+
+    // Trigger SQLite schema corruption right before chunk #2 (`replay_from_limited`) is applied.
+    let db_path_for_hook = db_path.clone();
+    store.set_on_replay_from_limited(move || {
+        let conn = Connection::open(&db_path_for_hook).unwrap();
+        conn.execute_batch("DROP TABLE timeline_items;").unwrap();
+    });
+
+    let budget = PageBudget {
+        max_items: DEFAULT_PAGE_ITEMS,
+        max_bytes: MAX_PAGE_BYTES,
+    };
+    let sqlite = SqliteConversationTimeline::open_in_projects_dir(dir.path(), store.clone());
+    let jsonl = EventLogConversationTimeline::new(store.clone());
+
+    let expected = collect_all_pages(&jsonl, &session_id, budget).await;
+    let recovered = collect_all_pages(&sqlite, &session_id, budget).await;
+    assert_pages_equal(
+        &recovered,
+        &expected,
+        "corruption on chunk #2 must trigger full resync instead of losing chunk #1",
+    );
+
+    store.reset_replay_calls();
+    let steady = collect_all_pages(&sqlite, &session_id, budget).await;
+    assert_pages_equal(&steady, &expected, "steady-state after multi-chunk resync");
+    assert_eq!(store.replay_calls(), 0);
 }
