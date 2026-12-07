@@ -1,11 +1,11 @@
-//! 从系统剪贴板读取图片并编码为 prompt 附件。
+//! System clipboard helpers for pasting images and copying text/responses.
 
 use arboard::Clipboard;
 use astrcode_core::message_attachment::{MAX_ATTACHMENT_CONTENT_BYTES, MessageAttachment};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageBuffer, Rgba};
 
-/// 若剪贴板含图片，返回 PNG Base64 附件。
+/// Reads an image from the system clipboard and encodes it as a PNG prompt attachment.
 pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
     let mut clipboard = Clipboard::new().ok()?;
     let data = clipboard.get_image().ok()?;
@@ -15,7 +15,7 @@ pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
     if data.bytes.len() > MAX_ATTACHMENT_CONTENT_BYTES {
         tracing::warn!(
             bytes = data.bytes.len(),
-            "clipboard image exceeds size limit"
+            "clipboard image exceeds attachment size limit"
         );
         return None;
     }
@@ -35,4 +35,29 @@ pub(crate) fn read_image_attachment() -> Option<MessageAttachment> {
         "Pasted image.png",
         STANDARD.encode(png),
     ))
+}
+
+/// Reads non-empty UTF-8 text from the system clipboard.
+pub(crate) fn read_text() -> Option<String> {
+    let mut clipboard = Clipboard::new().ok()?;
+    clipboard.get_text().ok().filter(|text| !text.is_empty())
+}
+
+/// Copies UTF-8 text into the system clipboard.
+pub(crate) fn copy_text(text: &str) -> Result<(), String> {
+    let mut clipboard = Clipboard::new().map_err(|err| format!("clipboard unavailable: {err}"))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|err| format!("failed to write clipboard: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_missing_clipboard_does_not_panic() {
+        // Calling read_image_attachment in headless CI must return cleanly without panicking.
+        let _ = read_image_attachment();
+    }
 }
