@@ -62,12 +62,12 @@ pub(crate) fn deferred_tool_definitions(tools: &[ToolSnapshot]) -> Vec<ToolDefin
 /// - 已激活但在 compact 后失去历史 `ToolReference` 的工具提升进 `eager_tools`（`defer_loading:
 ///   false`）， 避免压缩后模型丢失已激活工具 schema。
 pub(crate) fn split_native_deferred_tools(
-    visible_tools: &[ToolDefinition],
-    deferred_catalog: &[ToolDefinition],
+    visible_tools: &Arc<[ToolDefinition]>,
+    deferred_catalog: &Arc<[ToolDefinition]>,
     messages: &[Arc<LlmMessage>],
-) -> (Vec<ToolDefinition>, Vec<ToolDefinition>) {
+) -> (Arc<[ToolDefinition]>, Arc<[ToolDefinition]>) {
     if deferred_catalog.is_empty() {
-        return (visible_tools.to_vec(), Vec::new());
+        return (Arc::clone(visible_tools), Arc::from([]));
     }
     let referenced: HashSet<&str> = messages
         .iter()
@@ -82,19 +82,36 @@ pub(crate) fn split_native_deferred_tools(
         .map(|tool| tool.name.as_str())
         .collect();
 
-    let eager: Vec<ToolDefinition> = visible_tools
-        .iter()
-        .filter(|tool| {
-            !(catalog_names.contains(tool.name.as_str()) && referenced.contains(tool.name.as_str()))
-        })
-        .cloned()
-        .collect();
+    let drop_from_visible = visible_tools.iter().any(|tool| {
+        catalog_names.contains(tool.name.as_str()) && referenced.contains(tool.name.as_str())
+    });
+    let eager: Arc<[ToolDefinition]> = if drop_from_visible {
+        visible_tools
+            .iter()
+            .filter(|tool| {
+                !(catalog_names.contains(tool.name.as_str())
+                    && referenced.contains(tool.name.as_str()))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    } else {
+        Arc::clone(visible_tools)
+    };
     let eager_names: HashSet<&str> = eager.iter().map(|tool| tool.name.as_str()).collect();
-    let deferred: Vec<ToolDefinition> = deferred_catalog
+    let drop_from_deferred = deferred_catalog
         .iter()
-        .filter(|tool| !eager_names.contains(tool.name.as_str()))
-        .cloned()
-        .collect();
+        .any(|tool| eager_names.contains(tool.name.as_str()));
+    let deferred: Arc<[ToolDefinition]> = if drop_from_deferred {
+        deferred_catalog
+            .iter()
+            .filter(|tool| !eager_names.contains(tool.name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    } else {
+        Arc::clone(deferred_catalog)
+    };
     (eager, deferred)
 }
 
@@ -342,11 +359,12 @@ mod tests {
 
     #[test]
     fn split_native_deferred_tools_keeps_wire_tools_static_until_compacted() {
-        let catalog = [def("mcp__a"), def("mcp__b")];
-        let base = [def("read"), def("tool_search_tool")];
-        let active = [def("read"), def("tool_search_tool"), def("mcp__b")];
-        let names = |list: Vec<ToolDefinition>| -> Vec<String> {
-            list.into_iter().map(|t| t.name).collect()
+        let catalog: Arc<[ToolDefinition]> = Arc::from([def("mcp__a"), def("mcp__b")]);
+        let base: Arc<[ToolDefinition]> = Arc::from([def("read"), def("tool_search_tool")]);
+        let active: Arc<[ToolDefinition]> =
+            Arc::from([def("read"), def("tool_search_tool"), def("mcp__b")]);
+        let names = |list: Arc<[ToolDefinition]>| -> Vec<String> {
+            list.iter().map(|t| t.name.clone()).collect()
         };
         let ref_msg = Arc::new(LlmMessage {
             role: astrcode_core::llm::LlmRole::Tool,

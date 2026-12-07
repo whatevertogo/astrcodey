@@ -30,9 +30,8 @@ use astrcode_extension_sdk::{
     },
 };
 use astrcode_storage::{EventReader, SessionReader, StorageError};
-use serde_json::Value;
 
-use super::{InvokeContext, backend_unavailable, route_ops, session_inspect};
+use super::{HostPayload, InvokeContext, backend_unavailable, route_ops, session_inspect};
 
 pub(super) struct SessionGroup {
     event_reader: Option<Arc<dyn EventReader>>,
@@ -53,14 +52,14 @@ impl SessionGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: Value,
+        input: HostPayload,
         ctx: &InvokeContext,
-    ) -> Result<Value, ErrorPayload> {
+    ) -> Result<HostPayload, ErrorPayload> {
         // Session operations vary widely in state size; boxing the selected branch avoids one
         // oversized enum-like future for the entire surface.
         route_ops!(
             boxed: operation,
-            &input,
+            input,
             HostOperationGroup::Session,
             SessionReadEvents => operations::SessionReadEvents => |request| {
                 self.read_events(operation, request, ctx)

@@ -111,44 +111,50 @@ fn prune_tool_message(
     message: &LlmMessage,
     policy: &ToolResultPrunePolicy,
 ) -> Option<(LlmMessage, usize, usize)> {
-    let mut any_changed = false;
+    let mut new_content: Option<Vec<LlmContent>> = None;
     let mut pruned_blocks = 0usize;
     let mut total_saved = 0usize;
 
-    let new_content = message
-        .content
-        .iter()
-        .map(|block| {
-            let LlmContent::ToolResult {
+    for (index, block) in message.content.iter().enumerate() {
+        let pruned_block = match block {
+            LlmContent::ToolResult {
                 tool_call_id,
                 content,
-                is_error,
-            } = block
-            else {
-                return block.clone();
-            };
-            if *is_error || should_skip_tool_result(content) {
-                return block.clone();
-            }
-            let Some((pruned, saved)) = prune_text_head_tail(content, policy) else {
-                return block.clone();
-            };
-            any_changed = true;
-            pruned_blocks += 1;
-            total_saved += saved;
-            LlmContent::ToolResult {
-                tool_call_id: tool_call_id.clone(),
-                content: pruned,
                 is_error: false,
-            }
-        })
-        .collect::<Vec<_>>();
+            } if content.len() > policy.max_tool_result_chars
+                && !should_skip_tool_result(content) =>
+            {
+                prune_text_head_tail(content, policy).map(|(pruned, saved)| {
+                    pruned_blocks += 1;
+                    total_saved += saved;
+                    LlmContent::ToolResult {
+                        tool_call_id: tool_call_id.clone(),
+                        content: pruned,
+                        is_error: false,
+                    }
+                })
+            },
+            _ => None,
+        };
 
-    any_changed.then(|| {
+        match (&mut new_content, pruned_block) {
+            (None, None) => {},
+            (None, Some(replacement)) => {
+                let mut content = Vec::with_capacity(message.content.len());
+                content.extend(message.content[..index].iter().cloned());
+                content.push(replacement);
+                new_content = Some(content);
+            },
+            (Some(content), Some(replacement)) => content.push(replacement),
+            (Some(content), None) => content.push(block.clone()),
+        }
+    }
+
+    new_content.map(|content| {
         (
             LlmMessage {
                 role: message.role,
-                content: new_content,
+                content,
                 name: message.name.clone(),
                 reasoning_content: message.reasoning_content.clone(),
             },
@@ -159,12 +165,13 @@ fn prune_tool_message(
 }
 
 fn should_skip_tool_result(content: &str) -> bool {
-    content.contains(PRUNE_MARKER_SUFFIX)
-        || ReadToolInlinePayload::is_inline_image_json(content)
-        || ReadToolInlinePayload::parse_image_blob(content).is_some()
+    content.contains(PRUNE_MARKER_SUFFIX) || ReadToolInlinePayload::is_inline_image_json(content)
 }
 
 fn prune_text_head_tail(text: &str, policy: &ToolResultPrunePolicy) -> Option<(String, usize)> {
+    if text.len() <= policy.max_tool_result_chars {
+        return None;
+    }
     let total_chars = text.chars().count();
     if total_chars <= policy.max_tool_result_chars {
         return None;
@@ -181,7 +188,14 @@ fn prune_text_head_tail(text: &str, policy: &ToolResultPrunePolicy) -> Option<(S
     }
     let saved = omitted - marker_chars;
     let head_end = nth_char_byte_offset(text, policy.head_chars);
-    let tail_start = nth_char_byte_offset(text, total_chars - policy.tail_chars);
+    let tail_start = if policy.tail_chars == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .rev()
+            .nth(policy.tail_chars - 1)
+            .map_or(0, |(byte_idx, _)| byte_idx)
+    };
     if head_end >= tail_start {
         return None;
     }

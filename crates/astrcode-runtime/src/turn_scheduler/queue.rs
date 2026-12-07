@@ -8,19 +8,12 @@ use super::{
 use crate::{delivery_gates::SessionOperationGuard, queue_drains::QueueDrainRetry};
 
 impl TurnScheduler {
-    async fn pending_inputs(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<PendingInput>, TurnScheduleError> {
-        let state = self.session_manager.read_model(session_id).await?;
-        Ok(state.execution.pending_inputs.clone())
-    }
-
     pub(super) async fn pending_input_count(
         &self,
         session_id: &SessionId,
     ) -> Result<usize, TurnScheduleError> {
-        Ok(self.pending_inputs(session_id).await?.len())
+        let state = self.session_manager.read_model(session_id).await?;
+        Ok(state.execution.pending_inputs.len())
     }
 
     pub(super) async fn ensure_no_pending_inputs(
@@ -85,7 +78,15 @@ impl TurnScheduler {
         operation: &SessionOperationGuard,
     ) -> Result<Option<(ReservedExecution, PendingInput)>, TurnScheduleError> {
         let session_id = operation.session_id();
-        let Some(entry) = self.pending_inputs(session_id).await?.into_iter().next() else {
+        let Some(entry) = self
+            .session_manager
+            .read_model(session_id)
+            .await?
+            .execution
+            .pending_inputs
+            .first()
+            .cloned()
+        else {
             return Ok(None);
         };
         validate_user_input(&entry.input)?;

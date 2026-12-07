@@ -12,10 +12,11 @@ use std::{
 use astrcode_extension_sdk::host::HOST_NETWORK_DEFAULT_TIMEOUT_MS;
 use astrcode_extension_sdk::{
     host::{
-        HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRequest, HostOperation,
+        HOST_NETWORK_MAX_BYTES, HOST_NETWORK_MAX_TIMEOUT_MS, HostNetworkRequest,
+        HostNetworkResponse, HostOperation,
         internal::{
             HostOperationGroup, NetworkRedirectPolicy, OutboundNetworkError,
-            OutboundNetworkRequest, OutboundNetworkResponse, OutboundNetworkService,
+            OutboundNetworkRequest, OutboundNetworkResponse, OutboundNetworkService, operations,
         },
     },
     wire::{ErrorPayload, WireErrorCode},
@@ -33,7 +34,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{backend_unavailable, invalid_group_operation, parse_wire_request, wire_payload};
+use super::{HostPayload, backend_unavailable, route_ops, wire_payload};
 
 const MAX_CONCURRENT_REQUESTS: usize = 64;
 const MAX_REDIRECTS: usize = 10;
@@ -52,16 +53,15 @@ impl NetworkGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: serde_json::Value,
+        input: HostPayload,
         cancel_token: Option<&CancellationToken>,
-    ) -> Result<serde_json::Value, ErrorPayload> {
-        match operation {
-            HostOperation::NetworkClient => self.request(operation, input, cancel_token).await,
-            _ => Err(invalid_group_operation(
-                operation,
-                HostOperationGroup::Network,
-            )),
-        }
+    ) -> Result<HostPayload, ErrorPayload> {
+        route_ops!(
+            operation,
+            input,
+            HostOperationGroup::Network,
+            NetworkClient => operations::NetworkClient => |request| self.request(request, cancel_token),
+        )
     }
 
     pub(super) fn is_available(&self) -> bool {
@@ -74,11 +74,9 @@ impl NetworkGroup {
 
     async fn request(
         &self,
-        operation: HostOperation,
-        input: serde_json::Value,
+        request: HostNetworkRequest,
         cancel_token: Option<&CancellationToken>,
-    ) -> Result<serde_json::Value, ErrorPayload> {
-        let request: HostNetworkRequest = parse_wire_request(&input, operation.wire_name())?;
+    ) -> Result<HostNetworkResponse, ErrorPayload> {
         if !(1..=HOST_NETWORK_MAX_TIMEOUT_MS).contains(&request.timeout_ms) {
             return Err(ErrorPayload::new(
                 WireErrorCode::InvalidInput,
@@ -95,13 +93,10 @@ impl NetworkGroup {
             .service
             .as_ref()
             .ok_or_else(|| backend_unavailable("outbound network is not configured"))?;
-        let response = service
+        service
             .request(request, cancel_token.cloned())
             .await
-            .map_err(wire_payload)?;
-        serde_json::to_value(response).map_err(|error| {
-            ErrorPayload::new(WireErrorCode::SerializationFailed, error.to_string())
-        })
+            .map_err(wire_payload)
     }
 }
 

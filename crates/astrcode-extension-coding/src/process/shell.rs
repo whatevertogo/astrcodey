@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -31,7 +31,7 @@ const TAIL_RESPONSE_OUTPUT_BYTES: usize = MAX_RESPONSE_OUTPUT_BYTES - HEAD_RESPO
 #[derive(Default)]
 pub(super) struct BoundedOutput {
     head: String,
-    tail: String,
+    tail: VecDeque<u8>,
     dropped_bytes: usize,
 }
 
@@ -76,12 +76,26 @@ impl BoundedOutput {
     }
 
     fn push_tail(&mut self, chunk: &str) {
-        self.tail.push_str(chunk);
+        let bytes = chunk.as_bytes();
+        if bytes.len() >= TAIL_RESPONSE_OUTPUT_BYTES {
+            let mut discard = bytes.len() - TAIL_RESPONSE_OUTPUT_BYTES;
+            while discard < bytes.len() && !chunk.is_char_boundary(discard) {
+                discard += 1;
+            }
+            self.dropped_bytes = self
+                .dropped_bytes
+                .saturating_add(self.tail.len())
+                .saturating_add(discard);
+            self.tail.clear();
+            self.tail.extend(&bytes[discard..]);
+            return;
+        }
+        self.tail.extend(bytes);
         if self.tail.len() <= TAIL_RESPONSE_OUTPUT_BYTES {
             return;
         }
         let mut discard = self.tail.len() - TAIL_RESPONSE_OUTPUT_BYTES;
-        while !self.tail.is_char_boundary(discard) {
+        while discard < self.tail.len() && (self.tail[discard] & 0b1100_0000) == 0b1000_0000 {
             discard += 1;
         }
         self.tail.drain(..discard);
@@ -92,29 +106,21 @@ impl BoundedOutput {
         self.head.is_empty() && self.tail.is_empty()
     }
 
+    pub(super) fn dropped_bytes(&self) -> usize {
+        self.dropped_bytes
+    }
+
     pub(super) fn into_string(mut self) -> String {
+        let tail_slice = self.tail.make_contiguous();
+        let tail_text = String::from_utf8_lossy(tail_slice);
         if self.dropped_bytes == 0 {
-            self.head.push_str(&self.tail);
+            self.head.push_str(&tail_text);
             return self.head;
         }
         format!(
             "{}\n... [omitted {} bytes from middle] ...\n{}",
-            self.head, self.dropped_bytes, self.tail
+            self.head, self.dropped_bytes, tail_text
         )
-    }
-
-    fn render_snapshot(&self) -> String {
-        if self.dropped_bytes == 0 {
-            let mut joined = String::with_capacity(self.head.len() + self.tail.len());
-            joined.push_str(&self.head);
-            joined.push_str(&self.tail);
-            joined
-        } else {
-            format!(
-                "{}\n... [omitted {} bytes from middle] ...\n{}",
-                self.head, self.dropped_bytes, self.tail
-            )
-        }
     }
 }
 
@@ -355,21 +361,24 @@ async fn collect_output(
         let wait_chunk_ms = remaining
             .as_millis()
             .min(u128::from(HOST_PROCESS_MAX_WAIT_MS)) as u64;
-        let output = process
+        let output = match process
             .read(HostProcessReadRequest {
                 id: id.to_owned(),
                 wait_ms: Some(wait_chunk_ms),
             })
             .await
-            .map_err(|mut error| {
+        {
+            Ok(output) => output,
+            Err(mut error) => {
                 if !combined.is_empty() {
                     error
                         .message
                         .push_str("\nOutput collected before interruption:\n");
-                    error.message.push_str(&combined.render_snapshot());
+                    error.message.push_str(&combined.into_string());
                 }
-                error
-            })?;
+                return Err(error.into());
+            },
+        };
         stdout_bytes = stdout_bytes.saturating_add(output.stdout.len());
         stderr_bytes = stderr_bytes.saturating_add(output.stderr.len());
         dropped_bytes = dropped_bytes.saturating_add(output.dropped_bytes);
@@ -620,16 +629,37 @@ fn add_invocation_metadata(
 }
 
 fn sudo_authentication_failed(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    [
-        "sudo: a terminal is required",
-        "sudo: a password is required",
-        "sudo: no tty present",
-        "sudo: sorry, you must have a tty",
-        "sudo: no askpass program specified",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    const NEEDLES: &[&[u8]] = &[
+        b"sudo: a terminal is required",
+        b"sudo: a password is required",
+        b"sudo: no tty present",
+        b"sudo: sorry, you must have a tty",
+        b"sudo: no askpass program specified",
+    ];
+    let bytes = output.as_bytes();
+    NEEDLES
+        .iter()
+        .any(|needle| contains_ascii_ignore_case(bytes, needle))
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let Some(end) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let first_lower = first.to_ascii_lowercase();
+    let first_upper = first.to_ascii_uppercase();
+    for i in 0..=end {
+        let byte = haystack[i];
+        if (byte == first_lower || byte == first_upper)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn render_process_result(output: ProcessPresentation, intent: Option<String>) -> ToolResult {

@@ -40,6 +40,7 @@ pub use session::{Session, SessionCreateParams, emit_lifecycle_for_read_model};
 pub use session_error::SessionError;
 pub use session_event_sink::{
     SessionEventObserver, SessionEventPublicationGuard, SessionEventPublishError, SessionEventSink,
+    StoredEventReceipt,
 };
 pub use session_extension_ports::SessionExtensionPorts;
 pub use session_lifecycle::{ChildForkSeed, SpawnChildParams};

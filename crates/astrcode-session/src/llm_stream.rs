@@ -59,36 +59,89 @@ impl StreamResponse {
         outcome: AssistantAttemptOutcome,
         model_context_window: usize,
     ) -> Result<(), TurnError> {
-        let reasoning_content = non_empty_reasoning_content(self.reasoning_content.clone());
-        let payload = if self.text.is_empty()
-            && reasoning_content.is_none()
-            && self.thinking_blocks.is_empty()
-            && (self.tool_calls.is_empty() || outcome != AssistantAttemptOutcome::Completed)
-        {
-            DurableEventPayload::AssistantAttemptSettled {
-                message_id: self.message_id.clone(),
-                outcome,
-            }
-        } else {
-            DurableEventPayload::AssistantMessage {
+        settle_fields(
+            publisher,
+            SettlementFields {
                 message_id: self.message_id.clone(),
                 text: self.text.clone(),
-                reasoning_content,
+                reasoning_content: self.reasoning_content.clone(),
                 thinking_blocks: self.thinking_blocks.clone(),
-                outcome,
-            }
-        };
-        publisher.durable(payload).await?;
-        if let Some(usage) = &self.usage {
-            publisher
-                .durable(DurableEventPayload::TokenUsageRecorded {
-                    usage: usage.clone(),
-                    model_context_window,
-                })
-                .await?;
-        }
-        Ok(())
+                has_tool_calls: !self.tool_calls.is_empty(),
+                usage: self.usage.clone(),
+            },
+            outcome,
+            model_context_window,
+        )
+        .await
     }
+
+    pub(crate) async fn settle_take(
+        &mut self,
+        publisher: &TurnEvents,
+        outcome: AssistantAttemptOutcome,
+        model_context_window: usize,
+    ) -> Result<(), TurnError> {
+        settle_fields(
+            publisher,
+            SettlementFields {
+                message_id: self.message_id.clone(),
+                text: std::mem::take(&mut self.text),
+                reasoning_content: std::mem::take(&mut self.reasoning_content),
+                thinking_blocks: std::mem::take(&mut self.thinking_blocks),
+                has_tool_calls: !self.tool_calls.is_empty(),
+                usage: self.usage.take(),
+            },
+            outcome,
+            model_context_window,
+        )
+        .await
+    }
+}
+
+struct SettlementFields {
+    message_id: MessageId,
+    text: String,
+    reasoning_content: String,
+    thinking_blocks: Vec<ThinkingBlock>,
+    has_tool_calls: bool,
+    usage: Option<LlmTokenUsage>,
+}
+
+async fn settle_fields(
+    publisher: &TurnEvents,
+    fields: SettlementFields,
+    outcome: AssistantAttemptOutcome,
+    model_context_window: usize,
+) -> Result<(), TurnError> {
+    let reasoning_content = non_empty_reasoning_content(fields.reasoning_content);
+    let payload = if fields.text.is_empty()
+        && reasoning_content.is_none()
+        && fields.thinking_blocks.is_empty()
+        && (!fields.has_tool_calls || outcome != AssistantAttemptOutcome::Completed)
+    {
+        DurableEventPayload::AssistantAttemptSettled {
+            message_id: fields.message_id,
+            outcome,
+        }
+    } else {
+        DurableEventPayload::AssistantMessage {
+            message_id: fields.message_id,
+            text: fields.text,
+            reasoning_content,
+            thinking_blocks: fields.thinking_blocks,
+            outcome,
+        }
+    };
+    publisher.durable(payload).await?;
+    if let Some(usage) = fields.usage {
+        publisher
+            .durable(DurableEventPayload::TokenUsageRecorded {
+                usage,
+                model_context_window,
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 pub(crate) struct StreamOutcome {
@@ -159,7 +212,7 @@ pub(crate) async fn consume_llm_stream(
                     };
                     if let Err(error) = consumer
                         .response
-                        .settle(publisher, failed, model_context_window)
+                        .settle_take(publisher, failed, model_context_window)
                         .await
                     {
                         tracing::warn!(%error, "could not settle retried model attempt");

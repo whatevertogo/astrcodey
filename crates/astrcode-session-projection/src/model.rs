@@ -1,6 +1,6 @@
 //! Session read model 的根组合、身份、统计与跨子投影查询。
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use astrcode_core::{
     config::SessionModelOverride,
@@ -25,7 +25,7 @@ use crate::{
 pub struct SessionReadModel {
     pub identity: SessionIdentity,
     pub stats: SessionEventStats,
-    pub system_prompt: SessionSystemPrompt,
+    pub system_prompt: Arc<SessionSystemPrompt>,
     pub model_context: SessionModelContext,
     pub presentation: SessionPresentation,
     pub execution: SessionExecutionState,
@@ -73,12 +73,12 @@ impl SessionReadModel {
                 last_seq: 0,
                 event_count: 1,
             },
-            system_prompt: SessionSystemPrompt {
+            system_prompt: Arc::new(SessionSystemPrompt {
                 text: started.initial_system_prompt.text.clone(),
                 extra: started.initial_system_prompt.extra_system_prompt.clone(),
                 fingerprint: started.initial_system_prompt.fingerprint.clone(),
                 source: started.initial_system_prompt.source,
-            },
+            }),
             model_context: SessionModelContext::default(),
             presentation: SessionPresentation::default(),
             execution: SessionExecutionState::default(),

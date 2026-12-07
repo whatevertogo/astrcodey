@@ -10,7 +10,8 @@ pub use super::host::llm::{
     HostLlmContent as SessionInspectContent, HostLlmMessage as SessionInspectMessage,
 };
 use crate::wire::{
-    host::deserialize_non_empty_string,
+    host::{deserialize_non_empty_string, validate_non_empty_string},
+    operation::ValidateHostRequest,
     session::{
         SessionLifecycleStateDto, SessionMessageOriginDto, SessionPhaseDto, SessionToolSelectionDto,
     },
@@ -21,6 +22,12 @@ use crate::wire::{
 pub struct HostSessionInspectRequest {
     #[serde(deserialize_with = "deserialize_non_empty_session_id")]
     pub session_id: String,
+}
+
+impl ValidateHostRequest for HostSessionInspectRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_non_empty_string(&self.session_id, "session_id")
+    }
 }
 
 fn deserialize_non_empty_session_id<'de, D>(deserializer: D) -> Result<String, D::Error>

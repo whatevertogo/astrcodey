@@ -44,8 +44,9 @@ impl ReadToolInlinePayload {
         serde_json::to_string(self)
     }
 
-    /// 从 tool result content 解析内联 base64 图片；非内联图片或字段无效时返回 `None`。
-    pub fn parse_image(content: &str) -> Option<(String, String)> {
+    /// 从 tool result content 解析内联 base64 图片（零拷贝借用）；非内联图片或字段无效时返回
+    /// `None`。
+    pub fn parse_image_borrowed(content: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
         let trimmed = content.trim_start();
         if !trimmed.starts_with('{')
             || !trimmed.contains("\"image\"")
@@ -53,13 +54,20 @@ impl ReadToolInlinePayload {
         {
             return None;
         }
-        match serde_json::from_str(trimmed).ok()? {
-            Self::Image {
-                media_type,
-                source: InlineOrBlob::Inline(data),
-            } if !media_type.is_empty() && !data.is_empty() => Some((data, media_type)),
+        let probe = serde_json::from_str::<ImagePayloadProbe<'_>>(trimmed).ok()?;
+        if probe.kind != "image" || probe.media_type.is_empty() {
+            return None;
+        }
+        match probe.source {
+            InlineOrBlobProbe::Inline(data) if !data.is_empty() => Some((data, probe.media_type)),
             _ => None,
         }
+    }
+
+    /// 从 tool result content 解析内联 base64 图片；非内联图片或字段无效时返回 `None`。
+    pub fn parse_image(content: &str) -> Option<(String, String)> {
+        Self::parse_image_borrowed(content)
+            .map(|(data, media_type)| (data.into_owned(), media_type.into_owned()))
     }
 
     /// 从 tool result content 解析外置图片 blob 引用；返回 `(blob_ref, media_type)`。

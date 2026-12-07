@@ -25,11 +25,14 @@ use parking_lot::Mutex;
 
 #[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
 use self::db::FILE_NAME;
-use self::db::{ConfirmedSessionHead, DbOpError, QueryPageResult, SqliteTimelineDb};
+use self::db::{
+    ConfirmedSessionHead, DbOpError, QueryPageResult, RawTimelineEntry, SqliteTimelineDb,
+};
 use super::{
-    ConversationTimelineError, ConversationTimelinePage, ConversationTimelineReader, EVENT_CHUNK,
-    EventLogConversationTimeline, PageBudget, TimelineCursor, TimelineEntry, TimelinePosition,
-    hydrate_timeline_entries,
+    ConversationTimelineError, ConversationTimelinePage, ConversationTimelineRawPage,
+    ConversationTimelineReader, EVENT_CHUNK, EventLogConversationTimeline, PageBudget,
+    TimelineBlockJson, TimelineCursor, TimelineEntry, TimelinePosition,
+    hydrate_attachments_to_dtos, hydrate_timeline_entries,
 };
 
 /// 基于 SQLite WAL 的物化 [`ConversationTimelineReader`] 实现。
@@ -119,20 +122,28 @@ impl SqliteConversationTimeline {
         })
     }
 
-    async fn try_query_current_page(
+    async fn try_query_current<T, P, Q, F, Fut>(
         &self,
         session_id: &SessionId,
-        head: &ConfirmedSessionHead,
-        before_pos: Option<TimelinePosition>,
-        budget: PageBudget,
-    ) -> Result<PageHit, ConversationTimelineError> {
+        head: ConfirmedSessionHead,
+        query: Q,
+        finalize: F,
+    ) -> Result<PageHit<P>, ConversationTimelineError>
+    where
+        T: Send + 'static,
+        Q: FnOnce(
+                &SqliteTimelineDb,
+                &SessionId,
+                &ConfirmedSessionHead,
+            ) -> Result<QueryPageResult<T>, DbOpError>
+            + Send
+            + 'static,
+        F: FnOnce(Vec<T>, bool, bool) -> Fut,
+        Fut: std::future::Future<Output = P>,
+    {
         let db = Arc::clone(&self.db);
         let sid = session_id.clone();
-        let head = head.clone();
-        let query_result = tokio::task::spawn_blocking(move || {
-            db.query_page_if_current(&sid, &head, before_pos, budget)
-        })
-        .await;
+        let query_result = tokio::task::spawn_blocking(move || query(&db, &sid, &head)).await;
 
         match query_result {
             Ok(Ok(QueryPageResult::Ready {
@@ -140,14 +151,7 @@ impl SqliteConversationTimeline {
                 dropped_items,
                 align_to_turn_start,
             })) => Ok(PageHit::Ready(
-                finalize_timeline_page(
-                    session_id,
-                    self.events.as_ref(),
-                    entries,
-                    dropped_items,
-                    align_to_turn_start,
-                )
-                .await,
+                finalize(entries, dropped_items, align_to_turn_start).await,
             )),
             Ok(Ok(QueryPageResult::NeedsResync)) => Ok(PageHit::NeedsSync),
             Ok(Ok(QueryPageResult::InvalidCursor)) => Err(ConversationTimelineError::InvalidCursor),
@@ -156,6 +160,38 @@ impl SqliteConversationTimeline {
                 None => Ok(PageHit::Unavailable),
             },
             Err(_) => Ok(PageHit::Unavailable),
+        }
+    }
+
+    async fn load_or_sync<P, Q, QFut, Fb, FbFut>(
+        &self,
+        session_id: &SessionId,
+        mut try_query: Q,
+        fallback: Fb,
+    ) -> Result<P, ConversationTimelineError>
+    where
+        Q: FnMut(ConfirmedSessionHead) -> QFut,
+        QFut: std::future::Future<Output = Result<PageHit<P>, ConversationTimelineError>>,
+        Fb: FnOnce() -> FbFut,
+        FbFut: std::future::Future<Output = Result<P, ConversationTimelineError>>,
+    {
+        let head = self.load_confirmed_head(session_id).await?;
+
+        // 稳态快速路径：单次 spawn_blocking 内经只读 WAL 连接校验水印并读页，不获取 sync_lane。
+        match try_query(head.clone()).await? {
+            PageHit::Ready(page) => return Ok(page),
+            PageHit::Unavailable => return fallback().await,
+            PageHit::NeedsSync => {},
+        }
+
+        // 冷会话或有新确认事件：按 session 串行追平后再读页。
+        if !self.sync_session(session_id, &head).await? {
+            return fallback().await;
+        }
+
+        match try_query(head).await? {
+            PageHit::Ready(page) => Ok(page),
+            PageHit::NeedsSync | PageHit::Unavailable => fallback().await,
         }
     }
 
@@ -253,8 +289,8 @@ impl DbOpError {
     }
 }
 
-enum PageHit {
-    Ready(ConversationTimelinePage),
+enum PageHit<T> {
+    Ready(T),
     NeedsSync,
     Unavailable,
 }
@@ -268,34 +304,59 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
         budget: PageBudget,
     ) -> Result<ConversationTimelinePage, ConversationTimelineError> {
         let before_pos = before.map(|cursor| cursor.position);
-        let head = self.load_confirmed_head(session_id).await?;
-
-        // 稳态快速路径：单次 spawn_blocking 内经只读 WAL 连接校验水印并读页，不获取 sync_lane。
-        match self
-            .try_query_current_page(session_id, &head, before_pos, budget)
-            .await?
-        {
-            PageHit::Ready(page) => return Ok(page),
-            PageHit::Unavailable => {
-                return self.fallback.page_before(session_id, before, budget).await;
+        self.load_or_sync(
+            session_id,
+            |head| {
+                self.try_query_current(
+                    session_id,
+                    head,
+                    move |db, sid, head| db.query_page_if_current(sid, head, before_pos, budget),
+                    |entries, dropped_items, align_to_turn_start| {
+                        finalize_timeline_page(
+                            session_id,
+                            self.events.as_ref(),
+                            entries,
+                            dropped_items,
+                            align_to_turn_start,
+                        )
+                    },
+                )
             },
-            PageHit::NeedsSync => {},
-        }
+            || self.fallback.page_before(session_id, before, budget),
+        )
+        .await
+    }
 
-        // 冷会话或有新确认事件：按 session 串行追平后再读页。
-        if !self.sync_session(session_id, &head).await? {
-            return self.fallback.page_before(session_id, before, budget).await;
-        }
-
-        match self
-            .try_query_current_page(session_id, &head, before_pos, budget)
-            .await?
-        {
-            PageHit::Ready(page) => Ok(page),
-            PageHit::NeedsSync | PageHit::Unavailable => {
-                self.fallback.page_before(session_id, before, budget).await
+    async fn page_before_raw(
+        &self,
+        session_id: &SessionId,
+        before: Option<&TimelineCursor>,
+        budget: PageBudget,
+    ) -> Result<ConversationTimelineRawPage, ConversationTimelineError> {
+        let before_pos = before.map(|cursor| cursor.position);
+        self.load_or_sync(
+            session_id,
+            |head| {
+                self.try_query_current(
+                    session_id,
+                    head,
+                    move |db, sid, head| {
+                        db.query_raw_page_if_current(sid, head, before_pos, budget)
+                    },
+                    |entries, dropped_items, align_to_turn_start| {
+                        finalize_raw_timeline_page(
+                            session_id,
+                            self.events.as_ref(),
+                            entries,
+                            dropped_items,
+                            align_to_turn_start,
+                        )
+                    },
+                )
             },
-        }
+            || self.fallback.page_before_raw(session_id, before, budget),
+        )
+        .await
     }
 
     async fn invalidate_session(&self, session_id: &SessionId) {
@@ -309,18 +370,29 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
     }
 }
 
-async fn finalize_timeline_page(
-    session_id: &SessionId,
-    store: &dyn astrcode_storage::SessionBlobStore,
-    mut entries: Vec<TimelineEntry>,
+#[derive(serde::Deserialize)]
+struct BlockKindOnly<'a> {
+    kind: &'a str,
+}
+
+fn is_user_block_json(block: &TimelineBlockJson) -> bool {
+    match block {
+        TimelineBlockJson::Parsed(dto) => matches!(dto, ConversationBlockDto::User { .. }),
+        TimelineBlockJson::Raw(raw) => {
+            serde_json::from_str::<BlockKindOnly<'_>>(raw.get()).is_ok_and(|tag| tag.kind == "user")
+        },
+    }
+}
+
+fn align_turn_and_cursor<T>(
+    entries: &mut Vec<T>,
     dropped_items: bool,
     align_to_turn_start: bool,
-) -> ConversationTimelinePage {
+    is_user: impl Fn(&T) -> bool,
+    position: impl Fn(&T) -> TimelinePosition,
+) -> (Option<TimelineCursor>, bool) {
     let turn_start = if align_to_turn_start {
-        entries
-            .iter()
-            .position(|entry| matches!(entry.block, ConversationBlockDto::User { .. }))
-            .filter(|index| *index > 0)
+        entries.iter().position(is_user).filter(|index| *index > 0)
     } else {
         None
     };
@@ -332,9 +404,55 @@ async fn finalize_timeline_page(
         .then(|| {
             entries
                 .first()
-                .map(|entry| TimelineCursor::from_position(entry.position))
+                .map(|entry| TimelineCursor::from_position(position(entry)))
         })
         .flatten();
+    (older_cursor, has_older)
+}
+
+async fn finalize_raw_timeline_page(
+    session_id: &SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    mut entries: Vec<RawTimelineEntry>,
+    dropped_items: bool,
+    align_to_turn_start: bool,
+) -> ConversationTimelineRawPage {
+    let (older_cursor, has_older) = align_turn_and_cursor(
+        &mut entries,
+        dropped_items,
+        align_to_turn_start,
+        |entry| is_user_block_json(&entry.block),
+        |entry| entry.position,
+    );
+    for entry in &mut entries {
+        if let Some(raw) = entry.raw_attachments.take()
+            && let TimelineBlockJson::Parsed(ConversationBlockDto::User { attachments, .. }) =
+                &mut entry.block
+        {
+            *attachments = hydrate_attachments_to_dtos(session_id, store, &raw).await;
+        }
+    }
+    ConversationTimelineRawPage {
+        items: entries.into_iter().map(|entry| entry.block).collect(),
+        older_cursor,
+        has_older,
+    }
+}
+
+async fn finalize_timeline_page(
+    session_id: &SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    mut entries: Vec<TimelineEntry>,
+    dropped_items: bool,
+    align_to_turn_start: bool,
+) -> ConversationTimelinePage {
+    let (older_cursor, has_older) = align_turn_and_cursor(
+        &mut entries,
+        dropped_items,
+        align_to_turn_start,
+        |entry| matches!(entry.block, ConversationBlockDto::User { .. }),
+        |entry| entry.position,
+    );
     hydrate_timeline_entries(session_id, store, &mut entries).await;
     ConversationTimelinePage {
         items: entries.into_iter().map(|entry| entry.block).collect(),

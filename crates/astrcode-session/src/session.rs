@@ -20,8 +20,8 @@ use astrcode_storage::{
 };
 
 use crate::{
-    SessionEventPublishError, session_error::SessionError, session_runtime::SessionRuntimeState,
-    session_runtime_services::SessionRuntimeServices,
+    SessionEventPublishError, StoredEventReceipt, session_error::SessionError,
+    session_runtime::SessionRuntimeState, session_runtime_services::SessionRuntimeServices,
     turn_context::hook_call_context_for_read_model,
 };
 
@@ -217,7 +217,7 @@ impl Session {
         &self,
         turn_id: Option<&TurnId>,
         payload: DurableEventPayload,
-    ) -> Result<astrcode_core::event::StoredEvent, SessionError> {
+    ) -> Result<StoredEventReceipt, SessionError> {
         let event = DurableEvent::new(self.id().clone(), turn_id.cloned(), payload);
         Ok(self
             .runtime
@@ -230,7 +230,7 @@ impl Session {
         &self,
         turn_id: Option<&TurnId>,
         payload: DurableEventPayload,
-    ) -> Result<astrcode_core::event::StoredEvent, SessionError> {
+    ) -> Result<StoredEventReceipt, SessionError> {
         let event = DurableEvent::new(self.id().clone(), turn_id.cloned(), payload);
         Ok(self
             .runtime

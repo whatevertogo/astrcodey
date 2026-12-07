@@ -90,9 +90,23 @@ fn existing_blob_matches(path: &Path, expected_blob_id: &str, expected_byte_len:
 }
 
 fn existing_blob_digest_matches(path: &Path, expected_blob_id: &str) -> bool {
-    fs::read(path)
-        .ok()
-        .is_some_and(|existing| blob_id_for_bytes(&existing) == expected_blob_id)
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buf[..read]),
+            Err(_) => return false,
+        }
+    }
+    let actual_id = format!(
+        "{BLOB_ID_PREFIX}{}",
+        astrcode_core::types::encode_lower_hex(&hasher.finalize())
+    );
+    actual_id == expected_blob_id
 }
 
 /// Read and verify one content-addressed blob from `<canonical_session_dir>/blobs/<blob_id>`.
@@ -129,7 +143,13 @@ pub(crate) fn read_session_blob_file(
     }
 
     let file = File::open(&canonical_path)?;
-    let mut bytes = Vec::new();
+    let capacity = file
+        .metadata()
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .map(|len| len.min(MAX_SESSION_BLOB_BYTES))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     file.take((MAX_SESSION_BLOB_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_SESSION_BLOB_BYTES {

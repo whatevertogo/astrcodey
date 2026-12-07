@@ -17,7 +17,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// 进程内运行时通知流中的元素。
 #[derive(Debug, Clone)]
 pub(crate) enum RuntimeStreamEvent {
-    Notification(RuntimeNotification),
+    Notification(Arc<RuntimeNotification>),
     BootstrapError(String),
 }
 
@@ -276,15 +276,18 @@ mod tests {
         let payload = DurableEventPayload::TurnStarted;
         let durable = DurableEvent::session(session_id.clone(), payload);
         let event = Arc::new(Event::from(StoredEvent::new(1, durable)));
-        tx.send(RuntimeStreamEvent::Notification(
+        tx.send(RuntimeStreamEvent::Notification(Arc::new(
             RuntimeNotification::Event(event),
-        ))
+        )))
         .unwrap();
 
         let received = stream.recv().await.unwrap();
         match received {
-            RuntimeStreamEvent::Notification(RuntimeNotification::Event(e)) => {
-                assert_eq!(e.session_id, session_id);
+            RuntimeStreamEvent::Notification(notification) => match notification.as_ref() {
+                RuntimeNotification::Event(e) => {
+                    assert_eq!(e.session_id, session_id);
+                },
+                _ => panic!("expected Event notification"),
             },
             _ => panic!("expected Event notification"),
         }
@@ -305,8 +308,9 @@ mod tests {
         let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(2);
         let mut stream = NotificationStream::new(rx);
 
-        let notification =
-            RuntimeStreamEvent::Notification(RuntimeNotification::ExtensionRegistryChanged);
+        let notification = RuntimeStreamEvent::Notification(Arc::new(
+            RuntimeNotification::ExtensionRegistryChanged,
+        ));
         tx.send(notification.clone()).unwrap();
         tx.send(notification).unwrap();
         drop(tx);
@@ -324,8 +328,9 @@ mod tests {
         let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(1);
         let mut stream = NotificationStream::new(rx);
 
-        let notification =
-            RuntimeStreamEvent::Notification(RuntimeNotification::ExtensionRegistryChanged);
+        let notification = RuntimeStreamEvent::Notification(Arc::new(
+            RuntimeNotification::ExtensionRegistryChanged,
+        ));
         tx.send(notification.clone()).unwrap();
         tx.send(notification).unwrap();
 
@@ -341,8 +346,9 @@ mod tests {
         let (tx, rx) = broadcast::channel::<RuntimeStreamEvent>(1);
         let mut stream = NotificationStream::new(rx);
 
-        let notification =
-            RuntimeStreamEvent::Notification(RuntimeNotification::ExtensionRegistryChanged);
+        let notification = RuntimeStreamEvent::Notification(Arc::new(
+            RuntimeNotification::ExtensionRegistryChanged,
+        ));
         tx.send(notification.clone()).unwrap();
         tx.send(notification).unwrap();
 

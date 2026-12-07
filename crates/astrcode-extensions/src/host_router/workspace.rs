@@ -20,14 +20,14 @@ use astrcode_extension_sdk::{
         HOST_WORKSPACE_GREP_DEFAULT_MAX_LINE_CHARS, HOST_WORKSPACE_GREP_DEFAULT_MAX_MATCHES,
         HOST_WORKSPACE_LIST_DEFAULT_LIMIT, HOST_WORKSPACE_MAX_DIFF_BYTES,
         HOST_WORKSPACE_MAX_FILE_BYTES, HOST_WORKSPACE_MAX_IMAGE_BYTES,
-        HOST_WORKSPACE_MAX_TEXT_OUTPUT_BYTES, HostOperation, HostWorkspaceApplyPatchRequest,
-        HostWorkspaceEditOutput, HostWorkspaceEditRequest, HostWorkspaceGlobOutput,
-        HostWorkspaceGlobRequest, HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry,
-        HostWorkspaceGrepMode, HostWorkspaceGrepOutput, HostWorkspaceGrepRequest,
-        HostWorkspaceListEntry, HostWorkspaceListOutput, HostWorkspaceListRequest,
-        HostWorkspaceReadOutput, HostWorkspaceReadRequest, HostWorkspaceTextChange,
-        HostWorkspaceTextEdit, HostWorkspaceWriteOutput, HostWorkspaceWriteRequest,
-        analyze_unified_diff_paths, internal::HostOperationGroup,
+        HOST_WORKSPACE_MAX_TEXT_OUTPUT_BYTES, HostOperation, HostWorkspaceEditOutput,
+        HostWorkspaceEditRequest, HostWorkspaceGlobOutput, HostWorkspaceGlobRequest,
+        HostWorkspaceGrepContextLine, HostWorkspaceGrepEntry, HostWorkspaceGrepMode,
+        HostWorkspaceGrepOutput, HostWorkspaceGrepRequest, HostWorkspaceListEntry,
+        HostWorkspaceListOutput, HostWorkspaceListRequest, HostWorkspaceReadOutput,
+        HostWorkspaceReadRequest, HostWorkspaceTextChange, HostWorkspaceTextEdit,
+        HostWorkspaceWriteOutput, HostWorkspaceWriteRequest, analyze_unified_diff_paths,
+        internal::{HostOperationGroup, operations},
     },
     hostpaths::write_file_atomic_bytes,
     wire::{ErrorPayload, WireErrorCode},
@@ -36,19 +36,16 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use globset::{Glob, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder};
 use regex::{Regex, RegexBuilder};
-use serde::Serialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
 use super::{
-    InvokeContext, backend_unavailable, enforce_resource_lease, invalid_group_operation, io_error,
-    parse_owned_wire_request,
+    HostPayload, InvokeContext, backend_unavailable, enforce_resource_lease, io_error,
     path::{
         canonicalize_host_path, canonicalize_workspace_path, validate_absolute_path_components,
         validate_relative_path_components,
     },
-    run_blocking_io, run_blocking_io_to_completion, serialize_wire_response,
+    route_ops, run_blocking_io, run_blocking_io_to_completion,
 };
 
 const MAX_WALK_ENTRIES: usize = 5_000;
@@ -79,9 +76,9 @@ impl WorkspaceGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: Value,
+        input: HostPayload,
         context: &InvokeContext,
-    ) -> Result<Value, ErrorPayload> {
+    ) -> Result<HostPayload, ErrorPayload> {
         let root = self.root(context.working_dir.as_deref())?.to_owned();
         // 敏感路径绕过只随已批准的 resource lease 生效,且必须显式声明
         // workspace_sensitive_paths capability。
@@ -92,12 +89,13 @@ impl WorkspaceGroup {
         let check_lease = |accesses: &[ResourceAccess]| -> Result<(), ErrorPayload> {
             enforce_resource_lease(operation, context, accesses)
         };
-        let workspace_path = |path: &str| PathBuf::from(&root).join(path);
+        let workspace_path = |base: &str, path: &str| PathBuf::from(base).join(path);
 
-        match operation {
-            HostOperation::WorkspaceApplyPatch => {
-                let request: HostWorkspaceApplyPatchRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
+        route_ops!(
+            operation,
+            input,
+            HostOperationGroup::Workspace,
+            WorkspaceApplyPatch => operations::WorkspaceApplyPatch => |request| async move {
                 if context.resource_lease.is_some() {
                     let paths = analyze_unified_diff_paths(&request.patch).map_err(|error| {
                         ErrorPayload::new(WireErrorCode::InvalidInput, error.to_string())
@@ -106,7 +104,7 @@ impl WorkspaceGroup {
                         .into_iter()
                         .flat_map(|paths| [paths.old_path, paths.new_path])
                         .flatten()
-                        .map(|path| ResourceAccess::read_write_file(workspace_path(&path)))
+                        .map(|path| ResourceAccess::read_write_file(workspace_path(&root, &path)))
                         .collect::<Vec<_>>();
                     check_lease(&accesses)?;
                 }
@@ -129,10 +127,8 @@ impl WorkspaceGroup {
                 )
                 .await
             },
-            HostOperation::WorkspaceRead => {
-                let request: HostWorkspaceReadRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
-                check_lease(&[ResourceAccess::read_file(workspace_path(&request.path))])?;
+            WorkspaceRead => operations::WorkspaceRead => |request| async move {
+                check_lease(&[ResourceAccess::read_file(workspace_path(&root, &request.path))])?;
                 let observations = context.file_observation_store.clone();
                 run_workspace_request(operation, request, root, move |root, request, name| {
                     read_with_access(
@@ -145,11 +141,9 @@ impl WorkspaceGroup {
                 })
                 .await
             },
-            HostOperation::WorkspaceList => {
-                let request: HostWorkspaceListRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
+            WorkspaceList => operations::WorkspaceList => |request| async move {
                 check_lease(&[ResourceAccess::search_file(
-                    workspace_path(&request.path),
+                    workspace_path(&root, &request.path),
                     true,
                 )])?;
                 run_workspace_request(operation, request, root, move |root, request, name| {
@@ -157,11 +151,9 @@ impl WorkspaceGroup {
                 })
                 .await
             },
-            HostOperation::WorkspaceGrep => {
-                let request: HostWorkspaceGrepRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
+            WorkspaceGrep => operations::WorkspaceGrep => |request| async move {
                 check_lease(&[ResourceAccess::search_file(
-                    workspace_path(request.path.as_deref().unwrap_or(".")),
+                    workspace_path(&root, request.path.as_deref().unwrap_or(".")),
                     true,
                 )])?;
                 run_workspace_request(operation, request, root, move |root, request, name| {
@@ -169,11 +161,9 @@ impl WorkspaceGroup {
                 })
                 .await
             },
-            HostOperation::WorkspaceGlob => {
-                let request: HostWorkspaceGlobRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
+            WorkspaceGlob => operations::WorkspaceGlob => |request| async move {
                 check_lease(&[ResourceAccess::search_file(
-                    workspace_path(request.root.as_deref().unwrap_or(".")),
+                    workspace_path(&root, request.root.as_deref().unwrap_or(".")),
                     true,
                 )])?;
                 run_workspace_request(operation, request, root, move |root, request, name| {
@@ -181,10 +171,8 @@ impl WorkspaceGroup {
                 })
                 .await
             },
-            HostOperation::WorkspaceWrite => {
-                let request: HostWorkspaceWriteRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
-                check_lease(&[ResourceAccess::write_file(workspace_path(&request.path))])?;
+            WorkspaceWrite => operations::WorkspaceWrite => |request| async move {
+                check_lease(&[ResourceAccess::write_file(workspace_path(&root, &request.path))])?;
                 let observations = context.file_observation_store.clone();
                 run_persistent_workspace_request(
                     context.tasks.as_ref(),
@@ -204,10 +192,9 @@ impl WorkspaceGroup {
                 )
                 .await
             },
-            HostOperation::WorkspaceEdit => {
-                let request: HostWorkspaceEditRequest =
-                    parse_owned_wire_request(input, operation.wire_name())?;
+            WorkspaceEdit => operations::WorkspaceEdit => |request| async move {
                 check_lease(&[ResourceAccess::read_write_file(workspace_path(
+                    &root,
                     &request.path,
                 ))])?;
                 let observations = context.file_observation_store.clone();
@@ -229,11 +216,7 @@ impl WorkspaceGroup {
                 )
                 .await
             },
-            _ => Err(invalid_group_operation(
-                operation,
-                HostOperationGroup::Workspace,
-            )),
-        }
+        )
     }
 
     pub(super) fn has_root(&self, working_dir: Option<&str>) -> bool {
@@ -252,14 +235,13 @@ async fn run_workspace_request<Request, Output>(
     request: Request,
     root: String,
     handler: impl FnOnce(&str, Request, &'static str) -> Result<Output, ErrorPayload> + Send + 'static,
-) -> Result<Value, ErrorPayload>
+) -> Result<Output, ErrorPayload>
 where
     Request: Send + 'static,
-    Output: Serialize + Send + 'static,
+    Output: Send + 'static,
 {
     let name = operation.wire_name();
-    let output = run_blocking_io(move || handler(&root, request, name)).await?;
-    serialize_wire_response(output, name)
+    run_blocking_io(move || handler(&root, request, name)).await
 }
 
 async fn run_persistent_workspace_request<Request, Output, F>(
@@ -269,17 +251,14 @@ async fn run_persistent_workspace_request<Request, Output, F>(
     request: Request,
     root: String,
     handler: F,
-) -> Result<Value, ErrorPayload>
+) -> Result<Output, ErrorPayload>
 where
     Request: Send + 'static,
-    Output: Serialize + Send + 'static,
+    Output: Send + 'static,
     F: FnOnce(&str, Request, &'static str) -> Result<Output, ErrorPayload> + Send + 'static,
 {
     let wire_name = operation.wire_name();
-    let output =
-        run_blocking_io_to_completion(tasks, name, move || handler(&root, request, wire_name))
-            .await?;
-    serialize_wire_response(output, wire_name)
+    run_blocking_io_to_completion(tasks, name, move || handler(&root, request, wire_name)).await
 }
 
 fn read_with_access(
@@ -533,6 +512,16 @@ fn line_too_large(line_index: usize, max_output_bytes: usize) -> ErrorPayload {
 }
 
 fn validate_utf8_chunk(incomplete: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    if incomplete.is_empty() {
+        return match std::str::from_utf8(chunk) {
+            Ok(_) => true,
+            Err(error) if error.error_len().is_none() => {
+                incomplete.extend_from_slice(&chunk[error.valid_up_to()..]);
+                true
+            },
+            Err(_) => false,
+        };
+    }
     incomplete.extend_from_slice(chunk);
     match std::str::from_utf8(incomplete) {
         Ok(_) => {
@@ -540,8 +529,10 @@ fn validate_utf8_chunk(incomplete: &mut Vec<u8>, chunk: &[u8]) -> bool {
             true
         },
         Err(error) if error.error_len().is_none() => {
-            let tail = incomplete.split_off(error.valid_up_to());
-            *incomplete = tail;
+            let valid = error.valid_up_to();
+            if valid > 0 {
+                incomplete.drain(..valid);
+            }
             true
         },
         Err(_) => false,
@@ -814,58 +805,132 @@ fn grep_file_entries(
     request: &HostWorkspaceGrepRequest,
     max_line_chars: usize,
 ) -> Vec<HostWorkspaceGrepEntry> {
-    let lines = content.lines().collect::<Vec<_>>();
-    let matching_lines = if request.multiline {
-        multiline_matches(content, regex)
-    } else {
-        lines
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| regex.is_match(line).then_some((index, index)))
-            .collect()
-    };
-    if matching_lines.is_empty() {
-        return Vec::new();
+    if request.multiline {
+        if !regex.is_match(content) {
+            return Vec::new();
+        }
+        return match request.mode {
+            HostWorkspaceGrepMode::FilesWithMatches => {
+                vec![HostWorkspaceGrepEntry::File { path: path.into() }]
+            },
+            HostWorkspaceGrepMode::Count => {
+                let matching_lines = multiline_matches(content, regex);
+                vec![HostWorkspaceGrepEntry::Count {
+                    path: path.into(),
+                    count: matching_lines.len(),
+                }]
+            },
+            HostWorkspaceGrepMode::Content => {
+                let matching_lines = multiline_matches(content, regex);
+                let lines = content.lines().collect::<Vec<_>>();
+                matching_lines
+                    .into_iter()
+                    .map(|(start, end)| {
+                        let matched = lines
+                            .get(start..=end.min(lines.len().saturating_sub(1)))
+                            .unwrap_or_default()
+                            .join("\n");
+                        let (line, line_truncated) = truncate_chars(&matched, max_line_chars);
+                        HostWorkspaceGrepEntry::Content {
+                            path: path.into(),
+                            line_number: start + 1,
+                            line,
+                            line_truncated,
+                            before_context: context_lines(
+                                &lines,
+                                start.saturating_sub(request.before_context),
+                                start,
+                                max_line_chars,
+                            ),
+                            after_context: context_lines(
+                                &lines,
+                                (end + 1).min(lines.len()),
+                                (end + 1)
+                                    .saturating_add(request.after_context)
+                                    .min(lines.len()),
+                                max_line_chars,
+                            ),
+                        }
+                    })
+                    .collect()
+            },
+        };
     }
 
     match request.mode {
         HostWorkspaceGrepMode::FilesWithMatches => {
-            vec![HostWorkspaceGrepEntry::File { path: path.into() }]
+            if content.lines().any(|line| regex.is_match(line)) {
+                vec![HostWorkspaceGrepEntry::File { path: path.into() }]
+            } else {
+                Vec::new()
+            }
         },
-        HostWorkspaceGrepMode::Count => vec![HostWorkspaceGrepEntry::Count {
-            path: path.into(),
-            count: matching_lines.len(),
-        }],
-        HostWorkspaceGrepMode::Content => matching_lines
-            .into_iter()
-            .map(|(start, end)| {
-                let matched = lines
-                    .get(start..=end.min(lines.len().saturating_sub(1)))
-                    .unwrap_or_default()
-                    .join("\n");
-                let (line, line_truncated) = truncate_chars(&matched, max_line_chars);
-                HostWorkspaceGrepEntry::Content {
+        HostWorkspaceGrepMode::Count => {
+            let count = content.lines().filter(|line| regex.is_match(line)).count();
+            if count == 0 {
+                Vec::new()
+            } else {
+                vec![HostWorkspaceGrepEntry::Count {
                     path: path.into(),
-                    line_number: start + 1,
-                    line,
-                    line_truncated,
-                    before_context: context_lines(
-                        &lines,
-                        start.saturating_sub(request.before_context),
-                        start,
-                        max_line_chars,
-                    ),
-                    after_context: context_lines(
-                        &lines,
-                        (end + 1).min(lines.len()),
-                        (end + 1)
-                            .saturating_add(request.after_context)
-                            .min(lines.len()),
-                        max_line_chars,
-                    ),
-                }
-            })
-            .collect(),
+                    count,
+                }]
+            }
+        },
+        HostWorkspaceGrepMode::Content => {
+            if request.before_context == 0 && request.after_context == 0 {
+                return content
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| regex.is_match(line))
+                    .map(|(index, line)| {
+                        let (line, line_truncated) = truncate_chars(line, max_line_chars);
+                        HostWorkspaceGrepEntry::Content {
+                            path: path.into(),
+                            line_number: index + 1,
+                            line,
+                            line_truncated,
+                            before_context: Vec::new(),
+                            after_context: Vec::new(),
+                        }
+                    })
+                    .collect();
+            }
+            let matching_indices: Vec<usize> = content
+                .lines()
+                .enumerate()
+                .filter_map(|(index, line)| regex.is_match(line).then_some(index))
+                .collect();
+            if matching_indices.is_empty() {
+                return Vec::new();
+            }
+            let lines = content.lines().collect::<Vec<_>>();
+            matching_indices
+                .into_iter()
+                .map(|index| {
+                    let (line, line_truncated) = truncate_chars(lines[index], max_line_chars);
+                    HostWorkspaceGrepEntry::Content {
+                        path: path.into(),
+                        line_number: index + 1,
+                        line,
+                        line_truncated,
+                        before_context: context_lines(
+                            &lines,
+                            index.saturating_sub(request.before_context),
+                            index,
+                            max_line_chars,
+                        ),
+                        after_context: context_lines(
+                            &lines,
+                            (index + 1).min(lines.len()),
+                            (index + 1)
+                                .saturating_add(request.after_context)
+                                .min(lines.len()),
+                            max_line_chars,
+                        ),
+                    }
+                })
+                .collect()
+        },
     }
 }
 

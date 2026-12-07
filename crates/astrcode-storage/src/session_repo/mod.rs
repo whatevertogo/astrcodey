@@ -145,6 +145,8 @@ impl CatalogSyncState {
     }
 }
 
+type ColdSummaryEntry = (PathBuf, LogStamp, Arc<SessionSummary>);
+
 /// 基于文件系统的会话仓库。
 ///
 /// 管理按项目组织的会话事件日志，目录结构为：
@@ -157,7 +159,7 @@ pub struct FileSystemSessionRepository {
     /// 已打开的会话元数据缓存，按会话 ID 索引
     sessions: RwLock<HashMap<SessionId, Arc<SessionMeta>>>,
     /// 冷会话摘要内存缓存:按会话 ID 缓存目录、日志印记与摘要,避免列表重复查询。
-    cold_summaries: RwLock<HashMap<SessionId, (PathBuf, LogStamp, SessionSummary)>>,
+    cold_summaries: RwLock<HashMap<SessionId, ColdSummaryEntry>>,
     /// 冷打开与删除/回收按会话串行，避免重复磁盘恢复或删除窗口期重开目录。
     /// 条目按本会话数有界,不主动回收。
     open_lanes: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,

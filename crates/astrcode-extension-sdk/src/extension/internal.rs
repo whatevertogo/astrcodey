@@ -245,7 +245,7 @@ pub fn tool_context(
     call_id: Option<String>,
     arguments: serde_json::Value,
     model_id: Option<String>,
-    available_tools: Vec<ToolDefinition>,
+    available_tools: impl Into<std::sync::Arc<[ToolDefinition]>>,
 ) -> ToolContext {
     ToolContext::from_runtime(
         super::SessionCallContext::from_runtime(call, session_id, turn_id),

@@ -38,8 +38,8 @@ pub(crate) struct CompactionPipeline<'a> {
     pub extension_runner: &'a dyn astrcode_core::runtime_ports::TurnHooks,
     pub hook_call: RuntimeHookCallContext,
     pub pre_hook_messages: Vec<Arc<LlmMessage>>,
-    pub tools: &'a [ToolDefinition],
-    pub deferred_catalog: &'a [ToolDefinition],
+    pub tools: Arc<[ToolDefinition]>,
+    pub deferred_catalog: Arc<[ToolDefinition]>,
     pub strategy: CompactStrategy,
     /// 覆盖本次压缩保留的最近 turn 数（仅用于 reactive PTL 升级到全量压缩，不改变落盘策略）。
     pub keep_recent_turns_override: Option<usize>,
@@ -243,8 +243,8 @@ impl CompactionPipeline<'_> {
                         Some(self.session.clone()),
                         Arc::clone(&self.llm),
                         compact_request,
-                        self.tools.to_vec(),
-                        self.deferred_catalog.to_vec(),
+                        Arc::clone(&self.tools),
+                        Arc::clone(&self.deferred_catalog),
                         max_output_tokens,
                         cancel_for_llm.clone(),
                     )
@@ -352,7 +352,7 @@ impl CompactionPipeline<'_> {
                         model_selection,
                         &self.llm,
                         snapshot.request_messages(snapshot.messages.clone()),
-                        self.tools,
+                        &self.tools,
                         "compact_pre_tokens",
                         cancellation,
                     )
@@ -365,7 +365,7 @@ impl CompactionPipeline<'_> {
             model_selection,
             &self.llm,
             snapshot.request_messages(compacted_messages),
-            self.tools,
+            &self.tools,
             "compact_post_tokens",
             cancellation,
         );
@@ -384,7 +384,7 @@ pub(crate) async fn try_provider_input_tokens(
     model_selection: &ModelSelection,
     llm: &Arc<dyn LlmProvider>,
     messages: Vec<Arc<LlmMessage>>,
-    tools: &[ToolDefinition],
+    tools: &Arc<[ToolDefinition]>,
     stage: &'static str,
     cancellation: &CancellationToken,
 ) -> Option<usize> {
@@ -412,7 +412,7 @@ pub(crate) async fn try_provider_input_tokens(
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return None,
-        result = llm.count_input_tokens(messages, tools.to_vec()) => result,
+        result = llm.count_input_tokens(messages, Arc::clone(tools)) => result,
     };
     match result {
         Ok(count) => match usize::try_from(count.input_tokens) {
@@ -500,8 +500,8 @@ async fn request_compact_summary(
     session: Option<Session>,
     llm: Arc<dyn LlmProvider>,
     compact_request: CompactLlmRequest,
-    tools: Vec<ToolDefinition>,
-    deferred_catalog: Vec<ToolDefinition>,
+    tools: Arc<[ToolDefinition]>,
+    deferred_catalog: Arc<[ToolDefinition]>,
     max_output_tokens: usize,
     cancellation: CancellationToken,
 ) -> Result<String, CompactError> {
@@ -519,7 +519,7 @@ async fn request_compact_summary(
             let (eager, deferred) = if llm.supports_native_deferred_tools() {
                 split_native_deferred_tools(&tools, &deferred_catalog, &messages)
             } else {
-                (tools, Vec::new())
+                (tools, Arc::from([]))
             };
             (
                 eager,
@@ -529,8 +529,8 @@ async fn request_compact_summary(
         },
         // PTL 降级路径已改写/裁剪前缀，不复用主对话缓存；省去工具 schema 腾出窗口空间。
         None => (
-            Vec::new(),
-            Vec::new(),
+            Arc::from([]),
+            Arc::from([]),
             llm::LlmCachePolicy::FullConversation,
         ),
     };

@@ -97,6 +97,10 @@ impl ToolResultCommit {
         &self.result
     }
 
+    pub(crate) fn into_result(self) -> ToolResult {
+        self.result
+    }
+
     pub(crate) fn artifact_state(&self) -> ToolResultArtifactState {
         self.artifact_state
     }

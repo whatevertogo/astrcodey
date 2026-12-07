@@ -9,6 +9,7 @@ use tokio::{
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_FRAME_HEADER_BYTES: usize = 32;
 
+#[cfg(test)]
 pub(crate) fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge {
@@ -19,6 +20,24 @@ pub(crate) fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     let mut frame = format!("{}\n", payload.len()).into_bytes();
     frame.extend_from_slice(payload);
     Ok(frame)
+}
+
+fn encode_frame_header(
+    size: usize,
+    buf: &mut [u8; MAX_FRAME_HEADER_BYTES],
+) -> Result<&[u8], FrameError> {
+    use std::io::Write;
+    if size > MAX_FRAME_BYTES {
+        return Err(FrameError::TooLarge {
+            size,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    let mut cursor = &mut buf[..];
+    let start_len = cursor.len();
+    writeln!(cursor, "{size}").map_err(|error| FrameError::InvalidHeader(error.to_string()))?;
+    let written = start_len - cursor.len();
+    Ok(&buf[..written])
 }
 
 pub(crate) fn parse_frame_header(header: &[u8]) -> Result<usize, FrameError> {
@@ -52,18 +71,20 @@ async fn read_frame_from<R>(reader: &mut R) -> Result<Vec<u8>, FrameError>
 where
     R: AsyncRead + Unpin + Send,
 {
-    let mut header = Vec::new();
+    let mut header = [0u8; MAX_FRAME_HEADER_BYTES];
+    let mut header_len = 0usize;
     loop {
         let byte = reader.read_u8().await?;
         if byte == b'\n' {
             break;
         }
-        if header.len() == MAX_FRAME_HEADER_BYTES {
+        if header_len == MAX_FRAME_HEADER_BYTES {
             return Err(FrameError::HeaderTooLong);
         }
-        header.push(byte);
+        header[header_len] = byte;
+        header_len += 1;
     }
-    let size = parse_frame_header(&header)?;
+    let size = parse_frame_header(&header[..header_len])?;
     let mut payload = vec![0; size];
     reader.read_exact(&mut payload).await?;
     Ok(payload)
@@ -73,7 +94,10 @@ async fn write_frame_to<W>(writer: &mut W, payload: &[u8]) -> Result<(), FrameEr
 where
     W: AsyncWrite + Unpin + Send,
 {
-    writer.write_all(&frame_payload(payload)?).await?;
+    let mut header_buf = [0u8; MAX_FRAME_HEADER_BYTES];
+    let header = encode_frame_header(payload.len(), &mut header_buf)?;
+    writer.write_all(header).await?;
+    writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
 }

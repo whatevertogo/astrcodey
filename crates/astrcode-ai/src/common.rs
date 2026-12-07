@@ -135,20 +135,47 @@ pub(crate) fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
 /// 纯增量；若直接 append 会导致前缀重复。本类型同时兼容两种格式：流被确认为纯增量后
 /// 跳过前缀比较（每片段 O(1)）；累积式 provider 保留前缀 diff——其 O(N²) 成本由
 /// 全文协议本身决定，无法在接收端消除。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TextDeltaAccumulator {
     accumulated: String,
-    /// 见过一个无法用累积前缀解释的真增量片段后置位，之后跳过前缀检查直接 append。
+    /// 见过一个无法用累积前缀解释的真增量片段后置位，之后跳过前缀检查直接透传。
     incremental_confirmed: bool,
+    /// 是否在确认纯增量后继续保留完整拼接文本（仅需读取 `into_accumulated` 的场景开启）。
+    retain_accumulated: bool,
+}
+
+impl Default for TextDeltaAccumulator {
+    fn default() -> Self {
+        Self {
+            accumulated: String::new(),
+            incremental_confirmed: false,
+            retain_accumulated: true,
+        }
+    }
 }
 
 impl TextDeltaAccumulator {
+    /// 不保留完整累积副本的去重器：一旦确认为纯增量流即释放前缀缓冲。
+    pub(crate) fn non_retaining() -> Self {
+        Self {
+            accumulated: String::new(),
+            incremental_confirmed: false,
+            retain_accumulated: false,
+        }
+    }
+
     /// 喂入一个文本片段，返回应向下游发送的增量；重复或完全过期的片段返回 `None`。
     pub(crate) fn push(&mut self, fragment: &str) -> Option<String> {
         if fragment.is_empty() {
             return None;
         }
-        if self.accumulated.is_empty() || self.incremental_confirmed {
+        if self.incremental_confirmed {
+            if self.retain_accumulated {
+                self.accumulated.push_str(fragment);
+            }
+            return Some(fragment.to_string());
+        }
+        if self.accumulated.is_empty() {
             self.accumulated.push_str(fragment);
             return Some(fragment.to_string());
         }
@@ -165,7 +192,11 @@ impl TextDeltaAccumulator {
             return None;
         }
         self.incremental_confirmed = true;
-        self.accumulated.push_str(fragment);
+        if self.retain_accumulated {
+            self.accumulated.push_str(fragment);
+        } else {
+            self.accumulated = String::new();
+        }
         Some(fragment.to_string())
     }
 
@@ -289,7 +320,7 @@ pub(crate) struct HttpPostRequest {
     pub client: reqwest::Client,
     pub endpoint: String,
     pub headers: Vec<(String, String)>,
-    pub body: serde_json::Value,
+    pub body: bytes::Bytes,
     pub retry: RetryPolicy,
 }
 
@@ -488,7 +519,7 @@ impl HttpPostRequest {
         for (key, value) in &self.headers {
             req = req.header(key.as_str(), value.as_str());
         }
-        req.json(&self.body)
+        req.body(self.body.clone())
             .send()
             .await
             .map_err(|error| transport_error("send request", &self.endpoint, error))
@@ -624,13 +655,17 @@ pub(crate) async fn consume_sse_lines(
             body_preview = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_string();
         }
         if let Some(text) = decoder.push(&bytes).map_err(stream_decoder_error)?
-            && !consume_decoded_lines(&mut line_reader, &text, &mut on_line)?
+            && !line_reader
+                .push_chunk(&text, &mut on_line)
+                .map_err(stream_decoder_error)?
         {
             return Ok(None);
         }
     }
     if let Some(tail) = decoder.finish()
-        && !consume_decoded_lines(&mut line_reader, &tail, &mut on_line)?
+        && !line_reader
+            .push_chunk(&tail, &mut on_line)
+            .map_err(stream_decoder_error)?
     {
         return Ok(None);
     }
@@ -643,19 +678,6 @@ pub(crate) async fn consume_sse_lines(
         bytes_read,
         body_preview,
     }))
-}
-
-fn consume_decoded_lines(
-    line_reader: &mut SseLineReader,
-    text: &str,
-    on_line: &mut impl FnMut(&str) -> bool,
-) -> Result<bool, LlmError> {
-    for line in line_reader.push_chunk(text).map_err(stream_decoder_error)? {
-        if !on_line(&line) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 // ─── 错误工具函数 ──────────────────────────────────────────────────────
@@ -924,6 +946,17 @@ mod tests {
     }
 
     #[test]
+    fn text_delta_accumulator_non_retaining_drops_buffer_once_incremental() {
+        let mut acc = TextDeltaAccumulator::non_retaining();
+        assert_eq!(acc.push("The"), Some("The".into()));
+        assert_eq!(acc.push("The user"), Some(" user".into()));
+        assert_eq!(acc.push("The user"), None);
+        assert_eq!(acc.push(" asks"), Some(" asks".into()));
+        assert_eq!(acc.push(" more"), Some(" more".into()));
+        assert!(acc.into_accumulated().is_empty());
+    }
+
+    #[test]
     fn done_once_emits_at_most_one_done() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut done = DoneOnce::default();
@@ -1054,7 +1087,7 @@ mod tests {
                 .expect("build local test client"),
             endpoint: addr,
             headers: vec![],
-            body: serde_json::json!({}),
+            body: bytes::Bytes::from_static(b"{}"),
             retry: RetryPolicy {
                 base_delay_ms: 1,
                 max_delay_ms: 100,

@@ -192,7 +192,7 @@ fn tool_capabilities_from_runtime(
         host: ToolHostServices {
             llm_provider: Some(Arc::clone(&turn.shared.llm_provider)),
             result_reader: tool_result_reader,
-            available_tools: Some(tools.as_ref().to_vec()),
+            available_tools: Some(tools),
         },
     }
 }

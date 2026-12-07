@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::wire::operation::ValidateHostRequest;
+
 pub const HOST_STORAGE_KEY_MAX_LEN: usize = 128;
 pub const HOST_STORAGE_VALUE_MAX_BYTES: usize = 1024 * 1024;
 
@@ -82,6 +84,24 @@ pub struct HostStorageListRequest {
 #[serde(deny_unknown_fields)]
 pub struct HostStorageListOutput {
     pub keys: Vec<String>,
+}
+
+impl ValidateHostRequest for HostStorageGetRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_storage_key(&self.key)
+    }
+}
+
+impl ValidateHostRequest for HostStorageSetRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_storage_key(&self.key)
+    }
+}
+
+impl ValidateHostRequest for HostStorageDeleteRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_storage_key(&self.key)
+    }
 }
 
 fn deserialize_storage_key<'de, D>(deserializer: D) -> Result<String, D::Error>

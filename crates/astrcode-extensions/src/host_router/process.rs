@@ -10,7 +10,6 @@ use astrcode_extension_sdk::{
     },
     wire::{ErrorPayload, WireErrorCode},
 };
-use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Semaphore, SemaphorePermit},
@@ -19,8 +18,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    InvokeContext, acknowledgement, path::canonicalize_host_path,
-    process_handles::ProcessHandleStore, route_ops, run_blocking_io,
+    HostPayload, InvokeContext, acknowledgement,
+    path::canonicalize_host_path,
+    process_handles::{ProcessHandleStore, into_utf8_lossy},
+    route_ops, run_blocking_io,
 };
 use crate::process_supervision::{SupervisedChild, SupervisedCommand};
 
@@ -105,15 +106,15 @@ impl ProcessGroup {
     pub(super) async fn invoke(
         &self,
         operation: HostOperation,
-        input: Value,
+        input: HostPayload,
         context: &InvokeContext,
-    ) -> Result<Value, ErrorPayload> {
+    ) -> Result<HostPayload, ErrorPayload> {
         let working_dir = context
             .working_dir
             .as_deref()
             .or(self.default_working_dir.as_deref());
         if operation == HostOperation::ProcessSpawn {
-            return super::dispatch_op::<operations::ProcessSpawn, _>(&input, |request| {
+            return super::dispatch_op::<operations::ProcessSpawn, _>(input, |request| {
                 self.runner
                     .spawn(request, working_dir, context.cancel_token.as_ref())
             })
@@ -123,7 +124,7 @@ impl ProcessGroup {
         let extension_instance_id = context.extension_instance_id;
         route_ops!(
             operation,
-            &input,
+            input,
             HostOperationGroup::Process,
             ProcessStart => operations::ProcessStart => |request| {
                 self.handles.start(
@@ -342,9 +343,9 @@ impl ProcessRunner {
             )) => Ok(HostProcessOutput {
                 status: status.code(),
                 success: status.success(),
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                combined: String::from_utf8_lossy(&combined).into_owned(),
+                stdout: into_utf8_lossy(stdout),
+                stderr: into_utf8_lossy(stderr),
+                combined: into_utf8_lossy(combined),
                 stdout_truncated,
                 stderr_truncated,
                 combined_truncated,

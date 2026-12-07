@@ -140,7 +140,7 @@ impl AnthropicProvider {
         max_output_tokens: Option<usize>,
         cache_policy: LlmCachePolicy,
         stream: bool,
-    ) -> Result<serde_json::Value, LlmError> {
+    ) -> Result<bytes::Bytes, LlmError> {
         anthropic_wire::build_request_body(
             self.wire_config(max_output_tokens, cache_policy),
             messages,
@@ -154,7 +154,7 @@ impl AnthropicProvider {
         &self,
         messages: &[Arc<LlmMessage>],
         tools: &[ToolDefinition],
-    ) -> serde_json::Value {
+    ) -> Result<bytes::Bytes, LlmError> {
         anthropic_wire::build_count_tokens_body(
             self.wire_config(None, LlmCachePolicy::FullConversation),
             messages,
@@ -183,18 +183,18 @@ impl LlmProvider for AnthropicProvider {
         let (tx, rx) = mpsc::unbounded_channel();
         let LlmRequest {
             messages,
-            mut tools,
-            mut deferred_tools,
+            tools,
+            deferred_tools,
             max_output_tokens,
             cache_policy,
         } = request;
-        prepare_strict_tools(
-            &mut tools,
+        let tools = prepare_strict_tools(
+            &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
-        prepare_strict_tools(
-            &mut deferred_tools,
+        let deferred_tools = prepare_strict_tools(
+            &deferred_tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
@@ -238,10 +238,10 @@ impl LlmProvider for AnthropicProvider {
     async fn count_input_tokens(
         &self,
         messages: Vec<Arc<LlmMessage>>,
-        mut tools: Vec<ToolDefinition>,
+        tools: Arc<[ToolDefinition]>,
     ) -> Result<ProviderInputTokenCount, LlmError> {
-        prepare_strict_tools(
-            &mut tools,
+        let tools = prepare_strict_tools(
+            &tools,
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
@@ -250,7 +250,7 @@ impl LlmProvider for AnthropicProvider {
             client: self.client.clone(),
             endpoint: self.count_tokens_endpoint(),
             headers: snapshot.headers,
-            body: self.build_count_tokens_body(&messages, &tools),
+            body: self.build_count_tokens_body(&messages, &tools)?,
             retry: snapshot.retry,
         }
         .json()
@@ -313,16 +313,19 @@ mod tests {
             8192,
         )
         .unwrap();
-        let body = provider
-            .build_request_body(
-                &[Arc::new(LlmMessage::user("hi"))],
-                &[],
-                &[],
-                Some(123),
-                LlmCachePolicy::FullConversation,
-                true,
-            )
-            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(
+            &provider
+                .build_request_body(
+                    &[Arc::new(LlmMessage::user("hi"))],
+                    &[],
+                    &[],
+                    Some(123),
+                    LlmCachePolicy::FullConversation,
+                    true,
+                )
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["max_tokens"], 123);
 
         let invalid = ToolDefinition {
@@ -369,7 +372,7 @@ mod tests {
         let provider = count_tokens_provider(server.base_url().into());
 
         let count = provider
-            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], vec![])
+            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], Arc::from([]))
             .await
             .unwrap();
 
@@ -384,7 +387,7 @@ mod tests {
         let provider = count_tokens_provider(server.base_url().into());
 
         let result = provider
-            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], vec![])
+            .count_input_tokens(vec![Arc::new(LlmMessage::user("hi"))], Arc::from([]))
             .await;
 
         assert!(matches!(result, Err(LlmError::StreamParse { .. })));

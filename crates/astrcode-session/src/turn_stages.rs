@@ -31,7 +31,7 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct TurnTranscript {
     output_text: String,
-    latest_provider_response: Option<LlmMessage>,
+    latest_provider_response: Option<Arc<LlmMessage>>,
 }
 
 impl TurnTranscript {
@@ -102,7 +102,7 @@ impl TurnTranscript {
             reasoning_content,
         };
         if message.has_provider_visible_content() {
-            self.latest_provider_response = Some(message);
+            self.latest_provider_response = Some(Arc::new(message));
         }
     }
 
@@ -121,7 +121,7 @@ impl TurnTranscript {
         mut request_messages: Vec<Arc<LlmMessage>>,
     ) -> Vec<Arc<LlmMessage>> {
         if let Some(message) = &self.latest_provider_response {
-            request_messages.push(Arc::new(message.clone()));
+            request_messages.push(Arc::clone(message));
         }
         provider_visible_shared_messages(request_messages)
     }
@@ -243,16 +243,12 @@ impl TurnState {
         self.consecutive_reactive_compactions = 0;
     }
 
-    pub(crate) fn visible_tools(&self) -> &[ToolDefinition] {
-        &self.visible_tool_defs
-    }
-
     pub(crate) fn visible_tools_shared(&self) -> Arc<[ToolDefinition]> {
         Arc::clone(&self.visible_tool_defs)
     }
 
-    pub(crate) fn deferred_catalog(&self) -> &[ToolDefinition] {
-        &self.deferred_catalog
+    pub(crate) fn deferred_catalog_shared(&self) -> Arc<[ToolDefinition]> {
+        Arc::clone(&self.deferred_catalog)
     }
 
     /// 当前可见工具集的定义 token 估算,随可见集变更重算。
@@ -294,8 +290,8 @@ pub(crate) struct PreparedProviderRequest {
     pub(crate) request_id: ProviderRequestId,
     pub(crate) messages: Vec<Arc<astrcode_core::llm::LlmMessage>>,
     pub(crate) cache_policy: LlmCachePolicy,
-    pub(crate) tools: Vec<ToolDefinition>,
-    pub(crate) deferred_catalog: Vec<ToolDefinition>,
+    pub(crate) tools: Arc<[ToolDefinition]>,
+    pub(crate) deferred_catalog: Arc<[ToolDefinition]>,
     pub(crate) tools_token_estimate: usize,
     pub(crate) llm: Arc<dyn astrcode_core::llm::LlmProvider>,
     pub(crate) model: astrcode_core::config::ModelSelection,

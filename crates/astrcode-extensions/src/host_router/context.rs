@@ -18,16 +18,16 @@ use astrcode_extension_sdk::{
         HostEventEmitRequest, HostOperation, HostSessionStateReadOutput,
         HostSessionStateReadRequest, HostSessionStateWriteRequest,
         internal::{HostOperationGroup, operations},
+        validate_session_state_key,
     },
     hostpaths::write_file_atomic,
     wire::{ErrorPayload, WireErrorCode},
 };
-use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::{
-    InvokeContext, acknowledgement, backend_unavailable, emit_for_sink_confirmed, io_error,
-    route_ops, run_blocking_io, run_blocking_io_to_completion,
+    HostPayload, InvokeContext, acknowledgement, backend_unavailable, emit_for_sink_confirmed,
+    io_error, route_ops, run_blocking_io, run_blocking_io_to_completion,
 };
 
 #[derive(Default)]
@@ -101,10 +101,10 @@ pub(super) async fn write_gated_atomic(
 
 pub(super) async fn invoke(
     operation: HostOperation,
-    input: &Value,
+    input: HostPayload,
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
-) -> Result<Value, ErrorPayload> {
+) -> Result<HostPayload, ErrorPayload> {
     route_ops!(
         operation,
         input,
@@ -120,6 +120,8 @@ async fn read_state(
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<HostSessionStateReadOutput, ErrorPayload> {
+    validate_session_state_key(&request.key)
+        .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
     let base = ctx
         .session_store_dir
         .as_ref()
@@ -142,6 +144,16 @@ async fn write_state(
     ctx: &InvokeContext,
     state_writes: &SessionStateWriteGates,
 ) -> Result<Acknowledgement, ErrorPayload> {
+    validate_session_state_key(&request.key)
+        .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
+    if request.content.len() > HOST_SESSION_STATE_VALUE_MAX_BYTES {
+        return Err(ErrorPayload::new(
+            WireErrorCode::InvalidInput,
+            format!(
+                "session state content exceeds {HOST_SESSION_STATE_VALUE_MAX_BYTES} UTF-8 bytes"
+            ),
+        ));
+    }
     let base = ctx
         .session_store_dir
         .as_ref()

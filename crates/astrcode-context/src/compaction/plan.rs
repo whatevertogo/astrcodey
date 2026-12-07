@@ -36,27 +36,30 @@ pub(crate) struct PreparedCompactInput {
     pub prompt_mode: CompactPromptMode,
 }
 
-/// 零分配判断前缀中是否存在可压缩的可见消息（与 `prepare_compact_input` 过滤条件等价）。
-pub(crate) fn has_compressible_messages<M: Borrow<LlmMessage>>(messages: &[M]) -> bool {
-    messages.iter().any(|message| {
-        let message = message.borrow();
-        match message.role {
-            LlmRole::System => false,
-            LlmRole::User if is_synthetic_context_message(message) => false,
-            LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
-                message.content.iter().any(|content| match content {
-                    LlmContent::Text { text } => !text.trim().is_empty(),
-                    LlmContent::Image { .. }
-                    | LlmContent::Attachment { .. }
-                    | LlmContent::ToolCall { .. } => true,
-                    LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
-                    LlmContent::Thinking { .. }
-                    | LlmContent::RedactedThinking { .. }
-                    | LlmContent::ToolReference { .. } => false,
-                })
-            },
-        }
-    })
+fn is_compressible_message(message: &LlmMessage) -> bool {
+    match message.role {
+        LlmRole::System => false,
+        LlmRole::User if is_synthetic_context_message(message) => false,
+        LlmRole::User | LlmRole::Assistant | LlmRole::Tool => {
+            message.content.iter().any(|content| match content {
+                LlmContent::Text { text } => !text.trim().is_empty(),
+                LlmContent::Image { .. }
+                | LlmContent::Attachment { .. }
+                | LlmContent::ToolCall { .. } => true,
+                LlmContent::ToolResult { content, .. } => !content.trim().is_empty(),
+                LlmContent::Thinking { .. }
+                | LlmContent::RedactedThinking { .. }
+                | LlmContent::ToolReference { .. } => false,
+            })
+        },
+    }
+}
+
+/// 零分配返回前缀中首条可压缩可见消息的下标。
+pub(crate) fn first_compressible_index<M: Borrow<LlmMessage>>(messages: &[M]) -> Option<usize> {
+    messages
+        .iter()
+        .position(|message| is_compressible_message(message.borrow()))
 }
 
 /// 零分配判断前缀中是否已包含上一轮 `<compact_summary>`。

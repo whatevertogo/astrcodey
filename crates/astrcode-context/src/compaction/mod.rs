@@ -329,20 +329,20 @@ fn can_compact_before<M: Borrow<LlmMessage>>(messages: &[M], keep_start: usize) 
     can_split_after(messages, keep_start - 1)
 }
 
-fn adjust_keep_start_to_safe_boundary<M: Borrow<LlmMessage>>(
+fn is_user_turn_start(message: &LlmMessage) -> bool {
+    message.role == LlmRole::User && !is_synthetic_context_message(message)
+}
+
+fn previous_safe_user_turn_boundary<M: Borrow<LlmMessage>>(
     messages: &[M],
-    turn_starts: &[usize],
-    mut keep_start: usize,
+    candidate: usize,
 ) -> Option<usize> {
-    while keep_start > 0 && !can_compact_before(messages, keep_start) {
-        let previous = turn_starts
-            .iter()
-            .rev()
-            .copied()
-            .find(|index| *index < keep_start)?;
-        keep_start = previous;
+    if can_compact_before(messages, candidate) {
+        return Some(candidate);
     }
-    can_compact_before(messages, keep_start).then_some(keep_start)
+    (0..candidate).rev().find(|&index| {
+        is_user_turn_start(messages[index].borrow()) && can_compact_before(messages, index)
+    })
 }
 
 fn split_compact_start<M: Borrow<LlmMessage>>(
@@ -357,44 +357,49 @@ fn split_compact_start<M: Borrow<LlmMessage>>(
         return None;
     }
 
+    let first_compressible = plan::first_compressible_index(messages)?;
+
     // 将 `keep_recent_turns` 兜底为 1，多轮对话默认保留最近一轮 user turn。
     let keep_turns = keep_recent_turns.unwrap_or(1);
     if keep_turns == 0 {
-        return plan::has_compressible_messages(messages).then_some(messages.len());
+        return Some(messages.len());
     }
 
-    let turn_starts = user_turn_starts(messages);
-    if turn_starts.len() > keep_turns {
-        let candidate = turn_starts
-            .get(turn_starts.len().saturating_sub(keep_turns))
-            .copied()?;
-        let keep_start = adjust_keep_start_to_safe_boundary(messages, &turn_starts, candidate)?;
-        return plan::has_compressible_messages(&messages[..keep_start]).then_some(keep_start);
+    let mut seen_turns = 0usize;
+    let mut candidate = None;
+    for index in (0..messages.len()).rev() {
+        if is_user_turn_start(messages[index].borrow()) {
+            seen_turns += 1;
+            if seen_turns == keep_turns {
+                candidate = Some(index);
+            }
+        }
+    }
+    if seen_turns > keep_turns {
+        let keep_start = previous_safe_user_turn_boundary(messages, candidate?)?;
+        return (first_compressible < keep_start).then_some(keep_start);
     }
 
     // 单轮长程自主执行或上一轮 compact 后（非合成 user turn <= 1）：
     // 按安全的 assistant-step 边界切分，保留最近若干完整工具轮次，避免单轮永不压缩死锁。
-    if turn_starts.len() <= 1 {
-        let step_starts = single_turn_step_starts(messages);
-        if !step_starts.is_empty() {
-            let keep_start = step_starts[step_starts
-                .len()
-                .saturating_sub(DEFAULT_SINGLE_TURN_KEEP_RECENT_STEPS)];
-            return Some(keep_start);
+    if seen_turns <= 1 {
+        let mut valid_seen = 0usize;
+        let mut earliest_valid = None;
+        for index in (first_compressible + 1..messages.len()).rev() {
+            if messages[index].borrow().role == LlmRole::Assistant
+                && can_compact_before(messages, index)
+            {
+                valid_seen += 1;
+                earliest_valid = Some(index);
+                if valid_seen == DEFAULT_SINGLE_TURN_KEEP_RECENT_STEPS {
+                    return Some(index);
+                }
+            }
         }
+        return earliest_valid;
     }
 
     None
-}
-
-fn single_turn_step_starts<M: Borrow<LlmMessage>>(messages: &[M]) -> Vec<usize> {
-    (1..messages.len())
-        .filter(|&index| {
-            messages[index].borrow().role == LlmRole::Assistant
-                && can_compact_before(messages, index)
-                && plan::has_compressible_messages(&messages[..index])
-        })
-        .collect()
 }
 
 fn removed_visible_messages(messages: &[LlmMessage]) -> usize {
@@ -426,18 +431,6 @@ fn prepare_compact_parts(
         pre_tokens,
         messages_removed,
     })
-}
-
-fn user_turn_starts<M: Borrow<LlmMessage>>(messages: &[M]) -> Vec<usize> {
-    messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            let message = message.borrow();
-            (message.role == LlmRole::User && !is_synthetic_context_message(message))
-                .then_some(index)
-        })
-        .collect()
 }
 
 fn build_compact_request(
@@ -791,10 +784,9 @@ scratchpad that should not survive
             LlmMessage::tool("read", "c1", "done", false),
             LlmMessage::user("recent"),
         ];
-        let turn_starts = user_turn_starts(&with_tool_result);
         assert!(!can_split_after(&with_tool_result, 3));
         assert_eq!(
-            adjust_keep_start_to_safe_boundary(&with_tool_result, &turn_starts, 4),
+            previous_safe_user_turn_boundary(&with_tool_result, 4),
             Some(2)
         );
     }

@@ -4,6 +4,8 @@
 //! - [`SseLineReader`]：跨 TCP chunk 拼接完整的 SSE 行。
 //! - [`Utf8StreamDecoder`]：跨 chunk 处理多字节 UTF-8 边界和坏字节。
 
+use std::borrow::Cow;
+
 /// 流解码器内部缓冲上限（16 MiB）。
 const MAX_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -45,34 +47,57 @@ impl SseLineReader {
         }
     }
 
-    /// 追加一个文本 chunk，返回本次产出的完整行列表。
-    pub(crate) fn push_chunk(&mut self, text: &str) -> Result<Vec<String>, StreamDecoderError> {
+    /// 追加一个文本 chunk，向回调逐行派发完整行（返回 `false` 表示回调主动停止）。
+    ///
+    /// 当内部无残留前缀时直接从 `text` 零拷贝切分完整行，仅把尾部未闭合行拷入 `self.buffer`。
+    pub(crate) fn push_chunk(
+        &mut self,
+        text: &str,
+        mut on_line: impl FnMut(&str) -> bool,
+    ) -> Result<bool, StreamDecoderError> {
         if self.buffer.len().saturating_add(text.len()) > MAX_STREAM_BUFFER_BYTES {
             return Err(StreamDecoderError::BufferOverflow);
         }
-        self.buffer.push_str(text);
-        let mut lines = Vec::new();
-        let mut consumed = 0;
-        while let Some(rel_pos) = self.buffer[consumed..].find('\n') {
-            let end = consumed + rel_pos;
-            let raw = &self.buffer[consumed..end];
-            lines.push(raw.trim_end_matches('\r').to_string());
-            consumed = end + 1;
+
+        let mut rest = if self.buffer.is_empty() {
+            text
+        } else {
+            let Some(first_nl) = text.find('\n') else {
+                self.buffer.push_str(text);
+                return Ok(true);
+            };
+            self.buffer.push_str(&text[..first_nl]);
+            let keep_going = on_line(self.buffer.trim_end_matches('\r'));
+            self.buffer.clear();
+            if !keep_going {
+                return Ok(false);
+            }
+            &text[first_nl + 1..]
+        };
+
+        while let Some(pos) = rest.find('\n') {
+            let line = rest[..pos].trim_end_matches('\r');
+            if !on_line(line) {
+                return Ok(false);
+            }
+            rest = &rest[pos + 1..];
         }
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
+        if !rest.is_empty() {
+            self.buffer.push_str(rest);
         }
-        Ok(lines)
+        Ok(true)
     }
 
     /// 流结束后刷新缓冲区，返回残留的最后一行（如果有）。
     pub(crate) fn flush(&mut self) -> Option<String> {
         let remaining = std::mem::take(&mut self.buffer);
-        let trimmed = remaining.trim().to_string();
+        let trimmed = remaining.trim();
         if trimmed.is_empty() {
             None
+        } else if trimmed.len() == remaining.len() {
+            Some(remaining)
         } else {
-            Some(trimmed)
+            Some(trimmed.to_owned())
         }
     }
 }
@@ -95,15 +120,23 @@ impl Utf8StreamDecoder {
     }
 
     /// 追加一个新的字节块，并返回当前已经确认完整的 UTF-8 文本。
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Option<String>, StreamDecoderError> {
+    pub(crate) fn push<'a>(
+        &mut self,
+        chunk: &'a [u8],
+    ) -> Result<Option<Cow<'a, str>>, StreamDecoderError> {
         if chunk.is_empty() {
             return Ok(None);
         }
         if self.pending.len().saturating_add(chunk.len()) > MAX_STREAM_BUFFER_BYTES {
             return Err(StreamDecoderError::BufferOverflow);
         }
+        if self.pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(chunk)
+        {
+            return Ok(Some(Cow::Borrowed(valid)));
+        }
         self.pending.extend_from_slice(chunk);
-        Ok(self.decode(false))
+        Ok(self.decode(false).map(Cow::Owned))
     }
 
     /// 在流结束时刷新尾部缓冲。
@@ -226,40 +259,52 @@ pub(crate) fn clean_json_fragment(fragment: &str) -> String {
 mod tests {
     use super::*;
 
+    fn collect_lines(
+        reader: &mut SseLineReader,
+        text: &str,
+    ) -> Result<Vec<String>, StreamDecoderError> {
+        let mut lines = Vec::new();
+        reader.push_chunk(text, |line| {
+            lines.push(line.to_owned());
+            true
+        })?;
+        Ok(lines)
+    }
+
     #[test]
     fn sse_line_reader_splits_on_newline() {
         let mut reader = SseLineReader::new();
-        let lines = reader.push_chunk("data: hello\ndata: world\n").unwrap();
+        let lines = collect_lines(&mut reader, "data: hello\ndata: world\n").unwrap();
         assert_eq!(lines, vec!["data: hello", "data: world"]);
     }
 
     #[test]
     fn sse_line_reader_buffers_partial_line() {
         let mut reader = SseLineReader::new();
-        let lines = reader.push_chunk("data: hel").unwrap();
+        let lines = collect_lines(&mut reader, "data: hel").unwrap();
         assert!(lines.is_empty());
-        let lines = reader.push_chunk("lo\n").unwrap();
+        let lines = collect_lines(&mut reader, "lo\n").unwrap();
         assert_eq!(lines, vec!["data: hello"]);
     }
 
     #[test]
     fn sse_line_reader_flush_returns_remaining() {
         let mut reader = SseLineReader::new();
-        reader.push_chunk("data: last").unwrap();
+        collect_lines(&mut reader, "data: last").unwrap();
         assert_eq!(reader.flush(), Some("data: last".to_string()));
     }
 
     #[test]
     fn sse_line_reader_flush_returns_none_when_empty() {
         let mut reader = SseLineReader::new();
-        reader.push_chunk("data: done\n").unwrap();
+        collect_lines(&mut reader, "data: done\n").unwrap();
         assert_eq!(reader.flush(), None);
     }
 
     #[test]
     fn sse_line_reader_handles_crlf() {
         let mut reader = SseLineReader::new();
-        let lines = reader.push_chunk("data: hello\r\ndata: world\r\n").unwrap();
+        let lines = collect_lines(&mut reader, "data: hello\r\ndata: world\r\n").unwrap();
         assert_eq!(lines, vec!["data: hello", "data: world"]);
     }
 
@@ -287,7 +332,7 @@ mod tests {
         let mut reader = SseLineReader::new();
         let chunk = "x".repeat(MAX_STREAM_BUFFER_BYTES + 1);
         assert_eq!(
-            reader.push_chunk(&chunk),
+            collect_lines(&mut reader, &chunk),
             Err(StreamDecoderError::BufferOverflow)
         );
     }

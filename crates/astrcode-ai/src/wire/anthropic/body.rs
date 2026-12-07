@@ -2,18 +2,26 @@
 //! cache breakpoints, and count-token body shape. SSE event handling lives in [`super::parser`]
 //! and byte-stream transport in [`super::transport`].
 
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use astrcode_core::{
     llm::{
-        LlmCachePolicy, LlmContent, LlmMessage, LlmRole, PromptCacheRetention,
+        LlmCachePolicy, LlmContent, LlmError, LlmMessage, LlmRole, PromptCacheRetention,
         ProviderCallIdResolver,
         thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping},
     },
     tool::ToolDefinition,
 };
+use bytes::Bytes;
+use serde::{Serialize, Serializer, ser::SerializeMap};
 
-use crate::{common::ends_with_version_segment, tool_result_wire::anthropic_tool_result_content};
+use crate::{
+    common::ends_with_version_segment,
+    tool_result_wire::{
+        AnthropicImageSource, AnthropicToolResultContent, UnhydratedBlobText,
+        anthropic_tool_result_content,
+    },
+};
 
 /// Anthropic Messages API 版本请求头。流式与 count_tokens 两条路径都需要。
 pub(crate) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -53,27 +61,177 @@ pub(crate) fn count_tokens_endpoint(base_url: &str) -> String {
     format!("{endpoint}/count_tokens")
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct AnthropicSystemBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Serialize)]
+struct AnthropicTool<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defer_loading: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+enum AnthropicText<'a> {
+    Str(&'a str),
+    UnhydratedBlob(&'a str),
+}
+
+impl Serialize for AnthropicText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Str(text) => serializer.serialize_str(text),
+            Self::UnhydratedBlob(blob_id) => UnhydratedBlobText(blob_id).serialize(serializer),
+        }
+    }
+}
+
+enum AnthropicToolInput<'a> {
+    EmptyObject,
+    Value(&'a serde_json::Value),
+}
+
+impl Serialize for AnthropicToolInput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::EmptyObject => serializer.serialize_map(Some(0))?.end(),
+            Self::Value(value) => value.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicContentBlock<'a> {
+    Text {
+        text: AnthropicText<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    Thinking {
+        thinking: &'a str,
+        signature: &'a str,
+    },
+    RedactedThinking {
+        data: &'a str,
+    },
+    Image {
+        source: AnthropicImageSource<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: AnthropicToolInput<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    ToolResult {
+        tool_use_id: &'a str,
+        content: AnthropicToolResultContent<'a>,
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+impl AnthropicContentBlock<'_> {
+    /// 返回可挂 `cache_control` 的槽位；Anthropic 禁止在 `thinking` / `redacted_thinking`
+    /// 上设断点。
+    fn cache_control_slot(&mut self) -> Option<&mut Option<CacheControl>> {
+        match self {
+            Self::Text { cache_control, .. }
+            | Self::Image { cache_control, .. }
+            | Self::ToolUse { cache_control, .. }
+            | Self::ToolResult { cache_control, .. } => Some(cache_control),
+            Self::Thinking { .. } | Self::RedactedThinking { .. } => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AnthropicMessage<'a> {
+    role: &'static str,
+    content: Vec<AnthropicContentBlock<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicThinkingWire {
+    Adaptive,
+    Enabled { budget_tokens: u32 },
+}
+
+#[derive(Serialize)]
+struct AnthropicOutputConfig<'a> {
+    effort: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicRequestBody<'a> {
+    model: &'a str,
+    messages: Vec<AnthropicMessage<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    system: Vec<AnthropicSystemBlock<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<AnthropicTool<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<AnthropicThinkingWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<AnthropicOutputConfig<'a>>,
+}
+
+fn serialize_wire_body(body: &AnthropicRequestBody<'_>) -> Result<Bytes, LlmError> {
+    serde_json::to_vec(body).map(Bytes::from).map_err(|error| {
+        LlmError::transport(format!("failed to serialize Anthropic body: {error}"))
+    })
+}
+
 pub(crate) fn build_request_body(
     config: AnthropicRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
     deferred_tools: &[ToolDefinition],
     stream: bool,
-) -> Result<serde_json::Value, astrcode_core::llm::LlmError> {
+) -> Result<Bytes, LlmError> {
     let mut request_body = build_request_without_thinking(config, messages, tools, deferred_tools);
-    request_body["max_tokens"] = serde_json::json!(config.max_output_tokens);
+    request_body.max_tokens = Some(config.max_output_tokens);
     if stream {
-        request_body["stream"] = serde_json::json!(true);
+        request_body.stream = Some(true);
     }
     apply_anthropic_thinking(config, &mut request_body)?;
-    Ok(request_body)
+    serialize_wire_body(&request_body)
 }
 
 /// Apply Anthropic thinking fields based on capability mapping.
-fn apply_anthropic_thinking(
-    config: AnthropicRequestConfig<'_>,
-    body: &mut serde_json::Value,
-) -> Result<(), astrcode_core::llm::LlmError> {
+fn apply_anthropic_thinking<'a>(
+    config: AnthropicRequestConfig<'a>,
+    body: &mut AnthropicRequestBody<'a>,
+) -> Result<(), LlmError> {
     let Some(cap) = config.thinking_capability else {
         return Ok(());
     };
@@ -82,31 +240,31 @@ fn apply_anthropic_thinking(
             if config.thinking.enabled
                 && let Some(ref effort) = config.thinking.effort
             {
-                body["thinking"] = serde_json::json!({"type": "adaptive"});
-                body["output_config"] = serde_json::json!({
-                    "effort": effort
+                body.thinking = Some(AnthropicThinkingWire::Adaptive);
+                body.output_config = Some(AnthropicOutputConfig {
+                    effort: effort.as_str(),
                 });
             }
             // Disabled → omit thinking field entirely
         },
         ThinkingWireMapping::AnthropicBudget if config.thinking.enabled => {
-            let budget = config.thinking.budget_tokens.ok_or_else(|| {
-                astrcode_core::llm::LlmError::Unsupported {
+            let budget = config
+                .thinking
+                .budget_tokens
+                .ok_or_else(|| LlmError::Unsupported {
                     message: "budget_tokens is required when AnthropicBudget thinking is enabled"
                         .into(),
-                }
-            })?;
+                })?;
             if budget as usize >= config.max_output_tokens {
-                return Err(astrcode_core::llm::LlmError::Unsupported {
+                return Err(LlmError::Unsupported {
                     message: format!(
                         "budget_tokens ({}) must be less than max_output_tokens ({})",
                         budget, config.max_output_tokens
                     ),
                 });
             }
-            body["thinking"] = serde_json::json!({
-                "type": "enabled",
-                "budget_tokens": budget
+            body.thinking = Some(AnthropicThinkingWire::Enabled {
+                budget_tokens: budget,
             });
         },
         _ => {
@@ -120,17 +278,18 @@ pub(crate) fn build_count_tokens_body(
     config: AnthropicRequestConfig<'_>,
     messages: &[Arc<LlmMessage>],
     tools: &[ToolDefinition],
-) -> serde_json::Value {
-    build_request_without_thinking(config, messages, tools, &[])
+) -> Result<Bytes, LlmError> {
+    let request_body = build_request_without_thinking(config, messages, tools, &[]);
+    serialize_wire_body(&request_body)
 }
 
 /// Build request body without any thinking fields (used for count-tokens).
-fn build_request_without_thinking(
-    config: AnthropicRequestConfig<'_>,
-    messages: &[Arc<LlmMessage>],
-    tools: &[ToolDefinition],
-    deferred_tools: &[ToolDefinition],
-) -> serde_json::Value {
+fn build_request_without_thinking<'a>(
+    config: AnthropicRequestConfig<'a>,
+    messages: &'a [Arc<LlmMessage>],
+    tools: &'a [ToolDefinition],
+    deferred_tools: &'a [ToolDefinition],
+) -> AnthropicRequestBody<'a> {
     // Anthropic/DeepSeek 约束：不能所有工具都带 `defer_loading: true`；
     // 仅当至少存在 1 个常驻非延迟工具时才启用原生 `defer_loading`，否则降级为普通工具列表。
     let use_defer_loading = !tools.is_empty() && !deferred_tools.is_empty();
@@ -144,12 +303,14 @@ fn build_request_without_thinking(
     };
     let mut converted = convert_messages(messages, config.cache_policy, &deferred_names);
     let mut converted_tools = if use_defer_loading {
-        let mut all = convert_tools(tools, config.supports_strict_tool_use, false);
-        all.extend(convert_tools(
+        let mut all = Vec::with_capacity(tools.len() + deferred_tools.len());
+        append_converted_tools(&mut all, tools, config.supports_strict_tool_use, false);
+        append_converted_tools(
+            &mut all,
             deferred_tools,
             config.supports_strict_tool_use,
             true,
-        ));
+        );
         Some(all)
     } else if !tools.is_empty() {
         Some(convert_tools(tools, config.supports_strict_tool_use, false))
@@ -164,46 +325,67 @@ fn build_request_without_thinking(
     };
     let cache_control = cache_control_value(config.prompt_cache_retention);
     apply_cache_breakpoints(
-        converted_tools.as_mut(),
+        converted_tools.as_deref_mut(),
         &mut converted.system_blocks,
         &mut converted.api_messages,
         converted.durable_anchor,
-        &cache_control,
+        cache_control,
     );
 
-    let mut request_body = serde_json::json!({
-        "model": config.model_id,
-        "messages": converted.api_messages,
-    });
-    if !converted.system_blocks.is_empty() {
-        request_body["system"] = serde_json::Value::Array(converted.system_blocks);
+    AnthropicRequestBody {
+        model: config.model_id,
+        messages: converted.api_messages,
+        system: converted.system_blocks,
+        tools: converted_tools,
+        max_tokens: None,
+        stream: None,
+        thinking: None,
+        output_config: None,
     }
-    if let Some(tools) = converted_tools {
-        request_body["tools"] = serde_json::Value::Array(tools);
-    }
-    request_body
 }
 
-struct ConvertedMessages {
-    system_blocks: Vec<serde_json::Value>,
-    api_messages: Vec<serde_json::Value>,
+struct ConvertedMessages<'a> {
+    system_blocks: Vec<AnthropicSystemBlock<'a>>,
+    api_messages: Vec<AnthropicMessage<'a>>,
     /// 最后一个稳定对话内容块在 `api_messages` 中的 `(message_index, block_index)`。
     durable_anchor: Option<(usize, usize)>,
 }
 
-fn convert_messages(
-    messages: &[Arc<LlmMessage>],
+fn joined_text_cow<'a>(content: &'a [LlmContent], sep: &str) -> Cow<'a, str> {
+    let mut texts = content.iter().filter_map(|item| match item {
+        LlmContent::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    let Some(first) = texts.next() else {
+        return Cow::Borrowed("");
+    };
+    let Some(second) = texts.next() else {
+        return Cow::Borrowed(first);
+    };
+    let mut joined = String::with_capacity(first.len() + sep.len() + second.len());
+    joined.push_str(first);
+    joined.push_str(sep);
+    joined.push_str(second);
+    for next in texts {
+        joined.push_str(sep);
+        joined.push_str(next);
+    }
+    Cow::Owned(joined)
+}
+
+fn convert_messages<'a>(
+    messages: &'a [Arc<LlmMessage>],
     cache_policy: LlmCachePolicy,
     deferred_tool_names: &HashSet<&str>,
-) -> ConvertedMessages {
+) -> ConvertedMessages<'a> {
     let durable_limit = match cache_policy {
         LlmCachePolicy::FullConversation => messages.len(),
         LlmCachePolicy::ConversationPrefix { durable_prefix_len } => {
             durable_prefix_len.min(messages.len())
         },
     };
-    let mut system_blocks: Vec<serde_json::Value> = Vec::new();
-    let mut api_messages: Vec<serde_json::Value> = Vec::new();
+    let mut system_blocks: Vec<AnthropicSystemBlock<'a>> = Vec::new();
+    let mut api_messages: Vec<AnthropicMessage<'a>> = Vec::with_capacity(messages.len());
     let mut call_ids = ProviderCallIdResolver::new();
     let mut durable_anchor = None;
 
@@ -212,12 +394,13 @@ fn convert_messages(
         let msg = msg.as_ref();
         match msg.role {
             LlmRole::System => {
-                let text = msg.joined_text("\n");
+                let text = joined_text_cow(&msg.content, "\n");
                 if !text.is_empty() {
-                    system_blocks.push(serde_json::json!({
-                        "type": "text",
-                        "text": text,
-                    }));
+                    system_blocks.push(AnthropicSystemBlock {
+                        kind: "text",
+                        text,
+                        cache_control: None,
+                    });
                 }
             },
             LlmRole::User => {
@@ -235,7 +418,7 @@ fn convert_messages(
             },
             LlmRole::Tool => {
                 let block = convert_tool_result_block(msg, &call_ids, deferred_tool_names);
-                push_user_blocks(&mut api_messages, vec![block]);
+                push_user_block(&mut api_messages, block);
                 if is_durable {
                     durable_anchor = last_block_coord(&api_messages);
                 }
@@ -252,27 +435,41 @@ fn convert_messages(
 
 /// 将连续的 `user` 角色块（含合并的 `tool_result` 与后续 `user` 文本）并入同一条
 /// `role: "user"` 消息，保证符合 Anthropic 交替角色契约，同时不破坏内容块粒度断点。
-fn push_user_blocks(api_messages: &mut Vec<serde_json::Value>, blocks: Vec<serde_json::Value>) {
+fn push_user_blocks<'a>(
+    api_messages: &mut Vec<AnthropicMessage<'a>>,
+    blocks: Vec<AnthropicContentBlock<'a>>,
+) {
     if let Some(last) = api_messages.last_mut()
-        && last["role"] == "user"
-        && let Some(content) = last.get_mut("content").and_then(|c| c.as_array_mut())
+        && last.role == "user"
     {
-        content.extend(blocks);
+        last.content.extend(blocks);
         return;
     }
-    api_messages.push(serde_json::json!({
-        "role": "user",
-        "content": blocks,
-    }));
+    api_messages.push(AnthropicMessage {
+        role: "user",
+        content: blocks,
+    });
 }
 
-fn last_block_coord(api_messages: &[serde_json::Value]) -> Option<(usize, usize)> {
+fn push_user_block<'a>(
+    api_messages: &mut Vec<AnthropicMessage<'a>>,
+    block: AnthropicContentBlock<'a>,
+) {
+    if let Some(last) = api_messages.last_mut()
+        && last.role == "user"
+    {
+        last.content.push(block);
+        return;
+    }
+    api_messages.push(AnthropicMessage {
+        role: "user",
+        content: vec![block],
+    });
+}
+
+fn last_block_coord(api_messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {
     let msg_idx = api_messages.len().checked_sub(1)?;
-    let block_len = api_messages[msg_idx]
-        .get("content")
-        .and_then(|c| c.as_array())?
-        .len();
-    let block_idx = block_len.checked_sub(1)?;
+    let block_idx = api_messages[msg_idx].content.len().checked_sub(1)?;
     Some((msg_idx, block_idx))
 }
 
@@ -282,7 +479,7 @@ impl AnthropicMapper {
     fn map_user_blocks<'a>(
         message: &'a LlmMessage,
         call_ids: &ProviderCallIdResolver<'a>,
-    ) -> Vec<serde_json::Value> {
+    ) -> Vec<AnthropicContentBlock<'a>> {
         let mut content = message
             .content
             .iter()
@@ -297,9 +494,10 @@ impl AnthropicMapper {
                     source: astrcode_core::blob::InlineOrBlob::Blob(blob),
                     ..
                 }
-                | LlmContent::Attachment { blob, .. } => {
-                    Some(Self::text(&format!("[unhydrated blob: {}]", blob.blob_id)))
-                },
+                | LlmContent::Attachment { blob, .. } => Some(AnthropicContentBlock::Text {
+                    text: AnthropicText::UnhydratedBlob(&blob.blob_id),
+                    cache_control: None,
+                }),
                 LlmContent::ToolResult {
                     tool_call_id,
                     content,
@@ -322,7 +520,7 @@ impl AnthropicMapper {
     fn map_assistant<'a>(
         message: &'a LlmMessage,
         call_ids: &mut ProviderCallIdResolver<'a>,
-    ) -> serde_json::Value {
+    ) -> AnthropicMessage<'a> {
         let mut content = message
             .content
             .iter()
@@ -331,9 +529,12 @@ impl AnthropicMapper {
                 LlmContent::Thinking {
                     thinking,
                     signature,
-                } => (!signature.is_empty()).then(|| Self::thinking(thinking, signature)),
+                } => (!signature.is_empty()).then(|| AnthropicContentBlock::Thinking {
+                    thinking,
+                    signature,
+                }),
                 LlmContent::RedactedThinking { data } => {
-                    (!data.is_empty()).then(|| Self::redacted_thinking(data))
+                    (!data.is_empty()).then(|| AnthropicContentBlock::RedactedThinking { data })
                 },
                 LlmContent::ToolCall {
                     call_id,
@@ -357,89 +558,67 @@ impl AnthropicMapper {
         if content.is_empty() {
             content.push(Self::empty());
         }
-        serde_json::json!({"role": "assistant", "content": content})
+        AnthropicMessage {
+            role: "assistant",
+            content,
+        }
     }
 
-    fn text(text: &str) -> serde_json::Value {
-        serde_json::json!({"type": "text", "text": text})
+    fn text(text: &str) -> AnthropicContentBlock<'_> {
+        AnthropicContentBlock::Text {
+            text: AnthropicText::Str(text),
+            cache_control: None,
+        }
     }
 
-    fn thinking(thinking: &str, signature: &str) -> serde_json::Value {
-        serde_json::json!({
-            "type": "thinking",
-            "thinking": thinking,
-            "signature": signature,
-        })
+    fn image<'a>(base64: &'a str, media_type: &'a str) -> AnthropicContentBlock<'a> {
+        AnthropicContentBlock::Image {
+            source: AnthropicImageSource {
+                kind: "base64",
+                data: Cow::Borrowed(base64),
+                media_type: Cow::Borrowed(media_type),
+            },
+            cache_control: None,
+        }
     }
 
-    fn redacted_thinking(data: &str) -> serde_json::Value {
-        serde_json::json!({
-            "type": "redacted_thinking",
-            "data": data,
-        })
-    }
-
-    fn image(base64: &str, media_type: &str) -> serde_json::Value {
-        serde_json::json!({
-            "type": "image",
-            "source": {"type": "base64", "data": base64, "media_type": media_type}
-        })
-    }
-
-    fn tool_call(
-        call_id: &str,
-        name: &str,
-        arguments: &serde_json::Value,
+    fn tool_call<'a>(
+        call_id: &'a str,
+        name: &'a str,
+        arguments: &'a serde_json::Value,
         raw_arguments: Option<&str>,
-    ) -> serde_json::Value {
-        let empty_input = serde_json::json!({});
+    ) -> AnthropicContentBlock<'a> {
         // Unparseable arguments are stored as a string equal to the original
         // text. Replay an empty object alongside their error result.
         let input = if raw_arguments.is_some_and(|raw| arguments.as_str() == Some(raw)) {
-            &empty_input
+            AnthropicToolInput::EmptyObject
         } else {
-            arguments
+            AnthropicToolInput::Value(arguments)
         };
-        serde_json::json!({
-            "type": "tool_use",
-            "id": call_id,
-            "name": name,
-            "input": input
-        })
+        AnthropicContentBlock::ToolUse {
+            id: call_id,
+            name,
+            input,
+            cache_control: None,
+        }
     }
 
-    fn tool_result(
-        id: &str,
-        content: &str,
+    fn tool_result<'a>(
+        id: &'a str,
+        content: &'a str,
         is_error: bool,
-        tool_references: &[&str],
-    ) -> serde_json::Value {
-        let wire_content = if tool_references.is_empty() {
-            anthropic_tool_result_content(content)
-        } else {
-            let mut blocks = match anthropic_tool_result_content(content) {
-                serde_json::Value::Array(blocks) => blocks,
-                serde_json::Value::String(text) if !text.is_empty() => vec![Self::text(&text)],
-                _ => Vec::new(),
-            };
-            for tool_name in tool_references {
-                blocks.push(serde_json::json!({
-                    "type": "tool_reference",
-                    "tool_name": tool_name,
-                }));
-            }
-            serde_json::Value::Array(blocks)
-        };
-        serde_json::json!({
-            "type": "tool_result",
-            "tool_use_id": id,
-            "content": wire_content,
-            "is_error": is_error,
-        })
+        tool_references: &[&'a str],
+    ) -> AnthropicContentBlock<'a> {
+        AnthropicContentBlock::ToolResult {
+            tool_use_id: id,
+            content: anthropic_tool_result_content(content, tool_references),
+            is_error,
+            cache_control: None,
+        }
     }
 
-    fn empty() -> serde_json::Value {
-        serde_json::json!({"type": "text", "text": ""})
+    fn empty() -> AnthropicContentBlock<'static> {
+        Self::text("")
     }
 }
 
@@ -447,8 +626,8 @@ fn convert_tool_result_block<'a>(
     msg: &'a LlmMessage,
     call_ids: &ProviderCallIdResolver<'a>,
     deferred_tool_names: &HashSet<&str>,
-) -> serde_json::Value {
-    let tool_references: Vec<&str> = if deferred_tool_names.is_empty() {
+) -> AnthropicContentBlock<'a> {
+    let tool_references: Vec<&'a str> = if deferred_tool_names.is_empty() {
         Vec::new()
     } else {
         msg.content
@@ -481,36 +660,42 @@ fn convert_tool_result_block<'a>(
     AnthropicMapper::tool_result("", "", false, &tool_references)
 }
 
-fn convert_tools(
-    tools: &[ToolDefinition],
+fn append_converted_tools<'a>(
+    out: &mut Vec<AnthropicTool<'a>>,
+    tools: &'a [ToolDefinition],
     supports_strict_tool_use: bool,
     defer_loading: bool,
-) -> Vec<serde_json::Value> {
-    tools
-        .iter()
-        .map(|t| {
-            let mut converted = serde_json::json!({
-                "name": t.name,
-                "description": t.description,
-                "input_schema": t.parameters,
-            });
-            if supports_strict_tool_use && t.strict {
-                converted["strict"] = serde_json::json!(true);
-            }
-            if defer_loading {
-                converted["defer_loading"] = serde_json::json!(true);
-            }
-            converted
-        })
-        .collect()
+) {
+    out.extend(tools.iter().map(|t| AnthropicTool {
+        name: &t.name,
+        description: &t.description,
+        input_schema: &t.parameters,
+        strict: (supports_strict_tool_use && t.strict).then_some(true),
+        defer_loading: defer_loading.then_some(true),
+        cache_control: None,
+    }));
 }
 
-fn cache_control_value(retention: Option<PromptCacheRetention>) -> serde_json::Value {
+fn convert_tools<'a>(
+    tools: &'a [ToolDefinition],
+    supports_strict_tool_use: bool,
+    defer_loading: bool,
+) -> Vec<AnthropicTool<'a>> {
+    let mut out = Vec::with_capacity(tools.len());
+    append_converted_tools(&mut out, tools, supports_strict_tool_use, defer_loading);
+    out
+}
+
+fn cache_control_value(retention: Option<PromptCacheRetention>) -> CacheControl {
     match retention {
-        Some(PromptCacheRetention::OneHour) => {
-            serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+        Some(PromptCacheRetention::OneHour) => CacheControl {
+            kind: "ephemeral",
+            ttl: Some("1h"),
         },
-        _ => serde_json::json!({"type": "ephemeral"}),
+        _ => CacheControl {
+            kind: "ephemeral",
+            ttl: None,
+        },
     }
 }
 
@@ -522,11 +707,11 @@ fn cache_control_value(retention: Option<PromptCacheRetention>) -> serde_json::V
 /// 3. 剩余槽位优先给静态 `system[0]`（便于跨会话/子 agent/compact 共享稳定前缀）， 若无独立静态
 ///    system 块则补充一个较早历史锚点。
 fn apply_cache_breakpoints(
-    tools: Option<&mut Vec<serde_json::Value>>,
-    system_blocks: &mut [serde_json::Value],
-    api_messages: &mut [serde_json::Value],
+    tools: Option<&mut [AnthropicTool<'_>]>,
+    system_blocks: &mut [AnthropicSystemBlock<'_>],
+    api_messages: &mut [AnthropicMessage<'_>],
     durable_anchor: Option<(usize, usize)>,
-    cache_control: &serde_json::Value,
+    cache_control: CacheControl,
 ) {
     let mut remaining = ANTHROPIC_MAX_CACHE_BREAKPOINTS;
 
@@ -541,22 +726,22 @@ fn apply_cache_breakpoints(
         && let Some(last_tool) = tools.and_then(|list| {
             list.iter_mut()
                 .rev()
-                .find(|tool| tool.get("defer_loading") != Some(&serde_json::json!(true)))
+                .find(|tool| tool.defer_loading != Some(true))
         })
     {
-        last_tool["cache_control"] = cache_control.clone();
+        last_tool.cache_control = Some(cache_control);
         remaining -= 1;
     }
 
     if remaining > 0
         && let Some(last_sys) = system_blocks.last_mut()
     {
-        last_sys["cache_control"] = cache_control.clone();
+        last_sys.cache_control = Some(cache_control);
         remaining -= 1;
     }
 
     if remaining > 0 && system_blocks.len() >= 2 {
-        system_blocks[0]["cache_control"] = cache_control.clone();
+        system_blocks[0].cache_control = Some(cache_control);
         remaining -= 1;
     }
 
@@ -573,18 +758,13 @@ fn apply_cache_breakpoints(
 ///
 /// Anthropic 禁止在 `thinking` / `redacted_thinking` 块上设置 `cache_control`。
 fn mark_cacheable_message_block(
-    api_messages: &mut [serde_json::Value],
+    api_messages: &mut [AnthropicMessage<'_>],
     up_to: (usize, usize),
-    cache_control: &serde_json::Value,
+    cache_control: CacheControl,
 ) -> Option<(usize, usize)> {
     let max_msg_idx = up_to.0.min(api_messages.len().checked_sub(1)?);
     for msg_idx in (0..=max_msg_idx).rev() {
-        let Some(content) = api_messages[msg_idx]
-            .get_mut("content")
-            .and_then(|c| c.as_array_mut())
-        else {
-            continue;
-        };
+        let content = &mut api_messages[msg_idx].content;
         if content.is_empty() {
             continue;
         }
@@ -594,19 +774,13 @@ fn mark_cacheable_message_block(
             content.len() - 1
         };
         for block_idx in (0..=max_block_idx).rev() {
-            let Some(obj) = content[block_idx].as_object_mut() else {
+            let Some(slot) = content[block_idx].cache_control_slot() else {
                 continue;
             };
-            if matches!(
-                obj.get("type").and_then(serde_json::Value::as_str),
-                Some("thinking" | "redacted_thinking")
-            ) {
-                continue;
-            }
-            if obj.contains_key("cache_control") {
+            if slot.is_some() {
                 return None;
             }
-            obj.insert("cache_control".into(), cache_control.clone());
+            *slot = Some(cache_control);
             return Some((msg_idx, block_idx));
         }
     }
@@ -624,10 +798,18 @@ mod tests {
 
     use super::*;
 
+    fn decode_json(bytes: Bytes) -> serde_json::Value {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[test]
     fn user_message_converts_text() {
         let msg = Arc::new(LlmMessage::user("hello"));
-        let blocks = AnthropicMapper::map_user_blocks(&msg, &ProviderCallIdResolver::new());
+        let blocks = serde_json::to_value(AnthropicMapper::map_user_blocks(
+            &msg,
+            &ProviderCallIdResolver::new(),
+        ))
+        .unwrap();
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[0]["text"], "hello");
 
@@ -644,8 +826,11 @@ mod tests {
             name: None,
             reasoning_content: None,
         };
-        let mapped =
-            AnthropicMapper::map_user_blocks(&user_tool_result, &ProviderCallIdResolver::new());
+        let mapped = serde_json::to_value(AnthropicMapper::map_user_blocks(
+            &user_tool_result,
+            &ProviderCallIdResolver::new(),
+        ))
+        .unwrap();
         assert_eq!(mapped[0]["content"][0]["type"], "image");
     }
 
@@ -680,7 +865,11 @@ mod tests {
                 name: None,
                 reasoning_content: None,
             };
-            let json = AnthropicMapper::map_assistant(&msg, &mut ProviderCallIdResolver::new());
+            let json = serde_json::to_value(AnthropicMapper::map_assistant(
+                &msg,
+                &mut ProviderCallIdResolver::new(),
+            ))
+            .unwrap();
             let block = &json["content"][0];
             assert_eq!(block["type"], "tool_use");
             assert_eq!(block["id"], "call_1");
@@ -751,8 +940,9 @@ mod tests {
             thinking_capability: None,
         };
 
-        let request_body = build_request_body(config, &messages, &[], &[], false).unwrap();
-        let count_body = build_count_tokens_body(config, &messages, &[]);
+        let request_body =
+            decode_json(build_request_body(config, &messages, &[], &[], false).unwrap());
+        let count_body = decode_json(build_count_tokens_body(config, &messages, &[]).unwrap());
 
         for body in [&request_body, &count_body] {
             assert_eq!(body["messages"][0]["content"][0]["id"], "toolu_0");
@@ -776,7 +966,8 @@ mod tests {
         ];
         let converted =
             convert_messages(&messages, LlmCachePolicy::FullConversation, &HashSet::new());
-        let api_messages = converted.api_messages;
+        let api_messages = serde_json::to_value(converted.api_messages).unwrap();
+        let api_messages = api_messages.as_array().unwrap();
 
         assert_eq!(api_messages.len(), 2);
         let content = api_messages[1]["content"].as_array().unwrap();
@@ -823,13 +1014,16 @@ mod tests {
             thinking: &ThinkingConfig::default(),
             thinking_capability: None,
         };
-        let body = build_count_tokens_body(
-            config,
-            &[
-                Arc::new(LlmMessage::system("s")),
-                Arc::new(LlmMessage::user("hi")),
-            ],
-            &tools,
+        let body = decode_json(
+            build_count_tokens_body(
+                config,
+                &[
+                    Arc::new(LlmMessage::system("s")),
+                    Arc::new(LlmMessage::user("hi")),
+                ],
+                &tools,
+            )
+            .unwrap(),
         );
 
         assert_eq!(
@@ -851,7 +1045,7 @@ mod tests {
             (true, false, None),
             (false, true, None),
         ] {
-            let serialized = serde_json::Value::Array(convert_tools(
+            let serialized = serde_json::to_value(convert_tools(
                 &[ToolDefinition {
                     name: "lookup".into(),
                     description: String::new(),
@@ -861,7 +1055,8 @@ mod tests {
                 }],
                 supported,
                 false,
-            ));
+            ))
+            .unwrap();
 
             assert_eq!(
                 serialized
@@ -907,44 +1102,51 @@ mod tests {
             effort: Some("high".into()),
             budget_tokens: None,
         };
-        let body = build_request_body(
-            make_config(
-                "claude-opus-4-6",
-                8192,
-                &adaptive_enabled,
-                Some(&adaptive_cap),
-            ),
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
+        let body = decode_json(
+            build_request_body(
+                make_config(
+                    "claude-opus-4-6",
+                    8192,
+                    &adaptive_enabled,
+                    Some(&adaptive_cap),
+                ),
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .unwrap(),
+        );
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
 
-        let count_body = build_count_tokens_body(
-            make_config(
-                "claude-opus-4-6",
-                8192,
-                &adaptive_enabled,
-                Some(&adaptive_cap),
-            ),
-            &[],
-            &[],
+        let count_body = decode_json(
+            build_count_tokens_body(
+                make_config(
+                    "claude-opus-4-6",
+                    8192,
+                    &adaptive_enabled,
+                    Some(&adaptive_cap),
+                ),
+                &[],
+                &[],
+            )
+            .unwrap(),
         );
         assert!(count_body.get("thinking").is_none());
         assert!(count_body.get("max_tokens").is_none());
 
         let disabled = ThinkingConfig::default();
-        let disabled_body = build_request_body(
-            make_config("claude-opus-4-6", 8192, &disabled, Some(&adaptive_cap)),
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
+        let disabled_body = decode_json(
+            build_request_body(
+                make_config("claude-opus-4-6", 8192, &disabled, Some(&adaptive_cap)),
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .unwrap(),
+        );
         assert!(disabled_body.get("thinking").is_none());
 
         let budget_enabled = ThinkingConfig {
@@ -952,19 +1154,21 @@ mod tests {
             effort: None,
             budget_tokens: Some(4096),
         };
-        let budget_body = build_request_body(
-            make_config(
-                "claude-sonnet-4-6",
-                8192,
-                &budget_enabled,
-                Some(&budget_cap),
-            ),
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
+        let budget_body = decode_json(
+            build_request_body(
+                make_config(
+                    "claude-sonnet-4-6",
+                    8192,
+                    &budget_enabled,
+                    Some(&budget_cap),
+                ),
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .unwrap(),
+        );
         assert_eq!(budget_body["thinking"]["type"], "enabled");
         assert_eq!(budget_body["thinking"]["budget_tokens"], 4096);
 
@@ -1083,20 +1287,22 @@ mod tests {
             tool_result_with_refs.clone(),
             Arc::new(LlmMessage::user("<ephemeral>hint</ephemeral>")),
         ];
-        let body = build_request_body(
-            cache_test_config(
-                &thinking,
-                Some(PromptCacheRetention::OneHour),
-                LlmCachePolicy::ConversationPrefix {
-                    durable_prefix_len: 7,
-                },
-            ),
-            &messages,
-            &[tool("read"), tool("tool_search_tool")],
-            &[tool("mcp__github__issue"), tool("mcp__slack__post")],
-            true,
-        )
-        .unwrap();
+        let body = decode_json(
+            build_request_body(
+                cache_test_config(
+                    &thinking,
+                    Some(PromptCacheRetention::OneHour),
+                    LlmCachePolicy::ConversationPrefix {
+                        durable_prefix_len: 7,
+                    },
+                ),
+                &messages,
+                &[tool("read"), tool("tool_search_tool")],
+                &[tool("mcp__github__issue"), tool("mcp__slack__post")],
+                true,
+            )
+            .unwrap(),
+        );
         let cc_1h = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
 
         assert_eq!(count_cache_control(&body), ANTHROPIC_MAX_CACHE_BREAKPOINTS);
@@ -1136,14 +1342,16 @@ mod tests {
                 reasoning_content: None,
             }),
         ];
-        let body_tail = build_request_body(
-            cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
-            &thinking_tail,
-            &[],
-            &[tool("mcp__github__issue")],
-            false,
-        )
-        .unwrap();
+        let body_tail = decode_json(
+            build_request_body(
+                cache_test_config(&thinking, None, LlmCachePolicy::FullConversation),
+                &thinking_tail,
+                &[],
+                &[tool("mcp__github__issue")],
+                false,
+            )
+            .unwrap(),
+        );
         assert!(body_tail["tools"][0].get("defer_loading").is_none());
         assert!(body_tail["messages"][2]["content"][0]["content"].is_string());
         assert!(

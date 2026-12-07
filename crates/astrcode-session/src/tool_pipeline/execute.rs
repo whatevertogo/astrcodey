@@ -190,7 +190,7 @@ impl ToolCalls {
                 TurnError::Aborted => ToolExecutionOutcome::cancelled(message.clone(), None),
                 _ => ToolExecutionOutcome::failed(message.clone()),
             };
-            if let Err(commit_error) = finish_tool_call(publisher, &call.call_id, &outcome).await {
+            if let Err(commit_error) = finish_tool_call(publisher, &call.call_id, outcome).await {
                 tracing::warn!(
                     call_id = %call.call_id,
                     error = %commit_error,

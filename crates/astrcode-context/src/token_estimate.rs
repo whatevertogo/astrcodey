@@ -6,6 +6,7 @@
 use astrcode_core::{
     llm::{LlmContent, LlmMessage},
     tool::{ToolDefinition, read_image::ReadToolInlinePayload},
+    types::serialized_json_char_len,
 };
 
 const MESSAGE_BASE_TOKENS: usize = 6;
@@ -48,7 +49,7 @@ pub fn estimate_tool_definition_tokens<T: std::borrow::Borrow<ToolDefinition>>(
             TOOL_CALL_BASE_TOKENS
                 + estimate_text_tokens(&tool.name)
                 + estimate_text_tokens(&tool.description)
-                + estimate_text_tokens(&tool.parameters.to_string())
+                + estimate_char_tokens(serialized_json_char_len(&tool.parameters)).max(1)
         })
         .sum();
     apply_request_padding(raw_total)
@@ -104,7 +105,7 @@ fn estimate_content_tokens(content: &LlmContent) -> usize {
                 + estimate_text_tokens(call_id)
                 + estimate_text_tokens(name)
                 + raw_arguments.as_deref().map_or_else(
-                    || estimate_text_tokens(&arguments.to_string()),
+                    || estimate_char_tokens(serialized_json_char_len(arguments)).max(1),
                     estimate_text_tokens,
                 )
         },

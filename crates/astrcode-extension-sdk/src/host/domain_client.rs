@@ -1,3 +1,5 @@
+use std::any::Any;
+
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -51,6 +53,24 @@ pub trait HostClientTransport: Clone + Send + Sync {
 
     async fn invoke(&self, operation: HostOperation, input: Value) -> Result<Value, Self::Error>;
 
+    fn supports_typed(&self) -> bool {
+        false
+    }
+
+    async fn invoke_typed(
+        &self,
+        operation: HostOperation,
+        _input: Box<dyn Any + Send>,
+    ) -> Result<Box<dyn Any + Send>, Self::Error> {
+        Err(Self::client_error(
+            WireErrorCode::Unsupported,
+            format!(
+                "{} transport does not support typed dispatch",
+                operation.wire_name()
+            ),
+        ))
+    }
+
     async fn invoke_stream(
         &self,
         operation: HostOperation,
@@ -103,19 +123,19 @@ macro_rules! host_op_method {
     ($(#[$meta:meta])* $fn_name:ident() -> $res:ty, $op:path) => {
         $(#[$meta])*
         pub async fn $fn_name(&self) -> Result<$res, T::Error> {
-            invoke::<$op, _>(&self.transport, &EmptyRequest::default()).await
+            invoke::<$op, _>(&self.transport, EmptyRequest::default()).await
         }
     };
     ($(#[$meta:meta])* $fn_name:ident($req:ty) -> (), $op:path) => {
         $(#[$meta])*
         pub async fn $fn_name(&self, request: $req) -> Result<(), T::Error> {
-            invoke_ack::<$op, _>(&self.transport, &request).await
+            invoke_ack::<$op, _>(&self.transport, request).await
         }
     };
     ($(#[$meta:meta])* $fn_name:ident($req:ty) -> $res:ty, $op:path) => {
         $(#[$meta])*
         pub async fn $fn_name(&self, request: $req) -> Result<$res, T::Error> {
-            invoke::<$op, _>(&self.transport, &request).await
+            invoke::<$op, _>(&self.transport, request).await
         }
     };
 }
@@ -145,7 +165,7 @@ impl<T: HostClientTransport> ServiceClient<T> {
     ) -> Result<Value, T::Error> {
         invoke::<operations::ServiceInvoke, _>(
             &self.transport,
-            &crate::wire::service::ServiceInvokeRequest {
+            crate::wire::service::ServiceInvokeRequest {
                 service: service.to_string(),
                 input,
             },
@@ -250,7 +270,7 @@ impl<T: HostClientTransport> StorageClient<T> {
     pub async fn get(&self, key: impl Into<String>) -> Result<Option<Value>, T::Error> {
         invoke::<operations::StorageGet, _>(
             &self.transport,
-            &HostStorageGetRequest { key: key.into() },
+            HostStorageGetRequest { key: key.into() },
         )
         .await
         .map(|output| output.value)
@@ -259,7 +279,7 @@ impl<T: HostClientTransport> StorageClient<T> {
     pub async fn set(&self, key: impl Into<String>, value: Value) -> Result<(), T::Error> {
         invoke_ack::<operations::StorageSet, _>(
             &self.transport,
-            &HostStorageSetRequest {
+            HostStorageSetRequest {
                 key: key.into(),
                 value,
             },
@@ -270,14 +290,14 @@ impl<T: HostClientTransport> StorageClient<T> {
     pub async fn delete(&self, key: impl Into<String>) -> Result<bool, T::Error> {
         invoke::<operations::StorageDelete, _>(
             &self.transport,
-            &HostStorageDeleteRequest { key: key.into() },
+            HostStorageDeleteRequest { key: key.into() },
         )
         .await
         .map(|output| output.deleted)
     }
 
     pub async fn list(&self, prefix: Option<String>) -> Result<Vec<String>, T::Error> {
-        invoke::<operations::StorageList, _>(&self.transport, &HostStorageListRequest { prefix })
+        invoke::<operations::StorageList, _>(&self.transport, HostStorageListRequest { prefix })
             .await
             .map(|output| output.keys)
     }
@@ -318,7 +338,7 @@ impl<T: HostClientTransport> SessionInspectClient<T> {
     {
         invoke::<Op, _>(
             &self.transport,
-            &HostSessionInspectRequest {
+            HostSessionInspectRequest {
                 session_id: session_id.into(),
             },
         )
@@ -358,7 +378,7 @@ impl<T: HostClientTransport> ProcessClient<T> {
     ) -> Result<(), T::Error> {
         invoke_ack::<operations::ProcessInput, _>(
             &self.transport,
-            &HostProcessInputRequest::write(id, input),
+            HostProcessInputRequest::write(id, input),
         )
         .await
     }
@@ -366,7 +386,7 @@ impl<T: HostClientTransport> ProcessClient<T> {
     pub async fn close_stdin(&self, id: impl Into<String>) -> Result<(), T::Error> {
         invoke_ack::<operations::ProcessInput, _>(
             &self.transport,
-            &HostProcessInputRequest::close(id),
+            HostProcessInputRequest::close(id),
         )
         .await
     }
@@ -380,13 +400,28 @@ host_op_methods!(ExtensionHttpClient {
     dispatch_public(ExtensionHttpDispatchRequest) -> ExtensionHttpResponse => operations::ExtensionHttpPublic,
 });
 
-async fn invoke<Op, T>(transport: &T, input: &Op::Request) -> Result<Op::Response, T::Error>
+async fn invoke<Op, T>(transport: &T, input: Op::Request) -> Result<Op::Response, T::Error>
 where
     T: HostClientTransport,
     Op: HostOp,
 {
     let operation = Op::OPERATION;
-    let input = serialize_request::<T, _>(operation, input)?;
+    if transport.supports_typed() {
+        let output = transport.invoke_typed(operation, Box::new(input)).await?;
+        return output
+            .downcast::<Op::Response>()
+            .map(|response| *response)
+            .map_err(|_| {
+                T::client_error(
+                    WireErrorCode::InvalidResponse,
+                    format!(
+                        "invalid {} typed response: unexpected concrete type",
+                        operation.wire_name()
+                    ),
+                )
+            });
+    }
+    let input = serialize_request::<T, _>(operation, &input)?;
     let output = transport.invoke(operation, input).await?;
     deserialize_response::<T, _>(operation, output)
 }
@@ -415,7 +450,7 @@ where
     transport.invoke_stream(operation, input).await
 }
 
-async fn invoke_ack<Op, T>(transport: &T, input: &Op::Request) -> Result<(), T::Error>
+async fn invoke_ack<Op, T>(transport: &T, input: Op::Request) -> Result<(), T::Error>
 where
     T: HostClientTransport,
     Op: HostOp<Response = Acknowledgement>,

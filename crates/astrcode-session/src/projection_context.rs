@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn context_snapshot_builds_request_with_its_system_prompt() {
         let mut model = sample_model();
-        model.system_prompt.text = "fresh system".into();
+        Arc::make_mut(&mut model.system_prompt).text = "fresh system".into();
         let snapshot = context_snapshot(&model);
         let messages = snapshot.request_messages(snapshot.messages.clone());
         assert!(messages.iter().any(|m| {

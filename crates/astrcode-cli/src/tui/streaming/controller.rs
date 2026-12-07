@@ -44,11 +44,11 @@ impl StreamController {
             self.pending.push_str(completed_text);
         }
         // Render whatever is left.
-        if !self.pending.trim().is_empty() {
-            let lines = self.render_text(&self.pending.clone());
+        let pending = std::mem::take(&mut self.pending);
+        if !pending.trim().is_empty() {
+            let lines = self.render_text(&pending);
             self.state.enqueue(lines);
         }
-        self.pending.clear();
         self.state.drain_all()
     }
 
@@ -62,17 +62,16 @@ impl StreamController {
     }
 
     fn commit_complete_lines(&mut self) -> bool {
-        // Split on newlines, keep the last (possibly incomplete) chunk in pending.
-        let text = std::mem::take(&mut self.pending);
-        let mut parts: Vec<&str> = text.splitn(usize::MAX, '\n').collect();
-        let last = parts.pop().unwrap_or_default().to_string();
-        let complete = parts.join("\n");
-        self.pending = last;
-
-        if complete.is_empty() {
+        let Some(last_nl) = self.pending.rfind('\n') else {
             return false;
-        }
-        let lines = self.render_text(&complete);
+        };
+        let lines = if last_nl > 0 {
+            self.render_text(&self.pending[..last_nl])
+        } else {
+            Vec::new()
+        };
+        self.pending.drain(..=last_nl);
+
         if lines.is_empty() {
             return false;
         }

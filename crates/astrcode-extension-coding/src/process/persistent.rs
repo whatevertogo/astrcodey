@@ -291,8 +291,8 @@ impl PersistentShellPool {
             .unwrap_or(HOST_PROCESS_DEFAULT_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-        let mut raw_output = String::new();
         let mut bounded = BoundedOutput::default();
+        let mut sentinel_detector = SentinelDetector::new(&sentinel_marker);
         let mut stdout_bytes = 0usize;
         let mut stderr_bytes = 0usize;
         let mut dropped_bytes = 0usize;
@@ -329,16 +329,10 @@ impl PersistentShellPool {
             stderr_bytes = stderr_bytes.saturating_add(chunk.stderr.len());
             dropped_bytes = dropped_bytes.saturating_add(chunk.dropped_bytes);
             if !chunk.combined.is_empty() {
-                raw_output.push_str(&chunk.combined);
                 bounded.push(&chunk.combined);
-            }
-            if let Some((clean_output, exit_code)) =
-                extract_sentinel_completion(&raw_output, &sentinel_marker)
-            {
-                break PersistentOutcome::Completed {
-                    output: clean_output,
-                    exit_code,
-                };
+                if let Some(exit_code) = sentinel_detector.push(&chunk.combined) {
+                    break PersistentOutcome::Completed { exit_code };
+                }
             }
             if !chunk.state.is_running() {
                 state.process_id = None;
@@ -348,23 +342,102 @@ impl PersistentShellPool {
             }
         };
 
+        let total_dropped = dropped_bytes.saturating_add(bounded.dropped_bytes());
         let result = render_persistent_result(
             request.session_name,
             request.intent,
             outcome,
             bounded,
+            &sentinel_marker,
             stdout_bytes,
             stderr_bytes,
-            dropped_bytes,
+            total_dropped,
         );
         Ok((result, pipeline_semantics))
     }
 }
 
 enum PersistentOutcome {
-    Completed { output: String, exit_code: i32 },
+    Completed { exit_code: i32 },
     Exited { status: Option<i32> },
     TimedOut,
+}
+
+/// 仅保留固定长度滑动尾窗的哨兵检测器，避免持久化 shell 的输出在内存中无界增长。
+struct SentinelDetector<'a> {
+    marker: &'a str,
+    window: String,
+    window_cap: usize,
+}
+
+impl<'a> SentinelDetector<'a> {
+    fn new(marker: &'a str) -> Self {
+        let window_cap = marker.len().saturating_add(128);
+        Self {
+            marker,
+            window: String::with_capacity(window_cap.min(512)),
+            window_cap,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> Option<i32> {
+        let keep_bytes = self.window_cap;
+        if chunk.len() >= keep_bytes {
+            // 先扫描 chunk 本身（匹配末次哨兵），再扫描旧尾窗 + chunk
+            // 前缀的跨块边界，最后仅保留尾窗。
+            let mut exit_code = parse_sentinel_exit_code(chunk, self.marker);
+            if exit_code.is_none() && !self.window.is_empty() {
+                self.window.push_str(char_aligned_prefix(chunk, keep_bytes));
+                exit_code = parse_sentinel_exit_code(&self.window, self.marker);
+            }
+            self.window.clear();
+            self.window.push_str(char_aligned_tail(chunk, keep_bytes));
+            return exit_code;
+        }
+
+        self.window.push_str(chunk);
+        let exit_code = parse_sentinel_exit_code(&self.window, self.marker);
+        if self.window.len() > keep_bytes {
+            let mut discard = self.window.len() - keep_bytes;
+            while discard < self.window.len() && !self.window.is_char_boundary(discard) {
+                discard += 1;
+            }
+            self.window.drain(..discard);
+        }
+        exit_code
+    }
+}
+
+fn char_aligned_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    &text[..end]
+}
+
+fn char_aligned_tail(text: &str, keep_bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(keep_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn parse_sentinel_exit_code(text: &str, sentinel_marker: &str) -> Option<i32> {
+    let idx = text.rfind(sentinel_marker)?;
+    let after = &text[idx + sentinel_marker.len()..];
+    let newline_pos = after.find('\n')?;
+    after[..newline_pos].trim().parse::<i32>().ok()
+}
+
+fn strip_sentinel_suffix(mut text: String, sentinel_marker: &str) -> String {
+    if let Some(idx) = text.rfind(sentinel_marker) {
+        text.truncate(idx);
+        let trimmed_len = text.trim_end_matches(['\r', '\n']).len();
+        text.truncate(trimmed_len);
+    }
+    text
 }
 
 async fn start_persistent_process(
@@ -489,19 +562,6 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-pub(super) fn extract_sentinel_completion(
-    accumulated: &str,
-    sentinel_marker: &str,
-) -> Option<(String, i32)> {
-    let idx = accumulated.rfind(sentinel_marker)?;
-    let after = &accumulated[idx + sentinel_marker.len()..];
-    let newline_pos = after.find('\n')?;
-    let code_str = after[..newline_pos].trim();
-    let exit_code = code_str.parse::<i32>().ok()?;
-    let before = accumulated[..idx].trim_end_matches(['\r', '\n']);
-    Some((before.to_owned(), exit_code))
-}
-
 fn next_sentinel_token() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -511,18 +571,20 @@ fn next_sentinel_token() -> String {
     format!("{}_{}_{seq}", std::process::id(), nanos)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_persistent_result(
     session_name: &str,
     intent: Option<String>,
     outcome: PersistentOutcome,
     bounded: BoundedOutput,
+    sentinel_marker: &str,
     stdout_bytes: usize,
     stderr_bytes: usize,
     dropped_bytes: usize,
 ) -> ToolResult {
     let (execution_status, exit_code, timed_out, status_line, output_text, is_success) =
         match outcome {
-            PersistentOutcome::Completed { output, exit_code } => {
+            PersistentOutcome::Completed { exit_code } => {
                 let succeeded = exit_code == 0;
                 (
                     if succeeded { "succeeded" } else { "failed" },
@@ -532,7 +594,7 @@ fn render_persistent_result(
                         "Persistent shell '{session_name}' finished command with exit code \
                          {exit_code}."
                     ),
-                    output,
+                    strip_sentinel_suffix(bounded.into_string(), sentinel_marker),
                     succeeded,
                 )
             },
@@ -597,22 +659,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sentinel_extraction_strips_marker_and_parses_exit_code() {
-        let marker = "__ASTRCODE_SHELL_DONE_123__:";
-        let partial = "hello world\n__ASTRCODE_SHELL_DONE_123__:0";
-        assert!(
-            extract_sentinel_completion(partial, marker).is_none(),
-            "must wait for trailing newline to ensure complete exit code"
-        );
-
-        let complete = "line 1\nline 2\r\n__ASTRCODE_SHELL_DONE_123__:42\r\n";
-        let (output, code) =
-            extract_sentinel_completion(complete, marker).expect("completed sentinel");
-        assert_eq!(output, "line 1\nline 2");
-        assert_eq!(code, 42);
-    }
-
-    #[test]
     fn wrapper_formats_posix_and_powershell_sentinels() {
         let marker = "__ASTRCODE_SHELL_DONE_abc__:";
         let posix = wrap_command_with_sentinel(ShellFamily::Posix, "cd /tmp && pwd", marker);
@@ -622,5 +668,66 @@ mod tests {
         let ps = wrap_command_with_sentinel(ShellFamily::PowerShell, "Get-Location", marker);
         assert!(ps.contains("$global:LASTEXITCODE"));
         assert!(ps.contains(marker));
+    }
+
+    #[test]
+    fn sentinel_detector_handles_split_chunks_crlf_and_large_prefix_with_bounded_window() {
+        let marker = "__ASTRCODE_SHELL_DONE_999__:";
+
+        // Must wait for trailing newline before reporting completion, and strip `\r\n` + marker.
+        let mut short = SentinelDetector::new(marker);
+        assert!(
+            short
+                .push("line 1\nline 2\r\n__ASTRCODE_SHELL_DONE_999__:42")
+                .is_none(),
+            "must wait for trailing newline to ensure complete exit code"
+        );
+        assert_eq!(short.push("\r\n"), Some(42));
+        assert_eq!(
+            strip_sentinel_suffix(
+                "line 1\nline 2\r\n__ASTRCODE_SHELL_DONE_999__:42\r\n".into(),
+                marker,
+            ),
+            "line 1\nline 2"
+        );
+
+        let mut detector = SentinelDetector::new(marker);
+        let mut bounded = BoundedOutput::default();
+        let big_chunk = "x".repeat(4096);
+        for _ in 0..4 {
+            bounded.push(&big_chunk);
+            assert!(detector.push(&big_chunk).is_none());
+            assert!(detector.window.len() <= detector.window_cap);
+        }
+
+        let part1 = "\n__ASTRCODE_SHELL_";
+        let part2 = "DONE_999__:7\r\n";
+        bounded.push(part1);
+        assert!(detector.push(part1).is_none());
+        bounded.push(part2);
+        assert_eq!(detector.push(part2), Some(7));
+
+        let output = strip_sentinel_suffix(bounded.into_string(), marker);
+        assert_eq!(output.len(), 4096 * 4);
+        assert!(!output.contains(marker));
+
+        // Sentinel followed by > window_cap trailing stderr in the same chunk must not be dropped.
+        let mut trailing_same_chunk = SentinelDetector::new(marker);
+        let trailing_noise = "stderr-noise-".repeat(80);
+        assert_eq!(
+            trailing_same_chunk.push(&format!("ok\n{marker}0\n{trailing_noise}")),
+            Some(0)
+        );
+        assert!(trailing_same_chunk.window.len() <= trailing_same_chunk.window_cap);
+
+        // Sentinel split across window boundary into a large chunk (>= window_cap) with trailing
+        // output.
+        let mut split_large = SentinelDetector::new(marker);
+        assert!(split_large.push("prefix\n__ASTRCODE_SHELL_").is_none());
+        assert_eq!(
+            split_large.push(&format!("DONE_999__:19\n{trailing_noise}")),
+            Some(19)
+        );
+        assert!(split_large.window.len() <= split_large.window_cap);
     }
 }

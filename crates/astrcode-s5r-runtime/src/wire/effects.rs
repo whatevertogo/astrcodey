@@ -89,7 +89,7 @@ impl HandlerResult {
     }
 
     pub fn decode_data<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-        serde_json::from_value(self.data.clone())
+        T::deserialize(&self.data)
     }
 }
 

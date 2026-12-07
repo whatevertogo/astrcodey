@@ -84,11 +84,23 @@ impl ToolCalls {
             }
         }
 
-        let discovered_tools = match &outcome {
-            ToolExecutionOutcome::Completed(result) => result.discovered_tool_names.clone(),
+        let discovered_tools = match &mut outcome {
+            ToolExecutionOutcome::Completed(result) => {
+                std::mem::take(&mut result.discovered_tool_names)
+            },
             _ => Vec::new(),
         };
-        finish_tool_call(publisher, &call.call_id, &outcome).await?;
+        let failure_hook_meta =
+            if matches!(call.disposition, PreparedToolDisposition::ReuseSameStep) {
+                None
+            } else {
+                match &outcome {
+                    ToolExecutionOutcome::Failed { error, .. } => Some((false, error.clone())),
+                    ToolExecutionOutcome::Cancelled { reason, .. } => Some((true, reason.clone())),
+                    ToolExecutionOutcome::Completed(_) => None,
+                }
+            };
+        finish_tool_call(publisher, &call.call_id, outcome).await?;
         uncommitted_calls.remove(&call.call_id);
         let newly_activated = state.activate_deferred_tools(discovered_tools);
         if !newly_activated.is_empty() {
@@ -100,40 +112,26 @@ impl ToolCalls {
                 .await?;
         }
 
-        if !matches!(call.disposition, PreparedToolDisposition::ReuseSameStep) {
-            match &outcome {
-                ToolExecutionOutcome::Failed { error, .. } => {
-                    crate::turn_context::emit_lifecycle_best_effort(
-                        self.extension_runner.as_ref(),
-                        astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
-                        self.turn
-                            .shared
-                            .lifecycle_ctx_with_metadata(serde_json::json!({
-                                "callId": call.call_id,
-                                "toolName": call.name,
-                                "outcome": "failed",
-                                "error": error,
-                            })),
-                    )
-                    .await;
-                },
-                ToolExecutionOutcome::Cancelled { reason, .. } => {
-                    crate::turn_context::emit_lifecycle_best_effort(
-                        self.extension_runner.as_ref(),
-                        astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
-                        self.turn
-                            .shared
-                            .cleanup_lifecycle_ctx_with_metadata(serde_json::json!({
-                                "callId": call.call_id,
-                                "toolName": call.name,
-                                "outcome": "cancelled",
-                                "error": reason,
-                            })),
-                    )
-                    .await;
-                },
-                ToolExecutionOutcome::Completed(_) => {},
-            }
+        if let Some((cancelled, message)) = failure_hook_meta {
+            let metadata = serde_json::json!({
+                "callId": call.call_id,
+                "toolName": call.name,
+                "outcome": if cancelled { "cancelled" } else { "failed" },
+                "error": message,
+            });
+            let ctx = if cancelled {
+                self.turn
+                    .shared
+                    .cleanup_lifecycle_ctx_with_metadata(metadata)
+            } else {
+                self.turn.shared.lifecycle_ctx_with_metadata(metadata)
+            };
+            crate::turn_context::emit_lifecycle_best_effort(
+                self.extension_runner.as_ref(),
+                astrcode_core::hooks::LifecycleEvent::PostToolUseFailure,
+                ctx,
+            )
+            .await;
         }
 
         Ok(())
@@ -151,6 +149,9 @@ impl ToolCalls {
             return Ok(());
         };
         result.normalize_missing_error_text();
+        if !self.extension_runner.has_post_tool_use_hooks(&call.name) {
+            return Ok(());
+        }
 
         let hook_call = self.turn.shared.hook_call_context();
         let post_ctx = runtime_post_tool_use_context(

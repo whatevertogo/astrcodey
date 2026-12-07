@@ -24,13 +24,37 @@ pub(in crate::http) fn session_title_from_working_dir(working_dir: &str) -> Stri
         .to_string()
 }
 
-fn non_empty_metadata(metadata: &BTreeMap<String, serde_json::Value>) -> Option<serde_json::Value> {
-    (!metadata.is_empty()).then(|| {
-        serde_json::Value::Object(
-            metadata
-                .clone()
-                .into_iter()
-                .collect::<serde_json::Map<_, _>>(),
-        )
-    })
+fn metadata_with_duration(
+    entries: impl ExactSizeIterator<Item = (String, serde_json::Value)>,
+    duration_ms: Option<u64>,
+) -> Option<serde_json::Value> {
+    if entries.len() == 0 && duration_ms.is_none() {
+        return None;
+    }
+    let mut map =
+        serde_json::Map::with_capacity(entries.len() + usize::from(duration_ms.is_some()));
+    for (key, value) in entries {
+        map.insert(key, value);
+    }
+    if let Some(duration_ms) = duration_ms {
+        map.insert("durationMs".into(), duration_ms.into());
+    }
+    Some(serde_json::Value::Object(map))
+}
+
+pub(in crate::http) fn tool_terminal_metadata(
+    metadata: &BTreeMap<String, serde_json::Value>,
+    duration_ms: Option<u64>,
+) -> Option<serde_json::Value> {
+    metadata_with_duration(
+        metadata.iter().map(|(k, v)| (k.clone(), v.clone())),
+        duration_ms,
+    )
+}
+
+pub(in crate::http) fn into_tool_terminal_metadata(
+    metadata: BTreeMap<String, serde_json::Value>,
+    duration_ms: Option<u64>,
+) -> Option<serde_json::Value> {
+    metadata_with_duration(metadata.into_iter(), duration_ms)
 }

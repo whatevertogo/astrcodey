@@ -117,7 +117,7 @@ impl LlmProvider for RecordingToolsLlm {
         request: astrcode_core::llm::LlmRequest,
     ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
         *self.requested_tools.lock().unwrap() =
-            request.tools.into_iter().map(|tool| tool.name).collect();
+            request.tools.iter().map(|tool| tool.name.clone()).collect();
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(LlmEvent::ContentDelta {
             delta: "done".into(),

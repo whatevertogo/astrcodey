@@ -43,8 +43,8 @@ pub async fn compact_manual_session(
         .await?;
     let snapshots = tool_registry.list_tool_snapshots();
     let visible = provider_visible_tools(&snapshots, &state.model_context.activated_deferred_tools);
-    let tools = ToolSnapshot::definitions(&visible);
-    let deferred_catalog = deferred_tool_definitions(&snapshots);
+    let tools = Arc::from(ToolSnapshot::definitions(&visible));
+    let deferred_catalog = Arc::from(deferred_tool_definitions(&snapshots));
 
     let outcome = CompactionPipeline {
         session,
@@ -53,8 +53,8 @@ pub async fn compact_manual_session(
         extension_runner: extension_runner.as_ref(),
         hook_call,
         pre_hook_messages,
-        tools: &tools,
-        deferred_catalog: &deferred_catalog,
+        tools,
+        deferred_catalog,
         strategy: CompactStrategy::Manual { keep_recent_turns },
         keep_recent_turns_override: None,
         use_llm: true,

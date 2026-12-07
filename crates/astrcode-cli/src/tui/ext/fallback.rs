@@ -21,10 +21,10 @@ fn result_body(tool_name: &str, result: &ToolResult) -> String {
     if result.is_error {
         let error = result
             .error
-            .clone()
+            .as_deref()
             .filter(|e| !e.trim().is_empty())
-            .unwrap_or_else(|| result.content.clone());
-        return prefixed_lines("error", &error, 8);
+            .unwrap_or(&result.content);
+        return prefixed_lines("error", error, 8);
     }
     let content = result.content.trim();
     if content.is_empty() {
@@ -40,16 +40,27 @@ fn result_body(tool_name: &str, result: &ToolResult) -> String {
 }
 
 fn prefixed_lines(label: &str, text: &str, max_lines: usize) -> String {
-    let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
+    use std::fmt::Write;
+
+    let mut preview = Vec::with_capacity(max_lines);
+    let mut total_lines = 0usize;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        if preview.len() < max_lines {
+            preview.push(inline_preview(line, 180));
+        }
+        total_lines += 1;
+    }
+    if total_lines == 0 {
         return "⎿ done".into();
     }
-    let mut out = vec![format!("⎿ {label}: {}", lines.len())];
-    for line in lines.iter().take(max_lines) {
-        out.push(format!("⎿ {}", inline_preview(line, 180)));
+
+    let mut out = String::new();
+    let _ = write!(out, "⎿ {label}: {total_lines}");
+    for line in preview {
+        let _ = write!(out, "\n⎿ {line}");
     }
-    if lines.len() > max_lines {
-        out.push(format!("⎿ … {} more", lines.len() - max_lines));
+    if total_lines > max_lines {
+        let _ = write!(out, "\n⎿ … {} more", total_lines - max_lines);
     }
-    out.join("\n")
+    out
 }

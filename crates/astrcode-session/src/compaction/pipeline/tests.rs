@@ -185,8 +185,8 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
             extension_runner: hooks.as_ref(),
             hook_call,
             pre_hook_messages,
-            tools: &[],
-            deferred_catalog: &[],
+            tools: Arc::from([]),
+            deferred_catalog: Arc::from([]),
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
@@ -359,8 +359,8 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
             extension_runner: &hooks,
             hook_call,
             pre_hook_messages,
-            tools: &[],
-            deferred_catalog: &[],
+            tools: Arc::from([]),
+            deferred_catalog: Arc::from([]),
             strategy: CompactStrategy::Manual {
                 keep_recent_turns: Some(1),
             },
@@ -465,6 +465,8 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
         LlmMessage::user("compact prompt"),
     ];
 
+    let visible: Arc<[ToolDefinition]> = visible.into();
+    let deferred_catalog: Arc<[ToolDefinition]> = deferred_catalog.into();
     request_compact_summary(
         None,
         llm.clone(),
@@ -472,8 +474,8 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
             messages: messages.clone(),
             durable_prefix_len: Some(2),
         },
-        visible.clone(),
-        deferred_catalog.clone(),
+        Arc::clone(&visible),
+        Arc::clone(&deferred_catalog),
         512,
         CancellationToken::new(),
     )

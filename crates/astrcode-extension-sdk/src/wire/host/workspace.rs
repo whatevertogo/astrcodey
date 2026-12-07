@@ -23,8 +23,10 @@ pub const HOST_WORKSPACE_MAX_DIFF_BYTES: usize = 64 * 1024;
 
 use super::{
     deserialize_bounded_usize, deserialize_bounded_utf8, deserialize_optional_bounded_usize,
-    deserialize_optional_bounded_utf8, serialize_bounded_utf8,
+    deserialize_optional_bounded_utf8, serialize_bounded_utf8, validate_bounded_usize,
+    validate_bounded_utf8, validate_optional_bounded_usize,
 };
+use crate::wire::operation::ValidateHostRequest;
 
 /// Wire request for `astrcode.workspace.read`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +57,24 @@ impl HostWorkspaceReadRequest {
             line_offset: 0,
             line_limit: None,
         }
+    }
+}
+
+impl ValidateHostRequest for HostWorkspaceReadRequest {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(max_bytes) = self.max_bytes
+            && max_bytes > HOST_WORKSPACE_MAX_FILE_BYTES as u64
+        {
+            return Err(format!(
+                "max_bytes must not exceed {HOST_WORKSPACE_MAX_FILE_BYTES}"
+            ));
+        }
+        validate_optional_bounded_usize(
+            self.line_limit,
+            1,
+            HOST_WORKSPACE_MAX_LINE_LIMIT,
+            "line_limit",
+        )
     }
 }
 
@@ -157,6 +177,12 @@ pub struct HostWorkspaceApplyPatchRequest {
     pub patch: String,
 }
 
+impl ValidateHostRequest for HostWorkspaceApplyPatchRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_bounded_utf8(&self.patch, HOST_WORKSPACE_MAX_PATCH_BYTES, "patch")
+    }
+}
+
 bounded_utf8_serde_fns!(
     serialize_workspace_patch,
     deserialize_workspace_patch,
@@ -238,6 +264,13 @@ pub struct HostWorkspaceListRequest {
         deserialize_with = "deserialize_workspace_list_limit"
     )]
     pub limit: Option<usize>,
+}
+
+impl ValidateHostRequest for HostWorkspaceListRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_bounded_usize(self.depth, 1, HOST_WORKSPACE_LIST_MAX_DEPTH, "depth")?;
+        validate_optional_bounded_usize(self.limit, 1, HOST_WORKSPACE_LIST_MAX_ENTRIES, "limit")
+    }
 }
 
 const fn default_workspace_list_depth() -> usize {
@@ -429,16 +462,58 @@ const fn default_true() -> bool {
     true
 }
 
+impl ValidateHostRequest for HostWorkspaceGrepRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_optional_bounded_usize(
+            self.max_matches,
+            1,
+            HOST_WORKSPACE_SEARCH_MAX_MATCHES,
+            "max_matches",
+        )?;
+        validate_optional_bounded_usize(
+            self.max_bytes,
+            1,
+            HOST_WORKSPACE_SEARCH_MAX_OUTPUT_BYTES,
+            "max_bytes",
+        )?;
+        validate_optional_bounded_usize(
+            self.max_line_chars,
+            1,
+            HOST_WORKSPACE_SEARCH_MAX_LINE_CHARS,
+            "max_line_chars",
+        )?;
+        validate_workspace_search_context_lines(self.before_context)?;
+        validate_workspace_search_context_lines(self.after_context)
+    }
+}
+
+impl ValidateHostRequest for HostWorkspaceGlobRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_optional_bounded_usize(
+            self.max_matches,
+            1,
+            HOST_WORKSPACE_SEARCH_MAX_MATCHES,
+            "max_matches",
+        )
+    }
+}
+
+fn validate_workspace_search_context_lines(value: usize) -> Result<(), String> {
+    if value <= HOST_WORKSPACE_SEARCH_MAX_CONTEXT_LINES {
+        Ok(())
+    } else {
+        Err(format!(
+            "context lines must not exceed {HOST_WORKSPACE_SEARCH_MAX_CONTEXT_LINES}"
+        ))
+    }
+}
+
 fn deserialize_workspace_search_context_lines<'de, D>(deserializer: D) -> Result<usize, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = usize::deserialize(deserializer)?;
-    if value <= HOST_WORKSPACE_SEARCH_MAX_CONTEXT_LINES {
-        Ok(value)
-    } else {
-        Err(serde::de::Error::custom(format_args!(
-            "context lines must not exceed {HOST_WORKSPACE_SEARCH_MAX_CONTEXT_LINES}"
-        )))
-    }
+    validate_workspace_search_context_lines(value)
+        .map(|()| value)
+        .map_err(serde::de::Error::custom)
 }

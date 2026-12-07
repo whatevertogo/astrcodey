@@ -17,7 +17,7 @@ use crossterm::{
 };
 use ratatui::{
     layout::Size,
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use ratatui_crossterm::IntoCrossterm;
@@ -27,7 +27,7 @@ use super::{custom_terminal::Terminal, modifier_diff::ModifierDiff};
 /// Insert `lines` above the viewport using DECSTBM scroll regions and reverse index.
 pub(crate) fn insert_history_lines<B>(
     terminal: &mut Terminal<B>,
-    lines: Vec<Line>,
+    lines: Vec<Line<'static>>,
 ) -> io::Result<()>
 where
     B: ratatui::backend::Backend<Error = io::Error> + Write,
@@ -41,10 +41,10 @@ where
 
     // Pre-wrap lines for terminal scrollback
     let wrap_width = area.width.max(1) as usize;
-    let mut wrapped = Vec::new();
+    let mut wrapped = Vec::with_capacity(lines.len());
     let mut wrapped_rows = 0usize;
 
-    for line in &lines {
+    for line in lines {
         let line_wrapped = adaptive_wrap_line(line, wrap_width);
         wrapped_rows += line_wrapped
             .iter()
@@ -95,58 +95,57 @@ where
 }
 
 /// Adaptive wrap line for scrollback (simplified version).
-fn adaptive_wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
+fn adaptive_wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     use unicode_width::UnicodeWidthChar;
 
     if width == 0 || line.width() <= width {
-        // 手动克隆：将 'a Line<'_> 转换为 Line<'static>
-        let mut cloned_spans = Vec::new();
-        for s in &line.spans {
-            cloned_spans.push(Span {
-                style: s.style,
-                content: s.content.to_string().into(),
-            });
-        }
-        return vec![Line {
-            style: line.style,
-            alignment: line.alignment,
-            spans: cloned_spans,
-        }];
+        return vec![line];
     }
 
+    let line_style = line.style;
     let mut result = Vec::new();
     let mut current_line = Vec::new();
-    let mut current_width = 0;
+    let mut current_width = 0usize;
+    let mut run_text = String::new();
+    let mut run_style = Style::default();
+
+    let flush_run = |spans: &mut Vec<Span<'static>>, text: &mut String, style: Style| {
+        if !text.is_empty() {
+            spans.push(Span::styled(std::mem::take(text), style));
+        }
+    };
 
     for span in &line.spans {
-        let content = &span.content;
         let style = span.style;
+        if !run_text.is_empty() && run_style != style {
+            flush_run(&mut current_line, &mut run_text, run_style);
+        }
+        run_style = style;
 
-        // 逐字符处理
-        for ch in content.chars() {
+        for ch in span.content.chars() {
             let ch_width = ch.width().unwrap_or(1);
 
-            if current_width + ch_width > width && !current_line.is_empty() {
+            if current_width + ch_width > width
+                && (!current_line.is_empty() || !run_text.is_empty())
+            {
+                flush_run(&mut current_line, &mut run_text, run_style);
                 result.push(Line {
-                    style: line.style,
+                    style: line_style,
                     alignment: None,
-                    spans: current_line.clone(),
+                    spans: std::mem::take(&mut current_line),
                 });
-                current_line.clear();
                 current_width = 0;
             }
 
             current_width += ch_width;
-            current_line.push(Span {
-                style,
-                content: ch.to_string().into(),
-            });
+            run_text.push(ch);
         }
     }
 
+    flush_run(&mut current_line, &mut run_text, run_style);
     if !current_line.is_empty() {
         result.push(Line {
-            style: line.style,
+            style: line_style,
             alignment: None,
             spans: current_line,
         });
@@ -154,9 +153,9 @@ fn adaptive_wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
 
     if result.is_empty() {
         result.push(Line {
-            style: ratatui::style::Style::default(),
+            style: Style::default(),
             alignment: None,
-            spans: vec![],
+            spans: Vec::new(),
         });
     }
 
@@ -189,17 +188,9 @@ fn write_history_line<W: Write>(writer: &mut W, line: &Line, wrap_width: usize) 
         ))
     )?;
     queue!(writer, Clear(ClearType::UntilNewLine))?;
-    // Merge line-level style into each span so that ANSI colors reflect
-    // line styles (e.g., blockquotes with green fg).
-    let merged_spans: Vec<Span> = line
-        .spans
-        .iter()
-        .map(|s| Span {
-            style: s.style.patch(line.style),
-            content: s.content.clone(),
-        })
-        .collect();
-    write_spans(writer, merged_spans.iter())
+    // Merge line-level style into each span on the stack so ANSI colors reflect
+    // line styles (e.g., blockquotes with green fg) without cloning spans.
+    write_spans(writer, &line.spans, line.style)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,17 +231,19 @@ impl Command for ResetScrollRegion {
     }
 }
 
-fn write_spans<'a, I>(mut writer: &mut impl Write, content: I) -> io::Result<()>
-where
-    I: IntoIterator<Item = &'a Span<'a>>,
-{
+fn write_spans(
+    mut writer: &mut impl Write,
+    spans: &[Span<'_>],
+    line_style: Style,
+) -> io::Result<()> {
     let mut fg = Color::Reset;
     let mut bg = Color::Reset;
     let mut last_modifier = Modifier::empty();
-    for span in content {
+    for span in spans {
+        let style = span.style.patch(line_style);
         let mut modifier = Modifier::empty();
-        modifier.insert(span.style.add_modifier);
-        modifier.remove(span.style.sub_modifier);
+        modifier.insert(style.add_modifier);
+        modifier.remove(style.sub_modifier);
         if modifier != last_modifier {
             let diff = ModifierDiff {
                 from: last_modifier,
@@ -259,8 +252,8 @@ where
             diff.queue(&mut writer)?;
             last_modifier = modifier;
         }
-        let next_fg = span.style.fg.unwrap_or(Color::Reset);
-        let next_bg = span.style.bg.unwrap_or(Color::Reset);
+        let next_fg = style.fg.unwrap_or(Color::Reset);
+        let next_bg = style.bg.unwrap_or(Color::Reset);
         if next_fg != fg || next_bg != bg {
             queue!(
                 writer,
@@ -273,7 +266,7 @@ where
             bg = next_bg;
         }
 
-        queue!(writer, Print(span.content.clone()))?;
+        queue!(writer, Print(span.content.as_ref()))?;
     }
 
     queue!(

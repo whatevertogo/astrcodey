@@ -25,9 +25,25 @@ use crate::{
 pub struct ContextSnapshot {
     pub source_seq: u64,
     pub system_prompt: String,
+    system_messages: Arc<[Arc<LlmMessage>]>,
     pub messages: Vec<Arc<LlmMessage>>,
     origins: Vec<Option<TranscriptMessageOrigin>>,
     input_token_anchor: Option<ContextTokenAnchor>,
+}
+
+fn build_shared_system_messages(system_prompt: &str) -> Arc<[Arc<LlmMessage>]> {
+    system_messages_from_prompt(system_prompt)
+        .into_iter()
+        .map(Arc::new)
+        .collect()
+}
+
+fn shared_messages_eq(lhs: &[Arc<LlmMessage>], rhs: &[Arc<LlmMessage>]) -> bool {
+    lhs.len() == rhs.len()
+        && lhs
+            .iter()
+            .zip(rhs)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
 }
 
 impl ContextSnapshot {
@@ -44,6 +60,7 @@ impl ContextSnapshot {
         system_prompt: String,
         messages: Vec<TranscriptMessage>,
     ) -> Self {
+        let system_messages = build_shared_system_messages(&system_prompt);
         let (messages, origins) = provider_transcript_messages(messages)
             .into_iter()
             .map(|entry| (Arc::new(entry.message), entry.origin))
@@ -51,6 +68,7 @@ impl ContextSnapshot {
         Self {
             source_seq,
             system_prompt,
+            system_messages,
             messages,
             origins,
             input_token_anchor: None,
@@ -64,6 +82,7 @@ impl ContextSnapshot {
         system_prompt: String,
         messages: Vec<SharedTranscriptMessage>,
     ) -> Self {
+        let system_messages = build_shared_system_messages(&system_prompt);
         let (messages, origins) = provider_transcript_shared_messages(messages)
             .into_iter()
             .map(|entry| (entry.message, entry.origin))
@@ -71,6 +90,7 @@ impl ContextSnapshot {
         Self {
             source_seq,
             system_prompt,
+            system_messages,
             messages,
             origins,
             input_token_anchor: None,
@@ -121,12 +141,9 @@ impl ContextSnapshot {
 
     /// 将可见 transcript 与当前 system prompt 组装为完整 provider 请求。
     pub fn request_messages(&self, messages: Vec<Arc<LlmMessage>>) -> Vec<Arc<LlmMessage>> {
-        let mut request = Vec::with_capacity(messages.len().saturating_add(4));
-        request.extend(
-            system_messages_from_prompt(&self.system_prompt)
-                .into_iter()
-                .map(Arc::new),
-        );
+        let mut request =
+            Vec::with_capacity(self.system_messages.len().saturating_add(messages.len()));
+        request.extend(self.system_messages.iter().cloned());
         request.extend(messages);
         provider_visible_shared_messages(request)
     }
@@ -144,9 +161,10 @@ impl ContextSnapshot {
     ) -> usize {
         let full_estimate = || {
             estimate_provider_message_tokens(
-                system_messages_from_prompt(&self.system_prompt)
+                self.system_messages
                     .iter()
-                    .chain(self.messages.iter().map(|message| message.as_ref())),
+                    .chain(self.messages.iter())
+                    .map(Arc::as_ref),
             )
             .saturating_add(tools_tokens)
         };
@@ -185,21 +203,18 @@ impl ContextSnapshot {
         if anchor.model_context_window != model_context_window {
             return full_estimate();
         }
-        let system_messages = system_messages_from_prompt(&self.system_prompt);
+        let system_len = self.system_messages.len();
         let Some(covered_messages) = self.messages.get(..anchor.covered_message_count) else {
             return full_estimate();
         };
-        let prefix_len = system_messages.len().saturating_add(covered_messages.len());
+        let prefix_len = system_len.saturating_add(covered_messages.len());
         let Some(request_prefix) = request_messages.get(..prefix_len) else {
             return full_estimate();
         };
-        if !request_prefix[..system_messages.len()]
-            .iter()
-            .map(|message| message.as_ref())
-            .eq(system_messages.iter())
-            || !request_prefix[system_messages.len()..]
-                .iter()
-                .eq(covered_messages.iter())
+        // `LlmMessage` 仅实现 `PartialEq`（不含 `Eq`），std 的 `Arc::eq` 不会走指针快路径；
+        // 显式用 `Arc::ptr_eq` 短路避免每次都深比较整段历史 JSON。
+        if !shared_messages_eq(&request_prefix[..system_len], &self.system_messages)
+            || !shared_messages_eq(&request_prefix[system_len..], covered_messages)
         {
             return full_estimate();
         }

@@ -22,6 +22,7 @@ astrcode-session = { path = "../astrcode-session" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-bundled-extensions = { path = "../astrcode-bundled-extensions" }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 futures-util = { workspace = true }

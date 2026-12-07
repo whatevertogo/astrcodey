@@ -308,10 +308,10 @@ impl SessionReader for FileSystemSessionRepository {
         } else {
             self.list_all_session_locations().await?
         };
-        let catalog = self.catalog_for_locations(&locations, root_only).await?;
-        let unsupported_log_count = catalog.unsupported_log_count;
-        let corrupt_log_count = catalog.corrupt_log_count;
-        let valid_active_ids: HashSet<SessionId> = catalog
+        let reconciled = self.reconcile_locations(&locations, root_only).await?;
+        let unsupported_log_count = reconciled.unsupported_log_count;
+        let corrupt_log_count = reconciled.corrupt_log_count;
+        let valid_active_ids: HashSet<SessionId> = reconciled
             .summaries
             .iter()
             .map(|summary| summary.session_id.clone())
@@ -402,7 +402,11 @@ impl SessionReader for FileSystemSessionRepository {
         };
 
         let Some(cold_result) = cold_result else {
-            return Ok(fallback_filter_catalog(catalog, &locations, query));
+            return Ok(fallback_filter_catalog(
+                reconciled.into_catalog(),
+                &locations,
+                query,
+            ));
         };
         let synced_gen = self.index.generation();
         self.catalog_sync.write().record_synced(
@@ -425,19 +429,44 @@ impl SessionReader for FileSystemSessionRepository {
     }
 }
 
+struct ReconciledCatalog {
+    summaries: Vec<Arc<SessionSummary>>,
+    unsupported_log_count: u32,
+    corrupt_log_count: u32,
+}
+
+impl ReconciledCatalog {
+    fn into_catalog(self) -> SessionCatalog {
+        let mut summaries: Vec<SessionSummary> = self
+            .summaries
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect();
+        summaries.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        let total_count = summaries.len();
+        SessionCatalog {
+            summaries,
+            total_count,
+            has_more: false,
+            unsupported_log_count: self.unsupported_log_count,
+            corrupt_log_count: self.corrupt_log_count,
+        }
+    }
+}
+
 enum ColdSummaryOutcome {
-    Hit(SessionSummary),
+    Hit(Arc<SessionSummary>),
     Indexed {
         session_id: SessionId,
         dir: PathBuf,
         stamp: LogStamp,
-        summary: SessionSummary,
+        summary: Arc<SessionSummary>,
     },
     Scanned {
         session_id: SessionId,
         dir: PathBuf,
         stamp: Option<LogStamp>,
-        summary: SessionSummary,
+        summary: Arc<SessionSummary>,
         search_text: String,
     },
     Missing(SessionId),
@@ -470,9 +499,21 @@ impl FileSystemSessionRepository {
         locations: &BTreeMap<SessionId, PathBuf>,
         root_only: bool,
     ) -> Result<SessionCatalog, StorageError> {
-        let mut catalog = SessionCatalog {
+        Ok(self
+            .reconcile_locations(locations, root_only)
+            .await?
+            .into_catalog())
+    }
+
+    async fn reconcile_locations(
+        &self,
+        locations: &BTreeMap<SessionId, PathBuf>,
+        root_only: bool,
+    ) -> Result<ReconciledCatalog, StorageError> {
+        let mut catalog = ReconciledCatalog {
             summaries: Vec::with_capacity(locations.len()),
-            ..SessionCatalog::default()
+            unsupported_log_count: 0,
+            corrupt_log_count: 0,
         };
         let (open_metas, cold_candidates) = {
             let sessions = self.sessions.read();
@@ -490,7 +531,7 @@ impl FileSystemSessionRepository {
         for meta in open_metas {
             catalog
                 .summaries
-                .push(meta.visibility.snapshot().to_summary());
+                .push(Arc::new(meta.visibility.snapshot().to_summary()));
         }
 
         if !cold_candidates.is_empty() {
@@ -501,7 +542,7 @@ impl FileSystemSessionRepository {
                     .into_iter()
                     .map(|(session_id, session_dir)| {
                         let cached = cache.get(&session_id).and_then(|(dir, stamp, summary)| {
-                            (dir == &session_dir).then(|| (stamp.clone(), summary.clone()))
+                            (dir == &session_dir).then(|| (stamp.clone(), Arc::clone(summary)))
                         });
                         if cached.is_none() {
                             has_miss = true;
@@ -537,7 +578,7 @@ impl FileSystemSessionRepository {
                         (cached.as_ref(), current_stamp.as_ref())
                         && cached_stamp == current
                     {
-                        return Ok(ColdSummaryOutcome::Hit(summary.clone()));
+                        return Ok(ColdSummaryOutcome::Hit(Arc::clone(summary)));
                     }
                     if let (Some(entry), Some(current)) =
                         (indexed_for_workers.get(session_id), current_stamp.as_ref())
@@ -548,7 +589,7 @@ impl FileSystemSessionRepository {
                             session_id: session_id.clone(),
                             dir: session_dir.clone(),
                             stamp: entry.stamp.clone(),
-                            summary: entry.summary.clone(),
+                            summary: Arc::new(entry.summary.clone()),
                         });
                     }
                     // 解码失败(旧格式或损坏的日志)只跳过该会话并告警:列表边界必须隔离
@@ -560,7 +601,7 @@ impl FileSystemSessionRepository {
                                 session_id: session_id.clone(),
                                 dir: session_dir.clone(),
                                 stamp,
-                                summary,
+                                summary: Arc::new(summary),
                                 search_text,
                             })
                         },
@@ -609,7 +650,7 @@ impl FileSystemSessionRepository {
                             stamp,
                             summary,
                         } => {
-                            cache.insert(session_id, (dir, stamp, summary.clone()));
+                            cache.insert(session_id, (dir, stamp, Arc::clone(&summary)));
                             catalog.summaries.push(summary);
                         },
                         ColdSummaryOutcome::Scanned {
@@ -622,13 +663,13 @@ impl FileSystemSessionRepository {
                             if let Some(stamp) = stamp {
                                 cache.insert(
                                     session_id,
-                                    (dir.clone(), stamp.clone(), summary.clone()),
+                                    (dir.clone(), stamp.clone(), Arc::clone(&summary)),
                                 );
                                 to_upsert.push(IndexedSessionUpsert {
                                     session_dir: dir,
                                     settled: false,
                                     stamp,
-                                    summary: summary.clone(),
+                                    summary: (*summary).clone(),
                                     search_text,
                                 });
                             } else {
@@ -669,11 +710,6 @@ impl FileSystemSessionRepository {
             }
         }
 
-        catalog
-            .summaries
-            .sort_by(|left, right| left.session_id.cmp(&right.session_id));
-        catalog.total_count = catalog.summaries.len();
-        catalog.has_more = false;
         Ok(catalog)
     }
 }

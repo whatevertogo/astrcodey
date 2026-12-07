@@ -302,7 +302,9 @@ fn stage_file_patch(
         String::new()
     };
     let document = parse_document(&original);
-    let lines = match apply_hunks(&document.lines, &patch.hunks) {
+    let line_ending = document.line_ending;
+    let has_trailing_newline = document.has_trailing_newline;
+    let lines = match apply_hunks(document.lines, &patch.hunks) {
         Ok(lines) => lines,
         Err(error) => return Err(failed(kind, label, &error)),
     };
@@ -324,11 +326,11 @@ fn stage_file_patch(
     }
 
     let trailing_newline = if existing {
-        document.has_trailing_newline
+        has_trailing_newline
     } else {
         request_implies_trailing_newline(patch)
     };
-    let content = render_document(&lines, document.line_ending, trailing_newline);
+    let content = render_document(&lines, line_ending, trailing_newline);
     if let Err(error) = enforce_content_limit(&content) {
         return Err(failed(kind, label, &error.message));
     }
@@ -406,8 +408,7 @@ fn commit_staged_patch(
     }
 }
 
-fn apply_hunks(content: &[String], hunks: &[Hunk]) -> Result<Vec<String>, String> {
-    let mut result = content.to_vec();
+fn apply_hunks(mut result: Vec<String>, hunks: &[Hunk]) -> Result<Vec<String>, String> {
     let mut line_delta = 0isize;
     for (index, hunk) in hunks.iter().enumerate() {
         let base = hunk.old_start.saturating_sub(1);

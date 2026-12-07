@@ -7,7 +7,11 @@ pub const HOST_PROCESS_MAX_TIMEOUT_MS: u64 = 600_000;
 pub const HOST_PROCESS_MAX_STDIN_BYTES: usize = 1024 * 1024;
 pub const HOST_PROCESS_MAX_WAIT_MS: u64 = 600_000;
 
-use super::{deserialize_bounded_utf8, deserialize_optional_bounded_utf8, serialize_bounded_utf8};
+use super::{
+    deserialize_bounded_utf8, deserialize_optional_bounded_utf8, serialize_bounded_utf8,
+    validate_bounded_utf8, validate_optional_bounded_utf8,
+};
+use crate::wire::operation::ValidateHostRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +41,12 @@ impl HostProcessRequest {
             stdin: None,
             timeout_ms: None,
         }
+    }
+}
+
+impl ValidateHostRequest for HostProcessRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_optional_bounded_utf8(self.stdin.as_deref(), HOST_PROCESS_MAX_STDIN_BYTES, "stdin")
     }
 }
 
@@ -182,6 +192,17 @@ pub enum HostProcessInputAction {
         input: String,
     },
     Close,
+}
+
+impl ValidateHostRequest for HostProcessInputRequest {
+    fn validate(&self) -> Result<(), String> {
+        match &self.action {
+            HostProcessInputAction::Write { input } => {
+                validate_bounded_utf8(input, HOST_PROCESS_MAX_STDIN_BYTES, "input")
+            },
+            HostProcessInputAction::Close => Ok(()),
+        }
+    }
 }
 
 bounded_utf8_serde_fns!(

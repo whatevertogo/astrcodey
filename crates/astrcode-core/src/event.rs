@@ -10,7 +10,10 @@ pub use envelope::{
     DurableEvent, EVENT_FORMAT_VERSION, Event, EventEnvelope, EventPayload, LiveEvent, Phase,
     StoredEvent, ToolOutputStream,
 };
-pub use fingerprint::{stable_hash_hex, system_prompt_fingerprint, transcript_prefix_fingerprint};
+pub use fingerprint::{
+    CanonicalJson, Fnv1a64, stable_hash_hex, system_prompt_fingerprint,
+    transcript_prefix_fingerprint,
+};
 pub use ingress::{EventDeliveryReceipt, EventPublisher, EventSendError, EventSender};
 pub use outcome::{
     AgentSessionOutcome, AssistantAttemptOutcome, CompactionOutcome, StepEndReason,

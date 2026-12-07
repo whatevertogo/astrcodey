@@ -29,8 +29,7 @@ fn compiles_all_first_party_non_mcp_tool_schemas() {
         );
     }
 
-    let mut openai_definitions = definitions.clone();
-    prepare_strict_tools(&mut openai_definitions, true, StrictToolProvider::OpenAi)
+    let openai_definitions = prepare_strict_tools(&definitions, true, StrictToolProvider::OpenAi)
         .expect("all first-party schemas should compile for OpenAI");
     assert!(
         openai_definitions
@@ -38,7 +37,7 @@ fn compiles_all_first_party_non_mcp_tool_schemas() {
             .all(|definition| definition.strict)
     );
 
-    prepare_strict_tools(&mut definitions, true, StrictToolProvider::Anthropic)
+    let definitions = prepare_strict_tools(&definitions, true, StrictToolProvider::Anthropic)
         .expect("all first-party schemas should compile or deterministically degrade");
     let downgraded_bundled = definitions
         .iter()

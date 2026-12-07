@@ -1,20 +1,28 @@
 //! SQLite WAL 持久化句柄、并发只读连接池、事件投影与损坏自愈。
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use astrcode_core::{
-    event::{DurableEventPayload, EVENT_FORMAT_VERSION, StoredEvent},
+    event::{DurableEventPayload, EVENT_FORMAT_VERSION, StoredEvent, ToolCallOutcome},
     message_attachment::MessageAttachment,
-    types::SessionId,
+    tool::ToolResult,
+    types::{SessionId, ToolCallId},
 };
-use astrcode_protocol::http::ConversationBlockDto;
+use astrcode_protocol::http::{ConversationBlockDto, ToolCallStatusDto};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use serde_json::value::RawValue;
 
 use super::super::{
-    PageBudget, TimelineEntry, TimelinePosition, block_id, durable_block_from_payload,
-    externalized_attachments_hydrated_bytes, fork_user_attachments_by_id,
-    persisted_transcript_blocks, tool_call_status, tool_terminal_metadata,
+    PageBudget, TimelineBlockJson, TimelineEntry, TimelinePosition, block_id,
+    durable_block_from_payload, externalized_attachments_hydrated_bytes,
+    fork_user_attachments_by_id, persisted_transcript_blocks, tool_call_status,
+};
+use crate::http::projection::{
+    args::project_tool_arguments, blocks::tool_call_block, tool_terminal_metadata,
 };
 
 // testing 特性下 HTTP 路由使用内存 SQLite；文件模式由生产构建与单元测试使用。
@@ -115,15 +123,23 @@ enum SqlOpError {
     Sqlite(rusqlite::Error),
 }
 
-pub(super) enum QueryPageResult {
+pub(super) struct RawTimelineEntry {
+    pub(super) position: TimelinePosition,
+    pub(super) block: TimelineBlockJson,
+    pub(super) raw_attachments: Option<Vec<MessageAttachment>>,
+}
+
+pub(super) enum QueryPageResult<T = TimelineEntry> {
     Ready {
-        entries: Vec<TimelineEntry>,
+        entries: Vec<T>,
         dropped_items: bool,
         align_to_turn_start: bool,
     },
     NeedsResync,
     InvalidCursor,
 }
+
+type RowCollector<T> = fn(rusqlite::Rows<'_>, PageBudget) -> Result<(Vec<T>, bool), SqlOpError>;
 
 pub(super) enum DbOpError {
     MissingToolDeclaration,
@@ -383,34 +399,39 @@ impl SqliteTimelineDb {
             };
 
             let mut last_applied_seq = current_projected_seq;
+            let mut pending_tools: HashMap<ToolCallId, (i64, ConversationBlockDto)> =
+                HashMap::new();
             for stored in events {
                 if current_projected_seq.is_some_and(|projected| stored.seq <= projected) {
                     continue;
                 }
-                project_stored_event(&tx, session_id.as_str(), stored)?;
+                project_stored_event(&tx, session_id.as_str(), stored, &mut pending_tools)?;
                 current_projected_seq = Some(stored.seq);
                 last_applied_seq = Some(stored.seq);
             }
+            flush_pending_tools(&tx, session_id.as_str(), &mut pending_tools)?;
 
             if let Some(projected_seq) = last_applied_seq {
                 let seq_i64 = i64::try_from(projected_seq).map_err(|_| {
                     SqlOpError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX))
                 })?;
-                tx.execute(
-                    "INSERT INTO timeline_sessions (
-                         session_id, projected_seq, session_created_ns, event_format_version
-                     ) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(session_id) DO UPDATE SET
-                         projected_seq = excluded.projected_seq,
-                         session_created_ns = excluded.session_created_ns,
-                         event_format_version = excluded.event_format_version",
-                    params![
-                        session_id.as_str(),
-                        seq_i64,
-                        session_created_ns,
-                        i64::from(EVENT_FORMAT_VERSION),
-                    ],
-                )
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO timeline_sessions (
+                             session_id, projected_seq, session_created_ns, event_format_version
+                         ) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(session_id) DO UPDATE SET
+                             projected_seq = excluded.projected_seq,
+                             session_created_ns = excluded.session_created_ns,
+                             event_format_version = excluded.event_format_version",
+                    )
+                    .map_err(SqlOpError::Sqlite)?;
+                stmt.execute(params![
+                    session_id.as_str(),
+                    seq_i64,
+                    session_created_ns,
+                    i64::from(EVENT_FORMAT_VERSION),
+                ])
                 .map_err(SqlOpError::Sqlite)?;
             }
 
@@ -425,8 +446,44 @@ impl SqliteTimelineDb {
         head: &ConfirmedSessionHead,
         before: Option<TimelinePosition>,
         budget: PageBudget,
-    ) -> Result<QueryPageResult, DbOpError> {
-        self.with_reader("query timeline page", |conn| {
+    ) -> Result<QueryPageResult<TimelineEntry>, DbOpError> {
+        self.query_page_with(
+            "query timeline page",
+            session_id,
+            head,
+            before,
+            budget,
+            collect_bounded_rows,
+        )
+    }
+
+    pub(super) fn query_raw_page_if_current(
+        &self,
+        session_id: &SessionId,
+        head: &ConfirmedSessionHead,
+        before: Option<TimelinePosition>,
+        budget: PageBudget,
+    ) -> Result<QueryPageResult<RawTimelineEntry>, DbOpError> {
+        self.query_page_with(
+            "query raw timeline page",
+            session_id,
+            head,
+            before,
+            budget,
+            collect_bounded_raw_rows,
+        )
+    }
+
+    fn query_page_with<T>(
+        &self,
+        op_name: &'static str,
+        session_id: &SessionId,
+        head: &ConfirmedSessionHead,
+        before: Option<TimelinePosition>,
+        budget: PageBudget,
+        collect: RowCollector<T>,
+    ) -> Result<QueryPageResult<T>, DbOpError> {
+        self.with_reader(op_name, |conn| {
             let state = read_session_state(conn, session_id.as_str())?;
             if !state
                 .as_ref()
@@ -474,7 +531,7 @@ impl SqliteTimelineDb {
                     let rows = stmt
                         .query(params![session_id.as_str(), seq_i64, idx_i64])
                         .map_err(SqlOpError::Sqlite)?;
-                    let (entries, dropped_items) = collect_bounded_rows(rows, budget)?;
+                    let (entries, dropped_items) = collect(rows, budget)?;
                     Ok(QueryPageResult::Ready {
                         entries,
                         dropped_items,
@@ -495,7 +552,7 @@ impl SqliteTimelineDb {
                     let rows = stmt
                         .query(params![session_id.as_str(), seq_i64])
                         .map_err(SqlOpError::Sqlite)?;
-                    let (entries, dropped_items) = collect_bounded_rows(rows, budget)?;
+                    let (entries, dropped_items) = collect(rows, budget)?;
                     Ok(QueryPageResult::Ready {
                         entries,
                         dropped_items,
@@ -515,7 +572,7 @@ impl SqliteTimelineDb {
                     let rows = stmt
                         .query(params![session_id.as_str()])
                         .map_err(SqlOpError::Sqlite)?;
-                    let (entries, dropped_items) = collect_bounded_rows(rows, budget)?;
+                    let (entries, dropped_items) = collect(rows, budget)?;
                     Ok(QueryPageResult::Ready {
                         entries,
                         dropped_items,
@@ -577,24 +634,48 @@ fn project_stored_event(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
     stored: &StoredEvent,
+    pending_tools: &mut HashMap<ToolCallId, (i64, ConversationBlockDto)>,
 ) -> Result<(), SqlOpError> {
     let seq_i64 = i64::try_from(stored.seq)
         .map_err(|_| SqlOpError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX)))?;
 
     match &stored.event.payload {
+        DurableEventPayload::ToolCallRequested {
+            call_id,
+            tool_name,
+            arguments,
+            ..
+        } => {
+            let block = tool_call_block(
+                call_id.to_string(),
+                tool_name,
+                Some(project_tool_arguments(arguments)),
+                ToolCallStatusDto::Pending,
+            );
+            // 暂存本批次内的未结算工具调用，若同批出现 ToolCallSettled 可免去
+            // SELECT/反序列化/UPDATE 往返。
+            pending_tools.insert(call_id.clone(), (seq_i64, block));
+        },
         DurableEventPayload::ToolCallSettled {
             call_id,
             outcome,
             result,
         } => {
-            let block_json: Option<String> = tx
-                .query_row(
+            if let Some((req_seq, mut block)) = pending_tools.remove(call_id) {
+                apply_tool_call_settlement(&mut block, *outcome, result)?;
+                upsert_timeline_item(tx, session_id, req_seq, EVENT_ITEM_INDEX, &block, None)?;
+                return Ok(());
+            }
+
+            let mut select_stmt = tx
+                .prepare_cached(
                     "SELECT block_json
                      FROM timeline_items
                      WHERE session_id = ?1 AND block_id = ?2",
-                    params![session_id, call_id.as_str()],
-                    |row| row.get(0),
                 )
+                .map_err(SqlOpError::Sqlite)?;
+            let block_json: Option<String> = select_stmt
+                .query_row(params![session_id, call_id.as_str()], |row| row.get(0))
                 .optional()
                 .map_err(SqlOpError::Sqlite)?;
             let Some(block_json) = block_json else {
@@ -602,46 +683,45 @@ fn project_stored_event(
             };
             let mut block: ConversationBlockDto =
                 serde_json::from_str(&block_json).map_err(SqlOpError::Encode)?;
-            if let ConversationBlockDto::ToolCall {
-                status,
-                text,
-                metadata,
-                ..
-            } = &mut block
-            {
-                *status = tool_call_status(*outcome);
-                *text = result.content.clone();
-                *metadata = tool_terminal_metadata(&result.metadata, result.duration_ms);
-            } else {
-                return Err(SqlOpError::MissingToolDeclaration);
-            }
+            apply_tool_call_settlement(&mut block, *outcome, result)?;
             let updated_json = serde_json::to_string(&block).map_err(SqlOpError::Encode)?;
             let bytes_i64 = i64::try_from(updated_json.len()).unwrap_or(i64::MAX);
-            tx.execute(
-                "UPDATE timeline_items
-                 SET encoded_bytes = ?3, block_json = ?4
-                 WHERE session_id = ?1 AND block_id = ?2",
-                params![session_id, call_id.as_str(), bytes_i64, updated_json],
-            )
-            .map_err(SqlOpError::Sqlite)?;
+            let mut update_stmt = tx
+                .prepare_cached(
+                    "UPDATE timeline_items
+                     SET encoded_bytes = ?3, block_json = ?4
+                     WHERE session_id = ?1 AND block_id = ?2",
+                )
+                .map_err(SqlOpError::Sqlite)?;
+            update_stmt
+                .execute(params![
+                    session_id,
+                    call_id.as_str(),
+                    bytes_i64,
+                    updated_json
+                ])
+                .map_err(SqlOpError::Sqlite)?;
         },
         DurableEventPayload::SessionForked { messages, .. } => {
+            flush_pending_tools(tx, session_id, pending_tools)?;
             let fork_blocks = persisted_transcript_blocks(messages, stored.seq);
             let fork_attachments = fork_user_attachments_by_id(messages);
             let item_count = i64::try_from(fork_blocks.len()).unwrap_or(i64::MAX);
-            tx.execute(
-                "INSERT INTO timeline_forks (session_id, event_seq, item_count)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id, event_seq) DO UPDATE SET
-                     item_count = excluded.item_count",
-                params![session_id, seq_i64, item_count],
-            )
-            .map_err(SqlOpError::Sqlite)?;
+            let mut fork_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO timeline_forks (session_id, event_seq, item_count)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(session_id, event_seq) DO UPDATE SET
+                         item_count = excluded.item_count",
+                )
+                .map_err(SqlOpError::Sqlite)?;
+            fork_stmt
+                .execute(params![session_id, seq_i64, item_count])
+                .map_err(SqlOpError::Sqlite)?;
 
             for (item_index, block) in fork_blocks.into_iter().enumerate() {
                 let idx_i64 = i64::try_from(item_index).unwrap_or(i64::MAX);
-                let id = block_id(&block).to_owned();
-                let raw = fork_attachments.get(&id).map(Vec::as_slice);
+                let raw = fork_attachments.get(block_id(&block)).map(Vec::as_slice);
                 upsert_timeline_item(tx, session_id, seq_i64, idx_i64, &block, raw)?;
             }
         },
@@ -672,6 +752,43 @@ fn project_stored_event(
     Ok(())
 }
 
+fn apply_tool_call_settlement(
+    block: &mut ConversationBlockDto,
+    outcome: ToolCallOutcome,
+    result: &ToolResult,
+) -> Result<(), SqlOpError> {
+    let ConversationBlockDto::ToolCall {
+        status,
+        text,
+        metadata,
+        ..
+    } = block
+    else {
+        return Err(SqlOpError::MissingToolDeclaration);
+    };
+    *status = tool_call_status(outcome);
+    *text = result.content.clone();
+    *metadata = tool_terminal_metadata(&result.metadata, result.duration_ms);
+    Ok(())
+}
+
+fn flush_pending_tools(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    pending_tools: &mut HashMap<ToolCallId, (i64, ConversationBlockDto)>,
+) -> Result<(), SqlOpError> {
+    if pending_tools.is_empty() {
+        return Ok(());
+    }
+    let mut entries: Vec<(i64, ConversationBlockDto)> =
+        pending_tools.drain().map(|(_, entry)| entry).collect();
+    entries.sort_unstable_by_key(|(seq, _)| *seq);
+    for (req_seq, block) in entries {
+        upsert_timeline_item(tx, session_id, req_seq, EVENT_ITEM_INDEX, &block, None)?;
+    }
+    Ok(())
+}
+
 fn upsert_timeline_item(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
@@ -693,28 +810,79 @@ fn upsert_timeline_item(
 
     // 若同 block_id 已在更早位置存在（例如多次 compaction 产生的 compact-current），
     // 删除旧位置并在当前位置写入，保持与 EventLogConversationTimeline 倒序去重完全一致。
-    tx.execute(
-        "DELETE FROM timeline_items WHERE session_id = ?1 AND block_id = ?2",
-        params![session_id, id],
-    )
-    .map_err(SqlOpError::Sqlite)?;
-    tx.execute(
-        "INSERT INTO timeline_items (
-             session_id, event_seq, item_index, block_id,
-             encoded_bytes, block_json, raw_attachments_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
+    let mut delete_stmt = tx
+        .prepare_cached("DELETE FROM timeline_items WHERE session_id = ?1 AND block_id = ?2")
+        .map_err(SqlOpError::Sqlite)?;
+    delete_stmt
+        .execute(params![session_id, id])
+        .map_err(SqlOpError::Sqlite)?;
+    let mut insert_stmt = tx
+        .prepare_cached(
+            "INSERT INTO timeline_items (
+                 session_id, event_seq, item_index, block_id,
+                 encoded_bytes, block_json, raw_attachments_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(SqlOpError::Sqlite)?;
+    insert_stmt
+        .execute(params![
             session_id, event_seq, item_index, id, bytes_i64, block_json, raw_json,
-        ],
-    )
-    .map_err(SqlOpError::Sqlite)?;
+        ])
+        .map_err(SqlOpError::Sqlite)?;
     Ok(())
 }
 
-fn collect_bounded_rows(
+fn decode_row_position(row: &rusqlite::Row<'_>) -> Result<TimelinePosition, SqlOpError> {
+    let seq_raw: i64 = row.get(0).map_err(SqlOpError::Sqlite)?;
+    let item_index_raw: i64 = row.get(1).map_err(SqlOpError::Sqlite)?;
+    let event_seq = u64::try_from(seq_raw)
+        .map_err(|_| SqlOpError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, seq_raw)))?;
+    if item_index_raw < 0 {
+        Ok(TimelinePosition::Event(event_seq))
+    } else {
+        let item_index = usize::try_from(item_index_raw).map_err(|_| {
+            SqlOpError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(1, item_index_raw))
+        })?;
+        Ok(TimelinePosition::ForkItem {
+            event_seq,
+            item_index,
+        })
+    }
+}
+
+fn from_sql_conversion_failure(
+    col: usize,
+    data_type: rusqlite::types::Type,
+    error: rusqlite::types::FromSqlError,
+) -> SqlOpError {
+    SqlOpError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+        col,
+        data_type,
+        Box::new(error),
+    ))
+}
+
+fn row_str<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> Result<&'a str, SqlOpError> {
+    let value = row.get_ref(col).map_err(SqlOpError::Sqlite)?;
+    let data_type = value.data_type();
+    value
+        .as_str()
+        .map_err(|error| from_sql_conversion_failure(col, data_type, error))
+}
+
+fn row_opt_str<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> Result<Option<&'a str>, SqlOpError> {
+    let value = row.get_ref(col).map_err(SqlOpError::Sqlite)?;
+    let data_type = value.data_type();
+    value
+        .as_str_or_null()
+        .map_err(|error| from_sql_conversion_failure(col, data_type, error))
+}
+
+fn collect_bounded_rows_with<T>(
     mut rows: rusqlite::Rows<'_>,
     budget: PageBudget,
-) -> Result<(Vec<TimelineEntry>, bool), SqlOpError> {
+    mut decode: impl FnMut(&rusqlite::Row<'_>, TimelinePosition, usize) -> Result<T, SqlOpError>,
+) -> Result<(Vec<T>, bool), SqlOpError> {
     let max_items = budget.max_items.max(1);
     let mut entries = Vec::with_capacity(max_items.min(128));
     let mut bytes = 0usize;
@@ -729,44 +897,60 @@ fn collect_bounded_rows(
             dropped_items = true;
             break;
         }
-        let seq_raw: i64 = row.get(0).map_err(SqlOpError::Sqlite)?;
-        let item_index_raw: i64 = row.get(1).map_err(SqlOpError::Sqlite)?;
-        let block_json: String = row.get(3).map_err(SqlOpError::Sqlite)?;
-        let raw_attachments_json: Option<String> = row.get(4).map_err(SqlOpError::Sqlite)?;
-
-        let event_seq = u64::try_from(seq_raw).map_err(|_| {
-            SqlOpError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, seq_raw))
-        })?;
-        let position = if item_index_raw < 0 {
-            TimelinePosition::Event(event_seq)
-        } else {
-            let item_index = usize::try_from(item_index_raw).map_err(|_| {
-                SqlOpError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(1, item_index_raw))
-            })?;
-            TimelinePosition::ForkItem {
-                event_seq,
-                item_index,
-            }
-        };
-        let block: ConversationBlockDto =
-            serde_json::from_str(&block_json).map_err(SqlOpError::Encode)?;
-        let raw_attachments = raw_attachments_json
-            .as_deref()
-            .map(serde_json::from_str::<Vec<MessageAttachment>>)
-            .transpose()
-            .map_err(SqlOpError::Encode)?;
-
+        let position = decode_row_position(row)?;
+        entries.push(decode(row, position, encoded_bytes)?);
         bytes = bytes.saturating_add(encoded_bytes);
-        entries.push(TimelineEntry {
-            position,
-            block,
-            encoded_bytes,
-            raw_attachments,
-        });
     }
 
     entries.reverse();
     Ok((entries, dropped_items))
+}
+
+fn collect_bounded_rows(
+    rows: rusqlite::Rows<'_>,
+    budget: PageBudget,
+) -> Result<(Vec<TimelineEntry>, bool), SqlOpError> {
+    collect_bounded_rows_with(rows, budget, |row, position, encoded_bytes| {
+        let block: ConversationBlockDto =
+            serde_json::from_str(row_str(row, 3)?).map_err(SqlOpError::Encode)?;
+        let raw_attachments = row_opt_str(row, 4)?
+            .map(serde_json::from_str::<Vec<MessageAttachment>>)
+            .transpose()
+            .map_err(SqlOpError::Encode)?;
+        Ok(TimelineEntry {
+            position,
+            block,
+            encoded_bytes,
+            raw_attachments,
+        })
+    })
+}
+
+fn collect_bounded_raw_rows(
+    rows: rusqlite::Rows<'_>,
+    budget: PageBudget,
+) -> Result<(Vec<RawTimelineEntry>, bool), SqlOpError> {
+    collect_bounded_rows_with(rows, budget, |row, position, _| {
+        let (block, raw_attachments) = match row_opt_str(row, 4)? {
+            None => {
+                let block_json: String = row.get(3).map_err(SqlOpError::Sqlite)?;
+                let raw = RawValue::from_string(block_json).map_err(SqlOpError::Encode)?;
+                (TimelineBlockJson::Raw(raw), None)
+            },
+            Some(attachments_str) => {
+                let block: ConversationBlockDto =
+                    serde_json::from_str(row_str(row, 3)?).map_err(SqlOpError::Encode)?;
+                let raw_attachments: Vec<MessageAttachment> =
+                    serde_json::from_str(attachments_str).map_err(SqlOpError::Encode)?;
+                (TimelineBlockJson::Parsed(block), Some(raw_attachments))
+            },
+        };
+        Ok(RawTimelineEntry {
+            position,
+            block,
+            raw_attachments,
+        })
+    })
 }
 
 fn open_or_recreate(target: &DbTarget) -> rusqlite::Result<Connection> {

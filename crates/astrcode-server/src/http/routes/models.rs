@@ -18,7 +18,7 @@ use super::super::HttpState;
 
 pub(in crate::http) async fn get_current_model(State(state): State<HttpState>) -> Response {
     let (raw, eff) = state.app.runtime().config_manager().config_snapshot().await;
-    current_model_response(raw.active_profile, &eff.llm)
+    current_model_response(raw.active_profile.clone(), &eff.llm)
 }
 
 pub(in crate::http) async fn list_models(State(state): State<HttpState>) -> Response {
