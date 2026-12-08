@@ -152,17 +152,27 @@ impl CompactionPipeline<'_> {
         }
 
         // PreCompact 可追加 durable facts；provider context 必须在 hook 返回后重新冻结。
-        let source_model = match self.session.read_model().await {
-            Ok(model) => model,
-            Err(error) => {
-                return CompactionPipelineOutcome::Failed {
-                    error,
-                    llm_attempt: LlmCompactAttempt::NotAttempted,
-                    source_snapshot: None,
-                };
-            },
+        let (source_snapshot, snapshot_identity) = {
+            let source_model = match self.session.read_model().await {
+                Ok(model) => model,
+                Err(error) => {
+                    return CompactionPipelineOutcome::Failed {
+                        error,
+                        llm_attempt: LlmCompactAttempt::NotAttempted,
+                        source_snapshot: None,
+                    };
+                },
+            };
+            let source_snapshot = context_snapshot(&source_model);
+            let snapshot_identity =
+                matches!(self.strategy, CompactStrategy::Manual { .. }).then(|| {
+                    (
+                        source_model.identity.model_id.clone(),
+                        source_model.identity.working_dir.clone(),
+                    )
+                });
+            (source_snapshot, snapshot_identity)
         };
-        let source_snapshot = context_snapshot(&source_model);
         let keep_recent_turns = self
             .keep_recent_turns_override
             .or_else(|| self.strategy.keep_recent_turns())
@@ -178,13 +188,13 @@ impl CompactionPipeline<'_> {
             };
         }
 
-        let transcript_path = if matches!(self.strategy, CompactStrategy::Manual { .. }) {
+        let transcript_path = if let Some((model_id, working_dir)) = snapshot_identity {
             match self
                 .session
                 .write_compact_snapshot(CompactSnapshotInput {
                     trigger: trigger.as_str().into(),
-                    model_id: source_model.identity.model_id.clone(),
-                    working_dir: source_model.identity.working_dir.clone(),
+                    model_id,
+                    working_dir,
                     system_prompt: Some(source_snapshot.system_prompt.clone()),
                     provider_messages: source_snapshot
                         .messages
@@ -351,7 +361,7 @@ impl CompactionPipeline<'_> {
                         self.session,
                         model_selection,
                         &self.llm,
-                        snapshot.request_messages(snapshot.messages.clone()),
+                        snapshot.own_request_messages(),
                         &self.tools,
                         "compact_pre_tokens",
                         cancellation,

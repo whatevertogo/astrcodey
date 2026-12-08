@@ -5,12 +5,14 @@ use astrcode_core::{
     llm::{
         LlmError, LlmMessage, SharedTranscriptMessage, TranscriptMessage, TranscriptMessageOrigin,
         provider_transcript_messages, provider_transcript_shared_messages,
-        provider_visible_shared_messages,
+        provider_transcript_shared_messages_with_prefix, provider_visible_shared_messages,
     },
 };
 
 use crate::{
-    prompt_engine::system_messages_from_prompt, token_estimate::estimate_provider_message_tokens,
+    compaction::{ToolResultPrunePolicy, prune_tool_results_before},
+    prompt_engine::system_messages_from_prompt,
+    token_estimate::estimate_provider_message_tokens,
 };
 
 /// 同一 durable revision 下的完整 provider context。
@@ -97,6 +99,34 @@ impl ContextSnapshot {
         }
     }
 
+    /// 从读模型的共享 transcript 构建，并同步映射原始前 `raw_prefix_len` 条消息对应的
+    /// 归一化前缀长度，避免调用方对前缀再做一次全量归一化。
+    pub fn from_shared_transcript_with_prefix(
+        source_seq: u64,
+        system_prompt: String,
+        messages: Vec<SharedTranscriptMessage>,
+        raw_prefix_len: usize,
+    ) -> (Self, usize) {
+        let system_messages = build_shared_system_messages(&system_prompt);
+        let (normalized, covered_prefix_len) =
+            provider_transcript_shared_messages_with_prefix(messages, raw_prefix_len);
+        let (messages, origins) = normalized
+            .into_iter()
+            .map(|entry| (entry.message, entry.origin))
+            .unzip();
+        (
+            Self {
+                source_seq,
+                system_prompt,
+                system_messages,
+                messages,
+                origins,
+                input_token_anchor: None,
+            },
+            covered_prefix_len,
+        )
+    }
+
     /// 返回 compact 原样保留的 provider transcript 尾部及其 durable 元数据。
     pub fn retained_transcript_messages(
         &self,
@@ -137,6 +167,46 @@ impl ContextSnapshot {
             });
         }
         self
+    }
+
+    /// 将本 snapshot 已归一化的 transcript 与当前 system prompt 组装为完整 provider 请求。
+    ///
+    /// `self.system_messages` 与 `self.messages` 均在构造时保证满足 provider 可见性不变式，
+    /// 直接拼装即可，无需二次扫描。
+    pub fn own_request_messages(&self) -> Vec<Arc<LlmMessage>> {
+        let mut request = Vec::with_capacity(
+            self.system_messages
+                .len()
+                .saturating_add(self.messages.len()),
+        );
+        request.extend(self.system_messages.iter().cloned());
+        request.extend(self.messages.iter().cloned());
+        request
+    }
+
+    /// 对 `cutoff` 之前的旧超大工具结果做确定性剪枝。
+    ///
+    /// 仅改写 `ToolResult` 文本内容，保持角色与 tool-call 配对不变，因此剪枝结果仍满足
+    /// provider 可见性不变式；实际发生剪枝时返回清除旧 `input_token_anchor` 的新快照，
+    /// 未改写任何消息时返回 `None`。
+    pub fn with_pruned_tool_results(
+        &self,
+        cutoff: usize,
+        policy: &ToolResultPrunePolicy,
+    ) -> (Option<Self>, usize, usize) {
+        let report = prune_tool_results_before(&self.messages, cutoff, policy);
+        if report.pruned_count == 0 {
+            return (None, 0, 0);
+        }
+        let pruned = Self {
+            source_seq: self.source_seq,
+            system_prompt: self.system_prompt.clone(),
+            system_messages: Arc::clone(&self.system_messages),
+            messages: report.messages,
+            origins: self.origins.clone(),
+            input_token_anchor: None,
+        };
+        (Some(pruned), report.pruned_count, report.chars_saved)
     }
 
     /// 将可见 transcript 与当前 system prompt 组装为完整 provider 请求。
@@ -365,6 +435,80 @@ mod tests {
             snapshot.estimate_input_tokens(&changed_prefix, tools_tokens, 1_000_000),
             estimate_provider_message_tokens(changed_prefix.iter().map(Arc::as_ref))
                 .saturating_add(tools_tokens)
+        );
+    }
+
+    #[test]
+    fn own_request_messages_and_pruned_snapshot_preserve_invariants() {
+        let big_tool_output = "x".repeat(12_000);
+        let assistant_call = Arc::new(LlmMessage {
+            role: astrcode_core::llm::LlmRole::Assistant,
+            content: vec![astrcode_core::llm::LlmContent::ToolCall {
+                provider_call_id: None,
+                call_id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.rs"}),
+                raw_arguments: None,
+            }],
+            name: None,
+            reasoning_content: None,
+        });
+        let raw_transcript = vec![
+            SharedTranscriptMessage {
+                message: Arc::new(LlmMessage::user("turn 1")),
+                origin: None,
+            },
+            SharedTranscriptMessage {
+                message: Arc::clone(&assistant_call),
+                origin: None,
+            },
+            SharedTranscriptMessage {
+                message: Arc::new(LlmMessage::tool("read", "c1", &big_tool_output, false)),
+                origin: None,
+            },
+            SharedTranscriptMessage {
+                message: Arc::new(LlmMessage::assistant("done 1")),
+                origin: None,
+            },
+            SharedTranscriptMessage {
+                message: Arc::new(LlmMessage::user("turn 2")),
+                origin: None,
+            },
+        ];
+
+        let (snapshot, covered) = ContextSnapshot::from_shared_transcript_with_prefix(
+            5,
+            "system".into(),
+            raw_transcript,
+            4,
+        );
+        assert_eq!(covered, 4);
+        let snapshot = snapshot.with_input_token_anchor(90_000, 200_000, covered);
+
+        let own = snapshot.own_request_messages();
+        let normalized = snapshot.request_messages(snapshot.messages.clone());
+        assert_eq!(own, normalized);
+        assert!(
+            own[1..]
+                .iter()
+                .zip(snapshot.messages.iter())
+                .all(|(lhs, rhs)| Arc::ptr_eq(lhs, rhs))
+        );
+
+        let policy = ToolResultPrunePolicy::default();
+        let (no_prune, count, saved) = snapshot.with_pruned_tool_results(1, &policy);
+        assert!(no_prune.is_none());
+        assert_eq!((count, saved), (0, 0));
+
+        let (pruned, count, saved) = snapshot.with_pruned_tool_results(4, &policy);
+        let pruned = pruned.expect("oversized tool result before cutoff must be pruned");
+        assert_eq!(count, 1);
+        assert!(saved > 0);
+        // 剪枝后应清除旧 usage 锚点，避免把未剪枝前的高 token 数继续套用到已缩小的请求上。
+        assert!(pruned.estimate_own_input_tokens(0, 200_000) < 90_000);
+        assert_eq!(
+            pruned.own_request_messages(),
+            pruned.request_messages(pruned.messages.clone())
         );
     }
 }

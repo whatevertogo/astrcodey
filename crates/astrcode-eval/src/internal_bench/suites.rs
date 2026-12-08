@@ -1315,7 +1315,7 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
                 BENCH_SYSTEM_PROMPT.to_owned(),
                 shared_history.clone(),
             );
-            let request = snapshot.request_messages(snapshot.messages.clone());
+            let request = snapshot.own_request_messages();
             let tokens = snapshot.estimate_own_input_tokens(1_200, 200_000);
             let compactable = can_compact_messages(&snapshot.messages, Some(2));
             if !compactable || tokens == 0 || request.len() <= shared_history.len() {

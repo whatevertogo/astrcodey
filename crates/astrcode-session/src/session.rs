@@ -302,14 +302,16 @@ impl Session {
         &self,
         requested: SessionToolSelection,
     ) -> Result<SessionToolSelection, SessionError> {
-        let model = self.read_model().await?;
+        let parent_session_id = self
+            .read_model()
+            .await?
+            .identity
+            .parent
+            .as_ref()
+            .map(|parent| parent.session_id.clone());
         let parent_selection = crate::session_lifecycle::resolve_parent_tool_selection(
             self.runtime.store().as_ref(),
-            model
-                .identity
-                .parent
-                .as_ref()
-                .map(|parent| &parent.session_id),
+            parent_session_id.as_ref(),
         )
         .await?;
         let tool_selection = SessionToolSelection::restrict(parent_selection.as_ref(), &requested);

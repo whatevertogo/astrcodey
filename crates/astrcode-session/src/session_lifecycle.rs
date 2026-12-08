@@ -14,7 +14,7 @@ use astrcode_core::{
     types::*,
 };
 use astrcode_session_projection::{
-    SessionReadModel,
+    SessionIdentity,
     session_lineage::{ParentChainWalkError, collect_parent_chain},
 };
 use futures_util::FutureExt;
@@ -107,7 +107,9 @@ pub(crate) async fn resolve_parent_tool_selection(
         return Ok(None);
     };
     let parent = sessions.session_read_model(parent_session_id).await?;
-    resolve_effective_tool_selection(sessions, parent_session_id, &parent).await
+    let parent_identity = parent.identity.clone();
+    drop(parent);
+    resolve_effective_tool_selection(sessions, parent_session_id, &parent_identity).await
 }
 
 async fn resolve_initial_tool_selection(
@@ -125,14 +127,13 @@ async fn resolve_initial_tool_selection(
 pub(crate) async fn resolve_effective_tool_selection(
     sessions: &dyn astrcode_storage::SessionReader,
     session_id: &SessionId,
-    model: &SessionReadModel,
+    identity: &SessionIdentity,
 ) -> Result<Option<SessionToolSelection>, SessionError> {
     let selections = std::sync::Arc::new(parking_lot::Mutex::new(HashMap::from([(
         session_id.clone(),
-        model.identity.tool_selection.clone(),
+        identity.tool_selection.clone(),
     )])));
-    let root_parent = model
-        .identity
+    let root_parent = identity
         .parent
         .as_ref()
         .map(|parent| parent.session_id.clone());

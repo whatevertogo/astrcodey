@@ -3,10 +3,7 @@
 use std::sync::Arc;
 
 use astrcode_context::{ContextSnapshot, token_estimate::estimate_tool_definition_tokens};
-use astrcode_core::{
-    llm::{SharedTranscriptMessage, provider_transcript_shared_messages},
-    tool::ToolDefinition,
-};
+use astrcode_core::{llm::SharedTranscriptMessage, tool::ToolDefinition};
 use astrcode_session_projection::SessionReadModel;
 
 pub(crate) fn context_snapshot(model: &SessionReadModel) -> ContextSnapshot {
@@ -30,36 +27,35 @@ pub(crate) fn context_snapshot_for_tools(
         .collect();
     let transcript_len = transcript.len();
     let usage = model.model_context.usage.as_ref();
-    let covered_prefix = usage.and_then(|usage| {
-        if usage.covered_message_count == transcript_len {
-            // 常见稳态路径：usage 锚点覆盖整段 transcript，无需重复归一化与逐条深比较。
-            None
-        } else {
-            transcript
-                .get(..usage.covered_message_count)
-                .map(|prefix| provider_transcript_shared_messages(prefix.to_vec()))
-        }
-    });
-    let snapshot = ContextSnapshot::from_shared_transcript(
-        model.stats.last_seq,
-        model.system_prompt.text.clone(),
-        transcript,
-    );
-    let Some(usage) = usage else {
-        return snapshot;
+    let (snapshot, covered_message_count) = match usage {
+        Some(usage) if usage.covered_message_count == transcript_len => {
+            let snapshot = ContextSnapshot::from_shared_transcript(
+                model.stats.last_seq,
+                model.system_prompt.text.clone(),
+                transcript,
+            );
+            let covered = snapshot.messages.len();
+            (snapshot, Some(covered))
+        },
+        Some(usage) if usage.covered_message_count < transcript_len => {
+            let (snapshot, covered) = ContextSnapshot::from_shared_transcript_with_prefix(
+                model.stats.last_seq,
+                model.system_prompt.text.clone(),
+                transcript,
+                usage.covered_message_count,
+            );
+            (snapshot, Some(covered))
+        },
+        _ => (
+            ContextSnapshot::from_shared_transcript(
+                model.stats.last_seq,
+                model.system_prompt.text.clone(),
+                transcript,
+            ),
+            None,
+        ),
     };
-    let covered_message_count = if usage.covered_message_count == transcript_len {
-        snapshot.messages.len()
-    } else if let Some(covered_prefix) = covered_prefix {
-        // 归一化可能过滤或跨边界合并消息；先用 Arc::ptr_eq 快路径，再回退值比较。
-        covered_prefix
-            .iter()
-            .zip(snapshot.messages.iter())
-            .take_while(|(entry, message)| {
-                Arc::ptr_eq(&entry.message, message) || entry.message.as_ref() == message.as_ref()
-            })
-            .count()
-    } else {
+    let (Some(usage), Some(covered_message_count)) = (usage, covered_message_count) else {
         return snapshot;
     };
     let unanchored_names = model
