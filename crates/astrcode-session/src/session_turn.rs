@@ -121,7 +121,6 @@ impl Session {
             self.tool_registry_snapshot_for_identity(runtime_view, &identity)
                 .await?
         } else {
-            let stored_fingerprint = system_prompt.fingerprint.clone();
             let hook_call = self.build_turn_hook_call_context(
                 &identity.working_dir,
                 model_selection.clone(),
@@ -138,7 +137,7 @@ impl Session {
                     hook_call,
                 )
                 .await?;
-            self.persist_system_prompt(prepared.prompt, Some(&stored_fingerprint))
+            self.persist_system_prompt(prepared.prompt, Some(&system_prompt.fingerprint))
                 .await?;
             (prepared.registry, prepared.tool_selection)
         };

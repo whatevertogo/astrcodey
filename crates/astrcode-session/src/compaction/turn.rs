@@ -75,7 +75,7 @@ pub(crate) async fn plan_auto_compaction(
         return AutoCompactionDecision::SkipUnchecked;
     }
     if !can_compact_messages(
-        &snapshot.messages,
+        snapshot.messages(),
         host.context_settings.compact_keep_recent_turns,
     ) {
         return AutoCompactionDecision::SkipUnchecked;
@@ -105,7 +105,7 @@ pub(crate) async fn plan_auto_compaction(
     let micro_trigger = (threshold_tokens as f64 * MICRO_COMPACT_TRIGGER_RATIO) as usize;
     if estimated_input_tokens >= micro_trigger
         && let Some(cutoff) = micro_compact_cutoff(
-            &snapshot.messages,
+            snapshot.messages(),
             host.context_settings.compact_keep_recent_turns,
         )
         && active_watermark.is_none_or(|existing| cutoff > existing)
@@ -154,8 +154,8 @@ pub(crate) async fn plan_auto_compaction(
     let threshold_met = should_auto_compact(
         host.context_settings,
         &ContextPrepareInput {
-            messages: &effective_snapshot.messages,
-            system_prompt: Some(&effective_snapshot.system_prompt),
+            messages: effective_snapshot.messages(),
+            system_prompt: Some(effective_snapshot.system_prompt()),
             model_limits,
             provider_input_tokens: Some(provider_input_tokens.unwrap_or(estimated_input_tokens)),
         },
@@ -182,7 +182,7 @@ pub(crate) async fn prepare_provider_history(
         AutoCompactionDecision::Compact(plan) => {
             let (snapshot, _) = run_compaction(
                 host,
-                initial_snapshot.messages.clone(),
+                initial_snapshot.into_messages(),
                 plan,
                 tools,
                 deferred_catalog,
@@ -227,12 +227,12 @@ pub(crate) async fn run_reactive_compaction(
         let active_watermark = host.session.runtime().micro_compact_watermark();
         let baseline_saved = active_watermark
             .map(|existing| {
-                prune_tool_results_before(&snapshot.messages, existing, &policy).chars_saved
+                prune_tool_results_before(snapshot.messages(), existing, &policy).chars_saved
             })
             .unwrap_or(0);
-        let candidate_cutoff = snapshot.messages.len();
+        let candidate_cutoff = snapshot.messages().len();
         if active_watermark.is_none_or(|existing| candidate_cutoff > existing) {
-            let report = prune_tool_results_before(&snapshot.messages, candidate_cutoff, &policy);
+            let report = prune_tool_results_before(snapshot.messages(), candidate_cutoff, &policy);
             let incremental_saved = report.chars_saved.saturating_sub(baseline_saved);
             if incremental_saved >= MICRO_COMPACT_MIN_SAVINGS_CHARS {
                 host.session
@@ -250,8 +250,8 @@ pub(crate) async fn run_reactive_compaction(
     }
     let keep_recent_turns_override = if force_full_compact {
         Some(0)
-    } else if !can_compact_messages(&snapshot.messages, configured_keep)
-        && can_compact_messages(&snapshot.messages, Some(0))
+    } else if !can_compact_messages(snapshot.messages(), configured_keep)
+        && can_compact_messages(snapshot.messages(), Some(0))
     {
         // 单步大工具结果直接打满窗口时，保留区切分没有可压缩前缀，自动升级为全量摘要压缩。
         Some(0)
@@ -259,7 +259,7 @@ pub(crate) async fn run_reactive_compaction(
         None
     };
     let effective_keep = keep_recent_turns_override.or(configured_keep);
-    if !can_compact_messages(&snapshot.messages, effective_keep) {
+    if !can_compact_messages(snapshot.messages(), effective_keep) {
         tracing::warn!("reactive compaction has no compactable prefix; prompt remains too long");
         return Ok(false);
     }
@@ -268,7 +268,7 @@ pub(crate) async fn run_reactive_compaction(
     let deferred_catalog = state.deferred_catalog_shared();
     let (_, outcome) = run_compaction(
         host,
-        snapshot.messages.clone(),
+        snapshot.into_messages(),
         CompactionPlan {
             strategy: CompactStrategy::ReactivePromptTooLong,
             keep_recent_turns_override,

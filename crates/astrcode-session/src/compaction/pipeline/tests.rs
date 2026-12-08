@@ -172,7 +172,7 @@ async fn pipeline_orders_durability_hooks_and_exactly_one_terminal_for_each_outc
             &model,
             session.session_store_dir().await.unwrap(),
         );
-        let pre_hook_messages = crate::projection_context::context_snapshot(&model).messages;
+        let pre_hook_messages = crate::projection_context::context_snapshot(&model).into_messages();
         let (runtime_generation, _) = session
             .runtime_services()
             .pin_turn_generation()
@@ -335,7 +335,7 @@ async fn pipeline_aborts_promptly_when_cancellation_token_fires_during_llm_summa
         session.session_store_dir().await.unwrap(),
     )
     .with_cancellation(cancellation.clone());
-    let pre_hook_messages = crate::projection_context::context_snapshot(&model).messages;
+    let pre_hook_messages = crate::projection_context::context_snapshot(&model).into_messages();
     let (runtime_generation, _) = session
         .runtime_services()
         .pin_turn_generation()

@@ -58,7 +58,7 @@ fn bench_context_snapshot(c: &mut Criterion) {
     group.bench_function("request_messages", |b| {
         let snapshot =
             ContextSnapshot::from_transcript(10_000, "system".into(), sample_transcript());
-        b.iter(|| snapshot.request_messages(snapshot.messages.clone()));
+        b.iter(|| snapshot.request_messages(snapshot.messages().to_vec()));
     });
 
     group.finish();

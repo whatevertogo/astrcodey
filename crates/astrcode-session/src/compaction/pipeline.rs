@@ -177,8 +177,8 @@ impl CompactionPipeline<'_> {
             .keep_recent_turns_override
             .or_else(|| self.strategy.keep_recent_turns())
             .or(self.context_settings.compact_keep_recent_turns);
-        if !can_compact_messages(&source_snapshot.messages, keep_recent_turns) {
-            let reason = if source_snapshot.messages.is_empty() {
+        if !can_compact_messages(source_snapshot.messages(), keep_recent_turns) {
+            let reason = if source_snapshot.messages().is_empty() {
                 CompactSkipReason::Empty
             } else {
                 CompactSkipReason::NothingToCompact
@@ -195,9 +195,9 @@ impl CompactionPipeline<'_> {
                     trigger: trigger.as_str().into(),
                     model_id,
                     working_dir,
-                    system_prompt: Some(source_snapshot.system_prompt.clone()),
+                    system_prompt: Some(source_snapshot.system_prompt().to_owned()),
                     provider_messages: source_snapshot
-                        .messages
+                        .messages()
                         .iter()
                         .map(|message| (**message).clone())
                         .collect(),
@@ -224,18 +224,21 @@ impl CompactionPipeline<'_> {
         // compact 的摘要输入、durable rewrite 均为按值契约,compaction 路径一次性 deref clone。
         // 若 session 已有 sticky micro-compact watermark，对 compact 前缀应用同一确定性剪枝，
         // 保持与主对话完全一致的前缀字节，最大化 provider KV cache 命中。
-        let effective_messages = match self.session.runtime().micro_compact_watermark() {
-            Some(watermark) => {
+        let pruned_messages = self
+            .session
+            .runtime()
+            .micro_compact_watermark()
+            .map(|watermark| {
                 astrcode_context::compaction::prune_tool_results_before(
-                    &source_snapshot.messages,
+                    source_snapshot.messages(),
                     watermark,
                     &astrcode_context::compaction::ToolResultPrunePolicy::default(),
                 )
                 .messages
-            },
-            None => source_snapshot.messages.clone(),
-        };
-        let source_messages: Vec<LlmMessage> = effective_messages
+            });
+        let source_messages: Vec<LlmMessage> = pruned_messages
+            .as_deref()
+            .unwrap_or(source_snapshot.messages())
             .iter()
             .map(|message| (**message).clone())
             .collect();
@@ -244,7 +247,7 @@ impl CompactionPipeline<'_> {
             let cancel_for_llm = cancellation.clone();
             compact_messages_with_fallback(
                 &source_messages,
-                Some(&source_snapshot.system_prompt),
+                Some(source_snapshot.system_prompt()),
                 self.context_settings,
                 &render_options,
                 keep_recent_turns,
@@ -264,7 +267,7 @@ impl CompactionPipeline<'_> {
         } else {
             compact_messages_deterministic(
                 &source_messages,
-                Some(&source_snapshot.system_prompt),
+                Some(source_snapshot.system_prompt()),
                 &render_options,
                 keep_recent_turns,
             )
@@ -290,9 +293,10 @@ impl CompactionPipeline<'_> {
             self.context_settings,
         );
         // 若 PreCompact 未改动消息数且上游已测得 provider pre_tokens，直接复用避免二次 HTTP 调用。
-        let reusable_pre_tokens = (source_snapshot.messages.len() == self.pre_hook_messages.len())
-            .then_some(self.pre_tokens_hint)
-            .flatten();
+        let reusable_pre_tokens = (source_snapshot.messages().len()
+            == self.pre_hook_messages.len())
+        .then_some(self.pre_tokens_hint)
+        .flatten();
         self.update_compaction_token_counts(
             &source_snapshot,
             &mut compaction,

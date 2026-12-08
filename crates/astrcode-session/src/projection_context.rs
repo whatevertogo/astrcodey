@@ -45,7 +45,7 @@ pub(crate) fn context_snapshot_for_tools(
             );
             let covered = usage
                 .is_some_and(|usage| usage.covered_message_count == transcript_len)
-                .then_some(snapshot.messages.len());
+                .then_some(snapshot.messages().len());
             (snapshot, covered)
         },
     };
@@ -109,15 +109,15 @@ mod tests {
     fn context_snapshot_excludes_system_and_includes_transcript() {
         let model = sample_model();
         let snapshot = context_snapshot(&model);
-        assert_eq!(snapshot.messages.len(), 2);
+        assert_eq!(snapshot.messages().len(), 2);
         assert!(
             snapshot
-                .messages
+                .messages()
                 .iter()
                 .all(|message| message.role != LlmRole::System)
         );
         let owned_messages = snapshot
-            .messages
+            .messages()
             .iter()
             .map(|message| (**message).clone())
             .collect::<Vec<_>>();
@@ -135,7 +135,7 @@ mod tests {
         let mut model = sample_model();
         Arc::make_mut(&mut model.system_prompt).text = "fresh system".into();
         let snapshot = context_snapshot(&model);
-        let messages = snapshot.request_messages(snapshot.messages.clone());
+        let messages = snapshot.own_request_messages();
         assert!(messages.iter().any(|m| {
             m.role == LlmRole::System
                 && m.content.iter().any(|c| {

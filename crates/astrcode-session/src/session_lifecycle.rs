@@ -106,9 +106,11 @@ pub(crate) async fn resolve_parent_tool_selection(
     let Some(parent_session_id) = parent_session_id else {
         return Ok(None);
     };
-    let parent = sessions.session_read_model(parent_session_id).await?;
-    let parent_identity = parent.identity.clone();
-    drop(parent);
+    let parent_identity = sessions
+        .session_read_model(parent_session_id)
+        .await?
+        .identity
+        .clone();
     resolve_effective_tool_selection(sessions, parent_session_id, &parent_identity).await
 }
 

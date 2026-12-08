@@ -825,9 +825,9 @@ async fn measure_fork_prep(
                 model.system_prompt.text.clone(),
                 shared,
             );
-            let fp = transcript_prefix_fingerprint(&snapshot.system_prompt, &snapshot.messages)
+            let fp = transcript_prefix_fingerprint(snapshot.system_prompt(), snapshot.messages())
                 .map_err(|e| EvalError::Other(format!("{label} fingerprint: {e}")))?;
-            if fp.is_empty() || snapshot.messages.is_empty() {
+            if fp.is_empty() || snapshot.messages().is_empty() {
                 return Err(EvalError::Other(format!(
                     "invariant failed: empty fork snapshot for {label}"
                 )));
@@ -1317,7 +1317,7 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
             );
             let request = snapshot.own_request_messages();
             let tokens = snapshot.estimate_own_input_tokens(1_200, 200_000);
-            let compactable = can_compact_messages(&snapshot.messages, Some(2));
+            let compactable = can_compact_messages(snapshot.messages(), Some(2));
             if !compactable || tokens == 0 || request.len() <= shared_history.len() {
                 return Err(EvalError::Other(
                     "invalid request preparation output".into(),

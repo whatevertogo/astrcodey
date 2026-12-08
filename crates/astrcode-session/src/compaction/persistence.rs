@@ -20,7 +20,7 @@ pub(crate) async fn persist_compaction(
                 "compact retained messages are not the source transcript suffix".into(),
             )
         })?;
-    let fingerprint = transcript_prefix_fingerprint(&snapshot.system_prompt, &snapshot.messages)
+    let fingerprint = transcript_prefix_fingerprint(snapshot.system_prompt(), snapshot.messages())
         .map_err(|error| SessionError::Storage(StorageError::Serialization(error)))?;
     session
         .emit_durable_and_sync(

@@ -287,7 +287,7 @@ impl SessionCommandService {
                 })
                 .collect(),
         );
-        let mut transcript = snapshot.messages.clone();
+        let mut transcript = snapshot.messages().to_vec();
         transcript.push(Arc::new(astrcode_core::llm::LlmMessage::user(RECAP_PROMPT)));
         let messages = snapshot.request_messages(transcript);
 

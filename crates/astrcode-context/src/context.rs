@@ -26,9 +26,9 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ContextSnapshot {
     pub source_seq: u64,
-    pub system_prompt: String,
+    system_prompt: String,
     system_messages: Arc<[Arc<LlmMessage>]>,
-    pub messages: Vec<Arc<LlmMessage>>,
+    messages: Vec<Arc<LlmMessage>>,
     origins: Vec<Option<TranscriptMessageOrigin>>,
     input_token_anchor: Option<ContextTokenAnchor>,
 }
@@ -125,6 +125,18 @@ impl ContextSnapshot {
             origins,
             input_token_anchor: None,
         }
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    pub fn messages(&self) -> &[Arc<LlmMessage>] {
+        &self.messages
+    }
+
+    pub fn into_messages(self) -> Vec<Arc<LlmMessage>> {
+        self.messages
     }
 
     /// 返回 compact 原样保留的 provider transcript 尾部及其 durable 元数据。
@@ -486,12 +498,12 @@ mod tests {
         let snapshot = snapshot.with_input_token_anchor(90_000, 200_000, covered);
 
         let own = snapshot.own_request_messages();
-        let normalized = snapshot.request_messages(snapshot.messages.clone());
+        let normalized = snapshot.request_messages(snapshot.messages().to_vec());
         assert_eq!(own, normalized);
         assert!(
             own[1..]
                 .iter()
-                .zip(snapshot.messages.iter())
+                .zip(snapshot.messages().iter())
                 .all(|(lhs, rhs)| Arc::ptr_eq(lhs, rhs))
         );
 
@@ -508,7 +520,7 @@ mod tests {
         assert!(pruned.estimate_own_input_tokens(0, 200_000) < 90_000);
         assert_eq!(
             pruned.own_request_messages(),
-            pruned.request_messages(pruned.messages.clone())
+            pruned.request_messages(pruned.messages().to_vec())
         );
     }
 }

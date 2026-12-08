@@ -38,7 +38,7 @@ pub async fn compact_manual_session(
         session_store_dir,
     )
     .with_llm_provider(Arc::clone(&llm));
-    let pre_hook_messages = context_snapshot(&state).messages;
+    let pre_hook_messages = context_snapshot(&state).into_messages();
     let activated_deferred = state.model_context.activated_deferred_tools.clone();
     let identity = state.identity.clone();
     drop(state);
