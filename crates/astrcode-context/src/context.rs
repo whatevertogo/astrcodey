@@ -84,8 +84,36 @@ impl ContextSnapshot {
         system_prompt: String,
         messages: Vec<SharedTranscriptMessage>,
     ) -> Self {
+        Self::from_normalized_shared(
+            source_seq,
+            system_prompt,
+            provider_transcript_shared_messages(messages),
+        )
+    }
+
+    /// 从读模型的共享 transcript 构建，并同步映射原始前 `raw_prefix_len` 条消息对应的
+    /// 归一化前缀长度，避免调用方对前缀再做一次全量归一化。
+    pub fn from_shared_transcript_with_prefix(
+        source_seq: u64,
+        system_prompt: String,
+        messages: Vec<SharedTranscriptMessage>,
+        raw_prefix_len: usize,
+    ) -> (Self, usize) {
+        let (normalized, covered_prefix_len) =
+            provider_transcript_shared_messages_with_prefix(messages, raw_prefix_len);
+        (
+            Self::from_normalized_shared(source_seq, system_prompt, normalized),
+            covered_prefix_len,
+        )
+    }
+
+    fn from_normalized_shared(
+        source_seq: u64,
+        system_prompt: String,
+        normalized: Vec<SharedTranscriptMessage>,
+    ) -> Self {
         let system_messages = build_shared_system_messages(&system_prompt);
-        let (messages, origins) = provider_transcript_shared_messages(messages)
+        let (messages, origins) = normalized
             .into_iter()
             .map(|entry| (entry.message, entry.origin))
             .unzip();
@@ -97,34 +125,6 @@ impl ContextSnapshot {
             origins,
             input_token_anchor: None,
         }
-    }
-
-    /// 从读模型的共享 transcript 构建，并同步映射原始前 `raw_prefix_len` 条消息对应的
-    /// 归一化前缀长度，避免调用方对前缀再做一次全量归一化。
-    pub fn from_shared_transcript_with_prefix(
-        source_seq: u64,
-        system_prompt: String,
-        messages: Vec<SharedTranscriptMessage>,
-        raw_prefix_len: usize,
-    ) -> (Self, usize) {
-        let system_messages = build_shared_system_messages(&system_prompt);
-        let (normalized, covered_prefix_len) =
-            provider_transcript_shared_messages_with_prefix(messages, raw_prefix_len);
-        let (messages, origins) = normalized
-            .into_iter()
-            .map(|entry| (entry.message, entry.origin))
-            .unzip();
-        (
-            Self {
-                source_seq,
-                system_prompt,
-                system_messages,
-                messages,
-                origins,
-                input_token_anchor: None,
-            },
-            covered_prefix_len,
-        )
     }
 
     /// 返回 compact 原样保留的 provider transcript 尾部及其 durable 元数据。

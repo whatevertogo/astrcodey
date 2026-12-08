@@ -30,10 +30,11 @@ use crate::{
 
 pub(crate) enum AutoCompactionDecision {
     Compact(CompactionPlan),
-    /// 未触发自动压缩；若规划阶段已计算过 sticky micro-compact 剪枝结果，直接透传给
+    /// 提前跳过自动压缩，尚未检查 sticky micro-compact 水印。
+    SkipUnchecked,
+    /// 未触发自动压缩；规划阶段已检查过 sticky micro-compact，若有剪枝结果直接透传给
     /// `prepare_provider_history` 复用，避免同一 step 重复扫描剪枝。
     Skip {
-        micro_compact_checked: bool,
         pruned_snapshot: Option<ContextSnapshot>,
     },
 }
@@ -71,19 +72,13 @@ pub(crate) async fn plan_auto_compaction(
     tools_tokens: usize,
 ) -> AutoCompactionDecision {
     if !host.context_settings.auto_compact_enabled {
-        return AutoCompactionDecision::Skip {
-            micro_compact_checked: false,
-            pruned_snapshot: None,
-        };
+        return AutoCompactionDecision::SkipUnchecked;
     }
     if !can_compact_messages(
         &snapshot.messages,
         host.context_settings.compact_keep_recent_turns,
     ) {
-        return AutoCompactionDecision::Skip {
-            micro_compact_checked: false,
-            pruned_snapshot: None,
-        };
+        return AutoCompactionDecision::SkipUnchecked;
     }
     let model_limits = host.llm.model_limits();
     let threshold_tokens = compact_threshold_tokens(
@@ -166,10 +161,7 @@ pub(crate) async fn plan_auto_compaction(
         },
     );
     if !threshold_met {
-        return AutoCompactionDecision::Skip {
-            micro_compact_checked: true,
-            pruned_snapshot,
-        };
+        return AutoCompactionDecision::Skip { pruned_snapshot };
     }
 
     AutoCompactionDecision::Compact(CompactionPlan {
@@ -186,7 +178,7 @@ pub(crate) async fn prepare_provider_history(
     tools: &Arc<[ToolDefinition]>,
     deferred_catalog: &Arc<[ToolDefinition]>,
 ) -> Result<PreparedProviderHistory, TurnError> {
-    let (mut snapshot, micro_compact_checked) = match decision {
+    let (mut snapshot, check_watermark) = match decision {
         AutoCompactionDecision::Compact(plan) => {
             let (snapshot, _) = run_compaction(
                 host,
@@ -196,19 +188,16 @@ pub(crate) async fn prepare_provider_history(
                 deferred_catalog,
             )
             .await?;
-            (snapshot, false)
+            (snapshot, true)
         },
-        AutoCompactionDecision::Skip {
-            micro_compact_checked,
-            pruned_snapshot,
-        } => (
-            pruned_snapshot.unwrap_or(initial_snapshot),
-            micro_compact_checked,
-        ),
+        AutoCompactionDecision::SkipUnchecked => (initial_snapshot, true),
+        AutoCompactionDecision::Skip { pruned_snapshot } => {
+            (pruned_snapshot.unwrap_or(initial_snapshot), false)
+        },
     };
 
     // 若规划阶段已应用 sticky micro-compact watermark 则直接复用，避免同一 step 重复扫描剪枝。
-    if !micro_compact_checked
+    if check_watermark
         && let Some(watermark) = host.session.runtime().micro_compact_watermark()
         && let (Some(pruned), _, _) =
             snapshot.with_pruned_tool_results(watermark, &ToolResultPrunePolicy::default())

@@ -678,12 +678,53 @@ fn normalize_tool_call_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
     *messages = merged;
 }
 
+enum KeptIndices {
+    Contiguous(usize),
+    Indexed(Vec<usize>),
+}
+
+impl KeptIndices {
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(len) => *len,
+            Self::Indexed(indices) => indices.len(),
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::Contiguous(len) => *len += 1,
+            Self::Indexed(indices) => indices.push(index),
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Contiguous(current) => *current = (*current).min(len),
+            Self::Indexed(indices) => indices.truncate(len),
+        }
+    }
+
+    fn materialize(&mut self, capacity: usize) {
+        if let Self::Contiguous(len) = *self {
+            let mut indices = Vec::with_capacity(capacity);
+            indices.extend(0..len);
+            *self = Self::Indexed(indices);
+        }
+    }
+
+    fn append_buffered(&mut self, buffered: &mut Vec<usize>) {
+        if let Self::Indexed(indices) = self {
+            indices.append(buffered);
+        }
+    }
+}
+
 fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) -> usize {
-    // 常见路径（无工具轮次内插话）保持 0..keep_len 连续前缀，不分配 `Vec<usize>`；
-    // 首次遇到需缓冲的轮次内消息时再按需物化 `keep` 索引表。
-    let mut keep_len = 0usize;
-    let mut keep: Option<Vec<usize>> = None;
-    // 未结算工具轮次:assistant 消息在 keep 中的起始位置与 (call_id, answered) 表（复用缓冲）。
+    // 无工具轮次内插话时保持 0..len 连续前缀，不分配 `Vec<usize>`；
+    // 首次遇到需缓冲的轮次内消息时再按需物化索引表。
+    let mut kept = KeptIndices::Contiguous(0);
+    // 未结算工具轮次:assistant 消息在 kept 中的起始位置与 (call_id, answered) 表（复用缓冲）。
     let mut pending_start: Option<usize> = None;
     let mut pending_calls: Vec<(&str, bool)> = Vec::new();
     // 轮次未结算时到达的非 Tool 消息(典型:用户在工具执行中插话)。缓冲到该轮
@@ -694,7 +735,7 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
     let mut prefix_keep_len: Option<usize> = None;
 
     for (index, entry) in messages.iter().enumerate() {
-        let current_len = keep.as_ref().map_or(keep_len, Vec::len);
+        let current_len = kept.len();
         if prefix_keep_len.is_none() && !entry.in_prefix() {
             prefix_keep_len = Some(pending_start.unwrap_or(current_len));
         }
@@ -719,12 +760,7 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
             if !has_result || !valid {
                 // 协议异常(空结果、孤儿结果、重复结果)或新一轮 assistant 插断:
                 // 裁掉未结算的那一轮,保持 provider 请求合法。
-                let cut = pending_start.unwrap_or(current_len);
-                if let Some(indices) = keep.as_mut() {
-                    indices.truncate(cut);
-                } else {
-                    keep_len = cut;
-                }
+                kept.truncate(pending_start.unwrap_or(current_len));
                 pending_start = None;
                 break;
             }
@@ -737,30 +773,20 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
                     }
                 }
             }
-            if let Some(indices) = keep.as_mut() {
-                indices.push(index);
-            } else {
-                keep_len += 1;
-            }
+            kept.push(index);
             if pending_calls.iter().all(|(_, answered)| *answered) {
                 pending_start = None;
                 pending_calls.clear();
-                if !buffered.is_empty()
-                    && let Some(indices) = keep.as_mut()
-                {
+                if !buffered.is_empty() {
                     reordered = true;
-                    indices.append(&mut buffered);
+                    kept.append_buffered(&mut buffered);
                 }
             }
             continue;
         }
 
         if pending_start.is_some() {
-            if keep.is_none() {
-                let mut indices = Vec::with_capacity(messages.len());
-                indices.extend(0..keep_len);
-                keep = Some(indices);
-            }
+            kept.materialize(messages.len());
             buffered.push(index);
             continue;
         }
@@ -778,22 +804,14 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
                 pending_start = Some(current_len);
             }
         }
-        if let Some(indices) = keep.as_mut() {
-            indices.push(index);
-        } else {
-            keep_len += 1;
-        }
+        kept.push(index);
     }
 
     if let Some(start) = pending_start {
-        if let Some(indices) = keep.as_mut() {
-            indices.truncate(start);
-        } else {
-            keep_len = start;
-        }
+        kept.truncate(start);
     }
 
-    let final_len = keep.as_ref().map_or(keep_len, Vec::len);
+    let final_len = kept.len();
     let prefix_len = prefix_keep_len.unwrap_or(final_len);
 
     if !reordered {
@@ -803,7 +821,7 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
         return prefix_len;
     }
 
-    if let Some(indices) = keep {
+    if let KeptIndices::Indexed(indices) = kept {
         let mut slots: Vec<Option<E>> = messages.drain(..).map(Some).collect();
         messages.extend(indices.into_iter().filter_map(|index| slots[index].take()));
     }

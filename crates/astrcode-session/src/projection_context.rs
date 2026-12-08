@@ -28,15 +28,6 @@ pub(crate) fn context_snapshot_for_tools(
     let transcript_len = transcript.len();
     let usage = model.model_context.usage.as_ref();
     let (snapshot, covered_message_count) = match usage {
-        Some(usage) if usage.covered_message_count == transcript_len => {
-            let snapshot = ContextSnapshot::from_shared_transcript(
-                model.stats.last_seq,
-                model.system_prompt.text.clone(),
-                transcript,
-            );
-            let covered = snapshot.messages.len();
-            (snapshot, Some(covered))
-        },
         Some(usage) if usage.covered_message_count < transcript_len => {
             let (snapshot, covered) = ContextSnapshot::from_shared_transcript_with_prefix(
                 model.stats.last_seq,
@@ -46,14 +37,17 @@ pub(crate) fn context_snapshot_for_tools(
             );
             (snapshot, Some(covered))
         },
-        _ => (
-            ContextSnapshot::from_shared_transcript(
+        _ => {
+            let snapshot = ContextSnapshot::from_shared_transcript(
                 model.stats.last_seq,
                 model.system_prompt.text.clone(),
                 transcript,
-            ),
-            None,
-        ),
+            );
+            let covered = usage
+                .is_some_and(|usage| usage.covered_message_count == transcript_len)
+                .then_some(snapshot.messages.len());
+            (snapshot, covered)
+        },
     };
     let (Some(usage), Some(covered_message_count)) = (usage, covered_message_count) else {
         return snapshot;
