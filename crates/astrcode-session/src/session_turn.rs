@@ -79,7 +79,6 @@ impl Session {
         turn_id: &TurnId,
         cancellation_token: CancellationToken,
         session_store_dir: Option<PathBuf>,
-        initial_state: &SessionReadModel,
     ) -> Result<TurnLoop, TurnError> {
         let approval_history = self.runtime.approval_history();
         let approval_history_path = session_store_dir
@@ -90,10 +89,20 @@ impl Session {
             .await
             .map_err(|error| TurnError::ApprovalHistory(error.to_string()))?;
 
+        // 仅提取启动所需元数据后立刻释放读模型 Arc，避免后续 durable 写入触发整份投影 COW 克隆。
+        let (identity, system_prompt, prompt_locked) = {
+            let initial_state = self.read_model().await?;
+            (
+                initial_state.identity.clone(),
+                Arc::clone(&initial_state.system_prompt),
+                initial_state.model_context.prompt_locked,
+            )
+        };
+
         let (llm, model_selection) = runtime_generation
-            .resolve_session_llm(&initial_state.identity)
+            .resolve_session_llm(&identity)
             .map_err(TurnError::ModelResolution)?;
-        let model_changed = initial_state.identity.model_id != model_selection.model;
+        let model_changed = identity.model_id != model_selection.model;
         if model_changed {
             self.emit_durable(
                 None,
@@ -105,16 +114,15 @@ impl Session {
         }
         // 已形成有效对话上下文后冻结原生 system_prompt，避免中途编辑 AGENTS.md、MCP 缓存抖动或
         // 进程重启改写 token 0 击穿整个会话的 KV cache；compact、换模型或改工具边界后自动解锁刷新。
-        let keep_frozen_prompt = initial_state.system_prompt.source
+        let keep_frozen_prompt = system_prompt.source
             == astrcode_core::event::SystemPromptSource::Inherited
-            || (!model_changed && initial_state.model_context.prompt_locked);
+            || (!model_changed && prompt_locked);
         let (registry, tool_selection) = if keep_frozen_prompt {
-            self.tool_registry_snapshot_for_model(runtime_view, initial_state)
+            self.tool_registry_snapshot_for_identity(runtime_view, &identity)
                 .await?
         } else {
-            let stored_fingerprint = initial_state.system_prompt.fingerprint.clone();
             let hook_call = self.build_turn_hook_call_context(
-                &initial_state.identity.working_dir,
+                &identity.working_dir,
                 model_selection.clone(),
                 Arc::clone(&llm),
                 session_store_dir.clone(),
@@ -122,9 +130,14 @@ impl Session {
                 &cancellation_token,
             );
             let prepared = self
-                .prepare_runtime_snapshot(runtime_view, initial_state, hook_call)
+                .prepare_runtime_snapshot(
+                    runtime_view,
+                    &identity,
+                    system_prompt.extra.as_deref(),
+                    hook_call,
+                )
                 .await?;
-            self.persist_system_prompt(prepared.prompt, Some(&stored_fingerprint))
+            self.persist_system_prompt(prepared.prompt, Some(&system_prompt.fingerprint))
                 .await?;
             (prepared.registry, prepared.tool_selection)
         };
@@ -132,7 +145,7 @@ impl Session {
         let turn = TurnToolContext::for_turn(
             self,
             &runtime_generation,
-            initial_state.identity.working_dir.clone(),
+            identity.working_dir,
             Arc::clone(&llm),
             model_selection,
             turn_id.clone(),
@@ -206,25 +219,27 @@ impl Session {
             self.runtime_services.pin_turn_generation().await?;
         let session_store_dir = self.session_store_dir().await?;
         let UserInput { text, attachments } = self.externalize_user_input(input).await?;
-        let envelope_state = self.read_model().await?;
-        let (envelope_llm, envelope_selection) = runtime_generation
-            .resolve_session_llm(&envelope_state.identity)
-            .unwrap_or_else(|_| {
-                (
-                    runtime_generation.llm(),
-                    astrcode_core::config::ModelSelection::simple(
-                        envelope_state.identity.model_id.clone(),
-                    ),
-                )
-            });
-        let envelope_call = self.build_turn_hook_call_context(
-            &envelope_state.identity.working_dir,
-            envelope_selection,
-            envelope_llm,
-            session_store_dir.clone(),
-            &turn_id,
-            &cancellation_token,
-        );
+        let envelope_call = {
+            let envelope_state = self.read_model().await?;
+            let (envelope_llm, envelope_selection) = runtime_generation
+                .resolve_session_llm(&envelope_state.identity)
+                .unwrap_or_else(|_| {
+                    (
+                        runtime_generation.llm(),
+                        astrcode_core::config::ModelSelection::simple(
+                            envelope_state.identity.model_id.clone(),
+                        ),
+                    )
+                });
+            self.build_turn_hook_call_context(
+                &envelope_state.identity.working_dir,
+                envelope_selection,
+                envelope_llm,
+                session_store_dir.clone(),
+                &turn_id,
+                &cancellation_token,
+            )
+        };
         let text = match apply_user_message_envelope(
             runtime_view.turn_hooks(),
             text,
@@ -257,7 +272,6 @@ impl Session {
                 &turn_id,
                 cancellation_token.clone(),
                 session_store_dir,
-                &envelope_state,
             )
             .await
         {
@@ -275,15 +289,17 @@ impl Session {
     pub async fn resume(&self, turn_id: TurnId) -> Result<TurnHandle, TurnError> {
         let cancellation_token = CancellationToken::new();
         let setup_cancellation = cancellation_token.clone().drop_guard();
-        let state = self.read_model().await?;
-        let text = state
-            .model_context
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.origin.is_none() && message.message.role == LlmRole::User)
-            .map(|message| message.message.joined_display_text("\n"))
-            .unwrap_or_default();
+        let text = {
+            let state = self.read_model().await?;
+            state
+                .model_context
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.origin.is_none() && message.message.role == LlmRole::User)
+                .map(|message| message.message.joined_display_text("\n"))
+                .unwrap_or_default()
+        };
         let session_store_dir = self.session_store_dir().await?;
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
@@ -294,7 +310,6 @@ impl Session {
                 &turn_id,
                 cancellation_token,
                 session_store_dir,
-                &state,
             )
             .await
         {
@@ -388,22 +403,25 @@ async fn finalize_aborted_turn_inner(
     turn_id: &TurnId,
     emit_hooks: bool,
 ) -> Result<(), SessionError> {
-    let state = session.read_model().await?;
-    if state.execution.phase == Phase::Idle {
-        return Ok(());
-    }
-    emit_interrupted_tool_results(
+    let (pending_interrupted, has_aborted_context) = {
+        let state = session.read_model().await?;
+        if state.execution.phase == Phase::Idle {
+            return Ok(());
+        }
+        let pending = state.tool_calls_needing_interruption();
+        let has_aborted_context =
+            state.model_context.messages.last().is_some_and(|message| {
+                message.origin == Some(TranscriptMessageOrigin::TurnAborted)
+            });
+        (pending, has_aborted_context)
+    };
+    emit_interrupted_tool_results_for(
         session,
-        &state,
+        pending_interrupted,
         Some(turn_id),
         InterruptedToolOutcome::Cancelled,
     )
     .await?;
-    let has_aborted_context = state
-        .model_context
-        .messages
-        .last()
-        .is_some_and(|message| message.origin == Some(TranscriptMessageOrigin::TurnAborted));
     if !has_aborted_context {
         emit_turn_aborted_context(session, Some(turn_id)).await?;
     }
@@ -444,12 +462,12 @@ pub async fn finalize_turn(
         return finalize_aborted_turn_inner(session, turn_id, false).await;
     }
 
-    let state = session.read_model().await?;
-    if state.execution.phase == Phase::Idle {
+    let phase = session.read_model().await?.execution.phase;
+    if phase == Phase::Idle {
         return Ok(());
     }
     if let Some(message) = &finalization.pending_error
-        && state.execution.phase != Phase::Error
+        && phase != Phase::Error
     {
         session
             .emit_durable(
@@ -503,8 +521,23 @@ pub async fn emit_interrupted_tool_results(
     turn_id: Option<&TurnId>,
     outcome: InterruptedToolOutcome,
 ) -> Result<usize, SessionError> {
+    emit_interrupted_tool_results_for(
+        session,
+        state.tool_calls_needing_interruption(),
+        turn_id,
+        outcome,
+    )
+    .await
+}
+
+async fn emit_interrupted_tool_results_for(
+    session: &Session,
+    pending_calls: Vec<astrcode_session_projection::UnansweredToolCall>,
+    turn_id: Option<&TurnId>,
+    outcome: InterruptedToolOutcome,
+) -> Result<usize, SessionError> {
     let mut emitted = 0;
-    for pending in state.tool_calls_needing_interruption() {
+    for pending in pending_calls {
         let (outcome, result) = match outcome {
             InterruptedToolOutcome::Failed => (
                 ToolCallOutcome::Interrupted,

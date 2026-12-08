@@ -228,26 +228,29 @@ impl TurnLoop {
             .emit_lifecycle(LifecycleEvent::UserPromptSubmit, lifecycle_ctx.clone())
             .await?;
 
-        let initial_model = publisher.snapshot_model().await;
-        let mut state = TurnState::new(
-            all_tools,
-            initial_model
-                .as_ref()
-                .ok()
-                .and_then(|model| model.execution.active_step.as_ref()),
-            initial_model
-                .as_ref()
-                .ok()
-                .map(|model| model.model_context.activated_deferred_tools.as_slice())
-                .unwrap_or(&[]),
-        );
-        if let Err(error) = &initial_model {
-            // 拿不到快照就丢失 active_step 恢复信息,必须可观测。
-            tracing::warn!(
-                error = %error,
-                "failed to snapshot model at turn start; resuming without active step state"
+        let mut state = {
+            let initial_model = publisher.snapshot_model().await;
+            let state = TurnState::new(
+                all_tools,
+                initial_model
+                    .as_ref()
+                    .ok()
+                    .and_then(|model| model.execution.active_step.as_ref()),
+                initial_model
+                    .as_ref()
+                    .ok()
+                    .map(|model| model.model_context.activated_deferred_tools.as_slice())
+                    .unwrap_or(&[]),
             );
-        }
+            if let Err(error) = &initial_model {
+                // 拿不到快照就丢失 active_step 恢复信息,必须可观测。
+                tracing::warn!(
+                    error = %error,
+                    "failed to snapshot model at turn start; resuming without active step state"
+                );
+            }
+            state
+        };
 
         // Step
         loop {
@@ -507,14 +510,19 @@ impl TurnLoop {
         publisher: &TurnEvents,
     ) -> Result<PreparedProviderRequest, TurnError> {
         let host = self.compaction_host();
-        let model = publisher.snapshot_model().await?;
-        let snapshot = context_snapshot_for_tools(&model, &visible_tools);
+        let snapshot = {
+            let model = publisher.snapshot_model().await?;
+            context_snapshot_for_tools(&model, &visible_tools)
+        };
         let tools_tokens = state.tools_token_estimate();
         let compaction_plan =
             plan_auto_compaction(&host, &snapshot, &visible_tools, tools_tokens).await;
 
         let deferred_catalog = state.deferred_catalog_shared();
-        let PreparedProviderHistory { snapshot, messages } = prepare_provider_history(
+        let PreparedProviderHistory {
+            snapshot,
+            mut messages,
+        } = prepare_provider_history(
             &host,
             snapshot,
             compaction_plan,
@@ -523,7 +531,6 @@ impl TurnLoop {
         )
         .await?;
 
-        let mut messages = snapshot.request_messages(messages);
         let durable_prefix_len = messages.len();
         if let Some(reminder) = state.tool_deduplicator.check_reminder() {
             tracing::debug!("injecting tool deduplication system-reminder");
@@ -1144,10 +1151,12 @@ impl TurnLoop {
     /// 被 `UserMessageEnvelope` 拦截的插话会落盘为 `UserInputDiscarded`；返回值（实际吸收条数）
     /// 随 `LifecycleEvent::StepStart` 作为 `mid_turn_user_messages_synced` 派发。
     async fn sync_mid_turn_user_messages(&self, publisher: &TurnEvents) -> Result<u32, TurnError> {
-        let model = publisher.snapshot_model().await?;
-        let absorbable: Vec<_> = absorbable_inputs_for_turn(&model, publisher.turn_id())
-            .map(|input| (input.accepted_seq, input.input.clone()))
-            .collect();
+        let absorbable: Vec<_> = {
+            let model = publisher.snapshot_model().await?;
+            absorbable_inputs_for_turn(&model, publisher.turn_id())
+                .map(|input| (input.accepted_seq, input.input.clone()))
+                .collect()
+        };
         let mut synced = 0u32;
         for (accepted_seq, input) in absorbable {
             let text = match crate::session_turn::apply_user_message_envelope(

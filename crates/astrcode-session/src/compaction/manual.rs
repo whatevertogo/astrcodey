@@ -26,6 +26,7 @@ pub async fn compact_manual_session(
     let runtime_services = session.runtime_services();
     let (runtime_generation, runtime_view) = runtime_services.pin_turn_generation().await?;
     let extension_runner = runtime_view.turn_hooks_arc();
+    let session_store_dir = session.session_store_dir().await?;
     let state = session.read_model().await?;
     let (llm, selection) = runtime_generation
         .resolve_session_llm(&state.identity)
@@ -34,15 +35,19 @@ pub async fn compact_manual_session(
         session.id().to_string(),
         state.identity.working_dir.clone(),
         selection,
-        session.session_store_dir().await?,
+        session_store_dir,
     )
     .with_llm_provider(Arc::clone(&llm));
-    let pre_hook_messages = context_snapshot(&state).messages;
+    let pre_hook_messages = context_snapshot(&state).into_messages();
+    let activated_deferred = state.model_context.activated_deferred_tools.clone();
+    let identity = state.identity.clone();
+    drop(state);
+
     let (tool_registry, _) = session
-        .tool_registry_snapshot_for_model(&runtime_view, &state)
+        .tool_registry_snapshot_for_identity(&runtime_view, &identity)
         .await?;
     let snapshots = tool_registry.list_tool_snapshots();
-    let visible = provider_visible_tools(&snapshots, &state.model_context.activated_deferred_tools);
+    let visible = provider_visible_tools(&snapshots, &activated_deferred);
     let tools = Arc::from(ToolSnapshot::definitions(&visible));
     let deferred_catalog = Arc::from(deferred_tool_definitions(&snapshots));
 

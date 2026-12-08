@@ -513,12 +513,64 @@ pub fn provider_transcript_shared_messages(
     messages
 }
 
+/// [`provider_transcript_shared_messages`] 的前缀映射版本：单次归一化完整 transcript，
+/// 同时返回原始前 `prefix_len` 条消息在归一化结果中仍与单独归一化该前缀完全一致的前缀条数。
+pub fn provider_transcript_shared_messages_with_prefix(
+    messages: Vec<SharedTranscriptMessage>,
+    prefix_len: usize,
+) -> (Vec<SharedTranscriptMessage>, usize) {
+    let mut prefixed: Vec<PrefixedEntry<SharedTranscriptMessage>> = messages
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| PrefixedEntry {
+            entry,
+            in_prefix: index < prefix_len,
+        })
+        .collect();
+    let prefix_keep_len = provider_visible_entries_with_prefix(&mut prefixed);
+    let mut covered = 0usize;
+    let mut normalized = Vec::with_capacity(prefixed.len());
+    for (index, item) in prefixed.into_iter().enumerate() {
+        if item.entry.message.role != LlmRole::System {
+            if index < prefix_keep_len {
+                covered += 1;
+            }
+            normalized.push(item.entry);
+        }
+    }
+    (normalized, covered)
+}
+
 /// `provider_visible_*` 归一化的条目抽象，让 owned 与 `Arc` 共享条目共用同一套
 /// 过滤/合并/截断逻辑，保证两条路径输出一致。
 trait ProviderVisibleEntry {
     fn message(&self) -> &LlmMessage;
     /// 将 `other`(assistant + tool calls)并入 self;`other` 随即被丢弃。
     fn absorb_assistant(&mut self, other: Self);
+    /// 该条目及其合并来源是否全部落在调用方指定的前缀区间内。
+    fn in_prefix(&self) -> bool {
+        true
+    }
+}
+
+struct PrefixedEntry<E> {
+    entry: E,
+    in_prefix: bool,
+}
+
+impl<E: ProviderVisibleEntry> ProviderVisibleEntry for PrefixedEntry<E> {
+    fn message(&self) -> &LlmMessage {
+        self.entry.message()
+    }
+
+    fn absorb_assistant(&mut self, other: Self) {
+        self.entry.absorb_assistant(other.entry);
+        self.in_prefix &= other.in_prefix;
+    }
+
+    fn in_prefix(&self) -> bool {
+        self.in_prefix
+    }
 }
 
 impl ProviderVisibleEntry for LlmMessage {
@@ -580,12 +632,16 @@ impl LlmMessage {
 }
 
 fn provider_visible_entries<E: ProviderVisibleEntry>(mut messages: Vec<E>) -> Vec<E> {
+    provider_visible_entries_with_prefix(&mut messages);
+    messages
+}
+
+fn provider_visible_entries_with_prefix<E: ProviderVisibleEntry>(messages: &mut Vec<E>) -> usize {
     messages.retain(|entry| entry.message().has_provider_visible_content());
-    normalize_tool_call_entries(&mut messages);
+    normalize_tool_call_entries(messages);
     // 工具执行期间与崩溃修复前,assistant tool call 可以是合法的未结算尾部。
     // Provider 请求不应暴露该尾部,但它本身不代表持久化或写入侧损坏。
-    truncate_incomplete_tool_entries(&mut messages);
-    messages
+    truncate_incomplete_tool_entries(messages)
 }
 
 fn normalize_tool_call_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
@@ -622,7 +678,7 @@ fn normalize_tool_call_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
     *messages = merged;
 }
 
-fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) {
+fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<E>) -> usize {
     let mut keep: Vec<usize> = Vec::with_capacity(messages.len());
     // 未结算工具轮次:assistant 消息在 keep 中的起始位置与 (call_id, answered) 表（复用缓冲）。
     let mut pending_start: Option<usize> = None;
@@ -632,8 +688,12 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
     // 协议顺序;若该轮到结尾都未结算,则随截断一起丢弃(沿用旧语义)。
     let mut buffered: Vec<usize> = Vec::new();
     let mut reordered = false;
+    let mut prefix_keep_len: Option<usize> = None;
 
     for (index, entry) in messages.iter().enumerate() {
+        if prefix_keep_len.is_none() && !entry.in_prefix() {
+            prefix_keep_len = Some(pending_start.unwrap_or(keep.len()));
+        }
         let message = entry.message();
         if message.role == LlmRole::Tool {
             let mut has_result = false;
@@ -706,15 +766,18 @@ fn truncate_incomplete_tool_entries<E: ProviderVisibleEntry>(messages: &mut Vec<
         keep.truncate(start);
     }
 
+    let prefix_len = prefix_keep_len.unwrap_or(keep.len());
+
     if !reordered {
         if keep.len() < messages.len() {
             messages.truncate(keep.len());
         }
-        return;
+        return prefix_len;
     }
 
     let mut slots: Vec<Option<E>> = messages.drain(..).map(Some).collect();
     messages.extend(keep.into_iter().filter_map(|index| slots[index].take()));
+    prefix_len
 }
 
 /// 单次 LLM 调用的 token 使用统计。
@@ -1557,6 +1620,94 @@ mod tests {
         // 孤儿结果属日志损坏:未结算的轮次本身不合法,一并裁掉。
         let visible = provider_visible_messages(messages);
         assert_eq!(visible, vec![LlmMessage::user("start")]);
+    }
+
+    #[test]
+    fn provider_transcript_shared_messages_with_prefix_matches_reference_across_boundaries() {
+        let tool_call = |call_id: &str| LlmMessage {
+            role: LlmRole::Assistant,
+            content: vec![LlmContent::ToolCall {
+                provider_call_id: None,
+                call_id: call_id.into(),
+                name: "read".into(),
+                arguments: serde_json::json!({ "call": call_id }),
+                raw_arguments: None,
+            }],
+            name: None,
+            reasoning_content: None,
+        };
+        let entry = |message: LlmMessage| SharedTranscriptMessage {
+            message: Arc::new(message),
+            origin: None,
+        };
+
+        let cases = [
+            // 覆盖 system / 空消息 / 跨边界 assistant 合并 / 跨边界工具轮次 / 轮次内用户插话。
+            vec![
+                entry(LlmMessage::system("stale-0")),
+                entry(LlmMessage::user("u1")),
+                entry(LlmMessage::assistant("")),
+                entry(LlmMessage::assistant("thinking")),
+                entry(tool_call("c1")),
+                entry(LlmMessage::user("mid-round steer")),
+                entry(LlmMessage::tool("read", "c1", "ok-1", false)),
+                entry(LlmMessage::system("stale-mid")),
+                entry(LlmMessage::assistant("after-1")),
+                entry(tool_call("c2")),
+                entry(LlmMessage::tool("read", "c2", "ok-2", false)),
+                entry(LlmMessage::assistant("done")),
+            ],
+            // 覆盖跨边界孤儿 tool 结果截断与未结算尾部含插话缓冲。
+            vec![
+                entry(LlmMessage::user("u1")),
+                entry(tool_call("c1")),
+                entry(LlmMessage::user("mid-1")),
+                entry(LlmMessage::tool("read", "c1", "ok-1", false)),
+                entry(tool_call("c2")),
+                entry(LlmMessage::user("mid-unsettled")),
+                entry(LlmMessage::tool("read", "orphan", "bad", false)),
+                entry(LlmMessage::user("unreachable")),
+            ],
+            // 覆盖末尾未结算工具调用且带插话（不触发重排，直接回退截断）。
+            vec![
+                entry(LlmMessage::user("u1")),
+                entry(LlmMessage::assistant("a1")),
+                entry(tool_call("c-dangling")),
+                entry(LlmMessage::user("mid-dangling")),
+            ],
+        ];
+
+        for (case_idx, transcript) in cases.iter().enumerate() {
+            let expected_full = provider_transcript_shared_messages(transcript.clone());
+            for prefix_len in 0..=transcript.len() + 1 {
+                let (actual_full, actual_covered) =
+                    provider_transcript_shared_messages_with_prefix(transcript.clone(), prefix_len);
+                let actual_values: Vec<_> = actual_full
+                    .iter()
+                    .map(|item| (item.message.as_ref(), item.origin))
+                    .collect();
+                let expected_values: Vec<_> = expected_full
+                    .iter()
+                    .map(|item| (item.message.as_ref(), item.origin))
+                    .collect();
+                assert_eq!(
+                    actual_values, expected_values,
+                    "case {case_idx} prefix_len {prefix_len}: normalized transcript diverged"
+                );
+                let clamped = prefix_len.min(transcript.len());
+                let expected_prefix =
+                    provider_transcript_shared_messages(transcript[..clamped].to_vec());
+                let expected_covered = expected_prefix
+                    .iter()
+                    .zip(expected_full.iter())
+                    .take_while(|(lhs, rhs)| lhs.message.as_ref() == rhs.message.as_ref())
+                    .count();
+                assert_eq!(
+                    actual_covered, expected_covered,
+                    "case {case_idx} prefix_len {prefix_len}: covered count diverged"
+                );
+            }
+        }
     }
 
     #[test]

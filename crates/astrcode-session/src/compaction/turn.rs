@@ -10,12 +10,11 @@ use astrcode_context::{
     },
     should_auto_compact,
     token_budget::{PROVIDER_COUNT_GATE_RATIO, compact_threshold_tokens},
-    token_estimate,
 };
 use astrcode_core::{
     compaction::CompactStrategy,
     hooks::RuntimeHookCallContext,
-    llm::{LlmMessage, LlmProvider, provider_visible_shared_messages},
+    llm::{LlmMessage, LlmProvider},
     runtime_ports::TurnHooks,
     tool::ToolDefinition,
 };
@@ -31,10 +30,12 @@ use crate::{
 
 pub(crate) enum AutoCompactionDecision {
     Compact(CompactionPlan),
-    /// 未触发自动压缩；若规划阶段已计算过 sticky micro-compact 剪枝结果，直接透传给
+    /// 提前跳过自动压缩，尚未检查 sticky micro-compact 水印。
+    SkipUnchecked,
+    /// 未触发自动压缩；规划阶段已检查过 sticky micro-compact，若有剪枝结果直接透传给
     /// `prepare_provider_history` 复用，避免同一 step 重复扫描剪枝。
     Skip {
-        effective_messages: Option<Vec<Arc<LlmMessage>>>,
+        pruned_snapshot: Option<ContextSnapshot>,
     },
 }
 
@@ -71,17 +72,13 @@ pub(crate) async fn plan_auto_compaction(
     tools_tokens: usize,
 ) -> AutoCompactionDecision {
     if !host.context_settings.auto_compact_enabled {
-        return AutoCompactionDecision::Skip {
-            effective_messages: None,
-        };
+        return AutoCompactionDecision::SkipUnchecked;
     }
     if !can_compact_messages(
-        &snapshot.messages,
+        snapshot.messages(),
         host.context_settings.compact_keep_recent_turns,
     ) {
-        return AutoCompactionDecision::Skip {
-            effective_messages: None,
-        };
+        return AutoCompactionDecision::SkipUnchecked;
     }
     let model_limits = host.llm.model_limits();
     let threshold_tokens = compact_threshold_tokens(
@@ -94,57 +91,53 @@ pub(crate) async fn plan_auto_compaction(
     // oversized tool results before invoking provider token counting or full LLM compaction.
     let policy = ToolResultPrunePolicy::default();
     let active_watermark = host.session.runtime().micro_compact_watermark();
-    let (mut effective_messages, baseline_saved) = match active_watermark {
+    let (mut pruned_snapshot, baseline_saved) = match active_watermark {
         Some(watermark) => {
-            let report = prune_tool_results_before(&snapshot.messages, watermark, &policy);
-            (report.messages, report.chars_saved)
+            let (pruned, _, saved) = snapshot.with_pruned_tool_results(watermark, &policy);
+            (pruned, saved)
         },
-        None => (snapshot.messages.clone(), 0),
+        None => (None, 0),
     };
-    let mut estimated_input_tokens = estimate_effective_input_tokens(
-        snapshot,
-        &effective_messages,
-        active_watermark.is_some(),
-        tools_tokens,
-        model_limits.max_input_tokens,
-    );
+    let mut estimated_input_tokens = pruned_snapshot
+        .as_ref()
+        .unwrap_or(snapshot)
+        .estimate_own_input_tokens(tools_tokens, model_limits.max_input_tokens);
     let micro_trigger = (threshold_tokens as f64 * MICRO_COMPACT_TRIGGER_RATIO) as usize;
     if estimated_input_tokens >= micro_trigger
         && let Some(cutoff) = micro_compact_cutoff(
-            &snapshot.messages,
+            snapshot.messages(),
             host.context_settings.compact_keep_recent_turns,
         )
         && active_watermark.is_none_or(|existing| cutoff > existing)
     {
-        let candidate = prune_tool_results_before(&snapshot.messages, cutoff, &policy);
-        let incremental_saved = candidate.chars_saved.saturating_sub(baseline_saved);
+        let (candidate_snapshot, pruned_count, chars_saved) =
+            snapshot.with_pruned_tool_results(cutoff, &policy);
+        let incremental_saved = chars_saved.saturating_sub(baseline_saved);
         if incremental_saved >= policy.min_savings_chars {
             host.session
                 .runtime()
                 .advance_micro_compact_watermark(cutoff);
             tracing::info!(
                 cutoff,
-                pruned_count = candidate.pruned_count,
-                chars_saved = candidate.chars_saved,
+                pruned_count,
+                chars_saved,
                 incremental_saved,
                 "micro-compact advanced sticky watermark to prune stale tool results"
             );
-            effective_messages = candidate.messages;
-            estimated_input_tokens = estimate_effective_input_tokens(
-                snapshot,
-                &effective_messages,
-                true,
-                tools_tokens,
-                model_limits.max_input_tokens,
-            );
+            pruned_snapshot = candidate_snapshot;
+            estimated_input_tokens = pruned_snapshot
+                .as_ref()
+                .unwrap_or(snapshot)
+                .estimate_own_input_tokens(tools_tokens, model_limits.max_input_tokens);
         }
     }
 
+    let effective_snapshot = pruned_snapshot.as_ref().unwrap_or(snapshot);
     // 本地锚点估算明显低于阈值时跳过 provider count_tokens:每 step 一次
     // HTTP 调用太贵,估算偏差由 reactive compaction 兜底。
     let gate_floor = (threshold_tokens as f64 * PROVIDER_COUNT_GATE_RATIO) as usize;
     let provider_input_tokens = if estimated_input_tokens >= gate_floor {
-        let request_messages = snapshot.request_messages(effective_messages.clone());
+        let request_messages = effective_snapshot.own_request_messages();
         try_provider_input_tokens(
             host.session,
             host.hook_call.model(),
@@ -161,16 +154,14 @@ pub(crate) async fn plan_auto_compaction(
     let threshold_met = should_auto_compact(
         host.context_settings,
         &ContextPrepareInput {
-            messages: &effective_messages,
-            system_prompt: Some(&snapshot.system_prompt),
+            messages: effective_snapshot.messages(),
+            system_prompt: Some(effective_snapshot.system_prompt()),
             model_limits,
             provider_input_tokens: Some(provider_input_tokens.unwrap_or(estimated_input_tokens)),
         },
     );
     if !threshold_met {
-        return AutoCompactionDecision::Skip {
-            effective_messages: Some(effective_messages),
-        };
+        return AutoCompactionDecision::Skip { pruned_snapshot };
     }
 
     AutoCompactionDecision::Compact(CompactionPlan {
@@ -180,20 +171,6 @@ pub(crate) async fn plan_auto_compaction(
     })
 }
 
-fn estimate_effective_input_tokens(
-    snapshot: &ContextSnapshot,
-    effective_messages: &[Arc<LlmMessage>],
-    pruned: bool,
-    tools_tokens: usize,
-    max_input_tokens: usize,
-) -> usize {
-    if !pruned {
-        return snapshot.estimate_own_input_tokens(tools_tokens, max_input_tokens);
-    }
-    let request_messages = snapshot.request_messages(effective_messages.to_vec());
-    token_estimate::estimate_request_tokens(&request_messages).saturating_add(tools_tokens)
-}
-
 pub(crate) async fn prepare_provider_history(
     host: &CompactionHost<'_>,
     initial_snapshot: ContextSnapshot,
@@ -201,40 +178,33 @@ pub(crate) async fn prepare_provider_history(
     tools: &Arc<[ToolDefinition]>,
     deferred_catalog: &Arc<[ToolDefinition]>,
 ) -> Result<PreparedProviderHistory, TurnError> {
-    let (snapshot, precomputed_messages) = match decision {
+    let (mut snapshot, check_watermark) = match decision {
         AutoCompactionDecision::Compact(plan) => {
             let (snapshot, _) = run_compaction(
                 host,
-                initial_snapshot.messages.clone(),
+                initial_snapshot.into_messages(),
                 plan,
                 tools,
                 deferred_catalog,
             )
             .await?;
-            (snapshot, None)
+            (snapshot, true)
         },
-        AutoCompactionDecision::Skip { effective_messages } => {
-            (initial_snapshot, effective_messages)
+        AutoCompactionDecision::SkipUnchecked => (initial_snapshot, true),
+        AutoCompactionDecision::Skip { pruned_snapshot } => {
+            (pruned_snapshot.unwrap_or(initial_snapshot), false)
         },
     };
 
-    // 仅做 provider 可见消息规范化；若规划阶段已应用 sticky micro-compact watermark 则直接复用，
-    // 避免同一 step 重复扫描剪枝。
-    let effective_messages = match precomputed_messages {
-        Some(messages) => messages,
-        None => match host.session.runtime().micro_compact_watermark() {
-            Some(watermark) => {
-                prune_tool_results_before(
-                    &snapshot.messages,
-                    watermark,
-                    &ToolResultPrunePolicy::default(),
-                )
-                .messages
-            },
-            None => snapshot.messages.clone(),
-        },
-    };
-    let messages = provider_visible_shared_messages(effective_messages);
+    // 若规划阶段已应用 sticky micro-compact watermark 则直接复用，避免同一 step 重复扫描剪枝。
+    if check_watermark
+        && let Some(watermark) = host.session.runtime().micro_compact_watermark()
+        && let (Some(pruned), _, _) =
+            snapshot.with_pruned_tool_results(watermark, &ToolResultPrunePolicy::default())
+    {
+        snapshot = pruned;
+    }
+    let messages = snapshot.own_request_messages();
 
     Ok(PreparedProviderHistory { snapshot, messages })
 }
@@ -244,8 +214,10 @@ pub(crate) async fn run_reactive_compaction(
     state: &TurnState,
     force_full_compact: bool,
 ) -> Result<bool, TurnError> {
-    let model = host.session.read_model().await?;
-    let snapshot = context_snapshot(&model);
+    let snapshot = {
+        let model = host.session.read_model().await?;
+        context_snapshot(&model)
+    };
     let configured_keep = host.context_settings.compact_keep_recent_turns;
 
     // 首次溢出且非强制全量压缩时，先尝试零 LLM 成本的激进 micro-compact（覆盖全部已完成工具结果），
@@ -255,12 +227,12 @@ pub(crate) async fn run_reactive_compaction(
         let active_watermark = host.session.runtime().micro_compact_watermark();
         let baseline_saved = active_watermark
             .map(|existing| {
-                prune_tool_results_before(&snapshot.messages, existing, &policy).chars_saved
+                prune_tool_results_before(snapshot.messages(), existing, &policy).chars_saved
             })
             .unwrap_or(0);
-        let candidate_cutoff = snapshot.messages.len();
+        let candidate_cutoff = snapshot.messages().len();
         if active_watermark.is_none_or(|existing| candidate_cutoff > existing) {
-            let report = prune_tool_results_before(&snapshot.messages, candidate_cutoff, &policy);
+            let report = prune_tool_results_before(snapshot.messages(), candidate_cutoff, &policy);
             let incremental_saved = report.chars_saved.saturating_sub(baseline_saved);
             if incremental_saved >= MICRO_COMPACT_MIN_SAVINGS_CHARS {
                 host.session
@@ -278,8 +250,8 @@ pub(crate) async fn run_reactive_compaction(
     }
     let keep_recent_turns_override = if force_full_compact {
         Some(0)
-    } else if !can_compact_messages(&snapshot.messages, configured_keep)
-        && can_compact_messages(&snapshot.messages, Some(0))
+    } else if !can_compact_messages(snapshot.messages(), configured_keep)
+        && can_compact_messages(snapshot.messages(), Some(0))
     {
         // 单步大工具结果直接打满窗口时，保留区切分没有可压缩前缀，自动升级为全量摘要压缩。
         Some(0)
@@ -287,7 +259,7 @@ pub(crate) async fn run_reactive_compaction(
         None
     };
     let effective_keep = keep_recent_turns_override.or(configured_keep);
-    if !can_compact_messages(&snapshot.messages, effective_keep) {
+    if !can_compact_messages(snapshot.messages(), effective_keep) {
         tracing::warn!("reactive compaction has no compactable prefix; prompt remains too long");
         return Ok(false);
     }
@@ -296,7 +268,7 @@ pub(crate) async fn run_reactive_compaction(
     let deferred_catalog = state.deferred_catalog_shared();
     let (_, outcome) = run_compaction(
         host,
-        snapshot.messages.clone(),
+        snapshot.into_messages(),
         CompactionPlan {
             strategy: CompactStrategy::ReactivePromptTooLong,
             keep_recent_turns_override,

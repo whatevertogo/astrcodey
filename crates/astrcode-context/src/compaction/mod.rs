@@ -372,6 +372,8 @@ fn split_compact_start<M: Borrow<LlmMessage>>(
             seen_turns += 1;
             if seen_turns == keep_turns {
                 candidate = Some(index);
+            } else if seen_turns > keep_turns {
+                break;
             }
         }
     }

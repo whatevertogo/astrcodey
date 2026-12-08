@@ -23,7 +23,7 @@ use astrcode_core::{
     tool::{SessionToolSelection, ToolPromptMetadata},
     types::*,
 };
-use astrcode_session_projection::SessionReadModel;
+use astrcode_session_projection::SessionIdentity;
 
 use crate::{
     runtime_stability::{RuntimeStabilityBudget, retry_runtime_snapshot},
@@ -59,17 +59,17 @@ struct ResolvedToolRegistrySnapshot {
 }
 
 impl Session {
-    pub(crate) async fn tool_registry_snapshot_for_model(
+    pub(crate) async fn tool_registry_snapshot_for_identity(
         &self,
         runtime_view: &TurnExtensionView,
-        model: &SessionReadModel,
+        identity: &SessionIdentity,
     ) -> Result<(Arc<ToolRegistry>, Option<SessionToolSelection>), SessionError> {
         let tool_selection =
-            resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), model)
+            resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), identity)
                 .await?;
         let mut stability = RuntimeStabilityBudget::new();
         let scope = ToolCatalogScope {
-            working_dir: model.identity.working_dir.clone(),
+            working_dir: identity.working_dir.clone(),
             mode: ToolCatalogMode::WithDiscovery,
         };
         let snapshot = resolve_tool_registry_snapshot(
@@ -126,18 +126,18 @@ impl Session {
     pub(crate) async fn prepare_runtime_snapshot(
         &self,
         runtime_view: &TurnExtensionView,
-        state: &SessionReadModel,
+        identity: &SessionIdentity,
+        extra_system_prompt: Option<&str>,
         hook_call: RuntimeHookCallContext,
     ) -> Result<PreparedRuntimeSnapshot, SessionError> {
-        let resolved_extra = state.system_prompt.extra.clone();
-        let is_subagent = state.identity.parent.is_some();
+        let is_subagent = identity.parent.is_some();
         let tool_selection =
-            resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), state)
+            resolve_effective_tool_selection(self.runtime.store().as_ref(), self.id(), identity)
                 .await?;
         let (prompt, tool_snapshot) = build_stable_system_prompt(
             runtime_view,
             hook_call,
-            resolved_extra.as_deref(),
+            extra_system_prompt,
             is_subagent,
             tool_selection.as_ref(),
             ToolCatalogMode::WithDiscovery,

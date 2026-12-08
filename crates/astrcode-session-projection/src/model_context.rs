@@ -516,6 +516,9 @@ impl SessionModelContext {
         &self,
         call_ids: &HashSet<ToolCallId>,
     ) -> Vec<UnansweredToolCall> {
+        if call_ids.is_empty() {
+            return Vec::new();
+        }
         let mut seen = HashSet::new();
         let mut calls = Vec::new();
         for message in &self.messages {
@@ -547,27 +550,24 @@ impl SessionModelContext {
     }
 
     fn tail_tool_call_window(&self) -> Option<(&[LlmContent], &[SequencedLlmMessage])> {
-        let last_assistant_index = self.messages.iter().rposition(|message| {
-            message.message.role == LlmRole::Assistant
-                && message
-                    .message
-                    .content
-                    .iter()
-                    .any(|content| matches!(content, LlmContent::ToolCall { .. }))
-        })?;
-        let tail_tools = &self.messages[last_assistant_index + 1..];
-        if !tail_tools
+        // 合法的未结算尾窗要求最后一条非 Tool 消息之后全部是 Tool 结果，因此只需定位末尾第一个非
+        // Tool 消息。
+        let last_non_tool_index = self
+            .messages
             .iter()
-            .all(|message| message.message.role == LlmRole::Tool)
-        {
+            .rposition(|message| message.message.role != LlmRole::Tool)?;
+        let candidate = &self.messages[last_non_tool_index].message;
+        let has_tool_call = candidate.role == LlmRole::Assistant
+            && candidate
+                .content
+                .iter()
+                .any(|content| matches!(content, LlmContent::ToolCall { .. }));
+        if !has_tool_call {
             return None;
         }
         Some((
-            self.messages[last_assistant_index]
-                .message
-                .content
-                .as_slice(),
-            tail_tools,
+            candidate.content.as_slice(),
+            &self.messages[last_non_tool_index + 1..],
         ))
     }
 
@@ -827,5 +827,68 @@ mod tests {
         });
         assert!(!h.ctx.prompt_locked);
         assert_eq!(h.ctx.usage_deferred_tool_count, 0);
+    }
+
+    #[test]
+    fn requested_and_tail_unanswered_tool_calls_handle_empty_and_settled_tails() {
+        use std::collections::HashSet;
+
+        use astrcode_core::llm::{LlmContent, LlmMessage, LlmRole};
+
+        use crate::SequencedLlmMessage;
+
+        let mut ctx = SessionModelContext::default();
+        ctx.messages.push(SequencedLlmMessage {
+            message: Arc::new(LlmMessage {
+                role: LlmRole::Assistant,
+                content: vec![
+                    LlmContent::ToolCall {
+                        provider_call_id: None,
+                        call_id: "c1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        raw_arguments: None,
+                    },
+                    LlmContent::ToolCall {
+                        provider_call_id: None,
+                        call_id: "c2".into(),
+                        name: "grep".into(),
+                        arguments: serde_json::json!({}),
+                        raw_arguments: None,
+                    },
+                ],
+                name: None,
+                reasoning_content: None,
+            }),
+            updated_seq: 1,
+            origin: None,
+        });
+        assert!(ctx.requested_tool_calls(&HashSet::new()).is_empty());
+        assert_eq!(ctx.tail_unanswered_tool_calls().len(), 2);
+
+        ctx.messages.push(SequencedLlmMessage {
+            message: Arc::new(LlmMessage::tool("read", "c1", "ok", false)),
+            updated_seq: 2,
+            origin: None,
+        });
+        let remaining = ctx.tail_unanswered_tool_calls();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].call_id, "c2");
+
+        // 非 Tool 消息（例如纯文本 assistant 回复）结束尾窗后，不再视为尾窗未结算调用。
+        ctx.messages.push(SequencedLlmMessage {
+            message: Arc::new(LlmMessage::assistant("final answer")),
+            updated_seq: 3,
+            origin: None,
+        });
+        assert!(ctx.tail_unanswered_tool_calls().is_empty());
+
+        // 中间夹杂纯文本 assistant 后又出现孤立 Tool 消息同样不构成合法尾窗。
+        ctx.messages.push(SequencedLlmMessage {
+            message: Arc::new(LlmMessage::tool("grep", "c2", "late", false)),
+            updated_seq: 4,
+            origin: None,
+        });
+        assert!(ctx.tail_unanswered_tool_calls().is_empty());
     }
 }
