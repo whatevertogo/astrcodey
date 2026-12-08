@@ -2,25 +2,26 @@
 
 **English | [中文](README_CN.md)**
 
-**BE PI OR BETTER THAN PI**  
-*Inspired by Claude Code, Codex, OpenCode, and Pi — built natively in Rust.*
+**Your local-first Personal Agent — with native coding superpowers.**  
+*Built in Rust with persistent multi-user memory, Telegram & QQ chat bridges, extensible S5R plugins, and full coding-agent workflows.*
 
 | Interface | Preview |
 |---|---|
 | **CLI (TUI)** | <img width="1210" height="924" alt="astrcode TUI screenshot" src="https://github.com/user-attachments/assets/55259723-9bd7-4a1a-a74e-1e799ece2eed" /> |
 | **Web / Desktop** | <img width="1197" height="805" alt="AstrCode Web and Desktop screenshot" src="https://github.com/user-attachments/assets/5ee17441-e478-476e-b8f5-f426e1ff1867" /> |
 
-AstrCode is a Rust-native AI coding agent platform with a React 19 + TypeScript frontend, a Tauri v2 desktop app, and an out-of-process extension SDK for Rust and Python.
+AstrCode is a Rust-native personal agent platform built on a single event-sourced kernel, paired with a full-screen terminal TUI, a React 19 + TypeScript web UI, a Tauri v2 desktop app, and an out-of-process extension SDK for Rust and Python. It brings together long-term personal memory, multi-platform IM channels, web research, reusable skills, and MCP integrations — while delivering full local coding, LSP navigation, and sub-agent orchestration as pure-SDK extensions.
 
 **Highlights:**
-- **Event-sourced runtime** — append-only JSONL event log (v3), zero-copy `SessionReadModel` snapshots, externalized zstd cold blobs, and a rebuildable SQLite WAL + FTS5 session index.
-- **Multi-provider LLM layer** — Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses APIs with UTF-8 chunk-safe SSE decoding, strict tool schemas, prompt-cache breakpoints, and exponential backoff retry.
-- **Three-tier context compaction** — zero-LLM tool-result pruning and image offloading (preserving KV cache), cache-sharing LLM summarization with incremental merge, and reactive `PromptTooLong` recovery.
-- **Pure-SDK extension architecture** — 12 first-party extensions built strictly on `astrcode-extension-sdk`, plus S5R 3.0 stdio subprocess extensions in Rust or zero-dependency Python (`sdks/python`).
-- **Multiple entrypoints** — in-process terminal TUI (`ratatui`), headless `exec`, HTTP/SSE server (`Axum`), Web UI, Tauri desktop shell, ACP stdio adapter, and `astrcode-eval` benchmark runner.
+- **Persistent multi-user memory (`astrcode.memory`)** — single-file SQLite (`memory.db`) authority covering `Soul`, `Profile` (with safety-domain isolation and versioned rollback), `Semantic` slots, `Episodic` timelines with Index-to-Raw transcript pointers, `Reflective` lessons, and `Memo` commitments; 4-signal hybrid recall (BM25 + CJK2 + API / local `potion-i8` embeddings + 2-hop bi-temporal graph PPR), reusable `memory.*@1` plugin services, and a 6-tab Workbench console.
+- **Reachable anywhere (`astrcode-channels` & unified surfaces)** — chat from Telegram, QQ (OneBot v11), or QQ Official Bot with UMO session routing and DM/group memory isolation, sharing the same transport-agnostic runtime as the full-screen terminal TUI (`ratatui`), headless `exec`, HTTP/SSE server (`Axum`), Web UI, Tauri desktop app, and ACP v1 (stdio + WebSocket `/api/acp`).
+- **Pure-SDK extension architecture** — 12 first-party extensions built strictly on `astrcode-extension-sdk` (memory, channels, web tools, skills, MCP, sub-agents, goals, coding, LSP, Plan/Code modes), plus sandboxed Workbench Webviews and S5R 3.0 stdio subprocess extensions in Rust or zero-dependency Python (`sdks/python`).
+- **Event-sourced runtime & materialized timeline** — append-only JSONL v3 event log, zero-copy `SessionReadModel` snapshots, externalized zstd cold blobs, and rebuildable SQLite WAL + FTS5 session index and conversation timeline.
+- **Multi-provider LLM & three-tier compaction** — Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses APIs with UTF-8 chunk-safe SSE decoding, strict tool schemas, prompt-cache breakpoints, zero-LLM micro-compaction, cache-sharing incremental summarization, and reactive `PromptTooLong` recovery.
 
 ## Table of Contents
 
+- [Personal Agent Capabilities](#personal-agent-capabilities)
 - [Quick Start](#quick-start)
 - [Configuration](#configuration)
 - [Built-in Extensions](#built-in-extensions)
@@ -32,6 +33,23 @@ AstrCode is a Rust-native AI coding agent platform with a React 19 + TypeScript 
 - [Distribution](#distribution)
 - [Acknowledgments](#acknowledgments)
 - [License](#license)
+
+## Personal Agent Capabilities
+
+### Persona, Long-Term Memory & Continuity (`astrcode.memory`)
+- **Six first-class memory layers** — `Soul` (assistant persona, tone, and boundaries), `Profile` (structured user profile with safety-domain isolation and versioned snapshot rollback), `Semantic` (conflict-free canonical dot-slot facts), `Episodic` (timestamped experiences linked to original turns via Index-to-Raw pointers), `Reflective` (behavioral lessons), and `Memo` (cross-session reminders and commitments), plus optional `~/.astrcode/IDENTITY.md` system identity overrides.
+- **Multi-user namespace isolation** — separates `owner` (shared across CLI, Web, Desktop, and private DMs), `person:<id>`, `group:<umo>` (isolated and marked untrusted so group chats never leak or pollute private memory), `project:<key>`, and `custom:<ext>:<name>`.
+- **Real-time 4-signal hybrid recall** — single-file SQLite (`memory.db`) backed by in-memory indexes combining code-aware BM25, compact `u32` CJK2 bigrams, dual-route embeddings (OpenAI-compatible / Ollama API or pure-Rust local `potion-multilingual-128M` int8, with seamless zero-vector fallback), and 2-hop bi-temporal entity graph PPR. Six anti-over-personalization gates keep automatic injection restrained, while `memory_search` and `memory_trace_raw` provide explicit lookup and raw-transcript verification.
+- **Reusable memory infrastructure & Workbench console** — exposes versioned `memory.*@1` plugin services so downstream Rust/Python extensions (group memory, companions, schedulers) share one authoritative store, alongside a 6-tab self-hosted Workbench UI (Overview, Records, Profile/Soul/Memo, 4-Signal Recall Debugger, Models & Embeddings, Governance & Export).
+
+### Multi-Platform Chat Bridges (`astrcode-channels`)
+- **Three IM adapters out of the box** — **Telegram Bot** (long polling, optional streaming & typing indicators), **QQ OneBot v11** (NapCat / Lagrange / LLOneBot via reverse or forward WebSocket), and **QQ Official Bot** (Ed25519-verified HTTP Webhook or WebSocket Gateway covering C2C DMs, groups, and guilds).
+- **Safe routing & session lifecycle** — fail-closed allowlists (`allowedChatIds` / `allowedUserIds` / `allowedGroupIds` / `allowedOrigins`), `@mention` and wake-prefix gating in groups, Markdown fence-aware reply chunking, per-origin sequential / cross-origin concurrent execution, and built-in chat commands (`/help`, `/sid`, `/new`, `/status`, `/fork`).
+- **Memory-aware & operable** — automatically invokes `memory.session.bind@1` when `astrcode.memory` is active (binding private DMs to `owner` and group chats to `group:<umo>`), and ships a Workbench UI for live channel diagnostics, session bindings, unauthorized-origin inspection, and draft credential tests.
+
+### Skills, Research, MCP & Coding Superpowers
+- **Everyday assistant tools** — teach repeatable workflows with `SKILL.md` (`astrcode-skill`), connect external tools and data sources through pooled `stdio` / `http` MCP servers (`astrcode-mcp` with `tool_search_tool` deferred schema loading), browse and research with SSRF-protected `web-search` and `fetch-url` (`astrcode-web-tools`), and delegate multi-step work to isolated sub-agents (`astrcode-agent-tools`).
+- **Native coding workflow when you need it** — full workspace file editing, patching, session-persistent shell (`astrcode-coding`), stdio LSP code intelligence (`astrcode-lsp`), read-only `Plan` vs. `Code` modes (`astrcode-mode`), structured user prompts (`astrcode-ask-user`), progress lists (`astrcode-todo-tool`), and token-budgeted goal auto-continuation (`astrcode-goal`) — all implemented as pure-SDK extensions you can enable, configure, or swap out.
 
 ## Quick Start
 
@@ -56,16 +74,18 @@ export DEEPSEEK_API_KEY="sk-..."   # or ANTHROPIC_API_KEY / OPENAI_API_KEY
 2. Build and launch:
 
 ```bash
-cargo run                          # Launches TUI by default (same as `cargo run -- tui`)
-cargo run -- exec "summarize the crate layers"
-cargo run -- server                # HTTP/SSE backend on 127.0.0.1:3847
+cargo run                          # Launches full-screen TUI by default (same as `cargo run -- tui`)
+cargo run -- exec "summarize today's notes and open TODOs"
+cargo run -- server                # HTTP/SSE + WebSocket ACP backend on 127.0.0.1:3847
 ```
+
+3. *(Optional)* Enable Personal Agent extensions (`astrcode.memory` and `astrcode-channels`) in `~/.astrcode/config.toml` or directly from the Web/Desktop Workbench UI (see [Personal Agent Extensions](#personal-agent-extensions-memory--channels)).
 
 ## Configuration
 
 | Path | Scope | Purpose |
 |---|---|---|
-| `~/.astrcode/config.toml` | User | LLM profiles/models, permissions, runtime tuning, extension config |
+| `~/.astrcode/config.toml` | User | LLM profiles/models, permissions, runtime tuning, extension states & settings |
 | `<workspace>/.astrcode/config.toml` | Project | Optional workspace-level config overlay |
 | `~/.astrcode/mcp.json` | User | Global MCP servers (pre-warmed at startup) |
 | `<workspace>/.astrcode/mcp.json` | Project | Project MCP servers (disabled unless `ASTRCODE_ENABLE_PROJECT_MCP=1`) |
@@ -76,7 +96,7 @@ Full reference: [Configuration Guide](docs/configuration.md).
 
 ### LLM Providers (`~/.astrcode/config.toml`)
 
-Use `env:VAR_NAME` so API keys stay out of config files. `activeSmallProfile` / `activeSmallModel` configure a lightweight model for background tasks such as memory extraction and URL summarization.
+Use `env:VAR_NAME` so API keys stay out of config files. `activeSmallProfile` / `activeSmallModel` configure a lightweight model for background tasks such as memory consolidation and URL summarization. In the Web/Desktop app, providers and models can also be managed interactively in the dual-pane settings workbench with upstream `/models` discovery and connectivity tests.
 
 ```toml
 version = "1"
@@ -126,6 +146,42 @@ maxTokens = 64000
 contextLimit = 1000000
 ```
 
+### Personal Agent Extensions (Memory & Channels)
+
+All bundled extensions are enabled by default except `astrcode.memory` and `astrcode-channels`. Turn them on in `~/.astrcode/config.toml` (or hot-toggle and configure them in the Web/Desktop Workbench):
+
+```toml
+[runtime.extensionStates]
+"astrcode.memory" = true
+"astrcode-channels" = true
+
+[extensions."astrcode.memory"]
+includeChannelSessions = true
+
+[extensions."astrcode.memory".embedding]
+mode = "auto"                       # "auto" | "api" | "local" (potion-i8) | "none"
+
+[extensions.astrcode-channels.telegram]
+enabled = true
+botTokenEnv = "TELEGRAM_BOT_TOKEN"
+allowedChatIds = ["123456789"]      # Fail-closed unless allowAllChats = true
+
+[extensions.astrcode-channels.qq]
+enabled = true
+mode = "reverseWs"                  # Reverse WS server for NapCat / Lagrange ("forwardWs" also supported)
+listenHost = "127.0.0.1"
+listenPort = 6199
+wsPath = "/ws"
+accessTokenEnv = "QQ_ONEBOT_TOKEN"
+allowedUserIds = ["123456789"]
+
+[extensions.astrcode-web-tools.search]
+provider = "deepseek"               # Default: "duckduckgo" (also supports "brave", "serper")
+deepseekApiKeyEnv = "DEEPSEEK_API_KEY"
+```
+
+QQ Official Bot (`[extensions.astrcode-channels.qqOfficial]`) is also supported in `webhook` and `websocket` modes — see [Configuration Guide](docs/configuration.md).
+
 ### MCP Servers (`~/.astrcode/mcp.json`)
 
 Supports `stdio` (default) and `http` transports. Connections persist across turns in a shared pool; global servers pre-warm at startup and workspace servers pre-warm on session open.
@@ -147,61 +203,42 @@ Supports `stdio` (default) and `http` transports. Connections persist across tur
 }
 ```
 
-### Extension States & Settings
-
-All bundled extensions are enabled by default except `astrcode.memory` and `astrcode-channels`:
-
-```toml
-[runtime.extensionStates]
-"astrcode.memory" = true
-"astrcode-channels" = true
-
-[extensions.astrcode-channels.telegram]
-enabled = true
-botTokenEnv = "TELEGRAM_BOT_TOKEN"
-allowedChatIds = ["123456789"]      # Required unless allowAllChats = true
-
-[extensions.astrcode-web-tools.search]
-provider = "deepseek"               # Default: "duckduckgo" (also supports "brave", "serper")
-deepseekApiKeyEnv = "DEEPSEEK_API_KEY"
-```
-
 ## Built-in Extensions
 
 First-party extensions are wired in [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) and depend exclusively on [`astrcode-extension-sdk`](crates/astrcode-extension-sdk).
 
 | Extension ID | Crate | Default | Capabilities |
 |---|---|---|---|
+| `astrcode.memory` | `astrcode-extension-memory` | Off | Multi-user SQLite memory (`memory.db`), `Soul`/`Profile`/`Semantic`/`Episodic`/`Reflective`/`Memo`, BM25 + CJK2 + API/local `potion-i8` vector + bi-temporal graph recall, `memory.*@1` services, and 6-tab Workbench console |
+| `astrcode-channels` | `astrcode-extension-channels` | Off | External chat bridge for Telegram Bot, QQ (OneBot v11), and QQ Official Bot with UMO session routing, memory scope binding, and Workbench UI |
+| `astrcode-web-tools` | `astrcode-extension-web-tools` | On | `web-search` (`duckduckgo` / `brave` / `serper` / `deepseek`) and `fetch-url` with SSRF protection and TTL cache |
+| `astrcode-skill` | `astrcode-builtin-extensions` (`skill`) | On | `SKILL.md` discovery, `Skill` loader tool, and dynamic slash commands |
+| `astrcode-mcp` | `astrcode-extension-mcp` | On | MCP client with persistent pool, background pre-warm, and `tool_search_tool` deferred schema loading |
+| `astrcode-agent-tools` | `astrcode-builtin-extensions` (`agent_tools`) | On | Sub-agent delegation (`agent`) with `forkContext`, `isolation="worktree"`, `outputSchema` validation/repair, and agent discovery |
+| `astrcode-goal` | `astrcode-builtin-extensions` (`goal`) | On | Session goal tracking (`/goal`), token budgets, and `ContinueAfterStop` auto-continuation |
+| `astrcode-todo-tool` | `astrcode-builtin-extensions` (`todo_tool`) | On | Session progress list (`todoWrite`) with pre-compact state retention |
+| `astrcode-ask-user` | `astrcode-extension-ask-user` | On | Structured interactive user questions (`askUser`) with pending state recovery |
 | `astrcode-coding` | `astrcode-extension-coding` | On | `read`, `read_tool_result`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `shell_poll`, and session-persistent `shell_session` |
 | `astrcode-lsp` | `astrcode-extension-lsp` | On | Stdio LSP code intelligence (`lsp`: definition, references, hover, symbols, push/pull diagnostics) |
-| `astrcode-agent-tools` | `astrcode-builtin-extensions` (`agent_tools`) | On | Sub-agent delegation (`agent`) with `forkContext`, `isolation="worktree"`, `outputSchema` validation/repair, and agent discovery |
-| `astrcode-mcp` | `astrcode-extension-mcp` | On | MCP client with persistent pool, background pre-warm, and `tool_search_tool` deferred schema loading |
-| `astrcode-skill` | `astrcode-builtin-extensions` (`skill`) | On | `SKILL.md` discovery, `Skill` loader tool, and dynamic slash commands |
-| `astrcode-todo-tool` | `astrcode-builtin-extensions` (`todo_tool`) | On | Session progress list (`todoWrite`) with pre-compact state retention |
 | `astrcode-mode` | `astrcode-extension-mode` | On | `Code` / `Plan` mode switching (`/mode`, `Shift+Tab`, status item), read-only tool gate, exit gate, and plan artifact persistence |
-| `astrcode-ask-user` | `astrcode-extension-ask-user` | On | Structured interactive user questions (`askUser`) with pending state recovery |
-| `astrcode-goal` | `astrcode-builtin-extensions` (`goal`) | On | Session goal tracking (`/goal`), token budgets, and `ContinueAfterStop` auto-continuation |
-| `astrcode-web-tools` | `astrcode-extension-web-tools` | On | `web-search` and `fetch-url` with SSRF protection and TTL cache |
-| `astrcode.memory` | `astrcode-extension-memory` | Off | Multi-user SQLite memory (`memory.db`), BM25/CJK2/vector/bi-temporal graph hybrid recall, API + local `potion-i8` embeddings, `memory.*@1` services, and 6-tab Workbench console |
-| `astrcode-channels` | `astrcode-extension-channels` | Off | External chat bridge for Telegram, QQ (OneBot v11), and QQ Official Bot with session routing and Workbench UI |
 
 ## Architecture
 
 ```text
-          ┌──────────┐  ┌──────────────────────┐  ┌───────────┐
-          │   TUI    │  │ Web / Tauri Frontend │  │ ACP Client│
-          │ (ratatui)│  │ React 19 + TypeScript│  │  (stdio)  │
-          └────┬─────┘  └──────────┬───────────┘  └─────┬─────┘
-               │ in-process        │ HTTP / SSE         │ ACP JSON-RPC
-               │                   │                    │ over stdio
-               └─────────┬─────────┴────────────────────┘
+          ┌──────────┐  ┌──────────────────────┐  ┌─────────────────┐
+          │   TUI    │  │ Web / Tauri Frontend │  │   ACP Client    │
+          │ (ratatui)│  │ React 19 + TypeScript│  │  (stdio / WS)   │
+          └────┬─────┘  └──────────┬───────────┘  └────────┬────────┘
+               │ in-process        │ HTTP / SSE            │ ACP v1 JSON-RPC
+               │                   │ / WS (/api/acp)       │ (stdio or WS)
+               └─────────┬─────────┴───────────────────────┘
                    ┌─────┴──────┐
                    │astrcode-cli│  TUI / exec / server / acp launcher
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
-                   │astrcode-   │  Axum HTTP/SSE & ACP gateway
-                   │server      │  over RuntimeEventBus
+                   │astrcode-   │  Axum HTTP/SSE, WebSocket ACP (/api/acp)
+                   │server      │  & stdio ACP v1 gateway over RuntimeEventBus
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
@@ -223,14 +260,14 @@ First-party extensions are wired in [`astrcode-bundled-extensions`](crates/astrc
     │ SSE+retry  │ │& prompts  │ │S5R 3.0 host  │
     └────────────┘ └───────────┘ └──────┬───────┘
                                         │
-                   ┌────────────────────┴───────────────┐
-                   │ Extension layer                    │
-                   │ bundled-extensions                 │
-                   │ builtin-extensions (4 modules)     │
-                   │ coding · lsp · mcp · mode          │
-                   │ ask-user · memory · channels       │
-                   │ web-tools · S5R workers (Rust/Py)  │
-                   └────────────────────────────────────┘
+                   ┌────────────────────┴──────────────────┐
+                   │ Extension layer                       │
+                   │ memory (SQLite + memory.*@1)          │
+                   │ channels (Telegram · QQ OneBot · Bot) │
+                   │ web-tools · skill · mcp · agent-tools │
+                   │ coding · lsp · mode · ask-user · goal │
+                   │ todo-tool · S5R workers (Rust/Python) │
+                   └───────────────────────────────────────┘
         ┌────────────────────────────────────────────┐
         │                Shared layer                │
         │ infra · core · session-projection          │
@@ -257,11 +294,11 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 | | [`astrcode-extensions`](crates/astrcode-extensions) | Extension lifecycle, generation publishing, hook dispatch, `HostRouter`, S5R host loader |
 | | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 3.0 stdio worker runtime for out-of-process Rust extensions |
 | | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 4 lightweight pure-SDK extensions: `agent_tools`, `goal`, `skill`, `todo_tool` |
-| | `astrcode-extension-*` | 8 dedicated pure-SDK extension crates: [`ask-user`](crates/astrcode-extension-ask-user), [`coding`](crates/astrcode-extension-coding), [`lsp`](crates/astrcode-extension-lsp), [`mcp`](crates/astrcode-extension-mcp), [`memory`](crates/astrcode-extension-memory), [`mode`](crates/astrcode-extension-mode), [`channels`](crates/astrcode-extension-channels), [`web-tools`](crates/astrcode-extension-web-tools) |
+| | `astrcode-extension-*` | 8 dedicated pure-SDK extension crates: [`memory`](crates/astrcode-extension-memory), [`channels`](crates/astrcode-extension-channels), [`web-tools`](crates/astrcode-extension-web-tools), [`mcp`](crates/astrcode-extension-mcp), [`coding`](crates/astrcode-extension-coding), [`lsp`](crates/astrcode-extension-lsp), [`mode`](crates/astrcode-extension-mode), [`ask-user`](crates/astrcode-extension-ask-user) |
 | **L5 Bundled** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | Composition root linking and validating first-party extensions |
 | **L6 Kernel** | [`astrcode-runtime`](crates/astrcode-runtime) | Transport-agnostic kernel: `SessionManager`, `TurnScheduler`, `ConfigManager`, `SessionCommandService`, `RuntimeEventBus` |
-| **L7 Gateway** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE server and ACP stdio gateway |
-| **L8 Entrypoints** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` binary: in-process TUI, `exec`, `server`, `acp`, `version` |
+| **L7 Gateway** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE server, SQLite materialized timeline, WebSocket ACP (`/api/acp`), and stdio ACP v1 gateway |
+| **L8 Entrypoints** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` binary: full-screen interactive TUI, `exec`, `server`, `acp`, `version` |
 | | [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 shell, sidecar lifecycle, single-instance guard |
 | | [`astrcode-eval`](crates/astrcode-eval) | SWE-bench / task evaluation harness and zero-network internal performance benchmarks |
 
@@ -270,7 +307,7 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 ### Event-Sourced Storage & Read Projection
 - **Single source of truth** — `DurableEvent` facts append to per-session JSONL v3 logs; transient `LiveEvent` streams never touch disk, ordered together per session via `SessionEventSink`.
 - **Zero-copy snapshots** — storage owns the single mutable `SessionReadModel` and shares immutable `Arc<SessionReadModel>` snapshots with turns and readers; fork replays up to a sequence cursor with token-usage anchors.
-- **Derived SQLite index & externalized blobs** — `.astrcode-session-index.sqlite3` (WAL + FTS5) accelerates session listing and full-text search, rebuilding automatically from JSONL if missing or corrupt; oversized tool outputs and recycled logs are stored out-of-line with zstd compression.
+- **Derived SQLite index, timeline & cold blobs** — rebuildable SQLite WAL databases accelerate session listing/FTS5 full-text search and bounded conversation timeline pagination, recovering automatically from JSONL if missing or corrupt; oversized tool outputs and recycled logs are stored out-of-line with zstd compression.
 
 ### Agent Loop & Tool Pipeline
 - **Linear turn phases** — `astrcode-session` runs against narrow `astrcode-core::runtime_ports` without coupling to concrete extensions: context check → `ProviderRequestChain` hook assembly → SSE stream → tool batch execution → loop or complete.
@@ -278,25 +315,25 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 
 ### Three-Tier Context Compaction & Prompt Cache
 1. **Zero-LLM micro-compact** — a sticky watermark prunes older oversized tool outputs (head/tail preview) and offloads historical inline images (keeping the 6 most recent) without busting the KV-cache prefix.
-2. **Cache-sharing LLM compact** — near 83.5% of the context window, compaction forks from the live message prefix for KV-cache reuse, merges incrementally with prior summaries, restores recent file/todo/coding context via `PreCompact` / `PostCompact`, and falls back to deterministic summarization with a circuit breaker on LLM errors.
+2. **Cache-sharing LLM compact** — near 83.5% of the context window, compaction forks from the live message prefix for KV-cache reuse, merges incrementally with prior summaries, restores recent file/todo/coding/memory context via `PreCompact` / `PostCompact`, and falls back to deterministic summarization with a circuit breaker on LLM errors.
 3. **Reactive overflow recovery** — on `PromptTooLong`, the compactor switches to normalized transcripts and drops earliest rounds progressively.
 - **Prompt assembly** — fixed order (`Identity → System → Task Guidelines → Communication` frozen stable prefix, then `Environment → User Rules → Project Rules → Tool Summary → Extension sections → Additional Instructions`). Discovers `AGENTS.md` (falling back to `CLAUDE.md`) upward at session start and injects nested subdirectory rule files once on demand when tools access them.
 
 ### Extension System & S5R 3.0
 - **Unified authoring** — bundled crates and external workers share the `Extension` / `Registrar` model. External S5R 3.0 workers communicate over length-prefixed stdio JSON frames (`astrcode-extension-worker` for Rust, [`sdks/python`](sdks/python) for Python).
 - **Capabilities & isolation** — extensions declare capabilities in their manifest; `HostRouter` gates all `astrcode.*` host operations, and session state is isolated under `<session>/extension_data/<extension-id>/`.
-- **Typed hooks & surfaces** — supports `Blocking` / `Advisory` / `NonBlocking` hooks, `ProviderRequestChain` step-scoped rewrites, `ProviderRequestError` retry/recovery, decision hooks (`continue_after_stop`, `user_message_envelope`, `provider_request_error`), versioned plugin services, authenticated HTTP routes, Workbench UI views, keybindings, and status items.
+- **Typed hooks, services & Workbench UI** — supports `Blocking` / `Advisory` / `NonBlocking` hooks, `ProviderRequestChain` step-scoped rewrites, `ProviderRequestError` retry/recovery, decision hooks (`continue_after_stop`, `user_message_envelope`, `provider_request_error`), versioned cross-plugin services (such as `memory.*@1`), authenticated HTTP routes, sandboxed Workbench Webviews (CSP + `postMessage` bridge), keybindings, and status items.
 
 ## Running Modes & TUI Reference
 
 | Mode | Command | Description |
 |---|---|---|
-| **TUI** | `cargo run` or `cargo run -- tui [--yolo \| --manual]` | Interactive terminal UI (default subcommand) |
+| **TUI** | `cargo run` or `cargo run -- tui [--yolo \| --manual]` | Full-screen interactive terminal pager (default subcommand) |
 | **Exec** | `cargo run -- exec "prompt" [--jsonl] [--timeout 600]` | Headless single-shot run (`--yolo` / `--manual` supported) |
-| **Server** | `cargo run -- server [--addr 127.0.0.1:3847]` | Axum HTTP/SSE server |
-| **ACP** | `cargo run -- acp` | ACP JSON-RPC stdio adapter for IDEs/editors |
-| **Web** | `cd frontend && npm ci && npm run dev` | Browser UI connected to the HTTP/SSE server |
-| **Desktop** | `cd frontend && npm ci && npm run tauri:dev` | Tauri v2 desktop app (manages server sidecar) |
+| **Server** | `cargo run -- server [--addr 127.0.0.1:3847]` | Axum HTTP/SSE backend + WebSocket ACP (`GET /api/acp`) |
+| **ACP** | `cargo run -- acp` | ACP v1 JSON-RPC stdio adapter (`loadSession`, `list`/`load`/`resume`/`close`/`delete`, image & embedded context) |
+| **Web** | `cd frontend && npm ci && npm run dev` | Browser UI connected to the HTTP/SSE server (includes Memory & Channels Workbench views) |
+| **Desktop** | `cd frontend && npm ci && npm run tauri:dev` | Tauri v2 desktop app (manages server sidecar, also exposes `/api/acp`) |
 | **Eval** | `cargo run -p astrcode-eval --` | Task & SWE-bench evaluation runner |
 | **Internal Bench** | `cargo run --release -p astrcode-eval -- --internal-bench` | Zero-network performance & scaling suite (outputs `target/astrcode-bench/report.html`) |
 
@@ -304,31 +341,34 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 
 | Key | Action | Command | Description |
 |---|---|---|---|
-| `Enter` | Submit prompt / accept selection | `/new` | Start a new session |
-| `Shift+Enter` / `Alt+Enter` | Insert newline | `/resume [id]` (`/r`) | Open session picker or resume by ID |
-| `Esc` | Abort active turn / close picker | `/model` | Open interactive model selector |
-| `Tab` | Complete slash command | `/compact [turns]` | Compact session context |
-| `Shift+Tab` | Trigger extension keybinding (e.g. toggle mode) | `/recap` | Summarize current progress and next step |
-| `Up` / `Down` | Navigate picker, visual line, or input history | `/mode [code\|plan]` | Switch between Code and Plan modes |
-| `Ctrl+A` / `Ctrl+E` | Jump to line start / end | `/goal ...` | Manage session goal and token budget |
-| `Ctrl+U` / `Ctrl+K` | Delete before / after cursor | `/help` (`/?`) | Show command help |
-| `Ctrl+W` / `Alt+Backspace` | Delete previous word | `/quit` (`/q`, `/exit`) | Exit AstrCode |
-| `y` / `n` | Approve / deny pending tool call | *extensions / skills* | Dynamically registered at runtime |
-| `Ctrl+C` | Quit (press twice to confirm) | | |
+| `Enter` | Submit prompt / accept selection | `/new` | Start a fresh session |
+| `Shift+Enter` / `Alt+Enter` | Insert newline | `/resume [id]` | Open session picker or resume by ID |
+| `Ctrl+P` | Open Command Palette | `/fork` | Fork current session into a new branch |
+| `Ctrl+R` | Search and resume previous sessions | `/model` | Switch active session or global default model |
+| `Ctrl+O` / Click card | Expand or collapse tool & thinking cards | `/compact [turns]` | Compact session context |
+| `Ctrl+T` | Cycle thinking visibility | `/recap` | Summarize current progress and next step |
+| `F2` | Open View & Interaction Settings | `/mode [code\|plan]` | Switch between Code and Plan modes |
+| `PageUp` / `PageDown` / Wheel | Scroll transcript (`Ctrl+Home`/`End` jump) | `/goal ...` | Manage session goal and token budget |
+| `Ctrl+V` / `Alt+V` | Paste clipboard image as attachment | `/theme` / `/tools` / `/thinking` | Toggle Light/Dark theme, tool density, or thinking view |
+| `@path` | Autocomplete workspace file mention | `/settings` | Open view & interaction settings modal |
+| `Tab` / `Shift+Tab` | Complete slash command / extension keybinding | `/copy` / `/clear` | Copy latest answer / clear local viewport |
+| `Ctrl+A`/`E`/`U`/`K`/`W` | Composer line & word editing | `/help` / `/quit` (`/exit`) | Show keyboard shortcuts / exit TUI |
+| `Esc` / `Ctrl+C` (`2×`) | Abort turn or close modal / quit | *extensions / skills* | Dynamically registered at runtime |
 
 ## Further Reading
 
 | Document | Topic |
 |---|---|
+| [Memory Infrastructure](docs/architecture/personal-agent-memory-infrastructure.md) | Multi-user SQLite memory model, 4-signal hybrid recall, and `memory.*@1` services |
+| [Configuration Guide](docs/configuration.md) | Complete `config.toml`, permissions, MCP, memory, and channel settings |
 | [Architecture](docs/architecture.md) | System layers, agent loop, prompt pipeline, and runtime data flow |
 | [Crate Guide](docs/crates.md) | Per-crate modules, invariants, and dependency boundaries |
-| [Configuration Guide](docs/configuration.md) | Complete `config.toml`, permissions, MCP, and extension settings |
 | [Extension System](docs/extension-system.md) | Bundled vs. S5R subprocess extensions and host capabilities |
+| [Extension Services](docs/architecture/extension-services.md) | Versioned cross-plugin service contracts and caller authorization |
 | [Extension Hook Matrix](docs/extension-hook-matrix.md) | Hook families, modes, decision hooks, and capability gates |
 | [Extension Author Guide](docs/extension-author-guide.md) | Building S5R 3.0 extensions ([Python SDK](sdks/python/README.md)) |
 | [S5R Protocol](docs/s5r-protocol.md) | S5R 3.0 framing, handshake, and wire contract |
 | [Session Persistence & Event Pipeline](docs/architecture/session-persistence-and-event-pipeline.md) | Durable/live ordering, `SessionEventSink`, and read-model invariants |
-| [Memory Infrastructure](docs/architecture/personal-agent-memory-infrastructure.md) | SQLite memory model, hybrid indexes, and plugin services |
 | [Internal Performance Benchmarks](docs/internal-benchmarks.md) | Six user-path tracks, 17-machine scaling model, and CI budgets |
 | [Release Guide](docs/release.md) | Versioning, CI workflows, GitHub Releases, and npm publishing |
 
@@ -339,8 +379,9 @@ Every release tag publishes pre-built binaries for Linux, macOS, and Windows (`x
 ## Acknowledgments
 
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — tool execution pipeline, system prompt structure, and context compaction design.
+- **[AstrBot](https://github.com/AstrBotDevs/AstrBot)** — inspiration for multi-platform personal-agent channel routing (UMO), plugin management cards, and the dual-pane provider/model workbench.
 - **[OpenCode](https://github.com/anomalyco/opencode)** — HTTP/SSE client-server separation between the runtime and UI surfaces.
-- **[Codex CLI](https://github.com/openai/codex)** — inline terminal layout, composer interaction, and goal-driven execution patterns.
+- **[Codex CLI](https://github.com/openai/codex)** — terminal composer interaction and goal-driven execution patterns.
 - **[DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness)** — the zero-network internal benchmark suite (`astrcode-eval --internal-bench` and frontend delta/reconnect profiles), including child-process isolation, 17-machine scaling reports, 22-quantile empirical session corpus, invariant gates, and six backend workloads, is adapted from DeepSeek Harness (`benchmarks/`, MIT License).
 
 ## License
