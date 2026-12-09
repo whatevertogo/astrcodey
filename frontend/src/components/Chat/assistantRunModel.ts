@@ -1,3 +1,4 @@
+import { basenameOf } from '../../lib/workspacePaths'
 import {
   toolCallHasError,
   toolCallIsTerminal,
@@ -314,9 +315,8 @@ export function assistantRunCompletedReply(
 }
 
 function filenameFor(path: string): string {
-  const normalized = path.replace(/\\/g, '/')
-  const filename = normalized.split('/').filter(Boolean).pop()
-  return truncateMiddle(filename || normalized || '文件', 72)
+  const filename = basenameOf(path)
+  return truncateMiddle(filename || '文件', 72)
 }
 
 function durationLabel(meta: Record<string, unknown>): string {

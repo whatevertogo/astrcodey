@@ -178,6 +178,7 @@ pub(in crate::http) async fn list_changes(
                 .collect(),
             total_insertions: snapshot.total_insertions,
             total_deletions: snapshot.total_deletions,
+            truncated: snapshot.truncated,
         })
         .into_response(),
         Err(error) => workspace_error_response(error),

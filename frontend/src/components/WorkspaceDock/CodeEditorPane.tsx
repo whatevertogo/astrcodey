@@ -16,7 +16,8 @@ import {
   lineNumbers,
 } from '@codemirror/view'
 import {
-  selectSessionWorkspace,
+  selectSessionFileDirty,
+  selectSessionFileDoc,
   useWorkspaceStore,
 } from '../../store/workspace'
 import {
@@ -67,14 +68,12 @@ export function CodeEditorPane({
   workingDir,
   path,
 }: CodeEditorPaneProps) {
-  const sessionWorkspace = useWorkspaceStore((state) =>
-    selectSessionWorkspace(state, sessionId)
+  const doc = useWorkspaceStore((state) =>
+    selectSessionFileDoc(state, sessionId, path)
   )
-  const doc = sessionWorkspace.filesByPath[path]
-  const tab = sessionWorkspace.tabs.find(
-    (item) => item.kind === 'file' && item.path === path
+  const dirty = useWorkspaceStore((state) =>
+    selectSessionFileDirty(state, sessionId, path)
   )
-  const dirty = tab?.kind === 'file' ? Boolean(tab.dirty) : false
 
   const openFile = useWorkspaceStore((s) => s.openFile)
   const reloadFile = useWorkspaceStore((s) => s.reloadFile)
@@ -94,8 +93,8 @@ export function CodeEditorPane({
       return
     }
     const initialDoc =
-      selectSessionWorkspace(useWorkspaceStore.getState(), sessionId)
-        .filesByPath[path]?.content ?? ''
+      selectSessionFileDoc(useWorkspaceStore.getState(), sessionId, path)
+        ?.content ?? ''
 
     const saveShortcut = keymap.of([
       {

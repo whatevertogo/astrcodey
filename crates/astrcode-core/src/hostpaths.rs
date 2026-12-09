@@ -2,7 +2,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -83,6 +83,53 @@ pub fn canonicalize_workspace_path(
         return Err(WorkspacePathError::EscapesWorkspaceRoot);
     }
     Ok(path)
+}
+
+/// Bounded file prefix read result that never buffers more than `max_bytes + 1` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedFilePrefix {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+/// Open an existing regular file for reading without following a final symlink on Unix.
+pub fn open_file_no_follow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Read up to `max_bytes` from `path`; returns `Ok(None)` when the file exceeds `max_bytes`.
+pub fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = open_file_no_follow(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= max_bytes).then_some(bytes))
+}
+
+/// Read at most `max_bytes` bytes from `path` along with its metadata byte length and truncation
+/// flag, avoiding unbounded memory allocation on large files.
+pub fn read_bounded_file_prefix(path: &Path, max_bytes: usize) -> io::Result<BoundedFilePrefix> {
+    let file = open_file_no_follow(path)?;
+    let meta_len = file.metadata()?.len();
+    let mut bytes = Vec::with_capacity(meta_len.min(max_bytes as u64) as usize);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+    }
+    let total_bytes = meta_len.max(bytes.len() as u64);
+    Ok(BoundedFilePrefix {
+        bytes,
+        total_bytes,
+        truncated,
+    })
 }
 
 /// Resolve `path` against `base_dir` unless it is already absolute.

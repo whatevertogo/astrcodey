@@ -2,7 +2,6 @@ import { lazy, Suspense, useCallback, useEffect } from 'react'
 import { useAppStore } from './store/conversation'
 import { useNavigationStore, type MainView } from './store/navigation'
 import { useWorkspaceStore } from './store/workspace'
-import { toolCallIsTerminal } from './services/types'
 import Sidebar from './components/Sidebar/Sidebar'
 import ChatView from './components/Chat/ChatView'
 import ConnectingScreen from './components/ConnectingScreen'
@@ -39,7 +38,7 @@ export default function App() {
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const workingDir = useAppStore((s) => s.workingDir)
-  const blocks = useAppStore((s) => s.blocks)
+  const settledMutationCount = useAppStore((s) => s.settledMutationCount)
   const phase = useAppStore((s) => s.control?.phase ?? 'idle')
   const switchSession = useAppStore((s) => s.switchSession)
   const createSession = useAppStore((s) => s.createSession)
@@ -100,22 +99,8 @@ export default function App() {
     }
   }, [activeSessionId, recordSessionVisit])
 
-  // Event-driven workspace sync: refresh changed files & open tabs on turn completion,
+  // Event-driven workspace sync: refresh changed files & active tab on turn completion,
   // settled mutating tool calls, or window refocus (no OS file watcher needed).
-  const settledMutationCount = blocks.reduce((count, block) => {
-    if (
-      block.kind === 'toolCall' &&
-      toolCallIsTerminal(block.status) &&
-      (block.name === 'write' ||
-        block.name === 'edit' ||
-        block.name === 'patch' ||
-        block.name === 'shell')
-    ) {
-      return count + 1
-    }
-    return count
-  }, 0)
-
   useEffect(() => {
     if (!activeSessionId) return
     scheduleWorkspaceRefresh(activeSessionId)

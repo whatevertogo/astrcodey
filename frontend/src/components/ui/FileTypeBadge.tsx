@@ -1,4 +1,5 @@
 import { cn } from '../../lib/utils'
+import { basenameOf } from '../../lib/workspacePaths'
 
 interface FileTypeSpec {
   glyph: string
@@ -33,8 +34,7 @@ const FILE_TYPE_SPECS: Record<string, FileTypeSpec> = {
 }
 
 function fileExtensionFromPath(path: string): string {
-  const normalized = path.replace(/\\/g, '/')
-  const base = normalized.split('/').pop() ?? normalized
+  const base = basenameOf(path)
   const dotIndex = base.lastIndexOf('.')
   if (dotIndex <= 0 || dotIndex === base.length - 1) return ''
   return base.slice(dotIndex + 1).toLowerCase()

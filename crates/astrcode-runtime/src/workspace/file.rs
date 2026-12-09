@@ -1,9 +1,10 @@
 use std::path::Path;
 
-use astrcode_core::hostpaths::write_file_atomic;
+use astrcode_core::hostpaths::{read_bounded_file_prefix, write_file_atomic};
 
 use super::{
-    MAX_WORKSPACE_FILE_BYTES, WorkspaceError, compute_etag, resolve_existing_workspace_path,
+    MAX_WORKSPACE_FILE_BYTES, MAX_WORKSPACE_WRITE_BYTES, WorkspaceError, compute_etag,
+    compute_file_etag_bounded, resolve_existing_workspace_path,
 };
 
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
@@ -36,12 +37,17 @@ pub(super) fn read_file_blocking(
     if !meta.is_file() {
         return Err(WorkspaceError::NotAFile(rel_str));
     }
-    let raw = std::fs::read(&resolved)?;
-    let bytes = raw.len() as u64;
-    let etag = compute_etag(&raw);
+    let prefix = read_bounded_file_prefix(&resolved, MAX_WORKSPACE_FILE_BYTES)?;
+    let bytes = prefix.total_bytes;
+    let etag = if prefix.truncated {
+        // Truncated files are read-only in the editor; skip hashing unbounded disk payloads.
+        String::new()
+    } else {
+        compute_etag(&prefix.bytes)
+    };
 
-    let probe_len = raw.len().min(BINARY_PROBE_BYTES);
-    if raw[..probe_len].contains(&0) {
+    let probe_len = prefix.bytes.len().min(BINARY_PROBE_BYTES);
+    if prefix.bytes[..probe_len].contains(&0) {
         return Ok(WorkspaceFileContent {
             path: rel_str,
             content: String::new(),
@@ -53,14 +59,9 @@ pub(super) fn read_file_blocking(
         });
     }
 
-    let (slice, truncated) = if raw.len() > MAX_WORKSPACE_FILE_BYTES {
-        (&raw[..MAX_WORKSPACE_FILE_BYTES], true)
-    } else {
-        (raw.as_slice(), false)
-    };
-    let text = match std::str::from_utf8(slice) {
+    let text = match std::str::from_utf8(&prefix.bytes) {
         Ok(valid) => valid.to_owned(),
-        Err(_) => String::from_utf8_lossy(slice).into_owned(),
+        Err(_) => String::from_utf8_lossy(&prefix.bytes).into_owned(),
     };
     let total_lines = count_lines(&text);
 
@@ -71,7 +72,7 @@ pub(super) fn read_file_blocking(
         bytes,
         total_lines,
         is_binary: false,
-        truncated,
+        truncated: prefix.truncated,
     })
 }
 
@@ -89,8 +90,12 @@ pub(super) fn write_file_blocking(
     }
 
     if let Some(expected) = expected_etag {
-        let current_bytes = std::fs::read(&resolved)?;
-        let current_etag = compute_etag(&current_bytes);
+        if meta.len() > MAX_WORKSPACE_WRITE_BYTES as u64 {
+            return Err(WorkspaceError::TooLarge(format!(
+                "existing file exceeds {MAX_WORKSPACE_WRITE_BYTES} byte limit"
+            )));
+        }
+        let current_etag = compute_file_etag_bounded(&resolved, MAX_WORKSPACE_WRITE_BYTES)?;
         if current_etag != expected {
             return Err(WorkspaceError::Conflict { current_etag });
         }

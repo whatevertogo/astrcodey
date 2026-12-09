@@ -5,4 +5,4 @@ import type { WorkspaceFileChangeDto } from "./WorkspaceFileChangeDto";
 /**
  * GET /api/sessions/{id}/workspace/changes 响应。
  */
-export type WorkspaceChangesResponseDto = { source: WorkspaceChangeSourceDto, files: Array<WorkspaceFileChangeDto>, totalInsertions: number, totalDeletions: number, };
+export type WorkspaceChangesResponseDto = { source: WorkspaceChangeSourceDto, files: Array<WorkspaceFileChangeDto>, totalInsertions: number, totalDeletions: number, truncated: boolean, };

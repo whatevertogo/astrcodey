@@ -675,19 +675,23 @@ export async function searchWorkspaceFiles(
 }
 
 export async function getWorkspaceChanges(
-  sessionId: string
+  sessionId: string,
+  signal?: AbortSignal
 ): Promise<WorkspaceChangesResponseDto> {
   return request<WorkspaceChangesResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/changes`
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/changes`,
+    signal ? { signal } : undefined
   )
 }
 
 export async function getWorkspaceFileDiff(
   sessionId: string,
-  path: string
+  path: string,
+  signal?: AbortSignal
 ): Promise<WorkspaceFileDiffResponseDto> {
   const query = new URLSearchParams({ path })
   return request<WorkspaceFileDiffResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/diff?${query.toString()}`
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/diff?${query.toString()}`,
+    signal ? { signal } : undefined
   )
 }

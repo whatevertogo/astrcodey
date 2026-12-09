@@ -4,11 +4,16 @@ import { EditorState } from '@codemirror/state'
 import { EditorView, lineNumbers } from '@codemirror/view'
 import type { WorkspaceFileChangeDto } from '../../services/generated'
 import {
-  selectSessionWorkspace,
+  selectSessionChanges,
+  selectSessionChangesError,
+  selectSessionChangesLoading,
+  selectSessionDiffsByPath,
+  selectSessionSelectedDiffPath,
   useWorkspaceStore,
   type WorkspaceDiffDoc,
 } from '../../store/workspace'
 import { cn } from '../../lib/utils'
+import { splitWorkspacePath } from '../../lib/workspacePaths'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, IconButton } from '../ui'
 import {
@@ -23,16 +28,6 @@ const STATUS_BADGE: Record<string, { label: string; color: string }> = {
   modified: { label: 'M', color: 'text-warning' },
   deleted: { label: 'D', color: 'text-danger' },
   renamed: { label: 'R', color: 'text-link' },
-}
-
-function splitPathDisplay(path: string): { name: string; dir: string } {
-  const normalized = path.replace(/\\/g, '/')
-  const idx = normalized.lastIndexOf('/')
-  if (idx < 0) return { name: normalized, dir: '' }
-  return {
-    name: normalized.slice(idx + 1),
-    dir: normalized.slice(0, idx),
-  }
 }
 
 interface ReviewFileCardProps {
@@ -64,7 +59,7 @@ const ReviewFileCard = memo(function ReviewFileCard({
   const cardRef = useRef<HTMLElement | null>(null)
   const editorContainerRef = useRef<HTMLDivElement>(null)
   const diff = diffDoc?.diff ?? null
-  const { name, dir } = splitPathDisplay(file.path)
+  const { name, dir } = splitWorkspacePath(file.path)
 
   const setRefs = useCallback(
     (el: HTMLElement | null) => {
@@ -110,9 +105,8 @@ const ReviewFileCard = memo(function ReviewFileCard({
     const container = editorContainerRef.current
     if (collapsed || !container || !diff || diff.isBinary) return
     if (
-      diff.source === 'session' &&
-      !diff.originalContent &&
-      diff.unifiedDiff
+      (diff.truncated && !diff.originalContent && !diff.modifiedContent) ||
+      (diff.source === 'session' && !diff.originalContent && diff.unifiedDiff)
     ) {
       return
     }
@@ -277,12 +271,27 @@ const ReviewFileCard = memo(function ReviewFileCard({
           <div className="px-3 py-3 text-[12px] text-text-muted">
             二进制文件不支持文本 Diff 对比
           </div>
-        ) : diff.source === 'session' &&
-          !diff.originalContent &&
-          diff.unifiedDiff ? (
-          <pre className="m-0 overflow-x-auto p-3 font-mono text-[12px] leading-relaxed text-code-text">
-            {diff.unifiedDiff}
-          </pre>
+        ) : (diff.truncated &&
+            !diff.originalContent &&
+            !diff.modifiedContent &&
+            diff.unifiedDiff) ||
+          (diff.source === 'session' &&
+            !diff.originalContent &&
+            diff.unifiedDiff) ? (
+          <div>
+            {diff.truncated ? (
+              <div className="border-b border-border/60 bg-warning-soft/30 px-3 py-1.5 text-[11.5px] text-warning">
+                变更内容超过单次预览上限，已截断并仅展示 Unified Diff
+              </div>
+            ) : null}
+            <pre className="m-0 overflow-x-auto p-3 font-mono text-[12px] leading-relaxed text-code-text">
+              {diff.unifiedDiff}
+            </pre>
+          </div>
+        ) : diff.truncated && !diff.originalContent && !diff.modifiedContent ? (
+          <div className="px-3 py-3 text-[12px] text-text-muted">
+            变更内容过大，已跳过内联对比预览
+          </div>
         ) : (
           <div
             ref={editorContainerRef}
@@ -302,8 +311,20 @@ interface DiffReviewPaneProps {
 }
 
 export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
-  const workspace = useWorkspaceStore((state) =>
-    selectSessionWorkspace(state, sessionId)
+  const changes = useWorkspaceStore((state) =>
+    selectSessionChanges(state, sessionId)
+  )
+  const changesLoading = useWorkspaceStore((state) =>
+    selectSessionChangesLoading(state, sessionId)
+  )
+  const changesError = useWorkspaceStore((state) =>
+    selectSessionChangesError(state, sessionId)
+  )
+  const selectedDiffPath = useWorkspaceStore((state) =>
+    selectSessionSelectedDiffPath(state, sessionId)
+  )
+  const diffsByPath = useWorkspaceStore((state) =>
+    selectSessionDiffsByPath(state, sessionId)
   )
   const refreshChanges = useWorkspaceStore((s) => s.refreshChanges)
   const selectDiffFile = useWorkspaceStore((s) => s.selectDiffFile)
@@ -320,10 +341,7 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
   const [feedRoot, setFeedRoot] = useState<HTMLDivElement | null>(null)
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map())
 
-  const files = useMemo(
-    () => workspace.changes?.files ?? [],
-    [workspace.changes?.files]
-  )
+  const files = useMemo(() => changes?.files ?? [], [changes?.files])
   const trimmedFilter = filterQuery.trim().toLowerCase()
   const filteredFiles = useMemo(
     () =>
@@ -334,24 +352,23 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
         : files,
     [files, trimmedFilter]
   )
-  const selectedPath =
-    workspace.selectedDiffPath ?? filteredFiles[0]?.path ?? null
+  const selectedPath = selectedDiffPath ?? filteredFiles[0]?.path ?? null
 
   useEffect(() => {
-    if (!workspace.changes && !workspace.changesLoading) {
+    if (!changes && !changesLoading && !changesError) {
       void refreshChanges(sessionId)
     }
-  }, [refreshChanges, sessionId, workspace.changes, workspace.changesLoading])
+  }, [refreshChanges, sessionId, changes, changesLoading, changesError])
 
   // When a specific file is requested (e.g. from ChangedFilesBar or FileChip),
   // scroll directly to its card once rendered.
   useEffect(() => {
-    if (!workspace.selectedDiffPath) return
-    const target = cardRefs.current.get(workspace.selectedDiffPath)
+    if (!selectedDiffPath) return
+    const target = cardRefs.current.get(selectedDiffPath)
     if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
-  }, [workspace.selectedDiffPath])
+  }, [selectedDiffPath])
 
   const registerCardRef = useCallback(
     (path: string, el: HTMLElement | null) => {
@@ -410,20 +427,13 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
   const handleRefreshAll = useCallback(() => {
     void refreshChanges(sessionId)
     for (const file of filteredFiles.slice(0, 8)) {
-      if (workspace.diffsByPath[file.path]) {
+      if (diffsByPath[file.path]) {
         void loadFileDiff(sessionId, file.path, true)
       }
     }
-  }, [
-    filteredFiles,
-    loadFileDiff,
-    refreshChanges,
-    sessionId,
-    workspace.diffsByPath,
-  ])
+  }, [filteredFiles, loadFileDiff, refreshChanges, sessionId, diffsByPath])
 
-  const sourceLabel =
-    workspace.changes?.source === 'session' ? 'Session' : 'Uncommitted'
+  const sourceLabel = changes?.source === 'session' ? 'Session' : 'Uncommitted'
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-editor-bg">
@@ -433,14 +443,18 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
           <span className="rounded-md border border-border bg-surface-soft px-2 py-0.5 text-[11.5px] font-medium text-text-primary">
             {sourceLabel}
           </span>
-          {workspace.changes ? (
+          {changes ? (
             <span className="font-mono text-[12px] tabular-nums">
-              <span className="text-success">
-                +{workspace.changes.totalInsertions}
-              </span>{' '}
-              <span className="text-danger">
-                -{workspace.changes.totalDeletions}
-              </span>
+              <span className="text-success">+{changes.totalInsertions}</span>{' '}
+              <span className="text-danger">-{changes.totalDeletions}</span>
+            </span>
+          ) : null}
+          {changes?.truncated ? (
+            <span
+              className="rounded bg-warning-soft/40 px-1.5 py-0.5 text-[11px] text-warning"
+              title="变更文件超过单次展示上限，已截断"
+            >
+              已截断
             </span>
           ) : null}
           {filterOpen ? (
@@ -518,9 +532,20 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
       </div>
 
       {/* 主体：左流式 Diff 卡片 + 右窄变更文件栏 */}
-      {workspace.changesLoading && files.length === 0 ? (
+      {changesLoading && files.length === 0 ? (
         <div className="flex flex-1 items-center justify-center text-[12.5px] text-text-muted">
           正在检查工作区变更…
+        </div>
+      ) : changesError && files.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-[12.5px]">
+          <span className="text-danger">{changesError}</span>
+          <button
+            type="button"
+            className="rounded-md border border-border px-2.5 py-1 text-[12px] text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
+            onClick={() => void refreshChanges(sessionId)}
+          >
+            重试
+          </button>
         </div>
       ) : files.length === 0 ? (
         <div className="flex flex-1 items-center justify-center text-[12.5px] text-text-muted">
@@ -543,7 +568,7 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
                   key={file.path}
                   sessionId={sessionId}
                   file={file}
-                  diffDoc={workspace.diffsByPath[file.path]}
+                  diffDoc={diffsByPath[file.path]}
                   mode={mode}
                   collapsed={collapsedPaths.has(file.path)}
                   active={file.path === selectedPath}
@@ -576,7 +601,7 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
                     color: 'text-text-muted',
                   }
                   const active = file.path === selectedPath
-                  const { name, dir } = splitPathDisplay(file.path)
+                  const { name, dir } = splitWorkspacePath(file.path)
                   return (
                     <button
                       key={file.path}

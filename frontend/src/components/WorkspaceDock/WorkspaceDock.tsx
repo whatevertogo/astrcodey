@@ -2,7 +2,8 @@ import { cn } from '../../lib/utils'
 import { useAppStore } from '../../store/conversation'
 import { useNavigationStore } from '../../store/navigation'
 import {
-  selectSessionWorkspace,
+  selectSessionActiveTabId,
+  selectSessionTabs,
   useWorkspaceStore,
 } from '../../store/workspace'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
@@ -37,17 +38,19 @@ export default function WorkspaceDock() {
   const toggleDockMaximized = useNavigationStore((s) => s.toggleDockMaximized)
   const setDockOpen = useNavigationStore((s) => s.setDockOpen)
 
-  const sessionWorkspace = useWorkspaceStore((state) =>
-    selectSessionWorkspace(state, activeSessionId)
+  const tabs = useWorkspaceStore((state) =>
+    selectSessionTabs(state, activeSessionId)
+  )
+  const activeTabId = useWorkspaceStore((state) =>
+    selectSessionActiveTabId(state, activeSessionId)
   )
   const selectTab = useWorkspaceStore((s) => s.selectTab)
   const openLauncher = useWorkspaceStore((s) => s.openLauncher)
   const closeTab = useWorkspaceStore((s) => s.closeTab)
   const openDiff = useWorkspaceStore((s) => s.openDiff)
 
-  const tabs = sessionWorkspace.tabs
-  const activeTab = sessionWorkspace.activeTabId
-    ? (tabs.find((tab) => tab.id === sessionWorkspace.activeTabId) ?? null)
+  const activeTab = activeTabId
+    ? (tabs.find((tab) => tab.id === activeTabId) ?? null)
     : null
   const isLauncherActive = activeTab === null
   const provider = activeTab ? getDockProvider(activeTab) : undefined

@@ -62,6 +62,22 @@ const EMPTY_SESSION_WORKSPACE: SessionWorkspaceState = {
 
 let revealNonceCounter = 0
 const changesRefreshTimers = new Map<string, number>()
+const changesRequestAbort = new Map<string, AbortController>()
+const changesRequestSeq = new Map<string, number>()
+const diffRequestAbort = new Map<string, AbortController>()
+const diffRequestSeq = new Map<string, number>()
+
+function diffRequestKey(sessionId: string, path: string): string {
+  return `${sessionId}\0${path}`
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError'
+}
+
+const EMPTY_TABS: readonly DockTab[] = EMPTY_SESSION_WORKSPACE.tabs
+const EMPTY_DIFFS: Readonly<Record<string, WorkspaceDiffDoc>> =
+  EMPTY_SESSION_WORKSPACE.diffsByPath
 
 function fileTabId(path: string): string {
   return `file:${path}`
@@ -108,7 +124,11 @@ export interface WorkspaceStoreState {
     force?: boolean
   ) => Promise<boolean>
   openDiff: (sessionId: string, path?: string) => Promise<void>
-  selectDiffFile: (sessionId: string, path: string) => Promise<void>
+  selectDiffFile: (
+    sessionId: string,
+    path: string,
+    force?: boolean
+  ) => Promise<void>
   loadFileDiff: (
     sessionId: string,
     path: string,
@@ -126,6 +146,7 @@ export interface WorkspaceStoreState {
   closeTab: (sessionId: string, tabId: string) => void
   refreshChanges: (sessionId: string) => Promise<void>
   scheduleWorkspaceRefresh: (sessionId: string) => void
+  disposeSessionWorkspace: (sessionId: string) => void
 }
 
 export function selectSessionWorkspace(
@@ -134,6 +155,83 @@ export function selectSessionWorkspace(
 ): SessionWorkspaceState {
   if (!sessionId) return EMPTY_SESSION_WORKSPACE
   return state.bySession[sessionId] ?? EMPTY_SESSION_WORKSPACE
+}
+
+export function selectSessionTabs(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): readonly DockTab[] {
+  if (!sessionId) return EMPTY_TABS
+  return state.bySession[sessionId]?.tabs ?? EMPTY_TABS
+}
+
+export function selectSessionActiveTabId(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): string | null {
+  if (!sessionId) return null
+  return state.bySession[sessionId]?.activeTabId ?? null
+}
+
+export function selectSessionChanges(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): WorkspaceChangesResponseDto | null {
+  if (!sessionId) return null
+  return state.bySession[sessionId]?.changes ?? null
+}
+
+export function selectSessionChangesLoading(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): boolean {
+  if (!sessionId) return false
+  return state.bySession[sessionId]?.changesLoading ?? false
+}
+
+export function selectSessionChangesError(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): string | null {
+  if (!sessionId) return null
+  return state.bySession[sessionId]?.changesError ?? null
+}
+
+export function selectSessionSelectedDiffPath(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): string | null {
+  if (!sessionId) return null
+  return state.bySession[sessionId]?.selectedDiffPath ?? null
+}
+
+export function selectSessionDiffsByPath(
+  state: WorkspaceStoreState,
+  sessionId: string | null
+): Readonly<Record<string, WorkspaceDiffDoc>> {
+  if (!sessionId) return EMPTY_DIFFS
+  return state.bySession[sessionId]?.diffsByPath ?? EMPTY_DIFFS
+}
+
+export function selectSessionFileDoc(
+  state: WorkspaceStoreState,
+  sessionId: string | null,
+  path: string
+): WorkspaceFileDoc | undefined {
+  if (!sessionId) return undefined
+  return state.bySession[sessionId]?.filesByPath[path]
+}
+
+export function selectSessionFileDirty(
+  state: WorkspaceStoreState,
+  sessionId: string | null,
+  path: string
+): boolean {
+  if (!sessionId) return false
+  const tab = state.bySession[sessionId]?.tabs.find(
+    (item) => item.kind === 'file' && item.path === path
+  )
+  return tab?.kind === 'file' ? Boolean(tab.dirty) : false
 }
 
 export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
@@ -318,11 +416,21 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
         const existing = session.filesByPath[path]
         if (!existing || existing.content === content) return session
         const dirty = content !== existing.savedContent
+        const tabDirtyChanged = session.tabs.some(
+          (tab) =>
+            tab.id === tabId &&
+            tab.kind === 'file' &&
+            Boolean(tab.dirty) !== dirty
+        )
         return {
           ...session,
-          tabs: session.tabs.map((tab) =>
-            tab.id === tabId && tab.kind === 'file' ? { ...tab, dirty } : tab
-          ),
+          tabs: tabDirtyChanged
+            ? session.tabs.map((tab) =>
+                tab.id === tabId && tab.kind === 'file'
+                  ? { ...tab, dirty }
+                  : tab
+              )
+            : session.tabs,
           filesByPath: {
             ...session.filesByPath,
             [path]: {
@@ -476,18 +584,18 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       session.changes?.files[0]?.path ??
       null
     if (targetPath) {
-      await get().selectDiffFile(sessionId, targetPath)
+      await get().selectDiffFile(sessionId, targetPath, true)
     }
   },
 
-  async selectDiffFile(sessionId, path) {
+  async selectDiffFile(sessionId, path, force = false) {
     set((state) => ({
       bySession: updateSessionState(state.bySession, sessionId, (session) => ({
         ...session,
         selectedDiffPath: path,
       })),
     }))
-    await get().loadFileDiff(sessionId, path, true)
+    await get().loadFileDiff(sessionId, path, force)
   },
 
   async loadFileDiff(sessionId, path, force = false) {
@@ -497,6 +605,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     if (!force && existing && (existing.loading || existing.diff != null)) {
       return
     }
+    const reqKey = diffRequestKey(sessionId, path)
+    diffRequestAbort.get(reqKey)?.abort()
+    const controller = new AbortController()
+    diffRequestAbort.set(reqKey, controller)
+    const seq = (diffRequestSeq.get(reqKey) ?? 0) + 1
+    diffRequestSeq.set(reqKey, seq)
+
     set((state) => ({
       bySession: updateSessionState(state.bySession, sessionId, (session) => ({
         ...session,
@@ -513,7 +628,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     }))
 
     try {
-      const diff = await api.getWorkspaceFileDiff(sessionId, path)
+      const diff = await api.getWorkspaceFileDiff(
+        sessionId,
+        path,
+        controller.signal
+      )
+      if (diffRequestSeq.get(reqKey) !== seq) return
+      diffRequestAbort.delete(reqKey)
       set((state) => ({
         bySession: updateSessionState(
           state.bySession,
@@ -533,6 +654,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
         ),
       }))
     } catch (error) {
+      if (isAbortError(error) || diffRequestSeq.get(reqKey) !== seq) return
+      diffRequestAbort.delete(reqKey)
       const message = error instanceof Error ? error.message : String(error)
       set((state) => ({
         bySession: updateSessionState(
@@ -623,6 +746,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   },
 
   async refreshChanges(sessionId) {
+    changesRequestAbort.get(sessionId)?.abort()
+    const controller = new AbortController()
+    changesRequestAbort.set(sessionId, controller)
+    const seq = (changesRequestSeq.get(sessionId) ?? 0) + 1
+    changesRequestSeq.set(sessionId, seq)
+
     set((state) => ({
       bySession: updateSessionState(state.bySession, sessionId, (session) => ({
         ...session,
@@ -632,7 +761,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     }))
 
     try {
-      const changes = await api.getWorkspaceChanges(sessionId)
+      const changes = await api.getWorkspaceChanges(
+        sessionId,
+        controller.signal
+      )
+      if (changesRequestSeq.get(sessionId) !== seq) return
+      changesRequestAbort.delete(sessionId)
       set((state) => ({
         bySession: updateSessionState(state.bySession, sessionId, (session) => {
           const validSelected =
@@ -650,6 +784,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
         }),
       }))
     } catch (error) {
+      if (isAbortError(error) || changesRequestSeq.get(sessionId) !== seq) {
+        return
+      }
+      changesRequestAbort.delete(sessionId)
       const message = error instanceof Error ? error.message : String(error)
       set((state) => ({
         bySession: updateSessionState(
@@ -674,21 +812,26 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       changesRefreshTimers.delete(sessionId)
       void get().refreshChanges(sessionId)
 
+      if (!useNavigationStore.getState().dockOpen) return
+
       const session = getSessionState(get().bySession, sessionId)
       const activeTab = session.tabs.find((t) => t.id === session.activeTabId)
-      if (activeTab?.kind === 'diff' && session.selectedDiffPath) {
-        void get().selectDiffFile(sessionId, session.selectedDiffPath)
+      if (!activeTab) return
+
+      if (activeTab.kind === 'diff' && session.selectedDiffPath) {
+        void get().loadFileDiff(sessionId, session.selectedDiffPath, true)
+        return
       }
-      // Refresh open non-dirty file tabs silently; flag dirty tabs if disk etag changed.
-      for (const tab of session.tabs) {
-        if (tab.kind !== 'file') continue
-        const doc = session.filesByPath[tab.path]
-        if (!doc || doc.loading || doc.saving) continue
-        if (!tab.dirty) {
-          void get().reloadFile(sessionId, tab.path)
+
+      // Only sync the currently visible file tab to avoid an N-request fan-out across background tabs.
+      if (activeTab.kind === 'file') {
+        const doc = session.filesByPath[activeTab.path]
+        if (!doc || doc.loading || doc.saving) return
+        if (!activeTab.dirty) {
+          void get().reloadFile(sessionId, activeTab.path)
         } else {
           void api
-            .readWorkspaceFile(sessionId, tab.path)
+            .readWorkspaceFile(sessionId, activeTab.path)
             .then((latest) => {
               if (latest.etag && latest.etag !== doc.etag) {
                 set((state) => ({
@@ -696,13 +839,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
                     state.bySession,
                     sessionId,
                     (s) => {
-                      const cur = s.filesByPath[tab.path]
+                      const cur = s.filesByPath[activeTab.path]
                       if (!cur) return s
                       return {
                         ...s,
                         filesByPath: {
                           ...s.filesByPath,
-                          [tab.path]: {
+                          [activeTab.path]: {
                             ...cur,
                             externalModified: true,
                             conflictEtag: latest.etag,
@@ -719,5 +862,30 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       }
     }, 320)
     changesRefreshTimers.set(sessionId, timer)
+  },
+
+  disposeSessionWorkspace(sessionId) {
+    const timer = changesRefreshTimers.get(sessionId)
+    if (timer != null) {
+      window.clearTimeout(timer)
+      changesRefreshTimers.delete(sessionId)
+    }
+    changesRequestAbort.get(sessionId)?.abort()
+    changesRequestAbort.delete(sessionId)
+    changesRequestSeq.delete(sessionId)
+    const keyPrefix = `${sessionId}\0`
+    for (const [key, controller] of diffRequestAbort.entries()) {
+      if (key.startsWith(keyPrefix)) {
+        controller.abort()
+        diffRequestAbort.delete(key)
+        diffRequestSeq.delete(key)
+      }
+    }
+    set((state) => {
+      if (!(sessionId in state.bySession)) return state
+      const nextBySession = { ...state.bySession }
+      delete nextBySession[sessionId]
+      return { bySession: nextBySession }
+    })
   },
 }))

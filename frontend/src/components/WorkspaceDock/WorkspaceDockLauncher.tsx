@@ -8,10 +8,7 @@ import type {
 } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
 import { useNavigationStore } from '../../store/navigation'
-import {
-  selectSessionWorkspace,
-  useWorkspaceStore,
-} from '../../store/workspace'
+import { selectSessionChanges, useWorkspaceStore } from '../../store/workspace'
 import { cn } from '../../lib/utils'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon } from '../ui/Icon'
@@ -43,8 +40,8 @@ export function WorkspaceDockLauncher({
   const switchSession = useAppStore((s) => s.switchSession)
   const navigate = useNavigationStore((s) => s.navigate)
 
-  const workspace = useWorkspaceStore((state) =>
-    selectSessionWorkspace(state, sessionId)
+  const changes = useWorkspaceStore((state) =>
+    selectSessionChanges(state, sessionId)
   )
   const openFile = useWorkspaceStore((s) => s.openFile)
   const openDiff = useWorkspaceStore((s) => s.openDiff)
@@ -139,9 +136,9 @@ export function WorkspaceDockLauncher({
     [otherPluginViews, lowerQuery]
   )
 
-  const changedFileCount = workspace.changes?.files.length ?? 0
-  const totalInsertions = workspace.changes?.totalInsertions ?? 0
-  const totalDeletions = workspace.changes?.totalDeletions ?? 0
+  const changedFileCount = changes?.files.length ?? 0
+  const totalInsertions = changes?.totalInsertions ?? 0
+  const totalDeletions = changes?.totalDeletions ?? 0
 
   const handleOpenExtensionInDock = (entry: ExtensionViewEntry) => {
     if (sessionId) {

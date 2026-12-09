@@ -1,9 +1,6 @@
 import { useEffect, useState } from 'react'
 import { cn } from '../../lib/utils'
-import {
-  selectSessionWorkspace,
-  useWorkspaceStore,
-} from '../../store/workspace'
+import { selectSessionChanges, useWorkspaceStore } from '../../store/workspace'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon } from '../ui/Icon'
 
@@ -16,8 +13,8 @@ const STATUS_LETTER: Record<string, { label: string; color: string }> = {
 }
 
 export function ChangedFilesBar({ sessionId }: { sessionId: string }) {
-  const workspace = useWorkspaceStore((state) =>
-    selectSessionWorkspace(state, sessionId)
+  const changes = useWorkspaceStore((state) =>
+    selectSessionChanges(state, sessionId)
   )
   const refreshChanges = useWorkspaceStore((s) => s.refreshChanges)
   const openDiff = useWorkspaceStore((s) => s.openDiff)
@@ -29,7 +26,6 @@ export function ChangedFilesBar({ sessionId }: { sessionId: string }) {
     void refreshChanges(sessionId)
   }, [refreshChanges, sessionId])
 
-  const changes = workspace.changes
   if (!changes || changes.files.length === 0) {
     return null
   }

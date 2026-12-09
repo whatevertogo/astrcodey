@@ -109,3 +109,13 @@ export function basenameOf(path: string): string {
   const norm = normalizeSlashes(path)
   return norm.split('/').filter(Boolean).pop() ?? norm
 }
+
+export function splitWorkspacePath(path: string): {
+  name: string
+  dir: string
+} {
+  const norm = normalizeSlashes(path).replace(/\/+$/, '')
+  const idx = norm.lastIndexOf('/')
+  if (idx < 0) return { name: norm, dir: '' }
+  return { name: norm.slice(idx + 1), dir: norm.slice(0, idx) }
+}

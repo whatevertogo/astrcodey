@@ -5183,6 +5183,56 @@ async fn workspace_routes_enforce_sandbox_optimistic_lock_and_diff() {
     assert!(search.items.iter().any(|item| item.path == "src/lib.rs"));
     assert!(!search.items.iter().any(|item| item.path == ".env"));
 
+    // 3b. Empty search query returns workspace files without leaking `.env`.
+    let empty_search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/workspace/search?q="))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_search_res.status(), StatusCode::OK);
+    let empty_search: WorkspaceSearchResponseDto =
+        serde_json::from_slice(&body_bytes(empty_search_res).await).unwrap();
+    assert!(
+        empty_search
+            .items
+            .iter()
+            .any(|item| item.path == "src/lib.rs")
+    );
+    assert!(!empty_search.items.iter().any(|item| item.path == ".env"));
+
+    // 3c. Files larger than 2 MiB are returned truncated with bounded payload.
+    let huge_content = "x".repeat(2 * 1024 * 1024 + 512);
+    fs::write(root.join("huge.txt"), &huge_content).unwrap();
+    let huge_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/sessions/{session_id}/workspace/file?path=huge.txt"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge_res.status(), StatusCode::OK);
+    let huge_body = to_bytes(huge_res.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let huge_file: WorkspaceFileResponseDto = serde_json::from_slice(&huge_body).unwrap();
+    assert!(huge_file.truncated);
+    assert_eq!(huge_file.content.len(), 2 * 1024 * 1024);
+    assert_eq!(huge_file.bytes, huge_content.len() as u64);
+    assert!(huge_file.etag.is_empty());
+    fs::remove_file(root.join("huge.txt")).unwrap();
+
     // 4. Read `src/lib.rs`, verify stale-etag conflict returns 409 with currentEtag, then save with
     //    valid etag.
     let read_res = app

@@ -588,6 +588,7 @@ assert.deepEqual(
     pendingAskUserRefreshInFlight: undefined,
     askUserEventRevision: undefined,
     transientHint: undefined,
+    settledMutationCount: undefined,
   },
   {
     ...reducerFixture.expected,
@@ -597,6 +598,7 @@ assert.deepEqual(
     pendingAskUserRefreshInFlight: undefined,
     askUserEventRevision: undefined,
     transientHint: undefined,
+    settledMutationCount: undefined,
   },
   'the frontend reducer must converge to the shared wire fixture state'
 )
@@ -727,4 +729,93 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
     'refreshCommands',
     'returnToLatestConversation',
   ])
+}
+
+// settledMutationCount only bumps when mutating tools transition to terminal state.
+{
+  let mutationState = {
+    ...frameState,
+    blocks: [],
+    transientBlockOwners: {},
+    settledMutationCount: 0,
+  }
+  const apply = (deltas) => {
+    const patch = reduceConversationDeltas(mutationState, deltas)
+    mutationState = { ...mutationState, ...patch }
+    return patch
+  }
+
+  // Read-only tool settling must not bump settledMutationCount.
+  let patch = apply([
+    {
+      kind: 'appendBlock',
+      block: {
+        kind: 'toolCall',
+        id: 'read-1',
+        name: 'read',
+        arguments: '{}',
+        text: '',
+        status: 'running',
+      },
+    },
+    {
+      kind: 'toolCallSettled',
+      callId: 'read-1',
+      status: 'complete',
+      text: 'ok',
+    },
+  ])
+  assert.equal(patch.settledMutationCount, undefined)
+  assert.equal(mutationState.settledMutationCount, 0)
+
+  // Mutating tool settling transitions 0 -> 1 once, and repeat terminal updates do not double-count.
+  patch = apply([
+    {
+      kind: 'appendBlock',
+      block: {
+        kind: 'toolCall',
+        id: 'edit-1',
+        name: 'edit',
+        arguments: '{}',
+        text: '',
+        status: 'running',
+      },
+    },
+  ])
+  assert.equal(patch.settledMutationCount, undefined)
+  patch = apply([
+    {
+      kind: 'toolCallSettled',
+      callId: 'edit-1',
+      status: 'complete',
+      text: 'edited',
+    },
+  ])
+  assert.equal(patch.settledMutationCount, 1)
+  patch = apply([
+    {
+      kind: 'toolCallSettled',
+      callId: 'edit-1',
+      status: 'complete',
+      text: 'edited again',
+    },
+  ])
+  assert.equal(patch.settledMutationCount, undefined)
+  assert.equal(mutationState.settledMutationCount, 1)
+
+  // Direct terminal finalizeBlock for a mutating tool increments 1 -> 2.
+  patch = apply([
+    {
+      kind: 'finalizeBlock',
+      block: {
+        kind: 'toolCall',
+        id: 'write-1',
+        name: 'write',
+        arguments: '{}',
+        text: 'written',
+        status: 'complete',
+      },
+    },
+  ])
+  assert.equal(patch.settledMutationCount, 2)
 }

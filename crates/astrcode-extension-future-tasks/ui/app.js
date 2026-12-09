@@ -66,6 +66,9 @@
   };
 
   var toastTimer = null;
+  var pollTimer = null;
+  var refreshInFlight = false;
+  var POLL_INTERVAL_MS = 15000;
   var taskListContainer = null;
 
   function showToast(kind, message, actionLabel, onAction) {
@@ -403,13 +406,22 @@
 
     var expr = '';
     if (form.scheduleMode === 'interval') {
-      var val = Math.max(1, Math.floor(Number(form.intervalValue || 1)));
+      var rawInterval = String(form.intervalValue == null ? '' : form.intervalValue).trim();
+      var maxVal = form.intervalUnit === 'minutes' ? 59 : form.intervalUnit === 'hours' ? 23 : 31;
+      var unitLabel = form.intervalUnit === 'minutes' ? '分钟' : form.intervalUnit === 'hours' ? '小时' : '天';
+      if (!/^\d+$/.test(rawInterval)) {
+        return { error: '请输入有效的正整数间隔（1-' + maxVal + ' ' + unitLabel + '）。' };
+      }
+      var val = Number(rawInterval);
+      if (val < 1 || val > maxVal) {
+        return { error: '间隔' + unitLabel + '数必须在 1 到 ' + maxVal + ' 之间。' };
+      }
       if (form.intervalUnit === 'minutes') {
-        expr = '*/' + Math.min(val, 59) + ' * * * *';
+        expr = '*/' + val + ' * * * *';
       } else if (form.intervalUnit === 'hours') {
-        expr = val === 1 ? '0 * * * *' : '0 */' + Math.min(val, 23) + ' * * *';
+        expr = val === 1 ? '0 * * * *' : '0 */' + val + ' * * *';
       } else {
-        expr = '0 0 */' + Math.min(val, 31) + ' * *';
+        expr = '0 0 */' + val + ' * *';
       }
     } else if (form.scheduleMode === 'daily') {
       var dt = parseTimeParts(form.dailyTime);
@@ -418,12 +430,22 @@
     } else if (form.scheduleMode === 'weekly') {
       var wt = parseTimeParts(form.weeklyTime);
       if (!wt) return { error: '请输入有效的每周执行时间 (HH:MM)。' };
-      var wd = Math.min(Math.max(Number(form.weeklyDay || 0), 0), 6);
+      var wd = Number(form.weeklyDay);
+      if (!Number.isInteger(wd) || wd < 0 || wd > 6) {
+        return { error: '请选择有效的星期（周日到周六）。' };
+      }
       expr = wt.minute + ' ' + wt.hour + ' * * ' + wd;
     } else if (form.scheduleMode === 'monthly') {
       var mt = parseTimeParts(form.monthlyTime);
       if (!mt) return { error: '请输入有效的每月执行时间 (HH:MM)。' };
-      var md = Math.min(Math.max(Math.floor(Number(form.monthlyDay || 1)), 1), 31);
+      var rawDay = String(form.monthlyDay == null ? '' : form.monthlyDay).trim();
+      if (!/^\d+$/.test(rawDay)) {
+        return { error: '请输入有效的每月执行日（1 到 31 之间的整数）。' };
+      }
+      var md = Number(rawDay);
+      if (md < 1 || md > 31) {
+        return { error: '每月执行日必须在 1 到 31 之间。' };
+      }
       expr = mt.minute + ' ' + mt.hour + ' ' + md + ' * *';
     } else {
       expr = String(form.cronExpr || '').trim();
@@ -554,7 +576,10 @@
     }
   }
 
-  async function refresh(silent) {
+  async function refresh(silent, options) {
+    if (refreshInFlight && silent) return;
+    refreshInFlight = true;
+    var quietOnError = Boolean(options && options.quietOnError);
     if (!silent) state.refreshing = true;
     try {
       var data = await astrcode.api('GET', '/overview');
@@ -564,11 +589,18 @@
         state.systemTimezone = data.systemTimezone;
       }
     } catch (err) {
-      showToast('error', '加载失败：' + ui.formatError(err));
+      if (!quietOnError) {
+        showToast('error', '加载失败：' + ui.formatError(err));
+      }
     } finally {
+      refreshInFlight = false;
       state.loading = false;
       state.refreshing = false;
-      if ((state.modal || state.confirmDelete) && silent) {
+      var activeEl = document.activeElement;
+      var isEditingFilter = Boolean(
+        activeEl && activeEl.classList && activeEl.classList.contains('ft-search-input')
+      );
+      if ((state.modal || state.confirmDelete || state.openMenuTaskId || isEditingFilter) && silent) {
         renderTaskListOnly();
       } else {
         render();
@@ -1213,7 +1245,7 @@
         max: String(maxForUnit(form.intervalUnit)),
         value: String(form.intervalValue),
         onInput: function (ev) {
-          form.intervalValue = Number(ev.target.value || 1);
+          form.intervalValue = ev.target.value;
           updatePreview();
         },
       });
@@ -1228,12 +1260,7 @@
       unitSelect.value = form.intervalUnit;
       unitSelect.addEventListener('change', function (ev) {
         form.intervalUnit = ev.target.value;
-        var limit = maxForUnit(form.intervalUnit);
-        numInput.max = String(limit);
-        if (form.intervalValue > limit) {
-          form.intervalValue = limit;
-          numInput.value = String(limit);
-        }
+        numInput.max = String(maxForUnit(form.intervalUnit));
         updatePreview();
       });
       detailNode = ui.el('div', { className: 'ft-inline-2' }, numInput, unitSelect);
@@ -1280,7 +1307,7 @@
         value: String(form.monthlyDay),
         placeholder: '每月几号 (1-31)',
         onInput: function (ev) {
-          form.monthlyDay = Number(ev.target.value || 1);
+          form.monthlyDay = ev.target.value;
           updatePreview();
         },
       });
@@ -1771,6 +1798,39 @@
     if (state.openMenuTaskId) {
       state.openMenuTaskId = null;
       renderTaskListOnly();
+    }
+  });
+
+  function maybeBackgroundPoll() {
+    if (
+      document.hidden ||
+      state.loading ||
+      state.refreshing ||
+      state.modal ||
+      state.confirmDelete ||
+      state.openMenuTaskId
+    ) {
+      return;
+    }
+    refresh(true, { quietOnError: true });
+  }
+
+  pollTimer = window.setInterval(maybeBackgroundPoll, POLL_INTERVAL_MS);
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+      maybeBackgroundPoll();
+    }
+  });
+
+  window.addEventListener('beforeunload', function () {
+    if (pollTimer) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (toastTimer) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
     }
   });
 

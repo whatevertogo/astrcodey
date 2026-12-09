@@ -234,6 +234,40 @@ pub(super) fn compute_etag(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     let digest = Sha256::digest(bytes);
+    hex_digest(&digest)
+}
+
+/// Compute SHA-256 etag of a regular file via bounded streaming reads without loading the whole
+/// file into memory. Returns [`WorkspaceError::TooLarge`] if the file exceeds `max_bytes`.
+pub(super) fn compute_file_etag_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, WorkspaceError> {
+    use std::io::Read as _;
+
+    use sha2::{Digest, Sha256};
+
+    let mut file = astrcode_core::hostpaths::open_file_no_follow(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(WorkspaceError::TooLarge(format!(
+                "file exceeds {max_bytes} byte limit"
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
@@ -311,9 +345,92 @@ mod tests {
             "fn main() { println!(\"hi\"); }\n"
         );
 
-        // Search respects ignored dirs and ranks basename matches.
+        // Search respects ignored dirs, handles empty query, and ranks basename matches.
         let search = search::search_files_blocking(&root, "main", 20).unwrap();
         assert_eq!(search.items.len(), 1);
         assert_eq!(search.items[0].path, "src/main.rs");
+
+        let empty_search = search::search_files_blocking(&root, "", 20).unwrap();
+        assert!(empty_search.items.iter().any(|i| i.path == "src/main.rs"));
+        assert!(!empty_search.items.iter().any(|i| i.path == ".env"));
+
+        // Oversized (> 2 MiB) file is bounded-read and marked truncated with empty etag.
+        let huge = "a".repeat(MAX_WORKSPACE_FILE_BYTES + 1024);
+        std::fs::write(root.join("huge.txt"), &huge).unwrap();
+        let huge_read = file::read_file_blocking(&root, "huge.txt").unwrap();
+        assert!(huge_read.truncated);
+        assert_eq!(huge_read.content.len(), MAX_WORKSPACE_FILE_BYTES);
+        assert_eq!(huge_read.bytes, huge.len() as u64);
+        assert!(huge_read.etag.is_empty());
+
+        // Symlink pointing outside workspace must be rejected (skipped on Windows without symlink
+        // privileges).
+        let link_path = root.join("escape_link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link_path).is_ok();
+        if linked {
+            assert!(matches!(
+                file::read_file_blocking(&root, "escape_link.txt"),
+                Err(WorkspaceError::PermissionDenied(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn git_changes_and_diff_work_when_working_dir_is_repo_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        let subdir = repo_root.join("packages/app");
+        std::fs::create_dir_all(subdir.join("src")).unwrap();
+        std::fs::write(repo_root.join("README.md"), "root\n").unwrap();
+        std::fs::write(subdir.join("src/index.ts"), "export const v = 1;\n").unwrap();
+
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_root)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+        for args in [
+            &["config", "user.email", "test@astrcode.local"][..],
+            &["config", "user.name", "AstrCode Test"][..],
+            &["add", "."][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // Edit a file inside the subdir and another outside the subdir.
+        std::fs::write(repo_root.join("README.md"), "root modified\n").unwrap();
+        std::fs::write(subdir.join("src/index.ts"), "export const v = 2;\n").unwrap();
+        std::fs::write(subdir.join("src/extra.ts"), "export const extra = true;\n").unwrap();
+
+        let store: Arc<dyn SessionStore> =
+            Arc::new(astrcode_storage::in_memory::InMemoryEventStore::new());
+        let sid = SessionId::from("subdir-test");
+        let snapshot = changes::list_changes(&subdir, &sid, &store).await.unwrap();
+        assert_eq!(snapshot.source, WorkspaceChangeSource::Git);
+        assert!(!snapshot.truncated);
+        let paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/extra.ts", "src/index.ts"]);
+
+        let diff = changes::file_diff(&subdir, &sid, "src/index.ts", &store)
+            .await
+            .unwrap();
+        assert_eq!(diff.status, WorkspaceChangeStatus::Modified);
+        assert!(diff.original_content.contains("v = 1"));
+        assert!(diff.modified_content.contains("v = 2"));
+        assert!(!diff.truncated);
     }
 }

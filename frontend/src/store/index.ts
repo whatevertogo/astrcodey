@@ -18,6 +18,7 @@ import {
   type PromptSubmitFollowUp,
 } from './pendingQueue'
 import { startSessionStream } from './stream'
+import { useWorkspaceStore } from './workspace'
 import {
   PendingAskUserPoller,
   type PendingAskUserPollScheduler,
@@ -65,6 +66,7 @@ const DEFAULT_SESSION_STATE = {
   activeSessionId: null,
   activeSessionTitle: null,
   blocks: [],
+  settledMutationCount: 0,
   transientBlockOwners: {},
   control: null,
   cursor: null,
@@ -196,6 +198,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       console.error('Failed to delete session:', err)
     }
     const state = get()
+    useWorkspaceStore.getState().disposeSessionWorkspace(sessionId)
     if (state.activeSessionId === sessionId) {
       sessionSwitchGeneration += 1
       conversationRehydrateGeneration += 1

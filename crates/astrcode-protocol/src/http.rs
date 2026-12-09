@@ -1556,6 +1556,8 @@ pub struct WorkspaceChangesResponseDto {
     pub files: Vec<WorkspaceFileChangeDto>,
     pub total_insertions: usize,
     pub total_deletions: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// GET /api/sessions/{id}/workspace/diff 响应。
