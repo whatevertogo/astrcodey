@@ -378,6 +378,9 @@ export default function App() {
           <CommandPalette
             onNewConversation={handleCreateConversation}
             onSelectSession={handleOpenSession}
+            onOpenExtensionView={(extensionId, viewId) =>
+              openView({ kind: 'extension', extensionId, viewId })
+            }
             onOpenPlugins={() => openView({ kind: 'plugins' })}
             onOpenSettings={() => openView({ kind: 'settings' })}
             onToggleDock={toggleDock}

@@ -5162,7 +5162,8 @@ async fn workspace_routes_enforce_sandbox_optimistic_lock_and_diff() {
     assert!(search.items.iter().any(|item| item.path == "src/lib.rs"));
     assert!(!search.items.iter().any(|item| item.path == ".env"));
 
-    // 4. Read `src/lib.rs`, verify stale-etag conflict returns 409 with currentEtag, then save with valid etag.
+    // 4. Read `src/lib.rs`, verify stale-etag conflict returns 409 with currentEtag, then save with
+    //    valid etag.
     let read_res = app
         .clone()
         .oneshot(

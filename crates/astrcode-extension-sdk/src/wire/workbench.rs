@@ -11,7 +11,7 @@ pub const MAX_WORKBENCH_ASSET_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkbenchPlacement {
-    /// Promoted into the primary top navigation beside Plugins (e.g. Automations).
+    /// Promoted into the primary top navigation beside Plugins (e.g. Future Tasks).
     PrimaryNav,
     /// Standard extension view in the sidebar navigation.
     #[default]

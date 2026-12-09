@@ -1,14 +1,15 @@
-//! First-party scheduled and manual session automations authored as a normal AstrCode extension.
+//! First-party scheduled and one-time Future Tasks authored as a normal AstrCode extension.
 
-mod cron;
 mod db;
 mod http_api;
+mod schedule;
 mod scheduler;
+mod tool;
 
 use std::sync::Arc;
 
 use astrcode_extension_sdk::{
-    builder::manifest,
+    builder::{ExtensionToolDefinition, manifest},
     extension::{
         Extension, ExtensionCall, ExtensionCapability, ExtensionConfig, ExtensionError,
         ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpRoute, ExtensionManifest,
@@ -17,15 +18,20 @@ use astrcode_extension_sdk::{
     },
 };
 
-use crate::{db::AutomationDb, http_api::AutomationHttpHandler, scheduler::AutomationRuntime};
+use crate::{
+    db::FutureTaskDb,
+    http_api::FutureTasksHttpHandler,
+    scheduler::FutureTaskRuntime,
+    tool::{FutureTaskToolHandler, future_task_tool_definition, future_task_tool_prompt},
+};
 
-const EXTENSION_ID: &str = "astrcode-automation";
+const EXTENSION_ID: &str = "astrcode-future-tasks";
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
 const UI_APP_JS: &str = include_str!("../ui/app.js");
 
 pub fn extension() -> Arc<dyn Extension> {
-    Arc::new(AutomationExtension {
-        runtime: Arc::new(AutomationRuntime::default()),
+    Arc::new(FutureTasksExtension {
+        runtime: Arc::new(FutureTaskRuntime::default()),
     })
 }
 
@@ -34,18 +40,18 @@ pub fn validate_config(config: &ExtensionConfig) -> Result<(), ExtensionError> {
         Ok(())
     } else {
         Err(ExtensionError::invalid_input(
-            "astrcode-automation does not accept configuration fields",
+            "astrcode-future-tasks does not accept configuration fields",
             None,
         ))
     }
 }
 
-struct AutomationExtension {
-    runtime: Arc<AutomationRuntime>,
+struct FutureTasksExtension {
+    runtime: Arc<FutureTaskRuntime>,
 }
 
 #[async_trait::async_trait]
-impl Extension for AutomationExtension {
+impl Extension for FutureTasksExtension {
     fn manifest(&self) -> ExtensionManifest {
         manifest(EXTENSION_ID)
             .version(env!("CARGO_PKG_VERSION"))
@@ -61,10 +67,10 @@ impl Extension for AutomationExtension {
 
     async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
         let data_dir = ctx.paths().global_data_dir().ok_or_else(|| {
-            ExtensionError::Internal("automation extension data directory is unavailable".into())
+            ExtensionError::Internal("future tasks extension data directory is unavailable".into())
         })?;
-        let db_path = data_dir.join("automation.db");
-        let db = tokio::task::spawn_blocking(move || AutomationDb::open(&db_path))
+        let db_path = data_dir.join("future_tasks.db");
+        let db = tokio::task::spawn_blocking(move || FutureTaskDb::open(&db_path))
             .await
             .map_err(|err| ExtensionError::Internal(err.to_string()))?
             .map_err(ExtensionError::Internal)?;
@@ -79,16 +85,24 @@ impl Extension for AutomationExtension {
     }
 
     fn register(&self, reg: &mut Registrar) {
-        let handler: Arc<dyn ExtensionHttpHandler> = Arc::new(AutomationHttpHandler {
+        reg.tool(
+            ExtensionToolDefinition::from_definition(future_task_tool_definition())
+                .with_prompt(future_task_tool_prompt()),
+            Arc::new(FutureTaskToolHandler {
+                runtime: Arc::clone(&self.runtime),
+            }),
+        );
+
+        let handler: Arc<dyn ExtensionHttpHandler> = Arc::new(FutureTasksHttpHandler {
             runtime: Arc::clone(&self.runtime),
         });
         for (method, path) in [
             (ExtensionHttpMethod::Get, "/overview"),
-            (ExtensionHttpMethod::Get, "/rules"),
-            (ExtensionHttpMethod::Post, "/rules"),
-            (ExtensionHttpMethod::Patch, "/rules/{id}"),
-            (ExtensionHttpMethod::Delete, "/rules/{id}"),
-            (ExtensionHttpMethod::Post, "/rules/{id}/run"),
+            (ExtensionHttpMethod::Get, "/tasks"),
+            (ExtensionHttpMethod::Post, "/tasks"),
+            (ExtensionHttpMethod::Patch, "/tasks/{id}"),
+            (ExtensionHttpMethod::Delete, "/tasks/{id}"),
+            (ExtensionHttpMethod::Post, "/tasks/{id}/run"),
             (ExtensionHttpMethod::Get, "/runs"),
         ] {
             reg.http_route(
@@ -98,7 +112,7 @@ impl Extension for AutomationExtension {
         }
 
         reg.workbench_view(
-            WorkbenchView::webview("automations", "Automations", "/index.html")
+            WorkbenchView::webview("future-tasks", "Future Tasks", "/index.html")
                 .icon("clock")
                 .order(10)
                 .placement(WorkbenchPlacement::PrimaryNav),

@@ -288,6 +288,27 @@ function WebviewWorkbenchView({
               await refreshExtensionData().catch(() => {})
               return api.getExtensionConfig(extensionId)
             }
+            case 'host.getContext': {
+              const store = useAppStore.getState()
+              const recentWorkingDirs: string[] = []
+              const seen = new Set<string>()
+              const pushDir = (dir: string | null | undefined) => {
+                const trimmed = dir?.trim()
+                if (trimmed && !seen.has(trimmed)) {
+                  seen.add(trimmed)
+                  recentWorkingDirs.push(trimmed)
+                }
+              }
+              pushDir(store.workingDir)
+              for (const session of store.sessions) {
+                pushDir(session.workingDir)
+              }
+              return {
+                activeSessionId: store.activeSessionId,
+                workingDir: store.workingDir,
+                recentWorkingDirs,
+              }
+            }
             case 'host.openSession': {
               const sessionId =
                 typeof payload.sessionId === 'string'

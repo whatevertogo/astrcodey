@@ -214,6 +214,9 @@
       },
     },
     host: {
+      getContext: function () {
+        return callHost('host.getContext', {});
+      },
       openSession: function (sessionId) {
         return callHost('host.openSession', { sessionId: sessionId });
       },

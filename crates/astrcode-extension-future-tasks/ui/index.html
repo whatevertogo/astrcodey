@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Future Tasks · AstrCode</title>
+    <link rel="stylesheet" href="/api/ui-kit/astrcode-ui.css" />
+    <style>
+      .ft-page {
+        max-width: 1040px;
+        margin: 0 auto;
+        padding: 20px clamp(16px, 2.4vw, 28px) 48px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .ft-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+
+      .ft-header-copy {
+        min-width: 0;
+        flex: 1 1 320px;
+      }
+
+      .ft-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .ft-surface {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 16px;
+        box-shadow: var(--shadow-soft);
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .ft-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .ft-filter-bar {
+        display: grid;
+        grid-template-columns: minmax(220px, 1.4fr) minmax(180px, 1fr) minmax(130px, 0.7fr);
+        gap: 10px;
+      }
+
+      @media (max-width: 820px) {
+        .ft-filter-bar {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .ft-search-wrap {
+        position: relative;
+        display: flex;
+        align-items: center;
+      }
+
+      .ft-search-icon {
+        position: absolute;
+        left: 10px;
+        width: 15px;
+        height: 15px;
+        color: var(--text-muted);
+        pointer-events: none;
+      }
+
+      .ft-search-input {
+        padding-left: 32px !important;
+        padding-right: 30px !important;
+      }
+
+      .ft-search-clear {
+        position: absolute;
+        right: 6px;
+        border: none;
+        background: transparent;
+        color: var(--text-muted);
+        cursor: pointer;
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 14px;
+      }
+
+      .ft-search-clear:hover {
+        background: var(--surface-muted);
+        color: var(--text-primary);
+      }
+
+      .ft-task-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .ft-task-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 14px 16px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+        cursor: pointer;
+        transition: border-color 140ms ease, background-color 140ms ease, opacity 140ms ease;
+      }
+
+      .ft-task-card:hover {
+        border-color: var(--border-strong);
+        background: var(--surface);
+      }
+
+      .ft-task-card[data-enabled='false'] {
+        opacity: 0.74;
+      }
+
+      .ft-task-body {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .ft-task-title-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .ft-task-title {
+        font-size: 14.5px;
+        font-weight: 600;
+        color: var(--text-primary);
+        line-height: 1.35;
+      }
+
+      .ft-task-desc {
+        font-size: 13px;
+        color: var(--text-secondary);
+        line-height: 1.45;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        word-break: break-word;
+      }
+
+      .ft-task-meta {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px 16px;
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .ft-meta-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      .ft-meta-item svg {
+        width: 13px;
+        height: 13px;
+        flex-shrink: 0;
+      }
+
+      .ft-meta-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .ft-task-controls {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-shrink: 0;
+      }
+
+      .ft-menu-wrap {
+        position: relative;
+      }
+
+      .ft-icon-btn {
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--text-secondary);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: background-color 140ms ease, color 140ms ease;
+      }
+
+      .ft-icon-btn:hover {
+        background: var(--surface-muted);
+        color: var(--text-primary);
+      }
+
+      .ft-popover {
+        position: absolute;
+        top: calc(100% + 6px);
+        right: 0;
+        z-index: 40;
+        min-width: 148px;
+        padding: 5px;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface);
+        box-shadow: var(--shadow-surface-lg);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .ft-popover-item {
+        width: 100%;
+        border: none;
+        background: transparent;
+        color: var(--text-primary);
+        border-radius: 7px;
+        padding: 7px 10px;
+        font-family: inherit;
+        font-size: 12.5px;
+        text-align: left;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+      }
+
+      .ft-popover-item:hover:not(:disabled) {
+        background: var(--surface-muted);
+      }
+
+      .ft-popover-item:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .ft-popover-item-danger {
+        color: var(--danger);
+      }
+
+      .ft-popover-item-danger:hover:not(:disabled) {
+        background: var(--danger-soft);
+      }
+
+      .ft-empty {
+        text-align: center;
+        padding: 42px 20px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .ft-empty-icon {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+        color: var(--text-muted);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .ft-empty-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+
+      .ft-empty-desc {
+        margin: 0;
+        max-width: 440px;
+        font-size: 13px;
+        color: var(--text-secondary);
+      }
+
+      .ft-run-card {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 13px 15px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+      }
+
+      .ft-run-body {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .ft-run-error {
+        margin-top: 4px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: var(--danger-soft);
+        color: var(--danger);
+        font-size: 12px;
+        word-break: break-word;
+      }
+
+      /* Centered Modal Dialog */
+      .ft-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        background: var(--overlay-backdrop);
+        backdrop-filter: blur(4px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+      }
+
+      .ft-modal {
+        width: min(620px, 100%);
+        max-height: calc(100vh - 32px);
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: 14px;
+        box-shadow: var(--shadow-surface-lg);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .ft-modal-sm {
+        width: min(420px, 100%);
+      }
+
+      .ft-modal-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 16px 20px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .ft-modal-title {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+
+      .ft-modal-body {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .ft-modal-footer {
+        padding: 13px 20px;
+        border-top: 1px solid var(--border);
+        background: var(--surface-soft);
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      .ft-schedule-grid {
+        display: grid;
+        grid-template-columns: 168px minmax(0, 1fr);
+        gap: 10px;
+        align-items: start;
+      }
+
+      .ft-inline-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      @media (max-width: 580px) {
+        .ft-schedule-grid,
+        .ft-inline-2 {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .ft-schedule-preview {
+        padding: 8px 11px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+        font-size: 12px;
+        color: var(--text-secondary);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .ft-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .ft-chip {
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+        color: var(--text-secondary);
+        padding: 3px 9px;
+        font-family: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+        transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+      }
+
+      .ft-chip:hover {
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+        background: var(--surface-muted);
+      }
+
+      .ft-textarea {
+        width: 100%;
+        min-height: 96px;
+        resize: vertical;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text-primary);
+        padding: 9px 11px;
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1.5;
+        outline: none;
+        transition: border-color 140ms ease;
+      }
+
+      .ft-textarea:focus {
+        border-color: var(--border-strong);
+      }
+
+      .ft-switch-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface-soft);
+      }
+
+      .ft-toast {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        z-index: 1200;
+        max-width: min(400px, calc(100vw - 32px));
+        padding: 10px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface);
+        color: var(--text-primary);
+        box-shadow: var(--shadow-surface-lg);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 13px;
+      }
+
+      .ft-toast-success {
+        border-color: color-mix(in srgb, var(--success) 38%, transparent);
+        background: var(--success-soft);
+        color: var(--success);
+      }
+
+      .ft-toast-error {
+        border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+
+      @media (max-width: 640px) {
+        .ft-task-card,
+        .ft-run-card {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .ft-task-controls {
+          justify-content: flex-end;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app" class="ft-page">
+      <div class="astr-card astr-loading-card">
+        <span class="astr-muted">正在加载 Future Tasks...</span>
+      </div>
+    </div>
+    <script src="/api/ui-kit/astrcode-bridge.js"></script>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

@@ -19,7 +19,8 @@ impl process_wrap::tokio::CommandWrapper for CreateNoWindow {
     ) -> io::Result<()> {
         // Must wrap after `JobObject`: `JobObject::pre_spawn` sets `CREATE_SUSPENDED` via
         // `Command::creation_flags` (which overwrites prior flags), so re-applying both preserves
-        // job attachment while suppressing console window popups under `windows_subsystem = "windows"`.
+        // job attachment while suppressing console window popups under `windows_subsystem =
+        // "windows"`.
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);

@@ -18,9 +18,6 @@ use astrcode_core::{
     types::SessionId,
 };
 use astrcode_storage::SessionStore;
-
-use crate::session_manager::{SessionManager, SessionManagerError};
-
 pub use changes::{
     WorkspaceChangeSource, WorkspaceChangeStatus, WorkspaceChangesSnapshot, WorkspaceFileChange,
     WorkspaceFileDiff,
@@ -28,6 +25,8 @@ pub use changes::{
 pub use file::{WorkspaceFileContent, WorkspaceWriteResult};
 pub use search::{WorkspaceSearchItem, WorkspaceSearchResult};
 pub use tree::{WorkspaceTreeEntry, WorkspaceTreeEntryKind, WorkspaceTreeListing};
+
+use crate::session_manager::{SessionManager, SessionManagerError};
 
 /// Maximum file payload returned directly by [`WorkspaceService::read_file`] (2 MiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 2 * 1024 * 1024;

@@ -8,6 +8,7 @@ import { useWorkspaceStore } from '../../store/workspace'
 import { cn, formatRelativeTime, projectNameFromDir } from '../../lib/utils'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, type IconName } from '../ui/Icon'
+import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
 
 interface PaletteItem {
   id: string
@@ -23,6 +24,7 @@ interface PaletteItem {
 interface CommandPaletteProps {
   onNewConversation: () => void
   onSelectSession: (sessionId: string) => void
+  onOpenExtensionView: (extensionId: string, viewId: string) => void
   onOpenPlugins: () => void
   onOpenSettings: () => void
   onToggleDock: () => void
@@ -32,6 +34,7 @@ interface CommandPaletteProps {
 export default function CommandPalette({
   onNewConversation,
   onSelectSession,
+  onOpenExtensionView,
   onOpenPlugins,
   onOpenSettings,
   onToggleDock,
@@ -40,6 +43,7 @@ export default function CommandPalette({
   const isOpen = useNavigationStore((s) => s.commandPaletteOpen)
   const close = useNavigationStore((s) => s.closeCommandPalette)
   const sessions = useAppStore((s) => s.sessions)
+  const extensions = useAppStore((s) => s.extensions)
   const slashCommands = useAppStore((s) => s.slashCommands)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const openFile = useWorkspaceStore((s) => s.openFile)
@@ -142,6 +146,25 @@ export default function CommandPalette({
           onOpenPlugins()
         },
       },
+      ...extensions
+        .filter((ext) => ext.enabled && ext.loaded)
+        .flatMap((ext) =>
+          (ext.declaration?.workbenchViews ?? [])
+            .filter((view) => view.placement === 'primary_nav')
+            .map(
+              (view): PaletteItem => ({
+                id: `action:ext:${ext.extensionId}:${view.id}`,
+                group: 'action',
+                title: view.title,
+                subtitle: ext.extensionId,
+                icon: resolveWorkbenchIcon(view.icon),
+                onSelect: () => {
+                  close()
+                  onOpenExtensionView(ext.extensionId, view.id)
+                },
+              })
+            )
+        ),
       {
         id: 'action:settings',
         group: 'action',
@@ -241,7 +264,9 @@ export default function CommandPalette({
   }, [
     activeSessionId,
     close,
+    extensions,
     onNewConversation,
+    onOpenExtensionView,
     onOpenPlugins,
     onOpenSettings,
     onRunCommand,
