@@ -18,9 +18,9 @@ use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
         CustomEventContext, CustomEventDisposition, CustomEventHandler, CustomEventSubscription,
-        ExtensionCapability, ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod,
-        ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest, HttpContext,
-        MAX_EXTENSION_HTTP_BODY_BYTES, Registrar,
+        ExtensionCall, ExtensionCapability, ExtensionError, ExtensionHttpHandler,
+        ExtensionHttpMethod, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
+        HttpContext, MAX_EXTENSION_HTTP_BODY_BYTES, Registrar,
     },
 };
 use astrcode_extensions::{Extension, testing::extension_runner_with_extensions};
@@ -5267,4 +5267,107 @@ async fn workspace_routes_enforce_sandbox_optimistic_lock_and_diff() {
         assert!(diff.original_content.contains("41"));
         assert!(diff.modified_content.contains("42"));
     }
+}
+
+#[tokio::test]
+async fn authenticated_extension_http_binds_optional_session_scope() {
+    struct SessionProbeExtension;
+    struct SessionProbeHandler;
+
+    #[async_trait::async_trait]
+    impl ExtensionHttpHandler for SessionProbeHandler {
+        async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
+            Ok(ExtensionHttpResponse::json(
+                200,
+                serde_json::json!({
+                    "hasSessionScope": ctx.host().session_state().is_ok(),
+                    "hasSessionDataDir": ctx.paths().session_data_dir().is_ok(),
+                }),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for SessionProbeExtension {
+        fn manifest(&self) -> ExtensionManifest {
+            manifest("session-probe-http")
+                .version("test")
+                .description("Session-scoped HTTP probe extension")
+                .capability(ExtensionCapability::AuthenticatedHttp)
+                .build()
+        }
+
+        fn register(&self, registrar: &mut Registrar) {
+            registrar.http_route(
+                ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/probe"),
+                Arc::new(SessionProbeHandler),
+            );
+        }
+    }
+
+    let runtime = runtime_with_extensions(
+        Arc::new(immediate_llm()),
+        vec![Arc::new(SessionProbeExtension)],
+    )
+    .await;
+    let app = router(Arc::clone(&runtime));
+    let temp = tempfile::tempdir().unwrap();
+    let created = post_json_owned(
+        app.clone(),
+        "/api/sessions",
+        serde_json::json!({ "workingDir": temp.path().to_string_lossy() }).to_string(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
+        .unwrap()
+        .session_id;
+
+    // 1. Valid sessionId query binds session context onto HttpContext.
+    let bound = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/extensions/session-probe-http/probe?sessionId={session_id}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), StatusCode::OK);
+    let bound_body: serde_json::Value = serde_json::from_slice(&body_bytes(bound).await).unwrap();
+    assert_eq!(bound_body["hasSessionScope"], true);
+
+    // 2. Unknown sessionId is rejected with 404 before invoking the extension handler.
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/session-probe-http/probe?sessionId=does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 3. Omitting sessionId continues to invoke the handler unscoped.
+    let unscoped = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/session-probe-http/probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unscoped.status(), StatusCode::OK);
+    let unscoped_body: serde_json::Value =
+        serde_json::from_slice(&body_bytes(unscoped).await).unwrap();
+    assert_eq!(unscoped_body["hasSessionScope"], false);
 }

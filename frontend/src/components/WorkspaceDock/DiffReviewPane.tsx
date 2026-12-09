@@ -82,7 +82,24 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
         parent: container,
         collapseUnchanged: { margin: 3, minSize: 4 },
       })
+      const aScroller = mergeView.a.scrollDOM
+      const bScroller = mergeView.b.scrollDOM
+      let syncing = false
+      const syncScroll = (source: HTMLElement, target: HTMLElement) => {
+        if (syncing) return
+        syncing = true
+        target.scrollTop = source.scrollTop
+        window.requestAnimationFrame(() => {
+          syncing = false
+        })
+      }
+      const onAScroll = () => syncScroll(aScroller, bScroller)
+      const onBScroll = () => syncScroll(bScroller, aScroller)
+      aScroller.addEventListener('scroll', onAScroll, { passive: true })
+      bScroller.addEventListener('scroll', onBScroll, { passive: true })
       return () => {
+        aScroller.removeEventListener('scroll', onAScroll)
+        bScroller.removeEventListener('scroll', onBScroll)
         mergeView.destroy()
       }
     }

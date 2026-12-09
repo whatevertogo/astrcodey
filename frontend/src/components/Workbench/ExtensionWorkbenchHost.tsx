@@ -19,6 +19,7 @@ interface ExtensionWorkbenchHostProps {
   onOpenPlugins: () => void
   onOpenSession?: (sessionId: string) => void
   embedded?: boolean
+  refreshSignal?: number
 }
 
 const BRIDGE_THEME_VARS = [
@@ -254,11 +255,17 @@ function WebviewWorkbenchView({
               if (!ALLOWED_BRIDGE_METHODS.has(rawMethod as BridgeHttpMethod)) {
                 throw new Error(`Unsupported HTTP method: ${rawMethod}`)
               }
-              const path = typeof payload.path === 'string' ? payload.path : ''
+              const rawPath =
+                typeof payload.path === 'string' ? payload.path : ''
+              const activeSessionId = useAppStore.getState().activeSessionId
+              const pathWithSession =
+                activeSessionId && rawPath && !rawPath.includes('sessionId=')
+                  ? `${rawPath}${rawPath.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(activeSessionId)}`
+                  : rawPath
               return api.requestExtensionHttp(
                 extensionId,
                 rawMethod as BridgeHttpMethod,
-                path,
+                pathWithSession,
                 payload.body
               )
             }
@@ -448,16 +455,22 @@ function RenderSpecWorkbenchView({
   extensionId,
   view,
   path,
+  sessionId,
   isSidebarOpen,
   onToggleSidebar,
   onOpenPlugins,
+  embedded = false,
+  refreshSignal = 0,
 }: {
   extensionId: string
   view: WorkbenchViewInfo
   path: string
+  sessionId: string | null
   isSidebarOpen: boolean
   onToggleSidebar: () => void
   onOpenPlugins: () => void
+  embedded?: boolean
+  refreshSignal?: number
 }) {
   const [spec, setSpec] = useState<RenderSpec | null>(null)
   const [loading, setLoading] = useState(true)
@@ -465,8 +478,8 @@ function RenderSpecWorkbenchView({
   const [error, setError] = useState<string | null>(null)
 
   const fetchSpec = useCallback(async () => {
-    return api.getExtensionWorkbenchRenderSpec(extensionId, path)
-  }, [extensionId, path])
+    return api.getExtensionWorkbenchRenderSpec(extensionId, path, sessionId)
+  }, [extensionId, path, sessionId])
 
   useEffect(() => {
     let active = true
@@ -491,7 +504,7 @@ function RenderSpecWorkbenchView({
     return () => {
       active = false
     }
-  }, [fetchSpec])
+  }, [fetchSpec, refreshSignal])
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true)
@@ -505,6 +518,52 @@ function RenderSpecWorkbenchView({
       setRefreshing(false)
     }
   }, [fetchSpec])
+
+  if (embedded) {
+    return (
+      <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-editor-bg">
+        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-[12px]">
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon
+              name={resolveWorkbenchIcon(view.icon)}
+              size={13}
+              className="shrink-0 text-accent"
+            />
+            <span className="truncate font-medium text-text-primary">
+              {view.title}
+            </span>
+            <span className="rounded bg-surface-muted px-1.5 py-px font-mono text-[10.5px] text-text-muted">
+              {extensionId}
+            </span>
+          </div>
+          <IconButton
+            icon="refresh"
+            label="刷新面板"
+            title="刷新面板"
+            disabled={refreshing || loading}
+            onClick={() => void handleRefresh()}
+            className={refreshing ? 'h-6 w-6 animate-spin' : 'h-6 w-6'}
+          />
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          {error && (
+            <div className="mb-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-[12px] text-danger">
+              加载面板失败：{error}
+            </div>
+          )}
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-text-muted">
+              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border border-t-accent" />
+              <span>正在加载 {view.title}…</span>
+            </div>
+          ) : (
+            spec && <RenderSpecViewer spec={spec} />
+          )}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
@@ -587,8 +646,10 @@ export default function ExtensionWorkbenchHost({
   onOpenPlugins,
   onOpenSession,
   embedded = false,
+  refreshSignal = 0,
 }: ExtensionWorkbenchHostProps) {
   const extensions = useAppStore((s) => s.extensions)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
 
   const extension = useMemo(
     () => extensions.find((item) => item.extensionId === extensionId) ?? null,
@@ -638,9 +699,12 @@ export default function ExtensionWorkbenchHost({
       extensionId={extensionId}
       view={view}
       path={view.surface.path}
+      sessionId={activeSessionId}
       isSidebarOpen={isSidebarOpen}
       onToggleSidebar={onToggleSidebar}
       onOpenPlugins={onOpenPlugins}
+      embedded={embedded}
+      refreshSignal={refreshSignal}
     />
   )
 }

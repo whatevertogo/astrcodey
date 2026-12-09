@@ -555,11 +555,17 @@ export async function updateExtensionConfig<T = unknown>(
 
 export async function getExtensionWorkbenchRenderSpec(
   extensionId: string,
-  path: string
+  path: string,
+  sessionId?: string | null
 ): Promise<RenderSpec> {
   const normalized = path.startsWith('/') ? path : `/${path}`
+  const hasQuery = normalized.includes('?')
+  const suffix =
+    sessionId && !normalized.includes('sessionId=')
+      ? `${hasQuery ? '&' : '?'}sessionId=${encodeURIComponent(sessionId)}`
+      : ''
   return request<RenderSpec>(
-    `/api/extensions/${encodeURIComponent(extensionId)}${normalized}`
+    `/api/extensions/${encodeURIComponent(extensionId)}${normalized}${suffix}`
   )
 }
 

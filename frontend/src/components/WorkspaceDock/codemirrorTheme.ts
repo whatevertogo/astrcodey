@@ -104,13 +104,6 @@ export const astrcodeEditorTheme = EditorView.theme({
   '.cm-reveal-line': {
     backgroundColor: 'var(--accent-soft)',
   },
-  '.cm-mergeView': {
-    height: '100%',
-    overflow: 'auto',
-  },
-  '.cm-mergeViewEditors': {
-    minHeight: '100%',
-  },
   '.cm-changedLine': {
     backgroundColor: 'rgba(74, 222, 128, 0.08)',
   },

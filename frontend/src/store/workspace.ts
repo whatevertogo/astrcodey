@@ -117,6 +117,7 @@ export interface WorkspaceStoreState {
     icon?: string | null
   ) => void
   selectTab: (sessionId: string, tabId: string) => void
+  openLauncher: (sessionId: string) => void
   closeTab: (sessionId: string, tabId: string) => void
   refreshChanges: (sessionId: string) => Promise<void>
   scheduleWorkspaceRefresh: (sessionId: string) => void
@@ -450,7 +451,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
                 kind: 'diff',
                 id: DIFF_TAB_ID,
                 path,
-                title: 'Changes',
+                title: 'Review',
               },
             ]
         return {
@@ -567,6 +568,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       bySession: updateSessionState(state.bySession, sessionId, (session) => ({
         ...session,
         activeTabId: tabId,
+      })),
+    }))
+  },
+
+  openLauncher(sessionId) {
+    useNavigationStore.getState().setDockOpen(true)
+    set((state) => ({
+      bySession: updateSessionState(state.bySession, sessionId, (session) => ({
+        ...session,
+        activeTabId: null,
       })),
     }))
   },

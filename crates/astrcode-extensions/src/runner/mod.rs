@@ -71,8 +71,8 @@ use diagnostics::{
 pub use diagnostics::{ExtensionDiagnostics, ExtensionStageDiagnostics, ExtensionStageStatus};
 pub(crate) use host_invoker::transport_invoke_context;
 use host_invoker::{ExtensionCallContextFactory, ExtensionCallContextInput};
-pub use http::ExtensionHttpDispatchResult;
 use http::GenerationPublicHttpDispatcher;
+pub use http::{ExtensionHttpDispatchResult, ExtensionHttpSessionScope};
 use index::{
     ExtensionGenerationEntry, HandlerIndex, build_handler_index, log_handler_dispatch_order,
 };

@@ -230,7 +230,7 @@ export default function App() {
           onOpenSettings={() => openView({ kind: 'settings' })}
         />
         <div
-          className={`flex min-h-0 flex-1 overflow-hidden${isResizing ? ' select-none' : ''}`}
+          className={`flex min-h-0 flex-1 overflow-hidden p-1.5 pt-1${isResizing ? ' select-none' : ''}`}
         >
           {isSidebarOpen && (
             <button
@@ -262,13 +262,24 @@ export default function App() {
           )}
           {isSidebarOpen && (
             <div
-              className={`relative z-10 hidden w-px flex-none cursor-col-resize bg-border transition-colors duration-100 hover:bg-border-strong md:block ${isSidebarResizing ? 'bg-border-strong' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整侧边栏宽度"
+              className="group relative z-10 hidden w-2 flex-none cursor-col-resize items-center justify-center md:flex"
               onPointerDown={onSidebarResizeStart}
-            />
+            >
+              <span
+                className={`h-full w-[2px] rounded-full transition-colors duration-150 ${
+                  isSidebarResizing
+                    ? 'bg-accent/70'
+                    : 'bg-transparent group-hover:bg-border-strong'
+                }`}
+              />
+            </div>
           )}
 
           {showCenterPane && (
-            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-panel-bg shadow-soft">
               {(unsupportedLogCount > 0 || corruptLogCount > 0) && (
                 <div
                   role="status"
@@ -326,17 +337,28 @@ export default function App() {
 
           {dockOpen && showCenterPane && (
             <div
-              className={`relative z-10 hidden w-px flex-none cursor-col-resize bg-border transition-colors duration-100 hover:bg-border-strong lg:block ${isDockResizing ? 'bg-border-strong' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整工作区面板宽度"
+              className="group relative z-10 hidden w-2 flex-none cursor-col-resize items-center justify-center lg:flex"
               onPointerDown={onDockResizeStart}
-            />
+            >
+              <span
+                className={`h-full w-[2px] rounded-full transition-colors duration-150 ${
+                  isDockResizing
+                    ? 'bg-accent/70'
+                    : 'bg-transparent group-hover:bg-border-strong'
+                }`}
+              />
+            </div>
           )}
 
           {dockOpen && (
             <div
               className={
                 dockMaximized
-                  ? 'flex min-h-0 min-w-0 flex-1 flex-col'
-                  : 'hidden min-h-0 min-w-0 flex-none flex-col lg:flex'
+                  ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-editor-bg shadow-soft'
+                  : 'hidden min-h-0 min-w-0 flex-none flex-col overflow-hidden rounded-xl border border-border bg-editor-bg shadow-soft lg:flex'
               }
               style={
                 dockMaximized

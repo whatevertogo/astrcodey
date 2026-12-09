@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useAppStore } from '../../store/conversation'
 import { useNavigationStore, type MainView } from '../../store/navigation'
-import { useWorkspaceStore } from '../../store/workspace'
 import { cn, formatRelativeTime, projectNameFromDir } from '../../lib/utils'
 import { PHASE_BG_CLASS } from '../../lib/styles'
 import { getHostBridge } from '../../lib/hostBridge'
@@ -106,7 +105,6 @@ export default function Sidebar({
     (s) => s.historyIndex < s.history.length - 1
   )
   const openCommandPalette = useNavigationStore((s) => s.openCommandPalette)
-  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
 
   const [showNewProject, setShowNewProject] = useState(false)
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(
@@ -294,10 +292,6 @@ export default function Sidebar({
     () => workbenchViews.filter(({ view }) => view.placement === 'primary_nav'),
     [workbenchViews]
   )
-  const secondaryWorkbenchViews = useMemo(
-    () => workbenchViews.filter(({ view }) => view.placement !== 'primary_nav'),
-    [workbenchViews]
-  )
 
   const enabledExtensionCount = useMemo(
     () => extensions.filter((extension) => extension.enabled).length,
@@ -419,70 +413,6 @@ export default function Sidebar({
               </span>
             )}
           </button>
-
-          {secondaryWorkbenchViews.map(({ extension, view }) => {
-            const isSelected =
-              activeView.kind === 'extension' &&
-              activeView.extensionId === extension.extensionId &&
-              activeView.viewId === view.id
-            const opensInDock = view.placement === 'dock_tab'
-            return (
-              <div
-                key={`${extension.extensionId}:${view.id}`}
-                className={cn(
-                  'group flex h-8 w-full items-center rounded-lg pr-1 text-[13px] transition-colors duration-150',
-                  isSelected
-                    ? 'bg-surface-muted font-medium text-text-primary'
-                    : 'text-text-secondary hover:bg-surface-muted/70 hover:text-text-primary'
-                )}
-              >
-                <button
-                  type="button"
-                  className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1 text-left outline-none"
-                  onClick={() => {
-                    if (opensInDock && activeSessionId) {
-                      openExtensionDockTab(
-                        activeSessionId,
-                        extension.extensionId,
-                        view.id,
-                        view.title,
-                        view.icon
-                      )
-                    } else {
-                      onOpenExtensionView(extension.extensionId, view.id)
-                    }
-                  }}
-                  title={`${view.title} · ${extension.extensionId}`}
-                >
-                  <Icon
-                    name={resolveWorkbenchIcon(view.icon)}
-                    size={14}
-                    className="shrink-0 opacity-85"
-                  />
-                  <span className="truncate">{view.title}</span>
-                </button>
-                {activeSessionId && !opensInDock ? (
-                  <button
-                    type="button"
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100"
-                    onClick={() =>
-                      openExtensionDockTab(
-                        activeSessionId,
-                        extension.extensionId,
-                        view.id,
-                        view.title,
-                        view.icon
-                      )
-                    }
-                    title={`在右侧工作区打开 ${view.title}`}
-                    aria-label={`在右侧工作区打开 ${view.title}`}
-                  >
-                    <Icon name="panel-right" size={12} />
-                  </button>
-                ) : null}
-              </div>
-            )
-          })}
         </div>
       </nav>
 

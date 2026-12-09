@@ -1,9 +1,11 @@
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
 };
 
+use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
     internal::{http_context, match_extension_http_route},
     *,
@@ -19,6 +21,14 @@ pub(super) struct GenerationPublicHttpDispatcher {
     diagnostics: Arc<parking_lot::RwLock<BTreeMap<String, ExtensionDiagnostics>>>,
     operation_timeout: Duration,
     call_context_factory: ExtensionCallContextFactory,
+}
+
+/// Optional host-resolved session context bound to an authenticated extension HTTP request.
+#[derive(Debug, Clone)]
+pub struct ExtensionHttpSessionScope {
+    pub session_id: SessionId,
+    pub working_dir: PathBuf,
+    pub session_store_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +60,7 @@ impl ExtensionView {
         request: ExtensionHttpRequest,
         body: &[u8],
     ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
-        self.dispatch_http_route(ExtensionHttpAccess::Public, None, None, request, body)
+        self.dispatch_http_route(ExtensionHttpAccess::Public, None, None, None, request, body)
             .await
     }
 
@@ -60,10 +70,22 @@ impl ExtensionView {
         request: ExtensionHttpRequest,
         body: &[u8],
     ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
+        self.dispatch_authenticated_http_route_with_session(extension_id, None, request, body)
+            .await
+    }
+
+    pub(crate) async fn dispatch_authenticated_http_route_with_session(
+        &self,
+        extension_id: &str,
+        session: Option<ExtensionHttpSessionScope>,
+        request: ExtensionHttpRequest,
+        body: &[u8],
+    ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
         self.dispatch_http_route(
             ExtensionHttpAccess::Authenticated,
             Some(extension_id),
             None,
+            session,
             request,
             body,
         )
@@ -80,6 +102,7 @@ impl ExtensionView {
             ExtensionHttpAccess::Public,
             None,
             Some(caller_extension_id),
+            None,
             request,
             body,
         )
@@ -91,6 +114,7 @@ impl ExtensionView {
         access: ExtensionHttpAccess,
         target_extension_id: Option<&str>,
         caller_extension_id: Option<&str>,
+        session: Option<ExtensionHttpSessionScope>,
         mut request: ExtensionHttpRequest,
         body: &[u8],
     ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
@@ -138,10 +162,13 @@ impl ExtensionView {
         };
         request.path_params = path_params;
         let cancellation = tokio_util::sync::CancellationToken::new();
-        let call = self.make_registered_extension_call_context(
-            &entry.extension_id,
-            ExtensionCallContextInput::unscoped(cancellation.clone()),
-        )?;
+        let mut call_input = ExtensionCallContextInput::unscoped(cancellation);
+        if let Some(session) = session {
+            call_input.session_id = Some(session.session_id);
+            call_input.working_dir = Some(session.working_dir);
+            call_input.session_store_dir = session.session_store_dir;
+        }
+        let call = self.make_registered_extension_call_context(&entry.extension_id, call_input)?;
         let cancellation = call.cancellation().clone();
         let ctx = http_context(
             call,
@@ -234,6 +261,19 @@ impl ExtensionRunner {
         self.extension_view()
             .await
             .dispatch_authenticated_http_route(extension_id, request, body)
+            .await
+    }
+
+    pub async fn dispatch_authenticated_http_route_with_session(
+        &self,
+        extension_id: &str,
+        session: Option<ExtensionHttpSessionScope>,
+        request: ExtensionHttpRequest,
+        body: &[u8],
+    ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
+        self.extension_view()
+            .await
+            .dispatch_authenticated_http_route_with_session(extension_id, session, request, body)
             .await
     }
 
@@ -334,5 +374,84 @@ async fn dispatch_public_http_from_view(
             "invalid_extension_http_json",
             message,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrcode_extension_sdk::builder::manifest;
+
+    use super::*;
+
+    struct SessionDataDirProbeExtension;
+    struct SessionDataDirProbeHandler;
+
+    #[async_trait::async_trait]
+    impl ExtensionHttpHandler for SessionDataDirProbeHandler {
+        async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
+            let dir = ctx
+                .paths()
+                .session_data_dir()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned());
+            Ok(ExtensionHttpResponse::json(
+                200,
+                serde_json::json!({ "sessionDataDir": dir }),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for SessionDataDirProbeExtension {
+        fn manifest(&self) -> ExtensionManifest {
+            manifest("session-dir-probe")
+                .version("test")
+                .description("Verifies session_store_dir propagation for authenticated HTTP")
+                .capability(ExtensionCapability::AuthenticatedHttp)
+                .build()
+        }
+
+        fn register(&self, registrar: &mut Registrar) {
+            registrar.http_route(
+                ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/dir"),
+                Arc::new(SessionDataDirProbeHandler),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_http_with_session_exposes_session_data_dir() {
+        let runner = ExtensionRunner::new(Duration::from_secs(2));
+        runner
+            .register(Arc::new(SessionDataDirProbeExtension))
+            .await
+            .expect("register extension");
+        let temp = tempfile::tempdir().unwrap();
+        let store_dir = temp.path().join("session-1");
+        let scope = ExtensionHttpSessionScope {
+            session_id: SessionId::from("session-1".to_owned()),
+            working_dir: temp.path().to_path_buf(),
+            session_store_dir: Some(store_dir.clone()),
+        };
+
+        let result = runner
+            .dispatch_authenticated_http_route_with_session(
+                "session-dir-probe",
+                Some(scope),
+                ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/dir"),
+                &[],
+            )
+            .await
+            .expect("dispatch route");
+        let ExtensionHttpDispatchResult::Response(response) = result else {
+            panic!("expected HTTP response");
+        };
+        assert_eq!(response.status, 200);
+        let expected =
+            astrcode_core::config::defaults::extension_data_dir(&store_dir, "session-dir-probe");
+        assert_eq!(
+            response.body["sessionDataDir"].as_str(),
+            Some(expected.to_string_lossy().as_ref())
+        );
     }
 }

@@ -147,15 +147,15 @@
 }
 
 [data-theme='dark'] {
-  --app-bg: #0f1012;
-  --panel-bg: #141518;
-  --sidebar-bg: #111215;
-  --editor-bg: #101114;
+  --app-bg: #0b0c0e;
+  --panel-bg: #131417;
+  --sidebar-bg: #0b0c0e;
+  --editor-bg: #131417;
   --surface: #1b1d22;
   --surface-muted: rgba(255, 255, 255, 0.065);
   --surface-soft: #17191d;
   --border: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-strong: rgba(255, 255, 255, 0.16);
   --text-primary: #eceef2;
   --text-secondary: #a4a9b4;
   --text-muted: #6f7582;
@@ -195,8 +195,8 @@
   --user-bubble-border: rgba(255, 255, 255, 0.07);
   --btn-primary-bg: #e4e7ed;
   --btn-primary-fg: #111215;
-  --scrollbar-thumb: rgba(255, 255, 255, 0.13);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
   --prose-code-bg: rgba(255, 255, 255, 0.06);
   --prose-code-border: rgba(255, 255, 255, 0.08);
   --prose-divider: rgba(255, 255, 255, 0.075);
@@ -247,6 +247,44 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* CodeMirror 6 MergeView (Split Diff) lives outside `.cm-editor`, so its flex & scroll layout must be global. */
+.cm-mergeView {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+.cm-mergeViewEditors {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+}
+.cm-mergeViewEditor {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.cm-mergeViewEditor + .cm-mergeViewEditor {
+  border-left: 1px solid var(--border);
+}
+.cm-mergeViewEditor .cm-editor {
+  height: 100%;
+  width: 100%;
+}
+.cm-mergeViewEditor .cm-scroller,
+.cm-editor .cm-scroller {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 @keyframes blink {
