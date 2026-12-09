@@ -287,6 +287,49 @@ body,
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
+/* Multi-file Review feed cards: natural height in unified mode, bounded synced scroll in split mode. */
+.review-unified-host .cm-editor {
+  height: auto;
+}
+.review-unified-host .cm-scroller {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.review-split-host .cm-mergeView {
+  height: auto;
+  max-height: 540px;
+}
+.review-split-host .cm-mergeViewEditors {
+  height: auto;
+  max-height: 540px;
+}
+.review-split-host .cm-mergeViewEditor {
+  height: auto;
+  max-height: 540px;
+}
+.review-split-host .cm-mergeViewEditor .cm-editor {
+  height: auto;
+  max-height: 540px;
+}
+.review-split-host .cm-mergeViewEditor .cm-scroller {
+  max-height: 540px;
+  overflow: auto;
+}
+.review-diff-host .cm-changedLine {
+  background-color: rgba(34, 197, 94, 0.14);
+}
+.review-diff-host .cm-deletedChunk {
+  background-color: rgba(248, 113, 113, 0.13);
+}
+.review-diff-host .cm-collapsedLines {
+  padding: 3px 12px;
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
 @keyframes blink {
   0%,
   100% {

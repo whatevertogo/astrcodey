@@ -109,6 +109,11 @@ export interface WorkspaceStoreState {
   ) => Promise<boolean>
   openDiff: (sessionId: string, path?: string) => Promise<void>
   selectDiffFile: (sessionId: string, path: string) => Promise<void>
+  loadFileDiff: (
+    sessionId: string,
+    path: string,
+    force?: boolean
+  ) => Promise<void>
   openExtensionDockTab: (
     sessionId: string,
     extensionId: string,
@@ -480,6 +485,21 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       bySession: updateSessionState(state.bySession, sessionId, (session) => ({
         ...session,
         selectedDiffPath: path,
+      })),
+    }))
+    await get().loadFileDiff(sessionId, path, true)
+  },
+
+  async loadFileDiff(sessionId, path, force = false) {
+    const existing = getSessionState(get().bySession, sessionId).diffsByPath[
+      path
+    ]
+    if (!force && existing && (existing.loading || existing.diff != null)) {
+      return
+    }
+    set((state) => ({
+      bySession: updateSessionState(state.bySession, sessionId, (session) => ({
+        ...session,
         diffsByPath: {
           ...session.diffsByPath,
           [path]: {
