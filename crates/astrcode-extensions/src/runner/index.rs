@@ -29,6 +29,7 @@ pub(super) struct ExtensionGenerationEntry {
     pub(super) capabilities: Arc<[ExtensionCapability]>,
     pub(super) service_permissions: std::collections::BTreeSet<ServiceKey>,
     pub(super) custom_event_declarations: Vec<CustomEventDeclaration>,
+    pub(super) workbench_view_ids: std::collections::BTreeSet<String>,
     pub(super) tasks: ExtensionTasks,
     pub(super) admission: ExtensionAdmission,
 }
@@ -133,6 +134,11 @@ pub(super) fn build_handler_index<'a>(
             capabilities: Arc::from(manifest.capabilities()),
             service_permissions: manifest.author.effective_service_permissions(),
             custom_event_declarations: registrations.custom_event_declarations().to_vec(),
+            workbench_view_ids: registrations
+                .workbench_views()
+                .iter()
+                .map(|view| view.id.clone())
+                .collect(),
             tasks: hosted.tasks.clone(),
             admission: hosted.supervisor.admission(),
         });

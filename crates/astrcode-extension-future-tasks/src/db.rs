@@ -27,6 +27,14 @@ impl std::fmt::Display for DbError {
     }
 }
 
+pub(crate) const RUN_STATUS_RUNNING: &str = "running";
+pub(crate) const RUN_STATUS_COMPLETED: &str = "completed";
+pub(crate) const RUN_STATUS_FAILED: &str = "failed";
+pub(crate) const RUN_STATUS_CANCELLED: &str = "cancelled";
+
+const INTERRUPTED_RUN_ERROR: &str = "interrupted before completion";
+const NO_NEXT_FIRE_ERROR: &str = "schedule has no upcoming fire time; task disabled";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FutureTask {
@@ -148,6 +156,30 @@ impl FutureTaskDb {
                  ON future_task_runs (started_at DESC);",
         )
         .map_err(|err| format!("init future tasks schema: {err}"))?;
+
+        // Runs cannot outlive the process that owns them, so anything still marked `running`
+        // here was interrupted by a crash or restart and must not stay pending forever.
+        let now = format_utc_second(Timestamp::now());
+        conn.execute(
+            "UPDATE future_task_runs
+             SET status = ?1, error = ?2, finished_at = ?3
+             WHERE status = ?4",
+            params![
+                RUN_STATUS_FAILED,
+                INTERRUPTED_RUN_ERROR,
+                now,
+                RUN_STATUS_RUNNING
+            ],
+        )
+        .map_err(|err| format!("reclaim interrupted future task runs: {err}"))?;
+        conn.execute(
+            "UPDATE future_tasks
+             SET last_status = ?1, last_error = ?2
+             WHERE last_status = ?3",
+            params![RUN_STATUS_FAILED, INTERRUPTED_RUN_ERROR, RUN_STATUS_RUNNING],
+        )
+        .map_err(|err| format!("reclaim interrupted future task states: {err}"))?;
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -272,6 +304,14 @@ impl FutureTaskDb {
             return Err(DbError::NotFound(format!("future task `{id}` not found")));
         };
 
+        // Recomputing the schedule from `now` on an edit that does not touch it would move
+        // `next_run_at` past a run that is already due, silently dropping that occurrence.
+        let schedule_touched = patch.run_once.is_some()
+            || patch.cron_expr.is_some()
+            || patch.run_at.is_some()
+            || patch.timezone.is_some()
+            || matches!(patch.enabled, Some(value) if value != existing.enabled);
+
         let name = match patch.name {
             Some(value) => require_non_empty(&value, "name")?,
             None => existing.name.clone(),
@@ -305,20 +345,27 @@ impl FutureTaskDb {
             None => existing.run_at.clone(),
         };
 
-        let require_future_run_at = enabled
-            && (run_at_patched
-                || patch.run_once == Some(true)
-                || (patch.enabled == Some(true) && !existing.enabled));
-
-        let resolved = resolve_schedule(
-            run_once,
-            raw_cron,
-            raw_run_at,
-            timezone.as_deref(),
-            enabled,
-            require_future_run_at,
-            now,
-        )?;
+        let resolved = if schedule_touched {
+            let require_future_run_at = enabled
+                && (run_at_patched
+                    || patch.run_once == Some(true)
+                    || (patch.enabled == Some(true) && !existing.enabled));
+            resolve_schedule(
+                run_once,
+                raw_cron,
+                raw_run_at,
+                timezone.as_deref(),
+                enabled,
+                require_future_run_at,
+                now,
+            )?
+        } else {
+            ResolvedSchedule {
+                cron_expr: existing.cron_expr.clone(),
+                run_at: existing.run_at.clone(),
+                next_run_at: existing.next_run_at.clone(),
+            }
+        };
 
         let updated = FutureTask {
             id: existing.id,
@@ -400,7 +447,8 @@ impl FutureTaskDb {
             }
         }
 
-        for task in &mut due {
+        let mut claimed = Vec::with_capacity(due.len());
+        for mut task in due {
             if task.run_once {
                 tx.execute(
                     "UPDATE future_tasks
@@ -413,29 +461,41 @@ impl FutureTaskDb {
                 task.last_run_at = Some(now_str.clone());
                 task.next_run_at = None;
                 task.updated_at = now_str.clone();
-            } else {
-                let tz = resolve_timezone(task.timezone.as_deref())
-                    .unwrap_or_else(|_| jiff::tz::TimeZone::system());
-                let next = task
-                    .cron_expr
-                    .as_deref()
-                    .and_then(|expr| CronSchedule::parse(expr).ok())
-                    .and_then(|schedule| schedule.next_fire_after(now, &tz))
-                    .map(format_utc_second);
-                tx.execute(
-                    "UPDATE future_tasks
-                     SET last_run_at = ?2, next_run_at = ?3
-                     WHERE id = ?1",
-                    params![task.id, now_str, next],
-                )
-                .map_err(storage_err)?;
-                task.last_run_at = Some(now_str.clone());
-                task.next_run_at = next;
+                claimed.push(task);
+                continue;
+            }
+
+            match next_recurring_fire(&task, now) {
+                Some(next) => {
+                    tx.execute(
+                        "UPDATE future_tasks
+                         SET last_run_at = ?2, next_run_at = ?3
+                         WHERE id = ?1",
+                        params![task.id, now_str, next],
+                    )
+                    .map_err(storage_err)?;
+                    task.last_run_at = Some(now_str.clone());
+                    task.next_run_at = Some(next);
+                    claimed.push(task);
+                },
+                None => {
+                    // Leaving the task enabled with `next_run_at = NULL` would make it an
+                    // unreachable zombie: never due, never reported. Disable it with the
+                    // reason instead of surfacing it as a run that always "succeeds".
+                    tx.execute(
+                        "UPDATE future_tasks
+                         SET enabled = 0, next_run_at = NULL, last_status = ?2, last_error = ?3,
+                             updated_at = ?4
+                         WHERE id = ?1",
+                        params![task.id, RUN_STATUS_FAILED, NO_NEXT_FIRE_ERROR, now_str],
+                    )
+                    .map_err(storage_err)?;
+                },
             }
         }
 
         tx.commit().map_err(storage_err)?;
-        Ok(due)
+        Ok(claimed)
     }
 
     pub(crate) fn record_run_started(
@@ -450,7 +510,7 @@ impl FutureTaskDb {
             task_name: task.name.clone(),
             session_id: None,
             trigger: trigger.to_owned(),
-            status: "running".to_owned(),
+            status: RUN_STATUS_RUNNING.to_owned(),
             error: None,
             started_at: now.clone(),
             finished_at: None,
@@ -474,8 +534,8 @@ impl FutureTaskDb {
         )
         .map_err(storage_err)?;
         conn.execute(
-            "UPDATE future_tasks SET last_run_at = ?2, last_status = 'running' WHERE id = ?1",
-            params![task.id, now],
+            "UPDATE future_tasks SET last_run_at = ?2, last_status = ?3 WHERE id = ?1",
+            params![task.id, now, RUN_STATUS_RUNNING],
         )
         .map_err(storage_err)?;
         Ok(run)
@@ -500,11 +560,18 @@ impl FutureTaskDb {
     ) -> Result<(), DbError> {
         let now = format_utc_second(Timestamp::now());
         let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE future_task_runs SET status = ?2, error = ?3, finished_at = ?4 WHERE id = ?1",
-            params![run_id, status, error, now],
-        )
-        .map_err(storage_err)?;
+        // A run reclaimed at startup (see `open`) is already terminal; a late finisher must not
+        // resurrect it as `completed`.
+        let updated = conn
+            .execute(
+                "UPDATE future_task_runs SET status = ?2, error = ?3, finished_at = ?4
+                 WHERE id = ?1 AND status = ?5",
+                params![run_id, status, error, now, RUN_STATUS_RUNNING],
+            )
+            .map_err(storage_err)?;
+        if updated == 0 {
+            return Ok(());
+        }
         conn.execute(
             "UPDATE future_tasks SET last_status = ?2, last_error = ?3 WHERE id = ?1",
             params![task_id, status, error],
@@ -607,6 +674,38 @@ fn resolve_schedule(
             next_run_at,
         })
     }
+}
+
+/// Returns the next fire time after `now` for a claimed recurring task, or `None` when the
+/// stored schedule can no longer produce one.
+fn next_recurring_fire(task: &FutureTask, now: Timestamp) -> Option<String> {
+    let tz = match resolve_timezone(task.timezone.as_deref()) {
+        Ok(tz) => tz,
+        Err(error) => {
+            tracing::warn!(task_id = %task.id, %error, "future task timezone is invalid");
+            return None;
+        },
+    };
+    let Some(expr) = task.cron_expr.as_deref() else {
+        tracing::warn!(task_id = %task.id, "recurring future task has no cron expression");
+        return None;
+    };
+    let schedule = match CronSchedule::parse(expr) {
+        Ok(schedule) => schedule,
+        Err(error) => {
+            tracing::warn!(task_id = %task.id, %error, "future task cron expression is invalid");
+            return None;
+        },
+    };
+    let next = schedule.next_fire_after(now, &tz).map(format_utc_second);
+    if next.is_none() {
+        tracing::warn!(
+            task_id = %task.id,
+            cron = %expr,
+            "future task cron has no upcoming fire time"
+        );
+    }
+    next
 }
 
 fn require_non_empty(raw: &str, field: &str) -> Result<String, DbError> {
@@ -768,5 +867,141 @@ mod tests {
             now,
         );
         assert!(matches!(err, Err(DbError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn exhausted_recurring_schedule_is_disabled_instead_of_left_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = FutureTaskDb::open(&temp.path().join("future_tasks.db")).unwrap();
+        let t0: Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+
+        let task = db
+            .create_task(
+                CreateTaskInput {
+                    name: "Impossible schedule".into(),
+                    run_once: false,
+                    cron_expr: Some("0 9 * * mon-fri".into()),
+                    run_at: None,
+                    timezone: Some("UTC".into()),
+                    working_dir: "/repo".into(),
+                    prompt: "Never fires".into(),
+                    model_preference: None,
+                    enabled: true,
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(task.next_run_at.as_deref(), Some("2026-12-10T09:00:00Z"));
+
+        // `create_task` rejects a schedule with no upcoming fire time, so inject the row shape
+        // that a cron value written by an older build (or a corrupt row) can still produce.
+        db.conn
+            .lock()
+            .execute(
+                "UPDATE future_tasks SET cron_expr = ?2 WHERE id = ?1",
+                params![task.id, "0 0 31 2 *"],
+            )
+            .unwrap();
+
+        let t_due: Timestamp = "2026-12-10T09:00:00Z".parse().unwrap();
+        assert!(db.claim_due_tasks(t_due).unwrap().is_empty());
+
+        let stored = db.get_task(&task.id).unwrap().unwrap();
+        assert!(!stored.enabled);
+        assert!(stored.next_run_at.is_none());
+        assert_eq!(stored.last_status.as_deref(), Some(RUN_STATUS_FAILED));
+        assert_eq!(stored.last_error.as_deref(), Some(NO_NEXT_FIRE_ERROR));
+    }
+
+    #[test]
+    fn name_only_update_preserves_an_already_due_next_run_at() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = FutureTaskDb::open(&temp.path().join("future_tasks.db")).unwrap();
+        let t0: Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+
+        let task = db
+            .create_task(
+                CreateTaskInput {
+                    name: "Weekday CI check".into(),
+                    run_once: false,
+                    cron_expr: Some("0 9 * * mon-fri".into()),
+                    run_at: None,
+                    timezone: Some("UTC".into()),
+                    working_dir: "/repo".into(),
+                    prompt: "Inspect CI health".into(),
+                    model_preference: None,
+                    enabled: true,
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(task.next_run_at.as_deref(), Some("2026-12-10T09:00:00Z"));
+
+        // Editing the task after its fire time must not push `next_run_at` to the next
+        // occurrence: that would drop the occurrence that is already due.
+        let t_after_due: Timestamp = "2026-12-10T09:30:00Z".parse().unwrap();
+        let renamed = db
+            .update_task(
+                &task.id,
+                UpdateTaskInput {
+                    name: Some("Renamed CI check".into()),
+                    ..Default::default()
+                },
+                t_after_due,
+            )
+            .unwrap();
+        assert_eq!(renamed.next_run_at.as_deref(), Some("2026-12-10T09:00:00Z"));
+
+        let claimed = db.claim_due_tasks(t_after_due).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, task.id);
+    }
+
+    #[test]
+    fn open_reclaims_runs_interrupted_by_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("future_tasks.db");
+        let now: Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+
+        let (task_id, run_id) = {
+            let db = FutureTaskDb::open(&path).unwrap();
+            let task = db
+                .create_task(
+                    CreateTaskInput {
+                        name: "Interrupted run".into(),
+                        run_once: true,
+                        cron_expr: None,
+                        run_at: Some("2026-12-10T09:00:00Z".into()),
+                        timezone: Some("UTC".into()),
+                        working_dir: "/repo".into(),
+                        prompt: "Long turn".into(),
+                        model_preference: None,
+                        enabled: true,
+                    },
+                    now,
+                )
+                .unwrap();
+            let run = db.record_run_started(&task, "schedule").unwrap();
+            assert_eq!(run.status, RUN_STATUS_RUNNING);
+            (task.id, run.id)
+        };
+
+        let db = FutureTaskDb::open(&path).unwrap();
+        let runs = db.list_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run_id);
+        assert_eq!(runs[0].status, RUN_STATUS_FAILED);
+        assert_eq!(runs[0].error.as_deref(), Some(INTERRUPTED_RUN_ERROR));
+        assert!(runs[0].finished_at.is_some());
+
+        let task = db.get_task(&task_id).unwrap().unwrap();
+        assert_eq!(task.last_status.as_deref(), Some(RUN_STATUS_FAILED));
+        assert_eq!(task.last_error.as_deref(), Some(INTERRUPTED_RUN_ERROR));
+
+        // A finisher from the process that crashed must not resurrect a reclaimed run.
+        db.finish_run(&run_id, &task_id, RUN_STATUS_COMPLETED, None)
+            .unwrap();
+        let runs = db.list_runs(10).unwrap();
+        assert_eq!(runs[0].status, RUN_STATUS_FAILED);
     }
 }

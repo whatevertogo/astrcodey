@@ -7,9 +7,12 @@ import {
   assistantVisibleText,
   buildAssistantRunModel,
   buildMessageListItems,
+  collectResolvedWorkbenchViews,
   groupProcessEntries,
   processSummaryTitle,
+  resolveToolWorkbenchView,
   toolActivityFor,
+  workbenchViewFor,
 } from '../../target/frontend-assistant-run/assistantRunModel.js'
 import {
   pendingAskUserHasVisibleBlock,
@@ -445,3 +448,143 @@ const compactingAutoEmptyItems = buildMessageListItems([], new Set(), {
 assert.deepEqual(compactingAutoEmptyItems, [
   { type: 'compacting', id: 'compacting-indicator', manual: false },
 ])
+
+// Generic ToolResult workbenchView contract
+const planActivity = toolActivityFor(
+  tool('plan-1', 'upsertSessionPlan', 'complete', {
+    metadata: {
+      path: '/sessions/s1/extension_data/astrcode-mode/plan/plan.md',
+      operation: 'create',
+      workbenchView: {
+        extensionId: 'astrcode-mode',
+        viewId: 'plan',
+        label: 'Implementation Plan',
+      },
+    },
+  })
+)
+assert.equal(planActivity.label, 'Implementation Plan')
+assert.deepEqual(planActivity.workbenchView, {
+  extensionId: 'astrcode-mode',
+  viewId: 'plan',
+  label: 'Implementation Plan',
+})
+
+const customReportActivity = toolActivityFor(
+  tool('report-1', 'runBench', 'complete', {
+    metadata: {
+      presentation: 'terminal',
+      command: 'bench --all',
+      workbenchView: {
+        extensionId: 'acme-bench',
+        viewId: 'report',
+      },
+    },
+  })
+)
+assert.equal(customReportActivity.kind, 'command')
+assert.deepEqual(customReportActivity.workbenchView, {
+  extensionId: 'acme-bench',
+  viewId: 'report',
+})
+
+assert.equal(workbenchViewFor({ workbenchView: { viewId: 'plan' } }), undefined)
+assert.equal(
+  workbenchViewFor({
+    workbenchView: { extensionId: 'astrcode-mode', viewId: '   ' },
+  }),
+  undefined
+)
+assert.equal(workbenchViewFor({ workbenchView: 'bad' }), undefined)
+
+const mockExtensions = [
+  {
+    extensionId: 'astrcode-mode',
+    enabled: true,
+    loaded: true,
+    declaration: {
+      workbenchViews: [
+        {
+          id: 'plan',
+          title: 'Implementation Plan',
+          icon: 'file-text',
+          placement: 'dock_tab',
+          order: 10,
+        },
+      ],
+    },
+  },
+  {
+    extensionId: 'acme-bench',
+    enabled: true,
+    loaded: true,
+    declaration: {
+      workbenchViews: [
+        {
+          id: 'report',
+          title: 'Benchmark Report',
+          icon: 'code',
+          placement: 'dock_tab',
+          order: 20,
+        },
+      ],
+    },
+  },
+  {
+    extensionId: 'disabled-ext',
+    enabled: false,
+    loaded: true,
+    declaration: {
+      workbenchViews: [{ id: 'view', title: 'Hidden', order: 30 }],
+    },
+  },
+]
+
+assert.equal(
+  resolveToolWorkbenchView(mockExtensions, customReportActivity.workbenchView)
+    ?.label,
+  'Benchmark Report',
+  'missing label must fall back to the declared WorkbenchView title'
+)
+assert.equal(
+  resolveToolWorkbenchView(mockExtensions, {
+    extensionId: 'disabled-ext',
+    viewId: 'view',
+  }),
+  null,
+  'disabled extension workbench views must not resolve'
+)
+assert.equal(
+  resolveToolWorkbenchView(mockExtensions, {
+    extensionId: 'astrcode-mode',
+    viewId: 'unknown',
+  }),
+  null
+)
+
+const planActivityUpdate = toolActivityFor(
+  tool('plan-2', 'upsertSessionPlan', 'complete', {
+    metadata: {
+      workbenchView: {
+        extensionId: 'astrcode-mode',
+        viewId: 'plan',
+        label: 'Updated Plan',
+      },
+    },
+  })
+)
+const collectedViews = collectResolvedWorkbenchViews(
+  [planActivity, customReportActivity, planActivityUpdate],
+  mockExtensions
+)
+assert.deepEqual(
+  collectedViews.map((item) => ({
+    key: `${item.extensionId}:${item.view.id}`,
+    label: item.label,
+  })),
+  [
+    { key: 'astrcode-mode:plan', label: 'Updated Plan' },
+    { key: 'acme-bench:report', label: 'Benchmark Report' },
+  ],
+  'repeated calls to the same workbench view must deduplicate while keeping the latest label'
+)

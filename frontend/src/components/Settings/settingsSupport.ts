@@ -1,5 +1,6 @@
 import type { ThemePreference } from '../../lib/theme'
 import type {
+  ModelLimitSourceDto,
   ThinkingCapabilityDto,
   ThinkingConfigDto,
   UpdateModelOptionsRequest,
@@ -258,6 +259,17 @@ export function formatCompactTokens(
     return `${val}K`
   }
   return String(count)
+}
+
+export function modelLimitSourceTag(source: ModelLimitSourceDto): string {
+  switch (source) {
+    case 'explicit':
+      return ''
+    case 'remote':
+      return '远端'
+    case 'default':
+      return '默认'
+  }
 }
 
 export function profileMonogram(providerKind: string, name: string): string {

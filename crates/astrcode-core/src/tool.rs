@@ -323,10 +323,126 @@ impl ToolResult {
     pub fn presentation(&self) -> Option<ToolPresentation> {
         ToolPresentation::deserialize(self.metadata.get(PRESENTATION_METADATA_KEY)?).ok()
     }
+
+    /// 声明本次结果关联的扩展工作台视图，供 UI 在消息流工具行提供右侧 Dock 直达入口。
+    ///
+    /// 只写入 [`WORKBENCH_VIEW_METADATA_KEY`] 元数据；metadata 不进 LLM prompt，
+    /// 运行时不得据此改变控制流。扩展侧只需指定自己注册过的 `view_id`（与可选 `label`），
+    /// 宿主会在工具执行边界校验并写入归属 `extensionId`。
+    pub fn with_workbench_view(mut self, view: ToolWorkbenchViewRef) -> Self {
+        self.set_workbench_view(view);
+        self
+    }
+
+    /// 原地写入或清除 [`WORKBENCH_VIEW_METADATA_KEY`] 元数据；`view_id` 为空时移除该键。
+    pub fn set_workbench_view(&mut self, view: ToolWorkbenchViewRef) {
+        let view_id = view.view_id.trim();
+        if view_id.is_empty() {
+            self.metadata.remove(WORKBENCH_VIEW_METADATA_KEY);
+            return;
+        }
+        let mut map = serde_json::Map::new();
+        if let Some(extension_id) = view
+            .extension_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            map.insert(
+                "extensionId".to_owned(),
+                serde_json::Value::String(extension_id.to_owned()),
+            );
+        }
+        map.insert(
+            "viewId".to_owned(),
+            serde_json::Value::String(view_id.to_owned()),
+        );
+        if let Some(label) = view
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            map.insert(
+                "label".to_owned(),
+                serde_json::Value::String(label.to_owned()),
+            );
+        }
+        self.metadata.insert(
+            WORKBENCH_VIEW_METADATA_KEY.to_owned(),
+            serde_json::Value::Object(map),
+        );
+    }
+
+    /// 读取结果声明的关联工作台视图；未声明或值非法时返回 `None`。
+    pub fn workbench_view(&self) -> Option<ToolWorkbenchViewRef> {
+        let mut view =
+            ToolWorkbenchViewRef::deserialize(self.metadata.get(WORKBENCH_VIEW_METADATA_KEY)?)
+                .ok()?;
+        let view_id = view.view_id.trim();
+        if view_id.is_empty() {
+            return None;
+        }
+        view.view_id = view_id.to_owned();
+        view.extension_id = view
+            .extension_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        view.label = view
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        Some(view)
+    }
 }
 
 /// `ToolResult.metadata` 中呈现 intent 的键。前端/TUI 按此键拾取 intent。
 pub const PRESENTATION_METADATA_KEY: &str = "presentation";
+
+/// `ToolResult.metadata` 中关联工作台视图的键。前端按此键为消息流工具行提供右侧 Dock 打开入口。
+pub const WORKBENCH_VIEW_METADATA_KEY: &str = "workbenchView";
+
+/// 工具结果关联的扩展工作台视图引用。
+///
+/// 扩展工具只需构造 `ToolWorkbenchViewRef::new(view_id)`（并可选附加 `with_label`）；
+/// `extension_id` 由宿主工具执行边界校验后写入，扩展传入的任意值都会被宿主覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolWorkbenchViewRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<String>,
+    pub view_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl ToolWorkbenchViewRef {
+    pub fn new(view_id: impl Into<String>) -> Self {
+        Self {
+            extension_id: None,
+            view_id: view_id.into(),
+            label: None,
+        }
+    }
+
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        let trimmed = label.trim();
+        self.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    pub fn with_extension_id(mut self, extension_id: impl Into<String>) -> Self {
+        let extension_id = extension_id.into();
+        let trimmed = extension_id.trim();
+        self.extension_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+}
 
 /// 工具结果的呈现 intent。
 ///
@@ -1270,5 +1386,40 @@ mod tests {
             serde_json::json!("future_intent"),
         )]));
         assert_eq!(unknown.presentation(), None);
+    }
+
+    #[test]
+    fn workbench_view_roundtrips_and_rejects_blank_ids() {
+        let result = ToolResult::success("ok").with_workbench_view(
+            ToolWorkbenchViewRef::new("  plan  ")
+                .with_extension_id("  astrcode-mode  ")
+                .with_label("  Implementation Plan  "),
+        );
+        assert_eq!(
+            result.workbench_view(),
+            Some(ToolWorkbenchViewRef {
+                extension_id: Some("astrcode-mode".into()),
+                view_id: "plan".into(),
+                label: Some("Implementation Plan".into()),
+            })
+        );
+        assert_eq!(
+            result.metadata[WORKBENCH_VIEW_METADATA_KEY],
+            serde_json::json!({
+                "extensionId": "astrcode-mode",
+                "viewId": "plan",
+                "label": "Implementation Plan",
+            })
+        );
+
+        let cleared = result.with_workbench_view(ToolWorkbenchViewRef::new("   "));
+        assert_eq!(cleared.workbench_view(), None);
+        assert!(!cleared.metadata.contains_key(WORKBENCH_VIEW_METADATA_KEY));
+
+        let malformed = ToolResult::success("ok").with_metadata(tool_metadata([(
+            WORKBENCH_VIEW_METADATA_KEY,
+            serde_json::json!({ "viewId": "  " }),
+        )]));
+        assert_eq!(malformed.workbench_view(), None);
     }
 }

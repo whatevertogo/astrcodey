@@ -17,7 +17,10 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{DbError, FutureTask, FutureTaskDb, FutureTaskRun};
+use crate::db::{
+    DbError, FutureTask, FutureTaskDb, FutureTaskRun, RUN_STATUS_CANCELLED, RUN_STATUS_COMPLETED,
+    RUN_STATUS_FAILED,
+};
 
 const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_RUNS: usize = 2;
@@ -68,11 +71,13 @@ impl FutureTaskRuntime {
         *self.tasks.write() = Some(tasks.clone());
 
         let runtime = self.clone();
+        let cancellation = tasks.cancellation();
         tasks.spawn("future-tasks-scheduler", async move {
             let mut interval = tokio::time::interval(SCHEDULER_POLL_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    _ = cancellation.cancelled() => break,
                     _ = interval.tick() => {},
                     _ = runtime.wakeup.notified() => {},
                 }
@@ -145,18 +150,30 @@ impl FutureTaskRuntime {
         }
         let db = self.db()?;
         let lookup_id = task_id.to_owned();
+        let record_db = Arc::clone(&db);
         let (task, run) = tokio::task::spawn_blocking(move || {
-            let task = db
+            let task = record_db
                 .get_task(&lookup_id)?
                 .ok_or_else(|| DbError::NotFound(format!("future task `{lookup_id}` not found")))?;
-            let run = db.record_run_started(&task, "manual")?;
+            let run = record_db.record_run_started(&task, "manual")?;
             Ok::<_, DbError>((task, run))
         })
         .await
         .map_err(|err| ExtensionError::Internal(err.to_string()))?
         .map_err(map_db_error)?;
 
-        self.spawn_run(task, run.clone())?;
+        if let Err(error) = self.spawn_run(task, run.clone()) {
+            let message = format!("failed to start run: {error}");
+            let _ = finish_run_async(
+                &db,
+                &run.id,
+                &run.task_id,
+                RUN_STATUS_FAILED,
+                Some(&message),
+            )
+            .await;
+            return Err(error);
+        }
         Ok(run)
     }
 
@@ -185,14 +202,28 @@ impl FutureTaskRuntime {
                 return;
             };
             let task_for_record = task.clone();
+            let record_db = Arc::clone(&db);
             let recorded = tokio::task::spawn_blocking(move || {
-                db.record_run_started(&task_for_record, "schedule")
+                record_db.record_run_started(&task_for_record, "schedule")
             })
             .await;
             match recorded {
                 Ok(Ok(run)) => {
-                    if let Err(error) = self.spawn_run(task, run) {
-                        tracing::warn!(%error, "failed to spawn scheduled future task run");
+                    if let Err(error) = self.spawn_run(task, run.clone()) {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            %error,
+                            "failed to start scheduled future task run"
+                        );
+                        let message = format!("failed to start run: {error}");
+                        let _ = finish_run_async(
+                            &db,
+                            &run.id,
+                            &run.task_id,
+                            RUN_STATUS_FAILED,
+                            Some(&message),
+                        )
+                        .await;
                     }
                 },
                 Ok(Err(error)) => {
@@ -236,13 +267,13 @@ impl FutureTaskRuntime {
 
             let permit = tokio::select! {
                 _ = token.cancelled() => {
-                    let _ = finish_run_async(&db, &run.id, &task.id, "failed", Some("task deleted before execution")).await;
+                    let _ = finish_run_async(&db, &run.id, &task.id, RUN_STATUS_CANCELLED, Some("task deleted before execution")).await;
                     return;
                 }
                 permit = semaphore.acquire_owned() => match permit {
                     Ok(permit) => permit,
                     Err(_) => {
-                        let _ = finish_run_async(&db, &run.id, &task.id, "failed", Some("scheduler closed")).await;
+                        let _ = finish_run_async(&db, &run.id, &task.id, RUN_STATUS_CANCELLED, Some("scheduler closed")).await;
                         return;
                     }
                 }
@@ -254,18 +285,21 @@ impl FutureTaskRuntime {
                     &db,
                     &run.id,
                     &task.id,
-                    "failed",
+                    RUN_STATUS_CANCELLED,
                     Some("task deleted before execution"),
                 )
                 .await;
                 return;
             }
 
+            // The submitted turn cannot be aborted through the session wire, so an in-flight run
+            // is always tracked to its real completion; only pre-execution cancellation is
+            // reported as `cancelled`.
             let result = execute_task_session(&db, &host, &task, &run).await;
             match result {
                 Ok(()) => {
                     if let Err(error) =
-                        finish_run_async(&db, &run.id, &task.id, "completed", None).await
+                        finish_run_async(&db, &run.id, &task.id, RUN_STATUS_COMPLETED, None).await
                     {
                         tracing::warn!(
                             run_id = %run.id,
@@ -281,8 +315,14 @@ impl FutureTaskRuntime {
                         error = %message,
                         "future task run failed"
                     );
-                    let _ =
-                        finish_run_async(&db, &run.id, &task.id, "failed", Some(&message)).await;
+                    let _ = finish_run_async(
+                        &db,
+                        &run.id,
+                        &task.id,
+                        RUN_STATUS_FAILED,
+                        Some(&message),
+                    )
+                    .await;
                 },
             }
         });

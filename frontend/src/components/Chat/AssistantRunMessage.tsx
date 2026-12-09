@@ -11,6 +11,7 @@ import { useWorkspaceStore } from '../../store/workspace'
 import { normalizeWorkspaceRelativePath } from '../../lib/workspacePaths'
 import { Icon } from '../ui/Icon'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
+import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
 import { AssistantMessageContent } from './AssistantMessage'
 import { MarkdownContent, StreamingMarkdown } from './MarkdownContent'
 import ToolCallBlock from './ToolCallBlock'
@@ -21,11 +22,14 @@ import {
   assistantRunCompletedReply,
   assistantRunCopyText,
   buildAssistantRunModel,
+  collectResolvedWorkbenchViews,
   groupProcessEntries,
+  resolveToolWorkbenchView,
   type AssistantLikeBlock,
   type AssistantRunSegment,
   type ProcessEntry,
   type ProcessTimelineNode,
+  type ResolvedToolWorkbenchView,
   type ToolActivity,
   processSummaryTitle,
 } from './assistantRunModel'
@@ -105,9 +109,13 @@ function toolNeedsAttention(block: ToolActivity['block']) {
 function ActivitySummaryContent({
   activity,
   sessionId,
+  resolvedWorkbenchView,
+  onOpenWorkbenchView,
 }: {
   activity: ToolActivity
   sessionId: string | null
+  resolvedWorkbenchView: ResolvedToolWorkbenchView | null
+  onOpenWorkbenchView: () => void
 }) {
   const streaming = activity.block.status === 'running'
   const elapsed = useElapsedSeconds(streaming)
@@ -127,18 +135,58 @@ function ActivitySummaryContent({
     activity.kind === 'command' && streaming
       ? runningElapsedLabel(elapsed, 'en')
       : activity.detail
-  const showLabel = activity.label && activity.label !== activity.toolName
+  const displayLabel =
+    resolvedWorkbenchView?.label ??
+    (activity.label && activity.label !== activity.toolName
+      ? activity.label
+      : '')
 
   return (
     <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12.5px] leading-snug">
       <span className="shrink-0 font-mono text-[12px] text-text-muted">
         {activity.toolName}
       </span>
-      {showFileBadge && activity.fullPath ? (
+      {resolvedWorkbenchView ? (
+        <Icon
+          name={resolveWorkbenchIcon(resolvedWorkbenchView.view.icon)}
+          size={12}
+          className="shrink-0 text-text-muted"
+        />
+      ) : showFileBadge && activity.fullPath ? (
         <FileTypeBadge path={activity.fullPath} />
       ) : null}
-      {showLabel ? (
-        relPath && sessionId ? (
+      {displayLabel ? (
+        resolvedWorkbenchView && sessionId ? (
+          <span
+            role="button"
+            tabIndex={0}
+            className={cn(
+              'inline-flex min-w-0 items-center gap-1 rounded px-0.5 transition-colors hover:bg-surface-muted hover:underline',
+              toolCallHasError(activity.block.status)
+                ? 'text-danger'
+                : 'text-text-secondary group-hover/row:text-text-primary'
+            )}
+            title={`在右侧打开 ${resolvedWorkbenchView.view.title}`}
+            onClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              onOpenWorkbenchView()
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              event.stopPropagation()
+              onOpenWorkbenchView()
+            }}
+          >
+            <span className="truncate">{displayLabel}</span>
+            <Icon
+              name="panel-right"
+              size={11}
+              className="shrink-0 text-text-muted/75 opacity-70 transition-opacity group-hover/row:opacity-100"
+            />
+          </span>
+        ) : relPath && sessionId ? (
           <span
             role="button"
             tabIndex={0}
@@ -175,7 +223,7 @@ function ActivitySummaryContent({
               }
             }}
           >
-            {activity.label}
+            {displayLabel}
           </span>
         ) : (
           <span
@@ -185,9 +233,9 @@ function ActivitySummaryContent({
                 ? 'text-danger'
                 : 'text-text-secondary group-hover/row:text-text-primary'
             )}
-            title={activity.fullPath ?? activity.label}
+            title={activity.fullPath ?? displayLabel}
           >
-            {activity.label}
+            {displayLabel}
           </span>
         )
       ) : null}
@@ -230,12 +278,47 @@ function ActivityToolRow({
   activity: ToolActivity
   sessionId: string | null
 }) {
+  const extensions = useAppStore((s) => s.extensions)
+  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
+  const resolvedWorkbenchView = resolveToolWorkbenchView(
+    extensions,
+    activity.workbenchView
+  )
+  const handleOpenWorkbenchView = () => {
+    if (!sessionId || !resolvedWorkbenchView) return
+    openExtensionDockTab(
+      sessionId,
+      resolvedWorkbenchView.extensionId,
+      resolvedWorkbenchView.view.id,
+      resolvedWorkbenchView.view.title,
+      resolvedWorkbenchView.view.icon
+    )
+  }
+
   return (
     <ToolCallBlock
       block={activity.block}
       sessionId={sessionId}
       summaryContent={
-        <ActivitySummaryContent activity={activity} sessionId={sessionId} />
+        <ActivitySummaryContent
+          activity={activity}
+          sessionId={sessionId}
+          resolvedWorkbenchView={resolvedWorkbenchView}
+          onOpenWorkbenchView={handleOpenWorkbenchView}
+        />
+      }
+      headerAction={
+        resolvedWorkbenchView && sessionId ? (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
+            onClick={handleOpenWorkbenchView}
+            title={`在右侧打开 ${resolvedWorkbenchView.view.title}`}
+          >
+            <Icon name="panel-right" size={11} />
+            <span>在右侧打开</span>
+          </button>
+        ) : null
       }
     />
   )
@@ -302,6 +385,8 @@ function ProcessSummary({
   forceOpen: boolean
 }) {
   const [userOpen, setUserOpen] = useState(false)
+  const extensions = useAppStore((s) => s.extensions)
+  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
   if (entries.length === 0) return null
   const open = forceOpen || userOpen
   const hasError = entries.some(
@@ -314,6 +399,10 @@ function ProcessSummary({
         entry.type === 'tool'
     )
     .map((entry) => entry.activity)
+  const collapsedWorkbenchViews =
+    !open && sessionId
+      ? collectResolvedWorkbenchViews(toolActivities, extensions)
+      : []
   const lastEntry = entries[entries.length - 1]
   const summaryPreview =
     toolActivities.length > 0
@@ -352,6 +441,52 @@ function ProcessSummary({
         <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-text-muted/80 transition-transform duration-150 ease-out group-open:rotate-90">
           <Icon name="chevron-right" size={14} />
         </span>
+        {sessionId && collapsedWorkbenchViews.length > 0
+          ? collapsedWorkbenchViews.map((item) => (
+              <span
+                key={`${item.extensionId}:${item.view.id}`}
+                role="button"
+                tabIndex={0}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[12px] font-normal text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
+                title={`在右侧打开 ${item.view.title}`}
+                onClick={(event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  openExtensionDockTab(
+                    sessionId,
+                    item.extensionId,
+                    item.view.id,
+                    item.view.title,
+                    item.view.icon
+                  )
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  openExtensionDockTab(
+                    sessionId,
+                    item.extensionId,
+                    item.view.id,
+                    item.view.title,
+                    item.view.icon
+                  )
+                }}
+              >
+                <Icon
+                  name={resolveWorkbenchIcon(item.view.icon)}
+                  size={12}
+                  className="shrink-0 text-text-muted"
+                />
+                <span className="max-w-[180px] truncate">{item.label}</span>
+                <Icon
+                  name="panel-right"
+                  size={11}
+                  className="shrink-0 text-text-muted/75"
+                />
+              </span>
+            ))
+          : null}
       </summary>
 
       {open ? (

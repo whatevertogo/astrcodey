@@ -7,6 +7,7 @@ import {
   formatCompactTokens,
   isToggleOnlyThinking,
   matchProviderSpecForProfile,
+  modelLimitSourceTag,
   profileMonogram,
   thinkingFormToRequest,
 } from '../../target/frontend-settings-model-options/settingsSupport.js'
@@ -451,6 +452,12 @@ import {
     catalog
   )
   assert.equal(matched?.id, 'zhipu')
+}
+
+{
+  assert.equal(modelLimitSourceTag('explicit'), '')
+  assert.equal(modelLimitSourceTag('remote'), '远端')
+  assert.equal(modelLimitSourceTag('default'), '默认')
 }
 
 console.log('settings model options thinking tests passed')

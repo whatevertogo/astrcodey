@@ -29,6 +29,7 @@ interface ToolCallBlockProps {
   sessionId: string | null
   defaultOpen?: boolean
   summaryContent: ReactNode
+  headerAction?: ReactNode
 }
 
 function ToolDetails({
@@ -110,6 +111,7 @@ function ToolCallDetailsPanel({
   linkedAgent,
   onOpenChild,
   gatePending,
+  headerAction,
 }: {
   context: ToolRendererContext
   sessionId: string | null
@@ -118,6 +120,7 @@ function ToolCallDetailsPanel({
   linkedAgent?: AgentSessionLink
   onOpenChild: (childSessionId: string) => void
   gatePending: boolean
+  headerAction?: ReactNode
 }) {
   const { block, args } = context
   const [showRaw, setShowRaw] = useState(false)
@@ -137,7 +140,8 @@ function ToolCallDetailsPanel({
     >
       <div className={toolPanelScrollViewport}>
         <div className="space-y-2.5 pb-0.5">
-          <div className="flex items-center justify-end">
+          <div className="flex items-center justify-end gap-1.5">
+            {headerAction}
             <button
               type="button"
               className={cn(
@@ -195,6 +199,7 @@ function ToolCallBlock({
   sessionId,
   defaultOpen = false,
   summaryContent,
+  headerAction,
 }: ToolCallBlockProps) {
   const [isOpen, setIsOpen] = useState(defaultOpen)
   const switchSession = useAppStore((s) => s.switchSession)
@@ -259,6 +264,7 @@ function ToolCallBlock({
           linkedAgent={linkedAgent}
           onOpenChild={(childSessionId) => void switchSession(childSessionId)}
           gatePending={gatePending}
+          headerAction={headerAction}
         />
       ) : null}
     </details>

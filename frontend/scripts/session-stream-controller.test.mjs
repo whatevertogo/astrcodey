@@ -4,7 +4,10 @@ import {
   SessionStreamProtocolError,
 } from '../../target/frontend-session-stream/sessionStreamController.js'
 import { PendingAskUserPoller } from '../../target/frontend-session-stream/pendingAskUserPoller.js'
-import { PendingQueueFlusher } from '../../target/frontend-session-stream/pendingQueue.js'
+import {
+  applyPromptSubmitResponse,
+  PendingQueueFlusher,
+} from '../../target/frontend-session-stream/pendingQueue.js'
 
 function deferred() {
   let resolve
@@ -338,6 +341,79 @@ async function flushMicrotasks() {
   )
   assert.equal(state.transientHint, 'network down')
   assert.deepEqual(revoked, ['blob:2'])
+}
+
+{
+  let state = {
+    activeSessionId: 'session-1',
+    blocks: [],
+    compactSubmitting: false,
+    control: { phase: 'idle', canSubmitPrompt: true, canRequestCompact: true },
+    pendingMessages: [],
+    slashCommands: [],
+    transientHint: null,
+  }
+  const set = (patch) => {
+    const next = typeof patch === 'function' ? patch(state) : patch
+    state = { ...state, ...next }
+  }
+  const followUp = {
+    refreshSessions: async () => undefined,
+    rehydrateSameSession: async () => undefined,
+    switchSession: async () => undefined,
+  }
+
+  await applyPromptSubmitResponse(
+    {
+      kind: 'handled',
+      sessionId: 'session-1',
+      message: 'compact completed; 6 messages removed',
+    },
+    {
+      submittedSessionId: 'session-1',
+      compactCommand: true,
+      slashCommand: true,
+    },
+    () => state,
+    set,
+    followUp
+  )
+  assert.equal(state.transientHint, null)
+
+  await applyPromptSubmitResponse(
+    {
+      kind: 'handled',
+      sessionId: 'session-1',
+      message: 'compact skipped: NothingToCompact',
+    },
+    {
+      submittedSessionId: 'session-1',
+      compactCommand: true,
+      slashCommand: true,
+    },
+    () => state,
+    set,
+    followUp
+  )
+  assert.equal(state.transientHint, '当前对话内容较少，暂无需压缩上下文。')
+
+  state.transientHint = null
+  await applyPromptSubmitResponse(
+    {
+      kind: 'handled',
+      sessionId: 'session-1',
+      message: 'blocked by policy hook',
+    },
+    {
+      submittedSessionId: 'session-1',
+      compactCommand: true,
+      slashCommand: true,
+    },
+    () => state,
+    set,
+    followUp
+  )
+  assert.equal(state.transientHint, 'blocked by policy hook')
 }
 
 console.log('session stream controller contract tests passed')

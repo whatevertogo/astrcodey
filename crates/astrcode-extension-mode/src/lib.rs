@@ -49,6 +49,9 @@ use crate::{
     },
 };
 
+pub(crate) const PLAN_WORKBENCH_VIEW_ID: &str = "plan";
+pub(crate) const PLAN_WORKBENCH_VIEW_TITLE: &str = "Implementation Plan";
+
 pub fn extension() -> Arc<dyn Extension> {
     Arc::new(ModeExtension {
         catalog: Arc::new(builtin_catalog()),
@@ -121,7 +124,7 @@ impl Extension for ModeExtension {
         );
         // 向右侧工作区 Dock 贡献当前会话的 Implementation Plan 视图。
         reg.workbench_view(
-            WorkbenchView::render_spec("plan", "Implementation Plan", "/plan")
+            WorkbenchView::render_spec(PLAN_WORKBENCH_VIEW_ID, PLAN_WORKBENCH_VIEW_TITLE, "/plan")
                 .icon("file-text")
                 .order(10)
                 .placement(WorkbenchPlacement::DockTab),
@@ -365,7 +368,7 @@ fn build_plan_render_spec(
     let Some(state) = state else {
         return json!({
             "type": "box",
-            "title": "Implementation Plan",
+            "title": PLAN_WORKBENCH_VIEW_TITLE,
             "children": [
                 {
                     "type": "text",
@@ -431,7 +434,7 @@ fn build_plan_render_spec(
 
     json!({
         "type": "box",
-        "title": "Implementation Plan",
+        "title": PLAN_WORKBENCH_VIEW_TITLE,
         "children": children
     })
 }

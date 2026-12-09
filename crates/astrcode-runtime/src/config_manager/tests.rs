@@ -422,3 +422,108 @@ async fn committing_extension_generation_notifies_event_bus() {
 
     assert!(runner.shutdown().await.is_empty());
 }
+
+#[tokio::test]
+async fn fetch_profile_remote_models_refreshes_runtime_limits_without_overwriting_explicit_config()
+{
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = socket.read(&mut buf).await.unwrap();
+        let body = r#"{"data":[{"id":"private-big-model","context_window":524288,"max_output_tokens":32768},{"id":"explicit-model","context_window":999999,"max_output_tokens":99999}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+             {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.toml");
+    let config_store: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(config_path.clone()));
+    let mut raw = Config {
+        active_profile: "remote-test".into(),
+        active_model: "private-big-model".into(),
+        profiles: vec![Profile {
+            name: "remote-test".into(),
+            provider_kind: "openai-compatible".into(),
+            wire_format: ProviderWireFormat::OpenAiChatCompletions,
+            auth_scheme: ProviderAuthScheme::Bearer,
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("sk-test".into()),
+            models: vec![
+                ModelConfig {
+                    id: "private-big-model".into(),
+                    max_tokens: None,
+                    context_limit: None,
+                    model_options: None,
+                    thinking_capability: None,
+                },
+                ModelConfig {
+                    id: "explicit-model".into(),
+                    max_tokens: Some(4096),
+                    context_limit: Some(120_000),
+                    model_options: None,
+                    thinking_capability: None,
+                },
+            ],
+            capabilities: ProviderCapabilities::default(),
+        }],
+        ..Config::default()
+    };
+    enable_only_coding(&mut raw);
+    let effective = raw.clone().into_effective().unwrap();
+    assert_eq!(
+        effective.llm.context_limit,
+        astrcode_core::config::defaults::DEFAULT_LLM_CONTEXT_LIMIT
+    );
+
+    let runner = Arc::new(ExtensionRunner::new(Duration::from_secs(1)));
+    let (manager, runtime_services) = ConfigManager::from_loaded_config(
+        config_store,
+        raw,
+        effective,
+        Arc::clone(&runner),
+        temp_dir.path().to_path_buf(),
+        Default::default(),
+    )
+    .unwrap();
+
+    let (_, _, models) = manager
+        .fetch_profile_remote_models("remote-test")
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+
+    // Unconfigured model automatically adopts remote /models limits without writing config.toml.
+    assert!(!config_path.exists());
+    assert_eq!(
+        runtime_services.llm().model_limits().max_input_tokens,
+        524_288
+    );
+    assert_eq!(
+        runtime_services.llm().model_limits().max_output_tokens,
+        32_768
+    );
+    assert_eq!(runtime_services.read_effective().llm.context_limit, 524_288);
+
+    // Explicit model overrides keep priority over remote hints.
+    let (explicit_provider, _) = runtime_services
+        .live_model_resolver()
+        .resolve("remote-test", "explicit-model")
+        .unwrap();
+    assert_eq!(explicit_provider.model_limits().max_input_tokens, 120_000);
+    assert_eq!(explicit_provider.model_limits().max_output_tokens, 4096);
+
+    server.await.unwrap();
+    assert!(runner.shutdown().await.is_empty());
+}

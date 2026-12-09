@@ -2,6 +2,8 @@ import {
   toolCallHasError,
   toolCallIsTerminal,
   type ConversationBlock,
+  type ExtensionStateView,
+  type WorkbenchViewInfo,
 } from '../../services/types'
 import {
   cachedThinkingExtraction,
@@ -58,6 +60,18 @@ export type ActivityKind =
   | 'searched'
   | 'tool'
 
+export interface ToolWorkbenchViewRef {
+  extensionId: string
+  viewId: string
+  label?: string
+}
+
+export interface ResolvedToolWorkbenchView {
+  extensionId: string
+  view: WorkbenchViewInfo
+  label: string
+}
+
 export interface ToolActivity {
   kind: ActivityKind
   toolName: string
@@ -70,6 +84,7 @@ export interface ToolActivity {
   exitStatus?: string
   insertions?: number
   deletions?: number
+  workbenchView?: ToolWorkbenchViewRef
   block: ToolBlock
 }
 
@@ -393,6 +408,60 @@ function kindFromPresentation(
   }
 }
 
+export function workbenchViewFor(
+  meta: Record<string, unknown>
+): ToolWorkbenchViewRef | undefined {
+  const raw = meta.workbenchView
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const extensionId =
+    typeof record.extensionId === 'string' ? record.extensionId.trim() : ''
+  const viewId = typeof record.viewId === 'string' ? record.viewId.trim() : ''
+  if (!extensionId || !viewId) return undefined
+  const label =
+    typeof record.label === 'string' && record.label.trim()
+      ? record.label.trim()
+      : undefined
+  return label ? { extensionId, viewId, label } : { extensionId, viewId }
+}
+
+export function resolveToolWorkbenchView(
+  extensions: readonly ExtensionStateView[],
+  ref: ToolWorkbenchViewRef | undefined
+): ResolvedToolWorkbenchView | null {
+  if (!ref) return null
+  const extension = extensions.find(
+    (entry) =>
+      entry.extensionId === ref.extensionId && entry.enabled && entry.loaded
+  )
+  if (!extension) return null
+  const view = extension.declaration?.workbenchViews?.find(
+    (candidate) => candidate.id === ref.viewId
+  )
+  if (!view) return null
+  return {
+    extensionId: extension.extensionId,
+    view,
+    label: ref.label || view.title,
+  }
+}
+
+export function collectResolvedWorkbenchViews(
+  activities: readonly ToolActivity[],
+  extensions: readonly ExtensionStateView[]
+): ResolvedToolWorkbenchView[] {
+  const byKey = new Map<string, ResolvedToolWorkbenchView>()
+  for (const activity of activities) {
+    const resolved = resolveToolWorkbenchView(
+      extensions,
+      activity.workbenchView
+    )
+    if (!resolved) continue
+    byKey.set(`${resolved.extensionId}:${resolved.view.id}`, resolved)
+  }
+  return [...byKey.values()]
+}
+
 export function toolActivityFor(block: ToolBlock): ToolActivity {
   const args = toolArgs(block)
   const meta = toolMeta(block)
@@ -400,6 +469,7 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
   const toolName = block.name || 'tool'
   const insertions = numberValue(meta, 'insertions')
   const deletions = numberValue(meta, 'deletions')
+  const workbenchView = workbenchViewFor(meta)
 
   if (block.name === 'write') {
     const created = boolValue(meta, 'created')
@@ -480,6 +550,7 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
       label: commandLabel(block),
       detail: durationLabel(meta) || undefined,
       exitStatus: shellExitStatus(meta, block),
+      workbenchView,
       block,
     }
   }
@@ -493,6 +564,7 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
       ...range,
       insertions,
       deletions,
+      workbenchView,
       block,
     }
   }
@@ -503,11 +575,13 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
       toolName,
       label: truncateMiddle(pattern || path || toolName, 72),
       fullPath: path || undefined,
+      workbenchView,
       block,
     }
   }
 
   const fallbackSummary =
+    workbenchView?.label ||
     stringValue(meta, 'intent') ||
     stringValue(args, 'intent') ||
     (path ? filenameFor(path) : '')
@@ -518,6 +592,7 @@ export function toolActivityFor(block: ToolBlock): ToolActivity {
     fullPath: path || undefined,
     detail: durationLabel(meta) || undefined,
     exitStatus: toolCallHasError(block.status) ? 'Failed' : undefined,
+    workbenchView,
     block,
   }
 }

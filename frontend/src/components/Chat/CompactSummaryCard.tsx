@@ -10,10 +10,12 @@ interface CompactSummaryCardProps {
 
 function triggerLabel(trigger: string): string {
   switch (trigger) {
-    case 'manual':
+    case 'manual_command':
       return '手动'
-    case 'auto':
+    case 'auto_threshold':
       return '自动'
+    case 'reactive_prompt_too_long':
+      return '超限补救'
     default:
       return trigger
   }
@@ -66,9 +68,11 @@ function CompactSummaryCard({ block }: CompactSummaryCardProps) {
   const lines = trimmedSummary ? trimmedSummary.split('\n') : []
   const previewText = lines.slice(0, 2).join('\n')
   const hasExpandableDetail = lines.length > 2 || Boolean(block.transcriptPath)
-  const ratio =
-    block.preTokens > 0
-      ? Math.round((block.postTokens / block.preTokens) * 100)
+  const savedPercent =
+    block.preTokens > 0 && block.postTokens < block.preTokens
+      ? Math.round(
+          ((block.preTokens - block.postTokens) / block.preTokens) * 100
+        )
       : null
 
   return (
@@ -92,8 +96,8 @@ function CompactSummaryCard({ block }: CompactSummaryCardProps) {
         <span className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
           {block.preTokens.toLocaleString()} &rarr;{' '}
           {block.postTokens.toLocaleString()} tokens
-          {ratio !== null ? (
-            <span className="text-text-secondary"> ({ratio}%)</span>
+          {savedPercent !== null && savedPercent > 0 ? (
+            <span className="text-text-secondary"> (-{savedPercent}%)</span>
           ) : null}
         </span>
         {hasExpandableDetail ? (

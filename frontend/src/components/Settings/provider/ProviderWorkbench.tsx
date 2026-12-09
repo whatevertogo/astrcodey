@@ -317,6 +317,7 @@ export function ProviderWorkbench({
         ...prev,
         [targetName]: res.models,
       }))
+      await onRefreshConfig()
       onSetFeedback({
         kind: 'success',
         message: `从 ${targetName} 获取到 ${res.models.length} 个可用模型`,
@@ -332,6 +333,7 @@ export function ProviderWorkbench({
   }, [
     activeDraft,
     activeDraftDirty,
+    onRefreshConfig,
     onSetFeedback,
     onSetOperation,
     persistDraft,

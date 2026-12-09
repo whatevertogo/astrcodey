@@ -19,9 +19,9 @@ use std::{
 use astrcode_ai::{RemoteModelInfo, create_provider, fetch_remote_models};
 use astrcode_core::{
     config::{
-        Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ModelSelection,
-        ProviderWireFormat, ResolveError, SessionModelOverride, defaults,
-        resolve_llm_settings_for_profile_model, resolve_profile_connection_api_key,
+        Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ModelLimitHints,
+        ModelSelection, ProviderWireFormat, ResolveError, SessionModelOverride, defaults,
+        resolve_llm_settings_for_profile_model_with_hints, resolve_profile_connection_api_key,
     },
     llm::{
         ConfiguredModelInfo, LlmClientConfig, LlmProvider, ModelProviderResolver, ProviderExtras,
@@ -37,9 +37,88 @@ use astrcode_session::{SessionExtensionPorts, SessionRuntimeServices};
 use futures_util::FutureExt;
 use parking_lot::RwLock;
 use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::runtime_event_bus::RuntimeEventBus;
+
+/// 进程内缓存上游 `/models` 返回的模型上下文/输出上限，不落盘污染 `config.toml`。
+#[derive(Default)]
+struct RemoteModelLimitsCache {
+    by_model: HashMap<SessionModelOverride, ModelLimitHints>,
+    profile_base_urls: HashMap<String, String>,
+}
+
+impl RemoteModelLimitsCache {
+    fn get(&self, profile_name: &str, model_id: &str) -> Option<ModelLimitHints> {
+        self.by_model
+            .get(&SessionModelOverride {
+                profile_name: profile_name.to_owned(),
+                model_id: model_id.to_owned(),
+            })
+            .copied()
+    }
+
+    fn is_probed_at(&self, profile_name: &str, base_url: &str) -> bool {
+        self.profile_base_urls
+            .get(profile_name)
+            .is_some_and(|cached| cached == base_url.trim())
+    }
+
+    /// 替换指定 profile 的远端模型限制缓存；返回实际模型限制是否发生变化。
+    fn record_profile_models(
+        &mut self,
+        profile_name: &str,
+        base_url: &str,
+        models: &[RemoteModelInfo],
+    ) -> bool {
+        let mut previous = HashMap::new();
+        self.by_model.retain(|key, value| {
+            if key.profile_name == profile_name {
+                previous.insert(key.model_id.clone(), *value);
+                false
+            } else {
+                true
+            }
+        });
+
+        let mut next = HashMap::new();
+        for model in models {
+            let hints = ModelLimitHints {
+                context_limit: model.context_limit.filter(|&v| v > 0),
+                max_tokens: model.max_tokens.filter(|&v| v > 0),
+            };
+            if hints.is_empty() {
+                continue;
+            }
+            next.insert(model.id.clone(), hints);
+            self.by_model.insert(
+                SessionModelOverride {
+                    profile_name: profile_name.to_owned(),
+                    model_id: model.id.clone(),
+                },
+                hints,
+            );
+        }
+        self.profile_base_urls
+            .insert(profile_name.to_owned(), base_url.trim().to_owned());
+        previous != next
+    }
+
+    /// 清理已删除或 `base_url` 已变更的 profile 的陈旧缓存。
+    fn prune_stale_profiles(&mut self, config: &Config) {
+        let active_urls: HashMap<&str, &str> = config
+            .profiles
+            .iter()
+            .map(|p| (p.name.as_str(), p.base_url.trim()))
+            .collect();
+        self.profile_base_urls.retain(|name, cached_url| {
+            active_urls.get(name.as_str()) == Some(&cached_url.as_str())
+        });
+        self.by_model
+            .retain(|key, _| self.profile_base_urls.contains_key(&key.profile_name));
+    }
+}
 
 pub struct ConfigManager {
     config_store: Arc<dyn ConfigStore>,
@@ -53,6 +132,10 @@ pub struct ConfigManager {
     runtime_services: Arc<SessionRuntimeServices>,
     /// 弱引用事件总线，避免与 ServerRuntime/SessionManager 形成引用环。
     event_bus: Arc<RwLock<Weak<RuntimeEventBus>>>,
+    //TODO: 放在更好的位置，避免 ConfigManager 过度膨胀
+    remote_model_limits: Arc<RwLock<RemoteModelLimitsCache>>,
+    /// 运行时停机令牌；仅在非测试引导路径绑定，用于托管后台远端 `/models` 发现任务生命周期。
+    remote_refresh_shutdown: Arc<RwLock<Option<CancellationToken>>>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
     transactions: ConfigTransactionTasks,
 }
@@ -175,6 +258,7 @@ struct GenerationProviderPool {
     raw: Arc<Config>,
     effective: EffectiveConfig,
     default_llm: Arc<dyn LlmProvider>,
+    remote_limits: Arc<RwLock<RemoteModelLimitsCache>>,
     cache: parking_lot::Mutex<HashMap<SessionModelOverride, ResolvedModelEntry>>,
 }
 
@@ -183,11 +267,13 @@ impl GenerationProviderPool {
         raw: Arc<Config>,
         effective: EffectiveConfig,
         default_llm: Arc<dyn LlmProvider>,
+        remote_limits: Arc<RwLock<RemoteModelLimitsCache>>,
     ) -> Self {
         Self {
             raw,
             effective,
             default_llm,
+            remote_limits,
             cache: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -241,11 +327,13 @@ impl ModelProviderResolver for GenerationProviderPool {
             return Ok(cached);
         }
 
-        let settings = resolve_llm_settings_for_profile_model(
+        let remote_hints = self.remote_limits.read().get(&target_profile, model_id);
+        let settings = resolve_llm_settings_for_profile_model_with_hints(
             &self.raw.profiles,
             &target_profile,
             model_id,
             &self.raw.runtime,
+            remote_hints,
         )
         .map_err(|error| error.to_string())?;
         let provider =
@@ -378,10 +466,12 @@ impl ConfigManager {
     ) -> Result<(Self, Arc<SessionRuntimeServices>), astrcode_core::llm::LlmError> {
         let llm = build_provider_from_settings(&effective.llm)?;
         let raw_config = Arc::new(raw_config);
+        let remote_model_limits = Arc::new(RwLock::new(RemoteModelLimitsCache::default()));
         let pool = Arc::new(GenerationProviderPool::new(
             Arc::clone(&raw_config),
             effective.clone(),
             Arc::clone(&llm),
+            Arc::clone(&remote_model_limits),
         ));
         let runtime_services = Arc::new(SessionRuntimeServices::new_with_resolver(
             llm,
@@ -397,6 +487,8 @@ impl ConfigManager {
             transport_profile,
             runtime_services: Arc::clone(&runtime_services),
             event_bus: Arc::new(RwLock::new(Weak::new())),
+            remote_model_limits,
+            remote_refresh_shutdown: Arc::new(RwLock::new(None)),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             transactions: ConfigTransactionTasks::default(),
         };
@@ -420,6 +512,8 @@ impl ConfigManager {
             transport_profile: TransportProfile::default(),
             runtime_services,
             event_bus: Arc::new(RwLock::new(Weak::new())),
+            remote_model_limits: Arc::new(RwLock::new(RemoteModelLimitsCache::default())),
+            remote_refresh_shutdown: Arc::new(RwLock::new(None)),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             transactions: ConfigTransactionTasks::default(),
         }
@@ -427,6 +521,25 @@ impl ConfigManager {
 
     pub(crate) fn bind_event_bus(&self, event_bus: &Arc<RuntimeEventBus>) {
         *self.event_bus.write() = Arc::downgrade(event_bus);
+    }
+
+    /// 绑定运行时停机令牌，并在后台异步从上游 `/models` 拉取未显式配置限制的 profile 模型元数据。
+    pub(crate) fn enable_remote_model_limit_discovery(
+        self: &Arc<Self>,
+        shutdown_token: CancellationToken,
+    ) {
+        *self.remote_refresh_shutdown.write() = Some(shutdown_token);
+        self.spawn_remote_model_limit_refresh(false);
+    }
+
+    /// 对新增或 `base_url` 发生变更且存在未配置限制模型的 profile 异步拉取一次 `/models`。
+    pub fn refresh_unprobed_remote_model_limits(self: &Arc<Self>) {
+        self.spawn_remote_model_limit_refresh(true);
+    }
+
+    /// 查询进程内已缓存的远端 `/models` 模型限制提示。
+    pub fn remote_limits_for(&self, profile_name: &str, model_id: &str) -> Option<ModelLimitHints> {
+        self.remote_model_limits.read().get(profile_name, model_id)
     }
 
     pub fn read_effective(&self) -> Arc<EffectiveConfig> {
@@ -499,17 +612,20 @@ impl ConfigManager {
         model_id: &str,
     ) -> Result<Arc<dyn LlmProvider>, String> {
         let raw = self.raw_config_snapshot();
-        let settings = resolve_llm_settings_for_profile_model(
+        let remote_hints = self.remote_limits_for(profile_name, model_id);
+        let settings = resolve_llm_settings_for_profile_model_with_hints(
             &raw.profiles,
             profile_name,
             model_id,
             &raw.runtime,
+            remote_hints,
         )
         .map_err(|error| error.to_string())?;
         build_provider_from_settings(&settings).map_err(|error| error.to_string())
     }
 
-    /// 按指定 profile 的 `base_url` 与解析后的鉴权配置向上游拉取可用模型目录。
+    /// 按指定 profile 的 `base_url` 与解析后的鉴权配置向上游拉取可用模型目录，
+    /// 并同步更新进程内远端模型限制缓存与运行时 provider。
     pub async fn fetch_profile_remote_models(
         &self,
         profile_name: &str,
@@ -520,7 +636,8 @@ impl ConfigManager {
             .iter()
             .find(|candidate| candidate.name == profile_name)
             .ok_or_else(|| format!("Profile {profile_name:?} not found"))?;
-        if profile.base_url.trim().is_empty() {
+        let base_url = profile.base_url.clone();
+        if base_url.trim().is_empty() {
             return Err(format!(
                 "Profile {profile_name:?} has no baseUrl configured"
             ));
@@ -528,7 +645,7 @@ impl ConfigManager {
         let api_key = resolve_profile_connection_api_key(profile, &raw.runtime)
             .map_err(|error| error.to_string())?;
         let client_config = LlmClientConfig {
-            base_url: profile.base_url.clone(),
+            base_url: base_url.clone(),
             api_key,
             auth_scheme: profile.auth_scheme,
             connect_timeout_secs: raw
@@ -554,10 +671,123 @@ impl ConfigManager {
             thinking_capability: None,
             thinking_configured: false,
         };
-        let models = fetch_remote_models(profile.wire_format, &client_config)
+        let provider_kind = profile.provider_kind.clone();
+        let wire_format = profile.wire_format;
+        let models = fetch_remote_models(wire_format, &client_config)
             .await
             .map_err(|error| error.to_string())?;
-        Ok((profile.provider_kind.clone(), profile.wire_format, models))
+        let limits_changed = self.remote_model_limits.write().record_profile_models(
+            profile_name,
+            &base_url,
+            &models,
+        );
+        if limits_changed {
+            self.refresh_runtime_providers_from_remote_limits().await;
+        }
+        Ok((provider_kind, wire_format, models))
+    }
+
+    async fn refresh_runtime_providers_from_remote_limits(&self) {
+        let _update = self.update_lock.lock().await;
+        let raw = self.raw_config_snapshot();
+        let remote_hints = self.remote_limits_for(&raw.active_profile, &raw.active_model);
+        let effective = match raw.effective_from_with_limits(remote_hints) {
+            Ok(effective) => effective,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "skipped refreshing runtime providers after remote model limit discovery"
+                );
+                return;
+            },
+        };
+        let llm = match build_provider_from_settings(&effective.llm) {
+            Ok(llm) => llm,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to rebuild LLM provider after remote model limit discovery"
+                );
+                return;
+            },
+        };
+        let pool = Arc::new(GenerationProviderPool::new(
+            Arc::clone(&raw),
+            effective.clone(),
+            Arc::clone(&llm),
+            Arc::clone(&self.remote_model_limits),
+        ));
+        self.runtime_services
+            .publish_runtime_providers_preserving_extension(effective, llm, pool);
+    }
+
+    fn spawn_remote_model_limit_refresh(self: &Arc<Self>, only_unprobed: bool) {
+        let Some(shutdown) = self.remote_refresh_shutdown.read().clone() else {
+            return;
+        };
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let raw = self.raw_config_snapshot();
+        let profile_names: Vec<String> = {
+            let cache = self.remote_model_limits.read();
+            raw.profiles
+                .iter()
+                .filter(|profile| {
+                    !profile.base_url.trim().is_empty()
+                        && profile
+                            .models
+                            .iter()
+                            .any(|m| m.context_limit.is_none() || m.max_tokens.is_none())
+                        && (!only_unprobed || !cache.is_probed_at(&profile.name, &profile.base_url))
+                })
+                .map(|profile| profile.name.clone())
+                .collect()
+        };
+        if profile_names.is_empty() {
+            return;
+        }
+
+        let manager = Arc::downgrade(self);
+        tokio::spawn(
+            async move {
+                for profile_name in profile_names {
+                    let Some(manager) = manager.upgrade() else {
+                        return;
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => {
+                            tracing::debug!("cancelled remote model limit discovery on shutdown");
+                            return;
+                        },
+                        result = manager.fetch_profile_remote_models(&profile_name) => result,
+                    };
+                    match outcome {
+                        Ok((_, _, models)) => {
+                            let with_limits = models
+                                .iter()
+                                .filter(|m| m.context_limit.is_some() || m.max_tokens.is_some())
+                                .count();
+                            tracing::debug!(
+                                profile = %profile_name,
+                                total_models = models.len(),
+                                models_with_limits = with_limits,
+                                "refreshed remote model limits from upstream /models"
+                            );
+                        },
+                        Err(error) => {
+                            tracing::debug!(
+                                profile = %profile_name,
+                                error = %error,
+                                "remote /models limit discovery unavailable; keeping local fallback"
+                            );
+                        },
+                    }
+                }
+            }
+            .instrument(tracing::info_span!("config.remote_model_limits")),
+        );
     }
 
     pub fn config_store(&self) -> &Arc<dyn ConfigStore> {
@@ -589,7 +819,7 @@ impl ConfigManager {
         let (candidate, result) = update(candidate)
             .await
             .map_err(ConfigUpdateError::Mutation)?;
-        let prepared = Self::prepare(candidate)?;
+        let prepared = self.prepare(candidate)?;
         let publication =
             self.start_publication_transaction(update_guard, prepared, ConfigPersistence::Save);
         Self::await_publication(publication).await?;
@@ -606,6 +836,7 @@ impl ConfigManager {
         let raw_config = Arc::clone(&self.raw_config);
         let runtime_services = Arc::clone(&self.runtime_services);
         let event_bus = self.event_bus.read().clone();
+        let remote_model_limits = Arc::clone(&self.remote_model_limits);
         let extension_runner = Arc::clone(&self.extension_runner);
         let extension_working_dir = self.extension_working_dir.clone();
         let transport_profile = self.transport_profile.clone();
@@ -644,6 +875,7 @@ impl ConfigManager {
                         Self::publish_to(
                             &raw_config,
                             &runtime_services,
+                            &remote_model_limits,
                             prepared,
                             extension_generation,
                         );
@@ -716,7 +948,7 @@ impl ConfigManager {
     }
 
     pub async fn apply_loaded_config(&self, config: Config) -> Result<(), PreparedConfigError> {
-        self.publish_already_persisted(|_| Self::prepare(config))
+        self.publish_already_persisted(|this| this.prepare(config))
             .await
     }
 
@@ -734,7 +966,7 @@ impl ConfigManager {
     }
 
     pub(crate) async fn reload_extensions(&self) -> Result<(), PreparedConfigError> {
-        self.publish_already_persisted(|this| Self::prepare((*this.raw_config_snapshot()).clone()))
+        self.publish_already_persisted(|this| this.prepare((*this.raw_config_snapshot()).clone()))
             .await
     }
 
@@ -767,9 +999,18 @@ impl ConfigManager {
         .map_err(|errors| ConfigPublicationError::ExtensionCandidate(errors.join("; ")))
     }
 
-    fn prepare<E>(config: Config) -> Result<PreparedConfig, ConfigUpdateError<E>> {
+    fn prepare<E>(&self, config: Config) -> Result<PreparedConfig, ConfigUpdateError<E>> {
+        let remote_hints = {
+            let cache = self.remote_model_limits.read();
+            config
+                .profiles
+                .iter()
+                .find(|p| p.name == config.active_profile)
+                .filter(|p| cache.is_probed_at(&p.name, &p.base_url))
+                .and_then(|_| cache.get(&config.active_profile, &config.active_model))
+        };
         let effective = config
-            .effective_from()
+            .effective_from_with_limits(remote_hints)
             .map_err(ConfigUpdateError::Resolve)?;
         let llm =
             build_provider_from_settings(&effective.llm).map_err(ConfigUpdateError::Provider)?;
@@ -783,14 +1024,19 @@ impl ConfigManager {
     fn publish_to(
         raw_config: &RwLock<Arc<Config>>,
         runtime_services: &SessionRuntimeServices,
+        remote_model_limits: &Arc<RwLock<RemoteModelLimitsCache>>,
         prepared: PreparedConfig,
         extension_generation: u64,
     ) {
+        remote_model_limits
+            .write()
+            .prune_stale_profiles(&prepared.raw);
         let raw = Arc::new(prepared.raw);
         let pool = Arc::new(GenerationProviderPool::new(
             Arc::clone(&raw),
             prepared.effective.clone(),
             Arc::clone(&prepared.llm),
+            Arc::clone(remote_model_limits),
         ));
         runtime_services.publish_runtime_generation_for_extension_with_resolver(
             prepared.effective,

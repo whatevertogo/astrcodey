@@ -1082,6 +1082,26 @@ pub struct ModelOptionsDto {
     pub thinking: Option<ThinkingConfigDto>,
 }
 
+/// 单项模型限制（上下文窗口 / 最大输出）的生效来源。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLimitSourceDto {
+    Explicit,
+    Remote,
+    Default,
+}
+
+impl From<astrcode_core::config::ModelLimitSource> for ModelLimitSourceDto {
+    fn from(source: astrcode_core::config::ModelLimitSource) -> Self {
+        match source {
+            astrcode_core::config::ModelLimitSource::Explicit => Self::Explicit,
+            astrcode_core::config::ModelLimitSource::Remote => Self::Remote,
+            astrcode_core::config::ModelLimitSource::Default => Self::Default,
+        }
+    }
+}
+
 /// Profile 中的模型信息。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1092,6 +1112,12 @@ pub struct ModelDto {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_limit: Option<usize>,
+    /// 当前实际生效的最大输出 token（按显式 > 远端 /models > 全局默认解析）。
+    pub effective_max_tokens: u32,
+    pub max_tokens_source: ModelLimitSourceDto,
+    /// 当前实际生效的上下文窗口上限（按显式 > 远端 /models > 全局默认解析）。
+    pub effective_context_limit: usize,
+    pub context_limit_source: ModelLimitSourceDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_options: Option<ModelOptionsDto>,
     /// 当前模型已解析的 thinking 能力（显式覆盖优先，其次内置查找）。
@@ -1165,6 +1191,10 @@ pub struct RemoteModelDto {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_capability: Option<ThinkingCapabilityDto>,
 }

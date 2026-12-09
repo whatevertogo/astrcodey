@@ -243,7 +243,11 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
         tracing::warn!(%error, "failed to replay durable custom events");
     }
 
-    // 8. 返回运行时容器。
+    // 8. 返回运行时容器（非测试引导路径在后台按停机令牌拉取上游 `/models` 限制，不阻塞启动）。
+    let shutdown_token = tokio_util::sync::CancellationToken::new();
+    if opts.config_path.is_none() {
+        config_manager.enable_remote_model_limit_discovery(shutdown_token.child_token());
+    }
     Ok(ServerRuntime {
         event_store,
         config_manager,
@@ -253,7 +257,7 @@ pub async fn bootstrap_with(opts: BootstrapOptions) -> Result<ServerRuntime, Boo
         runtime_services,
         transport_profile: opts.transport_profile,
         startup_working_dir: cwd,
-        shutdown_token: tokio_util::sync::CancellationToken::new(),
+        shutdown_token,
     })
 }
 

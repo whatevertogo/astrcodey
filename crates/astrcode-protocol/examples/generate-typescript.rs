@@ -156,6 +156,7 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ProviderSpecCapabilitiesDto,
         RemoveProfileRequest,
         RemoveProfileResponseDto,
+        ModelLimitSourceDto,
         ModelOptionsDto,
         ModelDto,
         ThinkingConfigDto,

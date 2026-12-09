@@ -497,6 +497,21 @@
     return '待调度';
   }
 
+  function runStatusLabel(status) {
+    if (status === 'completed') return '已完成';
+    if (status === 'failed') return '失败';
+    if (status === 'running') return '运行中';
+    if (status === 'cancelled') return '已取消';
+    return status || '';
+  }
+
+  function runStatusBadgeVariant(status) {
+    if (status === 'completed') return 'success';
+    if (status === 'failed') return 'danger';
+    if (status === 'cancelled') return 'warning';
+    return 'accent';
+  }
+
   function lastRunTooltip(task) {
     var parts = [];
     if (task.lastRunAt) {
@@ -507,7 +522,9 @@
             ? '失败'
             : task.lastStatus === 'running'
               ? '运行中'
-              : task.lastStatus || '';
+              : task.lastStatus === 'cancelled'
+                ? '已取消'
+                : task.lastStatus || '';
       parts.push('上次执行：' + formatTimestamp(task.lastRunAt) + (statusText ? '（' + statusText + '）' : ''));
     } else {
       parts.push('尚未执行过');
@@ -765,6 +782,8 @@
       statusBadge = ui.badge('执行中', 'accent', true, true);
     } else if (task.lastStatus === 'failed') {
       statusBadge = ui.badge('上次失败', 'danger');
+    } else if (task.lastStatus === 'cancelled') {
+      statusBadge = ui.badge('上次取消', 'warning');
     }
 
     var menuBtn = ui.el(
@@ -1072,16 +1091,8 @@
     }
 
     var cards = state.runs.map(function (run) {
-      var badgeVariant =
-        run.status === 'completed' ? 'success' : run.status === 'failed' ? 'danger' : 'accent';
-      var statusLabel =
-        run.status === 'completed'
-          ? '已完成'
-          : run.status === 'failed'
-            ? '失败'
-            : run.status === 'running'
-              ? '运行中'
-              : run.status;
+      var badgeVariant = runStatusBadgeVariant(run.status);
+      var statusLabel = runStatusLabel(run.status);
       var triggerLabel = run.trigger === 'manual' ? '手动触发' : '定时触发';
 
       var openBtn = run.sessionId

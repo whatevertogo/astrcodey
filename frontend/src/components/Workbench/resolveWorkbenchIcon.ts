@@ -20,6 +20,7 @@ const SUPPORTED_WORKBENCH_ICONS: Readonly<Record<string, IconName>> = {
   clock: 'clock',
   code: 'code',
   diff: 'diff',
+  'file-text': 'file-text',
 }
 
 export function resolveWorkbenchIcon(icon?: string | null): IconName {

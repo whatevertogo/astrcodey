@@ -2,11 +2,14 @@
 
 use std::path::Path;
 
-use astrcode_extension_sdk::tool::{ToolDefinition, ToolOrigin, ToolResult, tool_metadata};
+use astrcode_extension_sdk::tool::{
+    ToolDefinition, ToolOrigin, ToolResult, ToolWorkbenchViewRef, tool_metadata,
+};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    PLAN_WORKBENCH_VIEW_ID, PLAN_WORKBENCH_VIEW_TITLE,
     catalog::{ModeCatalog, ModeId, validate_transition},
     prompts, store,
 };
@@ -292,6 +295,9 @@ pub(crate) async fn handle_upsert_plan(
             ("operation", json!(operation)),
             ("planContent", json!(args.content)),
         ]),
+    )
+    .with_workbench_view(
+        ToolWorkbenchViewRef::new(PLAN_WORKBENCH_VIEW_ID).with_label(PLAN_WORKBENCH_VIEW_TITLE),
     ))
 }
 
@@ -373,6 +379,14 @@ mod tests {
 
         assert!(!result.is_error);
         assert!(result.content.contains("created"));
+        assert_eq!(
+            result.workbench_view(),
+            Some(ToolWorkbenchViewRef {
+                extension_id: None,
+                view_id: PLAN_WORKBENCH_VIEW_ID.into(),
+                label: Some(PLAN_WORKBENCH_VIEW_TITLE.into()),
+            })
+        );
         assert!(store::load_plan(&plan_dir).unwrap().is_some());
     }
 
@@ -392,6 +406,7 @@ mod tests {
 
         assert!(result.is_error);
         assert!(result.content.contains("only available in plan mode"));
+        assert_eq!(result.workbench_view(), None);
     }
 
     #[tokio::test]
