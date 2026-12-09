@@ -37,7 +37,7 @@ use crate::{
         AvailableModelsSnapshot, CommandInvocation, CommandList, HOST_SESSION_COMMAND_PRIORITY,
         HandlerError, InteractiveCommandSurface, KeybindingSummary, ParsedSlashCommand,
         PromptSubmission, SessionCommandEntry, SessionCommandSource, SlashCommandSummary,
-        StatusItemSummary, TrackedPromptSubmission, parse_slash_command,
+        TrackedPromptSubmission, parse_slash_command,
     },
     turn_scheduler::{DeliveryOutcome, InputDelivery, TurnScheduler},
 };
@@ -407,14 +407,6 @@ impl SessionCommandService {
                     arguments: binding.arguments,
                 })
                 .collect(),
-            status_items: list
-                .status_items
-                .into_iter()
-                .map(|item| StatusItemSummary {
-                    id: item.id,
-                    text: item.text,
-                })
-                .collect(),
         }
     }
 
@@ -739,22 +731,12 @@ impl SessionCommandService {
                     .invoke_resolved_command_typed(&resolved, &command.arguments, &context)
                     .await
                 {
-                    Ok(ExtensionCommandResult::Display {
-                        content,
-                        is_error,
-                        status_update,
-                    }) => {
-                        if let Some(update) = status_update {
-                            self.event_bus()
-                                .send_status_item_update(update.id, update.text);
-                        }
-                        if !content.trim().is_empty() || is_error {
-                            self.event_bus().send_extension_command_result(
-                                command.name,
-                                content.clone(),
-                                is_error,
-                            );
-                        }
+                    Ok(ExtensionCommandResult::Display { content, is_error }) => {
+                        self.event_bus().send_extension_command_result(
+                            command.name,
+                            content.clone(),
+                            is_error,
+                        );
                         Ok(CommandDispatch::Completed(CommandInvocation::Display {
                             content,
                             is_error,
@@ -966,7 +948,6 @@ impl SessionCommandService {
         CommandList {
             commands,
             keybindings: extension_surface.ui.keybindings,
-            status_items: extension_surface.ui.status_items,
         }
     }
 

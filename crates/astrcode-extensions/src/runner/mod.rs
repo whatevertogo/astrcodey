@@ -122,11 +122,10 @@ pub(crate) struct ExtensionView {
     call_context_factory: ExtensionCallContextFactory,
 }
 
-/// Keybinding and status declarations captured from one stable runtime generation.
+/// Keybinding declarations captured from one stable runtime generation.
 #[derive(Clone)]
 pub struct ExtensionUiContributions {
     pub keybindings: Vec<Keybinding>,
-    pub status_items: Vec<StatusItem>,
 }
 
 #[derive(Debug, thiserror::Error)]

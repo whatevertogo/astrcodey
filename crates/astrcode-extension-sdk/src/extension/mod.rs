@@ -62,8 +62,8 @@ pub use hooks::{
     ProviderRequestEffect, ProviderRequestErrorContext, ProviderRequestErrorEffect,
     ProviderRequestErrorHandler, ProviderRequestErrorOptions, ProviderRequestErrorPayload,
     ProviderRequestErrorRegistration, ProviderRequestId, ProviderSettlementContext,
-    ProviderSettlementPayload, SlashCommand, StatusItemUpdatePayload, ToolDiscovery,
-    ToolDiscoveryContext, ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
+    ProviderSettlementPayload, SlashCommand, ToolDiscovery, ToolDiscoveryContext,
+    ToolDiscoveryHandler, ToolHandler, ToolHookRegistration, ToolHookTarget,
     ToolInputTransformHandler, ToolInputTransformResult, ToolUseRegistration,
     UserMessageEnvelopeContext, UserMessageEnvelopeHandler, UserMessageEnvelopePayload,
     UserMessageEnvelopeRegistration, UserMessageEnvelopeResult,
@@ -78,7 +78,7 @@ pub use package_manifest::{ExtensionPackageManifest, ExtensionPackageProtocol};
 pub use paths::{ExtensionPathError, ExtensionPaths};
 pub use registrar::{
     CustomEventRegistration, ExtensionRegistrations, Keybinding, Registrar, RegistrationError,
-    StatusItem, ToolRegistration,
+    ToolRegistration,
 };
 pub use runtime::{
     ExtensionCapability, ExtensionConfig, ExtensionConfigError, ExtensionStopContext,

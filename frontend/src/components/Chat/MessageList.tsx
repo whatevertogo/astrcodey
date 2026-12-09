@@ -15,7 +15,7 @@ import AssistantRunMessage from './AssistantRunMessage'
 import UserMessage from './UserMessage'
 import ErrorBlock from './ErrorBlock'
 import SystemNote from './SystemNote'
-import CompactSummaryCard from './CompactSummaryCard'
+import CompactSummaryCard, { CompactingNotice } from './CompactSummaryCard'
 import RecapBlock from './RecapBlock'
 import {
   buildMessageListItems,
@@ -26,6 +26,8 @@ import { Icon } from '../ui/Icon'
 interface MessageListProps {
   blocks: ConversationBlock[]
   sessionId: string | null
+  isCompacting: boolean
+  manualCompact: boolean
   hasOlderHistory: boolean
   historyLoading: boolean
   detachedFromLatest: boolean
@@ -47,6 +49,9 @@ function sameBlockReferences<T>(left: T[] | null, right: T[] | null) {
 function sameRenderedItem(left: MessageListItem, right: MessageListItem) {
   if (left.type !== right.type || left.id !== right.id) return false
   if (left.type === 'forkRow') return true
+  if (left.type === 'compacting' && right.type === 'compacting') {
+    return left.manual === right.manual
+  }
   if (left.type === 'block' && right.type === 'block') {
     return left.block === right.block
   }
@@ -98,6 +103,8 @@ const BlockRenderer = memo(
           />
         ) : item.type === 'forkRow' ? (
           <ForkRow sessionId={sessionId} />
+        ) : item.type === 'compacting' ? (
+          <CompactingNotice manual={item.manual} />
         ) : item.block.kind === 'user' ? (
           <UserMessage block={item.block} />
         ) : item.block.kind === 'error' ? (
@@ -124,6 +131,8 @@ const LOAD_OLDER_THRESHOLD_PX = 120
 export default function MessageList({
   blocks,
   sessionId,
+  isCompacting,
+  manualCompact,
   hasOlderHistory,
   historyLoading,
   detachedFromLatest,
@@ -145,8 +154,12 @@ export default function MessageList({
     [historyPageBlockIds]
   )
   const allItems = useMemo(
-    () => buildMessageListItems(blocks, assistantRunBreaks),
-    [assistantRunBreaks, blocks]
+    () =>
+      buildMessageListItems(blocks, assistantRunBreaks, {
+        isCompacting,
+        manualCompact,
+      }),
+    [assistantRunBreaks, blocks, isCompacting, manualCompact]
   )
   const getItemKey = useCallback(
     (index: number) => allItems[index]?.id ?? index,
@@ -248,7 +261,7 @@ export default function MessageList({
         onScroll={handleScroll}
         className="h-full w-full overflow-x-hidden overflow-y-auto overscroll-contain bg-panel-bg px-[var(--layout-page-padding-x)] [scrollbar-gutter:stable_both-edges]"
       >
-        {blocks.length === 0 && (
+        {allItems.length === 0 && (
           <div className="flex min-h-full items-center justify-center">
             <div
               className={cn(
@@ -272,7 +285,7 @@ export default function MessageList({
           </div>
         )}
 
-        {blocks.length > 0 && (
+        {allItems.length > 0 && (
           <div
             className="relative w-full"
             style={{
@@ -307,7 +320,7 @@ export default function MessageList({
         )}
       </div>
 
-      {(showJumpToLatest || detachedFromLatest) && blocks.length > 0 && (
+      {(showJumpToLatest || detachedFromLatest) && allItems.length > 0 && (
         <button
           type="button"
           className="absolute bottom-4 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-surface/95 px-3 py-1.5 text-[12px] font-medium text-text-secondary shadow-surface-lg backdrop-blur transition-colors hover:bg-surface-muted hover:text-text-primary"

@@ -13,10 +13,7 @@ use astrcode_core::{
     transport::{TransportFeature, TransportProfile},
 };
 use astrcode_extension_sdk::{
-    builder::{
-        command, command_handler, http_handler, keybinding, manifest, status_item, tool,
-        tool_handler,
-    },
+    builder::{command, command_handler, http_handler, keybinding, manifest, tool, tool_handler},
     extension::{
         Extension, ExtensionCapability, ExtensionCommandResult, ExtensionError,
         ExtensionHttpMethod, ExtensionHttpRequest, ExtensionHttpResponse, ExtensionHttpRoute,
@@ -192,7 +189,6 @@ impl Extension for CatalogExtension {
             command_handler(|_| async { Ok(ExtensionCommandResult::handled("ok")) }),
         );
         reg.keybinding(keybinding(format!("test+{}", self.id), self.tool_name).build());
-        reg.status_item(status_item(self.id, self.tool_name).build());
         let tool_name = self.tool_name;
         reg.http_route(
             ExtensionHttpRoute::public(ExtensionHttpMethod::Get, format!("/catalog/{}", self.id)),
@@ -697,16 +693,8 @@ async fn sync_sources_publishes_reload_batches_as_one_coherent_generation() {
         .map(|binding| binding.command.as_str())
         .collect::<Vec<_>>();
     keybinding_commands.sort_unstable();
-    let mut status_text = surface
-        .ui
-        .status_items
-        .iter()
-        .map(|item| item.text.as_str())
-        .collect::<Vec<_>>();
-    status_text.sort_unstable();
     assert_eq!(command_names, ["new-a", "new-b"]);
     assert_eq!(keybinding_commands, command_names);
-    assert_eq!(status_text, command_names);
 }
 
 #[tokio::test]

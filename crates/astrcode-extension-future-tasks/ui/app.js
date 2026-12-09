@@ -119,37 +119,54 @@
     return String(n).padStart(2, '0');
   }
 
-  function defaultOneTimeLocal() {
-    var d = new Date(Date.now() + 60 * 60 * 1000);
-    d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5, 0, 0);
+  function formatDatetimeLocalInZone(date, timezone) {
+    if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '';
+    var tz = String(timezone || '').trim();
+    if (tz) {
+      try {
+        var parts = new Intl.DateTimeFormat('en-US', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hourCycle: 'h23',
+        }).formatToParts(date);
+        var map = {};
+        for (var i = 0; i < parts.length; i += 1) {
+          map[parts[i].type] = parts[i].value;
+        }
+        if (map.year && map.month && map.day && map.hour && map.minute) {
+          var hour = map.hour === '24' ? '00' : map.hour;
+          return map.year + '-' + map.month + '-' + map.day + 'T' + hour + ':' + map.minute;
+        }
+      } catch (_err) {
+        // Fall back to browser local wall-clock when timezone is invalid or mid-edit.
+      }
+    }
     return (
-      d.getFullYear() +
+      date.getFullYear() +
       '-' +
-      pad2(d.getMonth() + 1) +
+      pad2(date.getMonth() + 1) +
       '-' +
-      pad2(d.getDate()) +
+      pad2(date.getDate()) +
       'T' +
-      pad2(d.getHours()) +
+      pad2(date.getHours()) +
       ':' +
-      pad2(d.getMinutes())
+      pad2(date.getMinutes())
     );
   }
 
-  function toDatetimeLocalValue(iso) {
+  function defaultOneTimeLocal(timezone) {
+    var d = new Date(Date.now() + 60 * 60 * 1000);
+    d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5, 0, 0);
+    return formatDatetimeLocalInZone(d, timezone);
+  }
+
+  function toDatetimeLocalValue(iso, timezone) {
     if (!iso) return '';
-    var d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return (
-      d.getFullYear() +
-      '-' +
-      pad2(d.getMonth() + 1) +
-      '-' +
-      pad2(d.getDate()) +
-      'T' +
-      pad2(d.getHours()) +
-      ':' +
-      pad2(d.getMinutes())
-    );
+    return formatDatetimeLocalInZone(new Date(iso), timezone);
   }
 
   function toIsoDatetime(localValue) {
@@ -297,17 +314,30 @@
     return fallback;
   }
 
-  function offsetMinutesLocal(mins) {
+  function offsetMinutesInZone(mins, timezone) {
     var d = new Date(Date.now() + mins * 60 * 1000);
     d.setSeconds(0, 0);
-    return toDatetimeLocalValue(d.toISOString());
+    return formatDatetimeLocalInZone(d, timezone);
   }
 
-  function tomorrowNineLocal() {
-    var d = new Date();
-    d.setDate(d.getDate() + 1);
-    d.setHours(9, 0, 0, 0);
-    return toDatetimeLocalValue(d.toISOString());
+  function tomorrowNineInZone(timezone) {
+    var today = formatDatetimeLocalInZone(new Date(), timezone);
+    var match = /^(\d{4})-(\d{2})-(\d{2})/.exec(today);
+    if (!match) {
+      var fallback = new Date();
+      fallback.setDate(fallback.getDate() + 1);
+      fallback.setHours(9, 0, 0, 0);
+      return formatDatetimeLocalInZone(fallback, '');
+    }
+    var nextDay = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + 1));
+    return (
+      nextDay.getUTCFullYear() +
+      '-' +
+      pad2(nextDay.getUTCMonth() + 1) +
+      '-' +
+      pad2(nextDay.getUTCDate()) +
+      'T09:00'
+    );
   }
 
   function describeCronHuman(cron) {
@@ -521,7 +551,7 @@
     } finally {
       state.loading = false;
       state.refreshing = false;
-      if (state.modal && silent) {
+      if ((state.modal || state.confirmDelete) && silent) {
         renderTaskListOnly();
       } else {
         render();
@@ -584,7 +614,7 @@
         name: task.name || '',
         prompt: task.prompt || '',
         scheduleMode: visual.mode,
-        runAt: toDatetimeLocalValue(task.runAt) || defaultOneTimeLocal(),
+        runAt: toDatetimeLocalValue(task.runAt, task.timezone) || defaultOneTimeLocal(task.timezone),
         intervalValue: visual.intervalValue,
         intervalUnit: visual.intervalUnit,
         dailyTime: visual.dailyTime,
@@ -1100,19 +1130,20 @@
     return ui.el('section', { className: 'ft-surface' }, ui.el('div', { className: 'ft-task-list' }, cards));
   }
 
-  function renderScheduleEditor(form, previewEl) {
-    function updatePreview() {
-      var built = buildFormSchedule(form);
-      previewEl.innerHTML = '';
-      if (built.error) {
-        previewEl.appendChild(ui.el('span', { style: { color: 'var(--danger)' }, text: built.error }));
-      } else {
-        previewEl.appendChild(ui.el('span', { text: built.preview }));
-        if (built.cronExpr) {
-          previewEl.appendChild(ui.el('span', { className: 'astr-mono astr-muted', text: built.cronExpr }));
-        }
+  function updateSchedulePreview(form, previewEl) {
+    var built = buildFormSchedule(form);
+    previewEl.innerHTML = '';
+    if (built.error) {
+      previewEl.appendChild(ui.el('span', { style: { color: 'var(--danger)' }, text: built.error }));
+    } else {
+      previewEl.appendChild(ui.el('span', { text: built.preview }));
+      if (built.cronExpr) {
+        previewEl.appendChild(ui.el('span', { className: 'astr-mono astr-muted', text: built.cronExpr }));
       }
     }
+  }
+
+  function renderScheduleEditor(form, updatePreview) {
 
     var modeSelect = document.createElement('select');
     modeSelect.className = 'astr-select';
@@ -1143,9 +1174,9 @@
         'div',
         { className: 'ft-chips', style: { marginTop: '6px' } },
         [
-          { label: '10 分钟后', get: function () { return offsetMinutesLocal(10); } },
-          { label: '1 小时后', get: function () { return offsetMinutesLocal(60); } },
-          { label: '明天 09:00', get: tomorrowNineLocal },
+          { label: '10 分钟后', get: function () { return offsetMinutesInZone(10, form.timezone); } },
+          { label: '1 小时后', get: function () { return offsetMinutesInZone(60, form.timezone); } },
+          { label: '明天 09:00', get: function () { return tomorrowNineInZone(form.timezone); } },
         ].map(function (quick) {
           return ui.el('button', {
             type: 'button',
@@ -1292,6 +1323,9 @@
     var form = modal.form;
     var knownDirs = allKnownWorkspaces();
     var previewEl = ui.el('div', { className: 'ft-schedule-preview' });
+    var updatePreview = function () {
+      updateSchedulePreview(form, previewEl);
+    };
 
     var nameInput = ui.el('input', {
       className: 'astr-input',
@@ -1358,13 +1392,7 @@
       onInput: function (ev) {
         form.timezone = ev.target.value;
         if (form.scheduleMode === 'once') {
-          var built = buildFormSchedule(form);
-          previewEl.innerHTML = '';
-          if (built.error) {
-            previewEl.appendChild(ui.el('span', { style: { color: 'var(--danger)' }, text: built.error }));
-          } else {
-            previewEl.appendChild(ui.el('span', { text: built.preview }));
-          }
+          updatePreview();
         }
       },
     });
@@ -1445,7 +1473,7 @@
             'div',
             { className: 'astr-field' },
             ui.el('label', { className: 'astr-label', text: '执行频率 *' }),
-            renderScheduleEditor(form, previewEl),
+            renderScheduleEditor(form, updatePreview),
             previewEl
           ),
           ui.el(

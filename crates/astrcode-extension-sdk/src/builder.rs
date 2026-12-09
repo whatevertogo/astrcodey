@@ -8,8 +8,8 @@ use crate::{
         CustomEventDelivery, DEFAULT_CUSTOM_EVENT_MAX_PAYLOAD_BYTES,
         DEFAULT_CUSTOM_EVENT_SCHEMA_VERSION, ExtensionCapability, ExtensionCommandResult,
         ExtensionError, ExtensionHttpHandler, ExtensionHttpResponse, ExtensionManifest,
-        ExtensionManifestError, HttpContext, Keybinding, SlashCommand, StatusItem, ToolContext,
-        ToolHandler, ToolPlanContext,
+        ExtensionManifestError, HttpContext, Keybinding, SlashCommand, ToolContext, ToolHandler,
+        ToolPlanContext,
     },
     tool::{
         ExecutionMode, ToolDefinition, ToolExecutionPolicy, ToolExecutionResult, ToolOrigin,
@@ -193,37 +193,6 @@ impl KeybindingBuilder {
 
     pub fn build(self) -> Keybinding {
         self.binding
-    }
-}
-
-pub fn status_item(id: impl Into<String>, text: impl Into<String>) -> StatusItemBuilder {
-    StatusItemBuilder {
-        item: StatusItem {
-            id: id.into(),
-            text: text.into(),
-            priority: 0,
-            tooltip: None,
-        },
-    }
-}
-
-pub struct StatusItemBuilder {
-    item: StatusItem,
-}
-
-impl StatusItemBuilder {
-    pub fn priority(mut self, priority: i32) -> Self {
-        self.item.priority = priority;
-        self
-    }
-
-    pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
-        self.item.tooltip = Some(tooltip.into());
-        self
-    }
-
-    pub fn build(self) -> StatusItem {
-        self.item
     }
 }
 

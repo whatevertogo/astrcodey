@@ -171,10 +171,6 @@ fn reject_unsupported_registrations(
             !registrations.keybindings().is_empty(),
             "keybindings are not supported over S5R",
         ),
-        (
-            !registrations.status_items().is_empty(),
-            "status items are not supported over S5R",
-        ),
     ];
     for (present, message) in unsupported {
         if present {

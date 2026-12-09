@@ -41,6 +41,7 @@ export type IconName =
   | 'diff'
   | 'file-text'
   | 'clock'
+  | 'compact'
 
 type IconProps = SVGProps<SVGSVGElement> & {
   name: IconName
@@ -352,6 +353,12 @@ const icons: Record<
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
       <circle cx="12" cy="12" r="9" strokeWidth="2" />
       <polyline points="12 7 12 12 15.5 14" strokeWidth="2" />
+    </svg>
+  ),
+  compact: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <polyline points="7 4 12 9 17 4" strokeWidth="1.85" />
+      <polyline points="7 20 12 15 17 20" strokeWidth="1.85" />
     </svg>
   ),
 }

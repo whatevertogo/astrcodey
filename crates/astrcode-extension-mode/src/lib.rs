@@ -31,9 +31,8 @@ use astrcode_extension_sdk::{
         ExtensionManifest, HttpContext, PreCompactContext, PreCompactHandler, PreCompactResult,
         PreToolUseContext, PreToolUseHandler, PreToolUseResult, PreparedProviderContribution,
         PreparedProviderEffect, ProviderContext, ProviderContributionHandler,
-        ProviderContributionId, ProviderSettlementContext, Registrar, SlashCommand,
-        StatusItemUpdatePayload, ToolContext, ToolHandler, ToolPlanContext, WorkbenchPlacement,
-        WorkbenchView,
+        ProviderContributionId, ProviderSettlementContext, Registrar, SlashCommand, ToolContext,
+        ToolHandler, ToolPlanContext, WorkbenchPlacement, WorkbenchView,
     },
     llm::LlmMessage,
     permission::ApprovalMode,
@@ -104,13 +103,6 @@ impl Extension for ModeExtension {
             command: "mode".into(),
             arguments: String::new(),
             description: "Toggle plan/code mode".into(),
-        });
-        // 注册状态栏项：显示当前模式
-        reg.status_item(astrcode_extension_sdk::extension::StatusItem {
-            id: "mode".into(),
-            text: "code".into(),
-            priority: 0,
-            tooltip: Some("Current working mode (Shift+Tab to toggle)".into()),
         });
         // 注册 /mode 斜杠命令
         reg.command(
@@ -265,7 +257,7 @@ async fn execute_mode_command(
 
     let trimmed_owned = trimmed.to_owned();
     let catalog = catalog.clone();
-    let (_, target_mode) = store::update_mode_state(mode_root, move |state| {
+    store::update_mode_state(mode_root, move |state| {
         let target_id = if trimmed_owned.is_empty() {
             // 切换：code → plan, plan → code
             if state.current_mode == "plan" {
@@ -282,19 +274,12 @@ async fn execute_mode_command(
             &target_id,
             ModeTransitionSource::SlashCommand,
         )?;
-        Ok((changed, (changed, target_id.to_string())))
+        Ok((changed, ()))
     })
     .await
     .map_err(ExtensionError::Internal)?;
 
-    Ok(ExtensionCommandResult::display_with_status(
-        String::new(),
-        false,
-        StatusItemUpdatePayload {
-            id: "mode".into(),
-            text: target_mode,
-        },
-    ))
+    Ok(ExtensionCommandResult::handled(String::new()))
 }
 
 #[async_trait::async_trait]
@@ -470,19 +455,10 @@ mod tests {
             .await
             .unwrap();
         match toggled {
-            ExtensionCommandResult::Display {
-                content,
-                is_error,
-                status_update,
-            } => {
-                assert!(content.is_empty());
-                assert!(!is_error);
-                assert_eq!(
-                    status_update.map(|u| (u.id, u.text)),
-                    Some(("mode".to_string(), "plan".to_string()))
-                );
+            ExtensionCommandResult::Handled { message } => {
+                assert!(message.is_empty());
             },
-            other => panic!("expected status-only display result, got {other:?}"),
+            other => panic!("expected silent handled mode toggle, got {other:?}"),
         }
         let entered = store::load_mode_state(&mode_root).await.unwrap();
         assert_eq!(entered.current_mode, "plan");

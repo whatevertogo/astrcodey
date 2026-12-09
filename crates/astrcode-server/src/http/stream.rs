@@ -359,8 +359,7 @@ async fn drain_stale_live_events(state: &mut LiveStreamState) {
     loop {
         match state.notification_rx.try_recv() {
             Ok(notification) => match notification.as_ref() {
-                RuntimeNotification::StatusItemUpdate { .. }
-                | RuntimeNotification::ExtensionRegistryChanged
+                RuntimeNotification::ExtensionRegistryChanged
                 | RuntimeNotification::ExtensionCommandResult { .. }
                 | RuntimeNotification::GlobalCustomEvent { .. } => {
                     buffered.push(LiveInput::Notification(notification));
@@ -462,12 +461,6 @@ fn push_notification_sse_items(state: &mut LiveStreamState, notification: &Runti
     let delta = match notification {
         RuntimeNotification::Event(_) | RuntimeNotification::SessionResumed { .. } => {
             return;
-        },
-        RuntimeNotification::StatusItemUpdate { id, text } => {
-            ConversationDeltaDto::StatusItemUpdate {
-                id: id.clone(),
-                text: text.clone(),
-            }
         },
         RuntimeNotification::ExtensionRegistryChanged => {
             ConversationDeltaDto::ExtensionRegistryChanged

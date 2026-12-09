@@ -1083,14 +1083,12 @@ async fn dispatch_extension_keybinding(
 fn handle_command_invocation(state: &mut AppState, invocation: CommandInvocation) {
     match invocation {
         CommandInvocation::Display { content, is_error } => {
-            if !content.trim().is_empty() || is_error {
-                let tone = if is_error {
-                    NoticeTone::Error
-                } else {
-                    NoticeTone::Info
-                };
-                state.transcript.push_notice("Command", content, tone);
-            }
+            let tone = if is_error {
+                NoticeTone::Error
+            } else {
+                NoticeTone::Info
+            };
+            state.transcript.push_notice("Command", content, tone);
         },
         CommandInvocation::Handled { message } => {
             if !message.trim().is_empty() {

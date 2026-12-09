@@ -83,8 +83,6 @@ const DEFAULT_SESSION_STATE = {
   composerDeliveryMode: 'queued',
   slashCommands: [],
   keybindings: [],
-  statusItems: {},
-  statusItemRevisions: {},
   transientHint: null,
 } as const satisfies Partial<AppState>
 
@@ -554,7 +552,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { activeSessionId } = get()
     if (!activeSessionId) return
     const generation = ++commandRefreshGeneration
-    const statusItemRevisionsAtStart = get().statusItemRevisions
 
     try {
       const response = await api.listCommands(activeSessionId)
@@ -564,31 +561,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       ) {
         return
       }
-      const statusItems: Record<string, string> = {}
-      for (const item of response.statusItems) {
-        statusItems[item.id] = item.text
-      }
-      set((current) => {
-        for (const id of new Set([
-          ...Object.keys(statusItems),
-          ...Object.keys(statusItemRevisionsAtStart),
-          ...Object.keys(current.statusItemRevisions),
-        ])) {
-          if (
-            current.statusItemRevisions[id] !== statusItemRevisionsAtStart[id]
-          ) {
-            if (current.statusItems[id] === undefined) {
-              delete statusItems[id]
-            } else {
-              statusItems[id] = current.statusItems[id]
-            }
-          }
-        }
-        return {
-          slashCommands: response.commands,
-          keybindings: response.keybindings,
-          statusItems,
-        }
+      set({
+        slashCommands: response.commands,
+        keybindings: response.keybindings,
       })
     } catch (err) {
       if (

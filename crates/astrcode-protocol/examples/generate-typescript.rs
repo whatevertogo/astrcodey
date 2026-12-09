@@ -101,7 +101,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         CommandCompletionItemDto,
         SlashCommandListResponseDto,
         KeybindingDto,
-        StatusItemDto,
         SlashCommandInfoDto,
         ForkSessionRequest,
         SessionListItemDto,

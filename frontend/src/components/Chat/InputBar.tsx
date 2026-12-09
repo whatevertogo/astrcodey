@@ -54,7 +54,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const phase = useAppStore((state) =>
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
-  const statusItems = useAppStore((s) => s.statusItems)
   const slashCommands = useAppStore((s) => s.slashCommands)
   const refreshCommands = useAppStore((s) => s.refreshCommands)
   const restorePendingMessage = useAppStore((s) => s.restorePendingMessage)
@@ -762,11 +761,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       : approvalMode === 'manual'
         ? '请求批准'
         : '权限模式'
-  const branchLabel =
-    statusItems['git-branch'] ?? statusItems.branch ?? statusItems.gitBranch
-  const extraStatusItems = Object.entries(statusItems).filter(
-    ([id, text]) => text && !['git-branch', 'branch', 'gitBranch'].includes(id)
-  )
   const retryStatus = control?.retryStatus
 
   return (
@@ -899,33 +893,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                       activeSessionId ? resetSessionModelToDefault : undefined
                     }
                   />
-                  {branchLabel && (
-                    <span
-                      className="hidden max-w-[120px] shrink-0 items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-[11.5px] text-text-muted lg:inline-flex"
-                      title={branchLabel}
-                    >
-                      <Icon name="branch" size={12} className="shrink-0" />
-                      <span className="truncate">{branchLabel}</span>
-                    </span>
-                  )}
-                  {extraStatusItems.map(([id, text]) => (
-                    <span
-                      key={id}
-                      className={cn(
-                        'inline-flex max-w-[120px] shrink-0 items-center truncate rounded-md px-1.5 py-0.5 text-[11.5px]',
-                        id === 'mode' && text === 'plan'
-                          ? 'bg-accent-soft text-accent'
-                          : 'bg-surface-muted/70 text-text-secondary'
-                      )}
-                      title={
-                        id === 'mode'
-                          ? `当前模式：${text}（Shift+Tab 切换）`
-                          : text
-                      }
-                    >
-                      {text}
-                    </span>
-                  ))}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button

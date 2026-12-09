@@ -44,6 +44,11 @@ export type MessageListItem =
       type: 'forkRow'
       id: string
     }
+  | {
+      type: 'compacting'
+      id: string
+      manual: boolean
+    }
 
 export type ActivityKind =
   | 'created'
@@ -159,9 +164,15 @@ function appendAssistantRunItems(
   }
 }
 
+export interface BuildMessageListOptions {
+  isCompacting?: boolean
+  manualCompact?: boolean
+}
+
 export function buildMessageListItems(
   blocks: ConversationBlock[],
-  assistantRunBreaks: ReadonlySet<string> = new Set()
+  assistantRunBreaks: ReadonlySet<string> = new Set(),
+  options: BuildMessageListOptions = {}
 ): MessageListItem[] {
   const items: MessageListItem[] = []
   let index = 0
@@ -208,7 +219,13 @@ export function buildMessageListItems(
       : null
   const hasInlineForkAction =
     completedReply != null && completedReply.storageSeq != null
-  if (items.length > 0 && !hasInlineForkAction) {
+  if (options.isCompacting) {
+    items.push({
+      type: 'compacting',
+      id: 'compacting-indicator',
+      manual: Boolean(options.manualCompact),
+    })
+  } else if (items.length > 0 && !hasInlineForkAction) {
     items.push({ type: 'forkRow', id: 'fork-row' })
   }
 
@@ -218,10 +235,10 @@ export function buildMessageListItems(
 export function streamingMessageListItemId(
   items: MessageListItem[]
 ): string | null {
-  // 会话级分叉入口仅在没有末尾 assistant run 时出现，跳过后检查真实末项。
+  // 会话级分叉入口和压缩态占位仅在末尾出现，跳过后检查真实末项。
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index]
-    if (item.type === 'forkRow') continue
+    if (item.type === 'forkRow' || item.type === 'compacting') continue
     if (item.type !== 'assistantRun') return null
     return item.blocks.some((block) =>
       block.kind === 'toolCall'

@@ -3508,13 +3508,10 @@ async fn command_routes_list_invoke_and_complete() {
     let response: CommandInvokeResponse =
         serde_json::from_slice(&body_bytes(http_response).await).unwrap();
     match response {
-        CommandInvokeResponse::Display {
-            content, is_error, ..
-        } => {
-            assert!(!is_error);
-            assert!(content.is_empty());
+        CommandInvokeResponse::Handled { message, .. } => {
+            assert!(message.is_empty());
         },
-        other => panic!("expected display mode toggle, got {other:?}"),
+        other => panic!("expected silent handled mode toggle, got {other:?}"),
     }
 
     let complete_response = post_json(

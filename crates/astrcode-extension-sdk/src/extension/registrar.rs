@@ -64,7 +64,6 @@ pub struct ExtensionRegistrations {
     workbench_views: Vec<WorkbenchView>,
     workbench_assets: Vec<WorkbenchAsset>,
     keybindings: Vec<Keybinding>,
-    status_items: Vec<StatusItem>,
     tool_input_transform: Vec<ToolUseRegistration<dyn ToolInputTransformHandler>>,
     pre_tool_use: Vec<ToolUseRegistration<dyn PreToolUseHandler>>,
     post_tool_use: Vec<ToolHookRegistration<dyn PostToolUseHandler>>,
@@ -190,11 +189,6 @@ impl Registrar {
         canonical_registration_name(&mut binding.key);
         canonical_registration_name(&mut binding.command);
         self.registrations.keybindings.push(binding);
-    }
-
-    pub fn status_item(&mut self, mut item: StatusItem) {
-        canonical_registration_name(&mut item.id);
-        self.registrations.status_items.push(item);
     }
 
     pub fn declare_custom_event(&mut self, mut declaration: CustomEventDeclaration) {
@@ -506,10 +500,6 @@ impl ExtensionRegistrations {
         &self.keybindings
     }
 
-    pub fn status_items(&self) -> &[StatusItem] {
-        &self.status_items
-    }
-
     pub fn custom_event_declarations(&self) -> &[CustomEventDeclaration] {
         &self.custom_event_declarations
     }
@@ -688,18 +678,6 @@ impl ExtensionRegistrations {
                     ),
                 ));
             }
-        }
-
-        let mut status_ids = HashSet::new();
-        for item in &self.status_items {
-            let id = item.id.as_str();
-            if id.is_empty() || has_duplicate_registration_name(status_ids.iter().copied(), id) {
-                return Err(invalid_registration(
-                    extension_id,
-                    format!("invalid or duplicate status item id `{id}`"),
-                ));
-            }
-            status_ids.insert(id);
         }
 
         let mut event_types = HashSet::new();
@@ -966,12 +944,6 @@ mod tests {
             arguments: String::new(),
             description: String::new(),
         });
-        registrar.status_item(StatusItem {
-            id: "  state  ".into(),
-            text: String::new(),
-            priority: 0,
-            tooltip: None,
-        });
         registrar.declare_custom_event(CustomEventDeclaration {
             event_type: "  review.completed  ".into(),
             schema_version: 1,
@@ -992,7 +964,6 @@ mod tests {
         assert_eq!(registrations.commands()[0].0.name, "inspect");
         assert_eq!(registrations.keybindings()[0].key, "ctrl+i");
         assert_eq!(registrations.keybindings()[0].command, "inspect");
-        assert_eq!(registrations.status_items()[0].id, "state");
         assert_eq!(
             registrations.custom_event_declarations()[0].event_type,
             "review.completed"
@@ -1146,24 +1117,4 @@ pub struct Keybinding {
     pub arguments: String,
     /// Human-readable description (for help/UI display).
     pub description: String,
-}
-
-// ─── Status Item ─────────────────────────────────────────────────────────
-
-/// Status bar item registered by an extension.
-///
-/// Shown in the TUI footer and frontend status bar. Extensions can dynamically update its
-/// content through `StatusItemUpdate` notifications.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusItem {
-    /// Unique identifier (e.g. "mode", "git-branch").
-    pub id: String,
-    /// Initial display text.
-    pub text: String,
-    /// Sort priority (lower values are placed further left).
-    #[serde(default)]
-    pub priority: i32,
-    /// Optional tooltip description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tooltip: Option<String>,
 }

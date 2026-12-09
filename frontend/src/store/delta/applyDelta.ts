@@ -26,8 +26,6 @@ export type ConversationRenderState = Pick<
   | 'cursor'
   | 'compactSubmitting'
   | 'agentSessions'
-  | 'statusItems'
-  | 'statusItemRevisions'
   | 'pendingAskUserQuestions'
   | 'resolvedAskUserCallIds'
   | 'pendingAskUserRefreshInFlight'
@@ -145,8 +143,6 @@ export function reduceConversationDeltas(
   let transientBlockOwners = initialTransientBlockOwners
   let control = current.control
   let agentSessions = current.agentSessions
-  let statusItems = current.statusItems
-  let statusItemRevisions = current.statusItemRevisions
   let pendingAskUserQuestions = current.pendingAskUserQuestions
   let resolvedAskUserCallIds = current.resolvedAskUserCallIds
   let askUserEventRevision = current.askUserEventRevision
@@ -178,7 +174,6 @@ export function reduceConversationDeltas(
       case 'updateControlState':
       case 'agentSessionUpdated':
       case 'agentSessionRemoved':
-      case 'statusItemUpdate':
       case 'extensionRegistryChanged':
         break
       default:
@@ -304,26 +299,6 @@ export function reduceConversationDeltas(
         break
       }
 
-      case 'statusItemUpdate': {
-        const valueChanged = delta.text
-          ? statusItems[delta.id] !== delta.text
-          : statusItems[delta.id] !== undefined
-        if (valueChanged) {
-          const next = { ...statusItems }
-          if (delta.text) {
-            next[delta.id] = delta.text
-          } else {
-            delete next[delta.id]
-          }
-          statusItems = next
-        }
-        statusItemRevisions = {
-          ...statusItemRevisions,
-          [delta.id]: (statusItemRevisions[delta.id] ?? 0) + 1,
-        }
-        break
-      }
-
       case 'extensionRegistryChanged':
         transientHint = '扩展已更新'
         break
@@ -430,10 +405,6 @@ export function reduceConversationDeltas(
   if (control !== current.control) patch.control = control
   if (agentSessions !== current.agentSessions) {
     patch.agentSessions = agentSessions
-  }
-  if (statusItems !== current.statusItems) patch.statusItems = statusItems
-  if (statusItemRevisions !== current.statusItemRevisions) {
-    patch.statusItemRevisions = statusItemRevisions
   }
   if (pendingAskUserQuestions !== current.pendingAskUserQuestions) {
     patch.pendingAskUserQuestions = pendingAskUserQuestions

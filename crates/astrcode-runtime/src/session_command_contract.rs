@@ -42,7 +42,6 @@ pub struct SessionCommandEntry {
 pub struct CommandList {
     pub commands: Vec<SessionCommandEntry>,
     pub keybindings: Vec<astrcode_extension_sdk::extension::Keybinding>,
-    pub status_items: Vec<astrcode_extension_sdk::extension::StatusItem>,
 }
 
 /// Transport- and SDK-independent summary of a slash command for direct runtime consumers (e.g.
@@ -61,17 +60,10 @@ pub struct KeybindingSummary {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusItemSummary {
-    pub id: String,
-    pub text: String,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractiveCommandSurface {
     pub commands: Vec<SlashCommandSummary>,
     pub keybindings: Vec<KeybindingSummary>,
-    pub status_items: Vec<StatusItemSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

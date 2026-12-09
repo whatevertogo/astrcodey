@@ -84,8 +84,6 @@ const transientLifecycle = reduceConversationDeltas(
     cursor: '1',
     compactSubmitting: false,
     agentSessions: [],
-    statusItems: {},
-    statusItemRevisions: {},
     pendingAskUserQuestions: {},
     resolvedAskUserCallIds: {},
     pendingAskUserRefreshInFlight: false,
@@ -167,8 +165,6 @@ const frameState = {
       currentTool: 'read',
     },
   ],
-  statusItems: {},
-  statusItemRevisions: {},
   pendingAskUserQuestions: {},
   resolvedAskUserCallIds: {},
   pendingAskUserRefreshInFlight: false,
@@ -196,7 +192,6 @@ const framePatch = reduceConversationDeltas(
         canRequestCompact: true,
       },
     },
-    { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
     { kind: 'patchBlock', blockId: 'assistant-frame', textDelta: 'world' },
   ],
   '6'
@@ -205,8 +200,6 @@ const framePatch = reduceConversationDeltas(
 assert.equal(framePatch.blocks?.[0].text, 'hello world')
 assert.equal(framePatch.control?.phase, 'streaming')
 assert.equal(framePatch.cursor, '6')
-assert.deepEqual(framePatch.statusItems, { branch: 'main' })
-assert.deepEqual(framePatch.statusItemRevisions, { branch: 1 })
 assert.equal(
   'agentSessions' in framePatch,
   false,
@@ -234,21 +227,6 @@ const retryControlPatch = reduceConversationDeltas(
   ]
 )
 assert.equal(retryControlPatch.control?.retryStatus?.maxRetries, 5)
-
-const statusAbaPatch = reduceConversationDeltas(frameState, [
-  { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
-  { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
-  { kind: 'statusItemUpdate', id: 'branch', text: 'feature' },
-  { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
-  { kind: 'statusItemUpdate', id: 'transient', text: 'visible' },
-  { kind: 'statusItemUpdate', id: 'transient', text: '' },
-  { kind: 'statusItemUpdate', id: 'transient', text: '' },
-])
-assert.deepEqual(statusAbaPatch.statusItems, { branch: 'main' })
-assert.deepEqual(statusAbaPatch.statusItemRevisions, {
-  branch: 4,
-  transient: 3,
-})
 
 const approvalState = {
   ...frameState,
@@ -589,8 +567,6 @@ const reducerInitialState = {
   cursor: '1',
   compactSubmitting: false,
   agentSessions: [],
-  statusItems: {},
-  statusItemRevisions: {},
   pendingAskUserQuestions: {},
   resolvedAskUserCallIds: {},
   pendingAskUserRefreshInFlight: false,
@@ -607,7 +583,6 @@ assert.deepEqual(
     ...reducerInitialState,
     ...reducerPatch,
     compactSubmitting: undefined,
-    statusItemRevisions: undefined,
     pendingAskUserQuestions: undefined,
     resolvedAskUserCallIds: undefined,
     pendingAskUserRefreshInFlight: undefined,
@@ -617,7 +592,6 @@ assert.deepEqual(
   {
     ...reducerFixture.expected,
     compactSubmitting: undefined,
-    statusItemRevisions: undefined,
     pendingAskUserQuestions: undefined,
     resolvedAskUserCallIds: undefined,
     pendingAskUserRefreshInFlight: undefined,
@@ -669,18 +643,14 @@ assert.equal(lifecycle.blocks[1].status, 'pending')
 applyLifecycle([{ kind: 'toolExecutionStarted', callId: 'runtime-new' }])
 assert.equal(lifecycle.blocks[1].status, 'running')
 applyLifecycle([
-  { kind: 'statusItemUpdate', id: 'progress', text: 'running' },
   {
     kind: 'toolCallSettled',
     callId: 'runtime-new',
     status: 'interrupted',
     text: 'process stopped',
   },
-  { kind: 'statusItemUpdate', id: 'progress', text: 'stopped' },
 ])
 assert.equal(lifecycle.blocks[1].arguments, '{"command":"echo new"}')
-assert.deepEqual(lifecycle.statusItems, { progress: 'stopped' })
-assert.deepEqual(lifecycle.statusItemRevisions, { progress: 2 })
 applyLifecycle([
   { kind: 'toolArgumentsDelta', callId: 'runtime-new', delta: 'stale' },
   { kind: 'toolExecutionStarted', callId: 'runtime-new' },

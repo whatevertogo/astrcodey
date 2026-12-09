@@ -254,8 +254,6 @@ pub struct SlashCommandListResponseDto {
     pub commands: Vec<SlashCommandInfoDto>,
     /// 插件注册的快捷键绑定。
     pub keybindings: Vec<KeybindingDto>,
-    /// 插件注册的状态栏项（含初始值）。
-    pub status_items: Vec<StatusItemDto>,
 }
 
 /// 插件注册的快捷键绑定。
@@ -271,21 +269,6 @@ pub struct KeybindingDto {
     pub arguments: String,
     /// 人类可读描述。
     pub description: String,
-}
-
-/// 状态栏项 DTO。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatusItemDto {
-    /// 唯一标识。
-    pub id: String,
-    /// 显示文本。
-    pub text: String,
-    /// 排序优先级。
-    pub priority: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tooltip: Option<String>,
 }
 
 /// 可执行斜杠命令信息（命令列表与扩展声明共用的全保真视图）。
@@ -623,12 +606,7 @@ pub enum ConversationDeltaDto {
     AgentSessionRemoved {
         child_session_id: String,
     },
-    /// 插件状态栏项更新。
-    StatusItemUpdate {
-        id: String,
-        text: String,
-    },
-    /// 扩展注册表发生变化，客户端应重新拉取命令/快捷键/状态栏快照。
+    /// 扩展注册表发生变化，客户端应重新拉取命令与快捷键快照。
     ExtensionRegistryChanged,
     ToolApprovalRequested {
         approval: ToolApprovalDto,
@@ -805,7 +783,6 @@ pub struct ExtensionDeclarationDto {
     pub commands: Vec<SlashCommandInfoDto>,
     pub dynamic_commands: bool,
     pub keybindings: Vec<KeybindingDto>,
-    pub status_items: Vec<StatusItemDto>,
     pub custom_events: Vec<CustomEventDeclarationDto>,
     pub custom_event_subscriptions: Vec<CustomEventSubscriptionDto>,
     pub http_routes: Vec<ExtensionHttpRouteDto>,

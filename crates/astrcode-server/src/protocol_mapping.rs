@@ -3,15 +3,15 @@
 use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
     CommandAvailability, CustomEventDeclaration, CustomEventSourceFilter, CustomEventSubscription,
-    ExtensionCapability, ExtensionHttpMethod, Keybinding, SlashCommand, StatusItem,
-    TransportFeature, WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
+    ExtensionCapability, ExtensionHttpMethod, Keybinding, SlashCommand, TransportFeature,
+    WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
 };
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
     http::{
         CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
-        CustomEventSubscriptionDto, KeybindingDto, SlashCommandInfoDto, StatusItemDto,
-        TransportFeatureDto, WorkbenchPlacementDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
+        CustomEventSubscriptionDto, KeybindingDto, SlashCommandInfoDto, TransportFeatureDto,
+        WorkbenchPlacementDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
     },
     wire::{CommandAvailabilityDto, ExtensionCapabilityDto, ExtensionHttpMethodDto},
 };
@@ -105,15 +105,6 @@ pub(crate) fn keybinding_to_dto(binding: Keybinding) -> KeybindingDto {
         command: binding.command,
         arguments: binding.arguments,
         description: binding.description,
-    }
-}
-
-pub(crate) fn status_item_to_dto(item: StatusItem) -> StatusItemDto {
-    StatusItemDto {
-        id: item.id,
-        text: item.text,
-        priority: item.priority,
-        tooltip: item.tooltip,
     }
 }
 

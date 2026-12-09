@@ -425,3 +425,23 @@ assert.equal(
   activityGroupSummary([readWithRange, failedShellWithIntent]),
   'read · shell'
 )
+
+const compactingManualItems = buildMessageListItems(
+  [{ kind: 'user', id: 'u-compact', text: 'hello' }],
+  new Set(),
+  { isCompacting: true, manualCompact: true }
+)
+assert.deepEqual(
+  compactingManualItems.map((item) => item.type),
+  ['block', 'compacting'],
+  'compacting should append the live indicator and suppress the trailing fork row'
+)
+assert.equal(compactingManualItems[1].manual, true)
+
+const compactingAutoEmptyItems = buildMessageListItems([], new Set(), {
+  isCompacting: true,
+  manualCompact: false,
+})
+assert.deepEqual(compactingAutoEmptyItems, [
+  { type: 'compacting', id: 'compacting-indicator', manual: false },
+])

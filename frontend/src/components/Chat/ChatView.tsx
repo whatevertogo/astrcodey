@@ -39,6 +39,7 @@ export default function ChatView({
   const returnToLatestConversation = useAppStore(
     (s) => s.returnToLatestConversation
   )
+  const compactSubmitting = useAppStore((s) => s.compactSubmitting)
   const phase = useAppStore((state) =>
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
@@ -115,6 +116,8 @@ export default function ChatView({
           <MessageList
             blocks={blocks}
             sessionId={activeSessionId}
+            isCompacting={phase === 'compacting'}
+            manualCompact={compactSubmitting}
             hasOlderHistory={timelineHasOlder}
             historyLoading={timelineLoading}
             detachedFromLatest={timelineDetachedFromLatest}

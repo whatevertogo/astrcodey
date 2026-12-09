@@ -1,7 +1,7 @@
 //! Core TUI application state, modal definitions, hit-testing geometry, and git/context helpers.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -146,7 +146,6 @@ pub(crate) struct AppState {
     pub(crate) extension_commands: Vec<SlashCommandSpec>,
     pub(crate) extension_command_names: HashSet<String>,
     pub(crate) keybindings: Vec<RegisteredKeybinding>,
-    pub(crate) status_items: BTreeMap<String, String>,
     pub(crate) needs_extension_refresh: bool,
     pub(crate) available_sessions: Vec<SessionEntry>,
     pub(crate) child_session_map: HashMap<String, String>,
@@ -192,7 +191,6 @@ impl AppState {
             extension_commands: Vec::new(),
             extension_command_names: HashSet::new(),
             keybindings: Vec::new(),
-            status_items: BTreeMap::new(),
             needs_extension_refresh: false,
             available_sessions: Vec::new(),
             child_session_map: HashMap::new(),
