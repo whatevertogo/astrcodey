@@ -297,9 +297,35 @@
     return fallback;
   }
 
+  function offsetMinutesLocal(mins) {
+    var d = new Date(Date.now() + mins * 60 * 1000);
+    d.setSeconds(0, 0);
+    return toDatetimeLocalValue(d.toISOString());
+  }
+
+  function tomorrowNineLocal() {
+    var d = new Date();
+    d.setDate(d.getDate() + 1);
+    d.setHours(9, 0, 0, 0);
+    return toDatetimeLocalValue(d.toISOString());
+  }
+
   function describeCronHuman(cron) {
     var trimmed = String(cron || '').trim();
     if (!trimmed) return '未设置调度';
+    var parts = trimmed.split(/\s+/);
+    if (parts.length === 5 && /^\d{1,2}$/.test(parts[0]) && /^\d{1,2}$/.test(parts[1]) && parts[2] === '*' && parts[3] === '*') {
+      var minNum = Number(parts[0]);
+      var hourNum = Number(parts[1]);
+      var dowLower = parts[4].toLowerCase();
+      if (minNum >= 0 && minNum <= 59 && hourNum >= 0 && hourNum <= 23) {
+        var hhmm = pad2(hourNum) + ':' + pad2(minNum);
+        if (dowLower === '1-5' || dowLower === 'mon-fri') return '工作日 ' + hhmm;
+        if (dowLower === '0,6' || dowLower === '6,0' || dowLower === 'sat,sun' || dowLower === 'sun,sat') {
+          return '周末 ' + hhmm;
+        }
+      }
+    }
     var parsed = parseCronToVisual(trimmed);
     if (parsed.mode === 'interval') {
       if (parsed.intervalUnit === 'minutes') return '每 ' + parsed.intervalValue + ' 分钟';
@@ -326,6 +352,15 @@
     if (form.scheduleMode === 'once') {
       if (!form.runAt) {
         return { error: '请选择一次性任务的执行时间。' };
+      }
+      var tz = String(form.timezone || '').trim();
+      if (tz) {
+        return {
+          runOnce: true,
+          runAt: form.runAt,
+          cronExpr: null,
+          preview: '一次性执行 · ' + form.runAt.replace('T', ' ') + ' (' + tz + ')',
+        };
       }
       var iso = toIsoDatetime(form.runAt);
       return {
@@ -486,7 +521,11 @@
     } finally {
       state.loading = false;
       state.refreshing = false;
-      render();
+      if (state.modal && silent) {
+        renderTaskListOnly();
+      } else {
+        render();
+      }
     }
   }
 
@@ -637,12 +676,11 @@
         enabled: nextEnabled,
       });
       showToast('success', nextEnabled ? '已启用「' + task.name + '」' : '已暂停「' + task.name + '」');
-      await refresh(true);
     } catch (err) {
       showToast('error', '切换状态失败：' + ui.formatError(err));
-      await refresh(true);
     } finally {
       state.togglingTaskIds.delete(task.id);
+      await refresh(true);
     }
   }
 
@@ -1092,7 +1130,7 @@
 
     var detailNode = null;
     if (form.scheduleMode === 'once') {
-      detailNode = ui.el('input', {
+      var dtInput = ui.el('input', {
         className: 'astr-input',
         type: 'datetime-local',
         value: form.runAt,
@@ -1101,12 +1139,36 @@
           updatePreview();
         },
       });
+      var quickChips = ui.el(
+        'div',
+        { className: 'ft-chips', style: { marginTop: '6px' } },
+        [
+          { label: '10 分钟后', get: function () { return offsetMinutesLocal(10); } },
+          { label: '1 小时后', get: function () { return offsetMinutesLocal(60); } },
+          { label: '明天 09:00', get: tomorrowNineLocal },
+        ].map(function (quick) {
+          return ui.el('button', {
+            type: 'button',
+            className: 'ft-chip',
+            text: quick.label,
+            onClick: function () {
+              form.runAt = quick.get();
+              dtInput.value = form.runAt;
+              updatePreview();
+            },
+          });
+        })
+      );
+      detailNode = ui.el('div', null, dtInput, quickChips);
     } else if (form.scheduleMode === 'interval') {
+      var maxForUnit = function (unit) {
+        return unit === 'minutes' ? 59 : unit === 'hours' ? 23 : 31;
+      };
       var numInput = ui.el('input', {
         className: 'astr-input',
         type: 'number',
         min: '1',
-        max: form.intervalUnit === 'minutes' ? '59' : form.intervalUnit === 'hours' ? '23' : '31',
+        max: String(maxForUnit(form.intervalUnit)),
         value: String(form.intervalValue),
         onInput: function (ev) {
           form.intervalValue = Number(ev.target.value || 1);
@@ -1124,6 +1186,12 @@
       unitSelect.value = form.intervalUnit;
       unitSelect.addEventListener('change', function (ev) {
         form.intervalUnit = ev.target.value;
+        var limit = maxForUnit(form.intervalUnit);
+        numInput.max = String(limit);
+        if (form.intervalValue > limit) {
+          form.intervalValue = limit;
+          numInput.value = String(limit);
+        }
         updatePreview();
       });
       detailNode = ui.el('div', { className: 'ft-inline-2' }, numInput, unitSelect);
@@ -1289,6 +1357,15 @@
       placeholder: '默认：' + state.systemTimezone,
       onInput: function (ev) {
         form.timezone = ev.target.value;
+        if (form.scheduleMode === 'once') {
+          var built = buildFormSchedule(form);
+          previewEl.innerHTML = '';
+          if (built.error) {
+            previewEl.appendChild(ui.el('span', { style: { color: 'var(--danger)' }, text: built.error }));
+          } else {
+            previewEl.appendChild(ui.el('span', { text: built.preview }));
+          }
+        }
       },
     });
 

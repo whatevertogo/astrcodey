@@ -748,11 +748,13 @@ impl SessionCommandService {
                             self.event_bus()
                                 .send_status_item_update(update.id, update.text);
                         }
-                        self.event_bus().send_extension_command_result(
-                            command.name,
-                            content.clone(),
-                            is_error,
-                        );
+                        if !content.trim().is_empty() || is_error {
+                            self.event_bus().send_extension_command_result(
+                                command.name,
+                                content.clone(),
+                                is_error,
+                            );
+                        }
                         Ok(CommandDispatch::Completed(CommandInvocation::Display {
                             content,
                             is_error,

@@ -265,7 +265,7 @@ async fn execute_mode_command(
 
     let trimmed_owned = trimmed.to_owned();
     let catalog = catalog.clone();
-    let (switched, target_mode) = store::update_mode_state(mode_root, move |state| {
+    let (_, target_mode) = store::update_mode_state(mode_root, move |state| {
         let target_id = if trimmed_owned.is_empty() {
             // 切换：code → plan, plan → code
             if state.current_mode == "plan" {
@@ -287,13 +287,8 @@ async fn execute_mode_command(
     .await
     .map_err(ExtensionError::Internal)?;
 
-    let message = if switched {
-        format!("Switched to {target_mode} mode")
-    } else {
-        format!("Already in {target_mode} mode")
-    };
     Ok(ExtensionCommandResult::display_with_status(
-        message,
+        String::new(),
         false,
         StatusItemUpdatePayload {
             id: "mode".into(),
@@ -471,9 +466,24 @@ mod tests {
         let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
-        execute_mode_command("", &mode_root, &catalog)
+        let toggled = execute_mode_command("", &mode_root, &catalog)
             .await
             .unwrap();
+        match toggled {
+            ExtensionCommandResult::Display {
+                content,
+                is_error,
+                status_update,
+            } => {
+                assert!(content.is_empty());
+                assert!(!is_error);
+                assert_eq!(
+                    status_update.map(|u| (u.id, u.text)),
+                    Some(("mode".to_string(), "plan".to_string()))
+                );
+            },
+            other => panic!("expected status-only display result, got {other:?}"),
+        }
         let entered = store::load_mode_state(&mode_root).await.unwrap();
         assert_eq!(entered.current_mode, "plan");
         assert_eq!(entered.previous_mode.as_deref(), Some("code"));

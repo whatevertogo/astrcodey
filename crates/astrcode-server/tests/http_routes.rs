@@ -3508,8 +3508,11 @@ async fn command_routes_list_invoke_and_complete() {
     let response: CommandInvokeResponse =
         serde_json::from_slice(&body_bytes(http_response).await).unwrap();
     match response {
-        CommandInvokeResponse::Display { content, .. } => {
-            assert!(content.contains("plan") || content.contains("Switched"));
+        CommandInvokeResponse::Display {
+            content, is_error, ..
+        } => {
+            assert!(!is_error);
+            assert!(content.is_empty());
         },
         other => panic!("expected display mode toggle, got {other:?}"),
     }
@@ -4853,14 +4856,35 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     .await;
     assert_eq!(bad_mode_msg["error"]["code"], -32602);
 
-    // Slash command through session/prompt executes directly without starting an LLM turn
+    // Slash command through session/prompt executes directly without starting an LLM turn:
+    // `/mode` updates session mode silently without spamming transcript messages, while
+    // display commands such as `/goal` stream an `agent_message_chunk`.
+    let (mode_prompt_msg, mode_notifs) = call_ws_jsonrpc(
+        &mut ws,
+        60,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("/mode code"))],
+        ),
+    )
+    .await;
+    let mode_resp: PromptResponse =
+        serde_json::from_value(mode_prompt_msg["result"].clone()).unwrap();
+    assert_eq!(mode_resp.stop_reason, StopReason::EndTurn);
+    assert!(
+        !mode_notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+    );
+
     let (cmd_prompt_msg, cmd_notifs) = call_ws_jsonrpc(
         &mut ws,
         61,
         "session/prompt",
         PromptRequest::new(
             created.session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new("/mode code"))],
+            vec![ContentBlock::Text(TextContent::new("/goal"))],
         ),
     )
     .await;

@@ -911,7 +911,17 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                   {extraStatusItems.map(([id, text]) => (
                     <span
                       key={id}
-                      className="hidden max-w-[120px] truncate rounded-md bg-surface-muted/70 px-1.5 py-0.5 text-[11.5px] text-text-secondary xl:inline"
+                      className={cn(
+                        'inline-flex max-w-[120px] shrink-0 items-center truncate rounded-md px-1.5 py-0.5 text-[11.5px]',
+                        id === 'mode' && text === 'plan'
+                          ? 'bg-accent-soft text-accent'
+                          : 'bg-surface-muted/70 text-text-secondary'
+                      )}
+                      title={
+                        id === 'mode'
+                          ? `当前模式：${text}（Shift+Tab 切换）`
+                          : text
+                      }
                     >
                       {text}
                     </span>
