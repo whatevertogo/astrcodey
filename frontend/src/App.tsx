@@ -358,12 +358,15 @@ export default function App() {
               className={
                 dockMaximized
                   ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-editor-bg shadow-soft'
-                  : 'hidden min-h-0 min-w-0 flex-none flex-col overflow-hidden rounded-xl border border-border bg-editor-bg shadow-soft lg:flex'
+                  : 'fixed inset-y-1.5 right-1.5 z-40 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-editor-bg shadow-surface-lg lg:static lg:z-auto lg:flex-none lg:shadow-soft'
               }
               style={
                 dockMaximized
                   ? undefined
-                  : { width: dockWidth, maxWidth: '62vw' }
+                  : {
+                      width: dockWidth,
+                      maxWidth: 'min(62vw, calc(100vw - 24px))',
+                    }
               }
             >
               <Suspense fallback={<DeferredViewFallback />}>

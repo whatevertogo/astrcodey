@@ -254,30 +254,25 @@ body,
 
 /* CodeMirror 6 MergeView (Split Diff) lives outside `.cm-editor`, so its flex & scroll layout must be global. */
 .cm-mergeView {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
+  display: block;
   width: 100%;
   overflow: hidden;
 }
 .cm-mergeViewEditors {
   display: flex;
-  flex: 1 1 0;
-  min-height: 0;
-  height: 100%;
+  flex-direction: row;
+  align-items: stretch;
   width: 100%;
 }
 .cm-mergeViewEditor {
   flex: 1 1 0;
   min-width: 0;
-  height: 100%;
   overflow: hidden;
 }
 .cm-mergeViewEditor + .cm-mergeViewEditor {
   border-left: 1px solid var(--border);
 }
 .cm-mergeViewEditor .cm-editor {
-  height: 100%;
   width: 100%;
 }
 .cm-mergeViewEditor .cm-scroller,
@@ -295,16 +290,9 @@ body,
   overflow-x: auto;
   overflow-y: hidden;
 }
-.review-split-host .cm-mergeView {
-  height: auto;
-  max-height: 540px;
-}
-.review-split-host .cm-mergeViewEditors {
-  height: auto;
-  max-height: 540px;
-}
+.review-split-host .cm-mergeView,
+.review-split-host .cm-mergeViewEditors,
 .review-split-host .cm-mergeViewEditor {
-  height: auto;
   max-height: 540px;
 }
 .review-split-host .cm-mergeViewEditor .cm-editor {
