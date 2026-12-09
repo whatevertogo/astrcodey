@@ -31,7 +31,16 @@ export type IconName =
   | 'search'
   | 'key'
   | 'arrow-up'
+  | 'arrow-left'
+  | 'arrow-right'
   | 'folder-plus'
+  | 'panel-right'
+  | 'maximize'
+  | 'minimize'
+  | 'code'
+  | 'diff'
+  | 'file-text'
+  | 'clock'
 
 type IconProps = SVGProps<SVGSVGElement> & {
   name: IconName
@@ -271,6 +280,18 @@ const icons: Record<
       <polyline points="5 12 12 5 19 12" strokeWidth="2" />
     </svg>
   ),
+  'arrow-left': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path d="M19 12H5" strokeWidth="2" />
+      <polyline points="12 19 5 12 12 5" strokeWidth="2" />
+    </svg>
+  ),
+  'arrow-right': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path d="M5 12h14" strokeWidth="2" />
+      <polyline points="12 5 19 12 12 19" strokeWidth="2" />
+    </svg>
+  ),
   'folder-plus': (props) => (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
       <path
@@ -279,6 +300,58 @@ const icons: Record<
       />
       <line x1="12" y1="10" x2="12" y2="16" strokeWidth="1.8" />
       <line x1="9" y1="13" x2="15" y2="13" strokeWidth="1.8" />
+    </svg>
+  ),
+  'panel-right': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <rect x="3" y="3" width="18" height="18" rx="2" ry="2" strokeWidth="2" />
+      <line x1="15" y1="3" x2="15" y2="21" strokeWidth="2" />
+    </svg>
+  ),
+  maximize: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <polyline points="15 3 21 3 21 9" strokeWidth="2" />
+      <polyline points="9 21 3 21 3 15" strokeWidth="2" />
+      <line x1="21" y1="3" x2="14" y2="10" strokeWidth="2" />
+      <line x1="3" y1="21" x2="10" y2="14" strokeWidth="2" />
+    </svg>
+  ),
+  minimize: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <polyline points="4 14 10 14 10 20" strokeWidth="2" />
+      <polyline points="20 10 14 10 14 4" strokeWidth="2" />
+      <line x1="14" y1="10" x2="21" y2="3" strokeWidth="2" />
+      <line x1="3" y1="21" x2="10" y2="14" strokeWidth="2" />
+    </svg>
+  ),
+  code: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <polyline points="16 18 22 12 16 6" strokeWidth="2" />
+      <polyline points="8 6 2 12 8 18" strokeWidth="2" />
+    </svg>
+  ),
+  diff: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path d="M12 3v14" strokeWidth="2" />
+      <path d="M5 10h14" strokeWidth="2" />
+      <path d="M5 21h14" strokeWidth="2" />
+    </svg>
+  ),
+  'file-text': (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <path
+        d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"
+        strokeWidth="1.8"
+      />
+      <polyline points="14 2 14 8 20 8" strokeWidth="1.8" />
+      <line x1="9" y1="13" x2="15" y2="13" strokeWidth="1.8" />
+      <line x1="9" y1="17" x2="13" y2="17" strokeWidth="1.8" />
+    </svg>
+  ),
+  clock: (props) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+      <circle cx="12" cy="12" r="9" strokeWidth="2" />
+      <polyline points="12 7 12 12 15.5 14" strokeWidth="2" />
     </svg>
   ),
 }

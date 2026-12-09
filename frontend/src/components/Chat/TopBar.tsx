@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { AgentSessionStatus } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
+import { useNavigationStore } from '../../store/navigation'
 import type { SessionStreamStatus } from '../../store/sessionStreamController'
 import { cn, projectNameFromDir } from '../../lib/utils'
 import { PHASE_BG_CLASS } from '../../lib/styles'
@@ -58,6 +59,8 @@ export default function TopBar({
   const switchSession = useAppStore((s) => s.switchSession)
   const sessionStreamStatus = useAppStore((s) => s.sessionStreamStatus)
   const sessionStreamError = useAppStore((s) => s.sessionStreamError)
+  const dockOpen = useNavigationStore((s) => s.dockOpen)
+  const toggleDock = useNavigationStore((s) => s.toggleDock)
 
   const [subsessionMenuOpen, setSubsessionMenuOpen] = useState(false)
 
@@ -68,49 +71,48 @@ export default function TopBar({
         isSidebarOpen ? 'z-10 md:z-30' : 'z-30'
       )}
     >
-      <div className="flex h-14 items-center gap-3 px-[var(--layout-page-padding-x)]">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <div className="flex h-11 items-center gap-2 px-3.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {!isSidebarOpen && (
             <IconButton
               icon="sidebar"
               label="展开侧边栏"
               onClick={onToggleSidebar}
-              className="-ml-1 shrink-0"
+              className="-ml-1 h-7 w-7 shrink-0"
             />
           )}
-          {activeSessionId !== null || phase !== 'idle' ? (
+          {activeSessionId && workingDir ? (
             <span
-              className={cn(
-                'h-2 w-2 shrink-0 rounded-full transition-[background-color] duration-300 ease-out',
-                PHASE_BG_CLASS[phase] ?? PHASE_BG_CLASS.idle
-              )}
-              title={phase}
-              aria-hidden="true"
-            />
-          ) : (
-            <Icon name="chat" size={17} className="shrink-0 text-text-muted" />
-          )}
-          <span className="min-w-0 truncate text-[14px] font-semibold text-text-primary">
-            {activeSessionId ? activeSessionTitle || '新会话' : '对话'}
-          </span>
-          {activeSessionId && workingDir && (
-            <span
-              className="hidden shrink-0 items-center gap-1 rounded-md border border-border bg-surface-soft px-2 py-0.5 text-[12px] text-text-muted sm:inline-flex"
+              className="hidden max-w-[160px] shrink-0 truncate text-[13px] text-text-muted sm:inline"
               title={workingDir}
             >
-              <Icon name="folder" size={12} />
               {projectNameFromDir(workingDir)}
             </span>
-          )}
+          ) : null}
+          {activeSessionId && workingDir ? (
+            <span className="hidden shrink-0 text-[12px] text-text-muted/60 sm:inline">
+              /
+            </span>
+          ) : null}
+          <span className="min-w-0 truncate text-[13px] font-medium text-text-primary">
+            {activeSessionId ? activeSessionTitle || '新会话' : '对话'}
+          </span>
           {phase !== 'idle' && (
-            <span className="shrink-0 text-[12px] text-text-secondary">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] text-text-secondary">
+              <span
+                className={cn(
+                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                  PHASE_BG_CLASS[phase] ?? PHASE_BG_CLASS.idle
+                )}
+                aria-hidden="true"
+              />
               {PHASE_LABELS[phase] ?? phase}
             </span>
           )}
           {STREAM_STATUS_LABELS[sessionStreamStatus] && (
             <span
               className={cn(
-                'shrink-0 text-[12px]',
+                'shrink-0 text-[11.5px]',
                 sessionStreamStatus === 'degraded'
                   ? 'text-danger'
                   : 'text-text-secondary'
@@ -123,8 +125,8 @@ export default function TopBar({
           )}
         </div>
 
-        {agentSessions.length > 0 && (
-          <div className="ml-auto shrink-0">
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {agentSessions.length > 0 && (
             <Dropdown
               open={subsessionMenuOpen}
               onClose={() => setSubsessionMenuOpen(false)}
@@ -133,13 +135,13 @@ export default function TopBar({
               trigger={
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 rounded-full bg-accent-soft/20 px-2 py-0.5 text-xs font-medium text-accent hover:bg-accent-soft/30"
+                  className="inline-flex items-center gap-1 rounded-md bg-accent-soft/30 px-2 py-1 text-[11.5px] font-medium text-accent hover:bg-accent-soft/50"
                   onClick={() => setSubsessionMenuOpen((v) => !v)}
                   aria-expanded={subsessionMenuOpen}
                   aria-haspopup="menu"
                 >
                   <Icon name="users" size={12} />
-                  {agentSessions.length} 个子会话
+                  {agentSessions.length}
                 </button>
               }
             >
@@ -193,8 +195,18 @@ export default function TopBar({
                 </button>
               ))}
             </Dropdown>
-          </div>
-        )}
+          )}
+          <IconButton
+            icon="panel-right"
+            label={dockOpen ? '收起工作区面板' : '展开工作区面板'}
+            title="切换工作区面板 (Ctrl+\)"
+            onClick={toggleDock}
+            className={cn(
+              'h-7 w-7',
+              dockOpen && 'bg-surface-muted text-text-primary'
+            )}
+          />
+        </div>
       </div>
     </header>
   )

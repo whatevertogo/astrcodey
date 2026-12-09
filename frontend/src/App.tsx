@@ -1,23 +1,29 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect } from 'react'
 import { useAppStore } from './store/conversation'
+import { useNavigationStore, type MainView } from './store/navigation'
+import { useWorkspaceStore } from './store/workspace'
+import { toolCallIsTerminal } from './services/types'
 import Sidebar from './components/Sidebar/Sidebar'
 import ChatView from './components/Chat/ChatView'
 import ConnectingScreen from './components/ConnectingScreen'
 import ErrorBoundary from './components/ErrorBoundary'
 import TransientHintDialog from './components/TransientHintDialog'
-import { useSidebarResize } from './hooks/useSidebarResize'
+import CommandPalette from './components/CommandPalette/CommandPalette'
+import { WindowTitleBar } from './components/layout/WindowTitleBar'
+import { usePaneResize } from './hooks/usePaneResize'
+import { compareSessionsByLastUsed } from './components/Sidebar/projectFolderOrder'
 
 const ExtensionWorkbenchHost = lazy(
   () => import('./components/Workbench/ExtensionWorkbenchHost')
 )
 const PluginsPage = lazy(() => import('./components/Plugins/PluginsPage'))
 const SettingsPage = lazy(() => import('./components/Settings/SettingsPage'))
+const WorkspaceDock = lazy(
+  () => import('./components/WorkspaceDock/WorkspaceDock')
+)
 
-export type MainView =
-  | { kind: 'chat' }
-  | { kind: 'plugins' }
-  | { kind: 'settings' }
-  | { kind: 'extension'; extensionId: string; viewId: string }
+const SIDEBAR_WIDTH_STORAGE_KEY = 'astrcode-sidebar-width'
+const DOCK_WIDTH_STORAGE_KEY = 'astrcode-dock-width'
 
 function DeferredViewFallback() {
   return (
@@ -30,111 +36,331 @@ function DeferredViewFallback() {
 export default function App() {
   const connectionStatus = useAppStore((s) => s.connectionStatus)
   const initServer = useAppStore((s) => s.initServer)
+  const sessions = useAppStore((s) => s.sessions)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const workingDir = useAppStore((s) => s.workingDir)
+  const blocks = useAppStore((s) => s.blocks)
+  const phase = useAppStore((s) => s.control?.phase ?? 'idle')
   const switchSession = useAppStore((s) => s.switchSession)
+  const createSession = useAppStore((s) => s.createSession)
+  const executeExtensionCommand = useAppStore((s) => s.executeExtensionCommand)
   const unsupportedLogCount = useAppStore((s) => s.unsupportedLogCount)
   const corruptLogCount = useAppStore((s) => s.corruptLogCount)
-  const [mainView, setMainView] = useState<MainView>({ kind: 'chat' })
+  const scheduleWorkspaceRefresh = useWorkspaceStore(
+    (s) => s.scheduleWorkspaceRefresh
+  )
 
-  const { width, isOpen, toggle, onResizeStart, isResizing } =
-    useSidebarResize()
+  const mainView = useNavigationStore((s) => s.mainView)
+  const navigate = useNavigationStore((s) => s.navigate)
+  const recordSessionVisit = useNavigationStore((s) => s.recordSessionVisit)
+  const goBack = useNavigationStore((s) => s.goBack)
+  const goForward = useNavigationStore((s) => s.goForward)
+  const toggleCommandPalette = useNavigationStore((s) => s.toggleCommandPalette)
+  const dockOpen = useNavigationStore((s) => s.dockOpen)
+  const dockMaximized = useNavigationStore((s) => s.dockMaximized)
+  const toggleDock = useNavigationStore((s) => s.toggleDock)
+
+  const {
+    width: sidebarWidth,
+    isOpen: isSidebarOpen,
+    toggle: toggleSidebar,
+    onResizeStart: onSidebarResizeStart,
+    isResizing: isSidebarResizing,
+  } = usePaneResize({
+    storageKey: SIDEBAR_WIDTH_STORAGE_KEY,
+    side: 'left',
+    defaultWidth: 256,
+    minWidth: 216,
+    maxWidth: 360,
+    defaultOpen: true,
+  })
+
+  const {
+    width: dockWidth,
+    onResizeStart: onDockResizeStart,
+    isResizing: isDockResizing,
+  } = usePaneResize({
+    storageKey: DOCK_WIDTH_STORAGE_KEY,
+    side: 'right',
+    defaultWidth: 520,
+    minWidth: 340,
+    maxWidth: 960,
+    defaultOpen: false,
+  })
+
+  const isResizing = isSidebarResizing || isDockResizing
 
   useEffect(() => {
     void initServer()
   }, [initServer])
 
+  useEffect(() => {
+    if (activeSessionId) {
+      recordSessionVisit(activeSessionId)
+    }
+  }, [activeSessionId, recordSessionVisit])
+
+  // Event-driven workspace sync: refresh changed files & open tabs on turn completion,
+  // settled mutating tool calls, or window refocus (no OS file watcher needed).
+  const settledMutationCount = blocks.reduce((count, block) => {
+    if (
+      block.kind === 'toolCall' &&
+      toolCallIsTerminal(block.status) &&
+      (block.name === 'write' ||
+        block.name === 'edit' ||
+        block.name === 'patch' ||
+        block.name === 'shell')
+    ) {
+      return count + 1
+    }
+    return count
+  }, 0)
+
+  useEffect(() => {
+    if (!activeSessionId) return
+    scheduleWorkspaceRefresh(activeSessionId)
+  }, [activeSessionId, phase, settledMutationCount, scheduleWorkspaceRefresh])
+
+  useEffect(() => {
+    if (!activeSessionId) return
+    let lastFocusRefreshAt = 0
+    const handleFocus = () => {
+      const now = Date.now()
+      if (now - lastFocusRefreshAt < 3000) return
+      lastFocusRefreshAt = now
+      scheduleWorkspaceRefresh(activeSessionId)
+    }
+    window.addEventListener('focus', handleFocus)
+    return () => window.removeEventListener('focus', handleFocus)
+  }, [activeSessionId, scheduleWorkspaceRefresh])
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey
+      if (!mod || event.altKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'k') {
+        event.preventDefault()
+        toggleCommandPalette()
+      } else if (key === 'b' && !event.shiftKey) {
+        event.preventDefault()
+        toggleSidebar()
+      } else if (event.key === '\\') {
+        event.preventDefault()
+        toggleDock()
+      }
+    }
+    window.addEventListener('keydown', handleGlobalKeyDown)
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown)
+  }, [toggleCommandPalette, toggleDock, toggleSidebar])
+
+  const openView = useCallback(
+    (view: MainView) => {
+      navigate(view, activeSessionId)
+    },
+    [activeSessionId, navigate]
+  )
+
+  const handleOpenSession = useCallback(
+    (sessionId: string) => {
+      navigate({ kind: 'chat' }, sessionId)
+      void switchSession(sessionId)
+    },
+    [navigate, switchSession]
+  )
+
+  const handleGoBack = useCallback(() => {
+    const target = goBack()
+    if (!target) return
+    if (
+      target.view.kind === 'chat' &&
+      target.sessionId &&
+      target.sessionId !== activeSessionId
+    ) {
+      void switchSession(target.sessionId)
+    }
+  }, [activeSessionId, goBack, switchSession])
+
+  const handleGoForward = useCallback(() => {
+    const target = goForward()
+    if (!target) return
+    if (
+      target.view.kind === 'chat' &&
+      target.sessionId &&
+      target.sessionId !== activeSessionId
+    ) {
+      void switchSession(target.sessionId)
+    }
+  }, [activeSessionId, goForward, switchSession])
+
+  const handleCreateConversation = useCallback(() => {
+    const recentSession =
+      sessions.length > 0
+        ? sessions.reduce((latest, session) =>
+            compareSessionsByLastUsed(session, latest) < 0 ? session : latest
+          )
+        : undefined
+    const targetDir =
+      workingDir ??
+      sessions.find((session) => session.sessionId === activeSessionId)
+        ?.workingDir ??
+      recentSession?.workingDir ??
+      null
+    if (targetDir) {
+      openView({ kind: 'chat' })
+      void createSession(targetDir)
+    }
+  }, [activeSessionId, createSession, openView, sessions, workingDir])
+
   if (connectionStatus !== 'connected') {
     return <ConnectingScreen />
   }
 
+  const showCenterPane = !(dockOpen && dockMaximized)
+
   return (
     <ErrorBoundary>
-      <div
-        className={`flex h-full min-h-0 overflow-hidden bg-app-bg text-text-primary${isResizing ? ' select-none' : ''}`}
-      >
-        {isOpen && (
-          <button
-            type="button"
-            aria-label="关闭边栏"
-            className="fixed inset-0 z-30 bg-overlay-backdrop md:hidden"
-            onClick={toggle}
-          />
-        )}
-        {isOpen && (
-          <div
-            className="fixed inset-y-0 left-0 z-40 min-h-0 min-w-0 flex-none shadow-surface-lg md:static md:z-auto md:shadow-none"
-            style={{ width, maxWidth: 'calc(100vw - 64px)' }}
-          >
-            <Sidebar
-              activeView={mainView}
-              onToggleSidebar={toggle}
-              onOpenChat={() => setMainView({ kind: 'chat' })}
-              onOpenExtensionView={(extensionId, viewId) =>
-                setMainView({ kind: 'extension', extensionId, viewId })
-              }
-              onOpenPlugins={() => setMainView({ kind: 'plugins' })}
-              onOpenSettings={() => setMainView({ kind: 'settings' })}
+      <div className="flex h-full min-h-0 flex-col overflow-hidden bg-app-bg text-text-primary">
+        <WindowTitleBar
+          onNewConversation={handleCreateConversation}
+          onOpenSearch={toggleCommandPalette}
+          onToggleSidebar={toggleSidebar}
+          onToggleDock={toggleDock}
+          onOpenPlugins={() => openView({ kind: 'plugins' })}
+          onOpenSettings={() => openView({ kind: 'settings' })}
+        />
+        <div
+          className={`flex min-h-0 flex-1 overflow-hidden${isResizing ? ' select-none' : ''}`}
+        >
+          {isSidebarOpen && (
+            <button
+              type="button"
+              aria-label="关闭边栏"
+              className="fixed inset-0 z-30 bg-overlay-backdrop md:hidden"
+              onClick={toggleSidebar}
             />
-          </div>
-        )}
-        {isOpen && (
-          <div
-            className={`relative z-10 hidden w-px flex-none cursor-col-resize bg-border transition-colors duration-100 hover:bg-border-strong md:block ${isResizing ? 'bg-border-strong' : ''}`}
-            onPointerDown={onResizeStart}
-          />
-        )}
-        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {(unsupportedLogCount > 0 || corruptLogCount > 0) && (
+          )}
+          {isSidebarOpen && (
             <div
-              role="status"
-              className="shrink-0 border-b border-warning/20 bg-warning-soft px-3 py-2 text-[13px] text-warning"
+              className="fixed inset-y-0 left-0 z-40 min-h-0 min-w-0 flex-none shadow-surface-lg md:static md:z-auto md:shadow-none"
+              style={{ width: sidebarWidth, maxWidth: 'calc(100vw - 64px)' }}
             >
-              {unsupportedLogCount > 0 && (
-                <p>
-                  {unsupportedLogCount}{' '}
-                  个会话因日志格式不兼容未显示，请使用兼容版本打开。
-                </p>
-              )}
-              {corruptLogCount > 0 && (
-                <p>{corruptLogCount} 个会话因日志损坏未显示。</p>
-              )}
+              <Sidebar
+                activeView={mainView}
+                onToggleSidebar={toggleSidebar}
+                onGoBack={handleGoBack}
+                onGoForward={handleGoForward}
+                onOpenChat={() => openView({ kind: 'chat' })}
+                onSelectSession={handleOpenSession}
+                onOpenExtensionView={(extensionId, viewId) =>
+                  openView({ kind: 'extension', extensionId, viewId })
+                }
+                onOpenPlugins={() => openView({ kind: 'plugins' })}
+                onOpenSettings={() => openView({ kind: 'settings' })}
+              />
             </div>
           )}
-          <Suspense fallback={<DeferredViewFallback />}>
-            {mainView.kind === 'extension' && (
-              <ExtensionWorkbenchHost
-                extensionId={mainView.extensionId}
-                viewId={mainView.viewId}
-                isSidebarOpen={isOpen}
-                onToggleSidebar={toggle}
-                onOpenPlugins={() => setMainView({ kind: 'plugins' })}
-                onOpenSession={(sessionId) => {
-                  void switchSession(sessionId)
-                  setMainView({ kind: 'chat' })
-                }}
-              />
-            )}
-            {mainView.kind === 'plugins' && (
-              <PluginsPage
-                isSidebarOpen={isOpen}
-                onToggleSidebar={toggle}
-                onOpenSettings={() => setMainView({ kind: 'settings' })}
-                onOpenExtensionView={(extensionId, viewId) =>
-                  setMainView({ kind: 'extension', extensionId, viewId })
-                }
-              />
-            )}
-            {mainView.kind === 'settings' && (
-              <SettingsPage
-                isSidebarOpen={isOpen}
-                onToggleSidebar={toggle}
-                onOpenPlugins={() => setMainView({ kind: 'plugins' })}
-              />
-            )}
-            {mainView.kind === 'chat' && (
-              <ChatView isSidebarOpen={isOpen} onToggleSidebar={toggle} />
-            )}
-          </Suspense>
-          <TransientHintDialog />
+          {isSidebarOpen && (
+            <div
+              className={`relative z-10 hidden w-px flex-none cursor-col-resize bg-border transition-colors duration-100 hover:bg-border-strong md:block ${isSidebarResizing ? 'bg-border-strong' : ''}`}
+              onPointerDown={onSidebarResizeStart}
+            />
+          )}
+
+          {showCenterPane && (
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              {(unsupportedLogCount > 0 || corruptLogCount > 0) && (
+                <div
+                  role="status"
+                  className="shrink-0 border-b border-warning/20 bg-warning-soft px-3 py-1.5 text-[12px] text-warning"
+                >
+                  {unsupportedLogCount > 0 && (
+                    <p>
+                      {unsupportedLogCount}{' '}
+                      个会话因日志格式不兼容未显示，请使用兼容版本打开。
+                    </p>
+                  )}
+                  {corruptLogCount > 0 && (
+                    <p>{corruptLogCount} 个会话因日志损坏未显示。</p>
+                  )}
+                </div>
+              )}
+              <Suspense fallback={<DeferredViewFallback />}>
+                {mainView.kind === 'extension' && (
+                  <ExtensionWorkbenchHost
+                    extensionId={mainView.extensionId}
+                    viewId={mainView.viewId}
+                    isSidebarOpen={isSidebarOpen}
+                    onToggleSidebar={toggleSidebar}
+                    onOpenPlugins={() => openView({ kind: 'plugins' })}
+                    onOpenSession={handleOpenSession}
+                  />
+                )}
+                {mainView.kind === 'plugins' && (
+                  <PluginsPage
+                    isSidebarOpen={isSidebarOpen}
+                    onToggleSidebar={toggleSidebar}
+                    onOpenSettings={() => openView({ kind: 'settings' })}
+                    onOpenExtensionView={(extensionId, viewId) =>
+                      openView({ kind: 'extension', extensionId, viewId })
+                    }
+                  />
+                )}
+                {mainView.kind === 'settings' && (
+                  <SettingsPage
+                    isSidebarOpen={isSidebarOpen}
+                    onToggleSidebar={toggleSidebar}
+                    onOpenPlugins={() => openView({ kind: 'plugins' })}
+                  />
+                )}
+                {mainView.kind === 'chat' && (
+                  <ChatView
+                    isSidebarOpen={isSidebarOpen}
+                    onToggleSidebar={toggleSidebar}
+                  />
+                )}
+              </Suspense>
+              <TransientHintDialog />
+            </div>
+          )}
+
+          {dockOpen && showCenterPane && (
+            <div
+              className={`relative z-10 hidden w-px flex-none cursor-col-resize bg-border transition-colors duration-100 hover:bg-border-strong lg:block ${isDockResizing ? 'bg-border-strong' : ''}`}
+              onPointerDown={onDockResizeStart}
+            />
+          )}
+
+          {dockOpen && (
+            <div
+              className={
+                dockMaximized
+                  ? 'flex min-h-0 min-w-0 flex-1 flex-col'
+                  : 'hidden min-h-0 min-w-0 flex-none flex-col lg:flex'
+              }
+              style={
+                dockMaximized
+                  ? undefined
+                  : { width: dockWidth, maxWidth: '62vw' }
+              }
+            >
+              <Suspense fallback={<DeferredViewFallback />}>
+                <WorkspaceDock />
+              </Suspense>
+            </div>
+          )}
+
+          <CommandPalette
+            onNewConversation={handleCreateConversation}
+            onSelectSession={handleOpenSession}
+            onOpenPlugins={() => openView({ kind: 'plugins' })}
+            onOpenSettings={() => openView({ kind: 'settings' })}
+            onToggleDock={toggleDock}
+            onRunCommand={(commandName) => {
+              openView({ kind: 'chat' })
+              void executeExtensionCommand(commandName)
+            }}
+          />
         </div>
       </div>
     </ErrorBoundary>

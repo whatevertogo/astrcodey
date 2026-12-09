@@ -1,9 +1,5 @@
 import { memo, useState, type ReactNode } from 'react'
 import {
-  useElapsedSeconds,
-  runningElapsedLabel,
-} from '../../hooks/useElapsedSeconds'
-import {
   toolCallHasError,
   toolCallIsTerminal,
   type AgentSessionLink,
@@ -18,29 +14,21 @@ import {
   getToolRenderer,
   type ToolRenderer,
   type ToolRendererContext,
-} from './tools/registry'
-import {
-  compactPreviewLine,
-  numberValue,
-  statusLabel,
-  toolArgs,
-  toolMeta,
-} from './tools/helpers'
+} from './toolRendererRegistry'
+import { toolArgs, toolMeta } from './tools/helpers'
 import { DefaultToolDetails } from './tools/shared'
 import { buildStreamingAgentSpec } from './tools/agentSpec'
 import { AgentChildSessionPanel } from './tools/AgentChildSessionPanel'
 import { AskUserCard } from './tools/AskUserCard'
-import { askUserSummary, isPendingAskUser } from './tools/askUser'
+import { isPendingAskUser } from './tools/askUser'
 import { ToolApprovalCard } from './tools/ToolApprovalCard'
-import { Icon, type IconName } from '../ui/Icon'
+import { Icon } from '../ui/Icon'
 
 interface ToolCallBlockProps {
   block: Extract<ConversationBlock, { kind: 'toolCall' }>
   sessionId: string | null
-  embedded?: boolean
   defaultOpen?: boolean
-  summaryContent?: ReactNode
-  summaryIconName?: IconName
+  summaryContent: ReactNode
 }
 
 function ToolDetails({
@@ -114,22 +102,6 @@ function formatArgs(args: Record<string, unknown>, fallback: string): string {
   }
 }
 
-function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return ''
-  if (seconds < 1) return `${Math.round(seconds * 1000)}ms`
-  if (seconds < 60) return `${seconds.toFixed(1)}s`
-  const minutes = Math.floor(seconds / 60)
-  const restSeconds = Math.round(seconds % 60)
-  return `${minutes}m ${restSeconds}s`
-}
-
-function durationFromMetadata(meta: Record<string, unknown>): string {
-  const durationMs = numberValue(meta, 'durationMs', 'duration_ms')
-  if (durationMs != null) return formatDuration(durationMs / 1000)
-  const durationSeconds = numberValue(meta, 'duration', 'durationSeconds')
-  return durationSeconds != null ? formatDuration(durationSeconds) : ''
-}
-
 function ToolCallDetailsPanel({
   context,
   sessionId,
@@ -137,7 +109,6 @@ function ToolCallDetailsPanel({
   renderer,
   linkedAgent,
   onOpenChild,
-  summaryLine,
   gatePending,
 }: {
   context: ToolRendererContext
@@ -146,11 +117,11 @@ function ToolCallDetailsPanel({
   renderer?: ToolRenderer
   linkedAgent?: AgentSessionLink
   onOpenChild: (childSessionId: string) => void
-  summaryLine: string
   gatePending: boolean
 }) {
   const { block, args } = context
-  const detailArgs = formatArgs(args, block.arguments)
+  const [showRaw, setShowRaw] = useState(false)
+  const detailArgs = showRaw ? formatArgs(args, block.arguments) : ''
   const agentChildUi =
     linkedAgent && !toolCallIsTerminal(block.status) ? (
       <AgentChildSessionPanel agent={linkedAgent} onOpenChild={onOpenChild} />
@@ -159,25 +130,44 @@ function ToolCallDetailsPanel({
   return (
     <div
       className={cn(
-        'min-w-0 overflow-hidden',
-        'border-t border-border/70 bg-surface/45 px-3 py-2'
+        'my-1 ml-2 min-w-0 overflow-hidden rounded-lg border border-border bg-surface-soft/80 px-3 py-2',
+        toolCallHasError(block.status) && 'border-danger/25 bg-danger-soft/30',
+        block.status === 'cancelled' && 'border-warning/25 bg-warning-soft/25'
       )}
     >
       <div className={toolPanelScrollViewport}>
-        <div className="space-y-3 pb-1">
-          <DetailRow label="ID">
-            <DetailValue>{block.id}</DetailValue>
-          </DetailRow>
-          <DetailRow label="Args">
-            <pre className="m-0 max-h-[200px] overflow-auto whitespace-pre-wrap bg-transparent font-mono text-[12px] leading-relaxed text-text-secondary">
-              {detailArgs}
-            </pre>
-          </DetailRow>
-          {summaryLine && summaryLine !== detailArgs ? (
-            <DetailRow label="Summary">
-              <DetailValue>{summaryLine}</DetailValue>
-            </DetailRow>
+        <div className="space-y-2.5 pb-0.5">
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              className={cn(
+                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors',
+                showRaw
+                  ? 'bg-surface-muted text-text-primary'
+                  : 'text-text-muted hover:bg-surface-muted hover:text-text-secondary'
+              )}
+              onClick={() => setShowRaw((current) => !current)}
+              aria-pressed={showRaw}
+              title="查看原始调用参数与元数据"
+            >
+              <Icon name="code" size={11} />
+              <span>Raw</span>
+            </button>
+          </div>
+
+          {showRaw ? (
+            <div className="space-y-2 rounded-md border border-border/80 bg-editor-bg/70 p-2.5">
+              <DetailRow label="ID">
+                <DetailValue>{block.id}</DetailValue>
+              </DetailRow>
+              <DetailRow label="Args">
+                <pre className="m-0 max-h-[180px] overflow-auto whitespace-pre-wrap bg-transparent font-mono text-[11.5px] leading-relaxed text-text-secondary">
+                  {detailArgs}
+                </pre>
+              </DetailRow>
+            </div>
           ) : null}
+
           {gatePending && sessionId && block.approval ? (
             <ToolApprovalCard
               sessionId={sessionId}
@@ -185,24 +175,14 @@ function ToolCallDetailsPanel({
               approval={block.approval}
             />
           ) : (
-            <DetailRow label="Result">
-              <div
-                className={cn(
-                  'min-w-0 rounded-lg border border-border bg-surface-soft px-3 py-2',
-                  toolCallHasError(block.status) &&
-                    'border-danger/25 bg-danger-soft/40',
-                  block.status === 'cancelled' &&
-                    'border-warning/25 bg-warning-soft/30'
-                )}
-              >
-                <ToolDetails
-                  toolContext={context}
-                  approvalUi={approvalUi}
-                  renderer={renderer}
-                  agentChildUi={agentChildUi}
-                />
-              </div>
-            </DetailRow>
+            <div className="min-w-0">
+              <ToolDetails
+                toolContext={context}
+                approvalUi={approvalUi}
+                renderer={renderer}
+                agentChildUi={agentChildUi}
+              />
+            </div>
           )}
         </div>
       </div>
@@ -210,43 +190,11 @@ function ToolCallDetailsPanel({
   )
 }
 
-function toolIconName(name: string): IconName {
-  const lower = name.toLowerCase()
-  if (lower.includes('shell')) return 'monitor'
-  if (lower.includes('approval') || lower.includes('gate')) return 'shield'
-  return 'plug'
-}
-
-function streamingStatusText({
-  gatePending,
-  questionnairePending,
-  linkedAgentCurrentTool,
-  linkedAgentRunning,
-  elapsed,
-}: {
-  gatePending: boolean
-  questionnairePending: boolean
-  linkedAgentCurrentTool?: string
-  linkedAgentRunning: boolean
-  elapsed: number
-}): string {
-  if (gatePending) return '待审批'
-  if (questionnairePending) return '待回答'
-  if (linkedAgentRunning) {
-    return linkedAgentCurrentTool
-      ? `子Agent · ${linkedAgentCurrentTool}`
-      : '子Agent运行中'
-  }
-  return runningElapsedLabel(elapsed, 'zh')
-}
-
 function ToolCallBlock({
   block,
   sessionId,
-  embedded = false,
   defaultOpen = false,
   summaryContent,
-  summaryIconName,
 }: ToolCallBlockProps) {
   const [isOpen, setIsOpen] = useState(defaultOpen)
   const switchSession = useAppStore((s) => s.switchSession)
@@ -275,52 +223,14 @@ function ToolCallBlock({
       <AskUserCard block={block} sessionId={sessionId} args={args} />
     ) : null
 
-  const streaming = !toolCallIsTerminal(block.status)
-  const elapsed = useElapsedSeconds(block.status === 'running')
-  const shellRunningSummary =
-    block.name === 'shell' && block.status === 'running' && !block.text
-      ? runningElapsedLabel(elapsed, 'en')
-      : null
-
-  const summarySource =
-    askUserSummary(block, args) ||
-    renderer?.summary?.(context) ||
-    block.arguments ||
-    block.text ||
-    shellRunningSummary ||
-    (streaming ? runningElapsedLabel(elapsed, 'zh') : '(无输出)')
-  const summaryLine = compactPreviewLine(summarySource)
-
   const gatePending =
     !toolCallIsTerminal(block.status) && block.approval != null
-  const questionnairePending = isPendingAskUser(block)
-  const autoExpand = questionnairePending || gatePending
-  const forceOpen = autoExpand
+  const forceOpen = isPendingAskUser(block) || gatePending
   const open = forceOpen || isOpen
-
-  const displayStatus =
-    streaming &&
-    (gatePending || questionnairePending || block.status === 'running')
-      ? streamingStatusText({
-          gatePending,
-          questionnairePending,
-          linkedAgentCurrentTool: linkedAgent?.currentTool,
-          linkedAgentRunning: Boolean(linkedAgent && streaming),
-          elapsed,
-        })
-      : statusLabel(block.status)
-  const durationLabel = durationFromMetadata(meta)
-  const toolName = block.name || 'tool'
-  const summaryIcon = summaryIconName ?? toolIconName(toolName)
 
   return (
     <details
-      className={cn(
-        'group mb-1 block min-w-0 text-text-secondary',
-        embedded
-          ? 'max-w-full overflow-hidden rounded-lg border border-border bg-surface-soft/80 shadow-soft'
-          : 'ml-[var(--layout-assistant-indent)] max-w-[760px]'
-      )}
+      className="group/row block max-w-full min-w-0 text-text-secondary"
       open={open}
       onToggle={(event) => {
         if (forceOpen) {
@@ -332,31 +242,12 @@ function ToolCallBlock({
         setIsOpen(event.currentTarget.open)
       }}
     >
-      <summary
-        className={cn(
-          'max-w-full cursor-pointer list-none items-center gap-2 text-[14px] leading-snug text-text-secondary select-none transition-colors duration-150 hover:text-text-primary [&::-webkit-details-marker]:hidden',
-          embedded
-            ? 'flex px-3 py-1.5 hover:bg-surface-muted/60'
-            : 'inline-flex py-1'
-        )}
-      >
-        <Icon name={summaryIcon} size={15} className="shrink-0 opacity-85" />
-        {summaryContent ? (
-          <span className="min-w-0 overflow-wrap-anywhere">
-            {summaryContent}
-          </span>
-        ) : (
-          <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
-            工具调用 {toolName}
-          </span>
-        )}
-        <span className="shrink-0 text-[13px] text-text-muted">
-          {block.status === 'complete'
-            ? durationLabel || displayStatus
-            : displayStatus}
+      <summary className="flex min-h-7 max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-0.5 text-[12.5px] leading-snug text-text-secondary select-none transition-colors duration-100 hover:bg-surface-muted/70 hover:text-text-primary group-open/row:bg-surface-muted/50 [&::-webkit-details-marker]:hidden">
+        <span className="flex min-w-0 flex-1 items-center">
+          {summaryContent}
         </span>
-        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-text-muted transition-transform duration-150 ease-out group-open:rotate-90">
-          <Icon name="chevron-right" size={16} />
+        <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-text-muted/70 opacity-60 transition-all duration-150 ease-out group-hover/row:opacity-100 group-open/row:rotate-90 group-open/row:opacity-100">
+          <Icon name="chevron-right" size={13} />
         </span>
       </summary>
       {open ? (
@@ -367,7 +258,6 @@ function ToolCallBlock({
           renderer={renderer}
           linkedAgent={linkedAgent}
           onOpenChild={(childSessionId) => void switchSession(childSessionId)}
-          summaryLine={summaryLine}
           gatePending={gatePending}
         />
       ) : null}

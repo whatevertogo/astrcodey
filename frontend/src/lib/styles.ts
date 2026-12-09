@@ -7,11 +7,11 @@ export const ghostIconButton =
   'inline-flex items-center justify-center rounded-lg text-text-muted transition-colors duration-150 hover:bg-surface-muted hover:text-text-primary'
 
 export const composerShell =
-  'rounded-[20px] border border-border bg-surface shadow-[0_8px_28px_rgba(0,0,0,0.06)] transition-[border-color,box-shadow] duration-150 focus-within:border-border-strong focus-within:shadow-[0_10px_32px_rgba(0,0,0,0.09)]'
+  'rounded-[16px] border border-border bg-surface shadow-composer-shell transition-[border-color,box-shadow] duration-150 focus-within:border-border-strong focus-within:shadow-focus-accent'
 export const composerSubmitButton =
-  'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-btn-primary-bg text-btn-primary-fg transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-30 [&_svg]:h-4 [&_svg]:w-4'
+  'inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-btn-primary-bg text-btn-primary-fg transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-30 [&_svg]:h-3.5 [&_svg]:w-3.5'
 export const composerInterruptButton =
-  'h-9 flex-shrink-0 rounded-full px-3 text-[12px] font-medium text-text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-text-primary'
+  'h-8 flex-shrink-0 rounded-full px-3 text-[12px] font-medium text-text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-text-primary'
 
 export const codeBlockShell =
   'group relative my-2 overflow-hidden rounded-lg border border-code-border bg-code-surface'

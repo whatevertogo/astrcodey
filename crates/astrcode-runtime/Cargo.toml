@@ -26,11 +26,14 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 futures-util = { workspace = true }
+ignore = { workspace = true }
 image = { workspace = true, features = ["jpeg", "webp", "gif"] }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+similar = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "fs", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["sync", "time", "fs", "process", "rt-multi-thread", "macros"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 

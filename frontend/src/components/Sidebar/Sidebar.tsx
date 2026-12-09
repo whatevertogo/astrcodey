@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useAppStore } from '../../store/conversation'
-import { cn, projectNameFromDir } from '../../lib/utils'
+import { useNavigationStore, type MainView } from '../../store/navigation'
+import { useWorkspaceStore } from '../../store/workspace'
+import { cn, formatRelativeTime, projectNameFromDir } from '../../lib/utils'
 import { PHASE_BG_CLASS } from '../../lib/styles'
 import { getHostBridge } from '../../lib/hostBridge'
 import {
@@ -15,7 +17,6 @@ import {
   compareSessionsByLastUsed,
   groupSessionsByWorkingDir,
 } from './projectFolderOrder'
-import type { MainView } from '../../App'
 import { effectiveConversationPhase } from '../../store/phaseHelpers'
 import type {
   ExtensionStateView,
@@ -24,26 +25,7 @@ import type {
 import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
 
 const COLLAPSED_PROJECTS_STORAGE_KEY = 'astrcode:collapsedProjectDirs'
-const COLLAPSED_SECTIONS_STORAGE_KEY = 'astrcode:sidebarSectionsCollapsed'
-
-interface CollapsedSectionsState {
-  workbench: boolean
-  projects: boolean
-}
-
-function readCollapsedSections(): CollapsedSectionsState {
-  try {
-    const raw = window.localStorage.getItem(COLLAPSED_SECTIONS_STORAGE_KEY)
-    if (!raw) return { workbench: false, projects: false }
-    const parsed = JSON.parse(raw) as Partial<CollapsedSectionsState>
-    return {
-      workbench: Boolean(parsed.workbench),
-      projects: Boolean(parsed.projects),
-    }
-  } catch {
-    return { workbench: false, projects: false }
-  }
-}
+const DEFAULT_VISIBLE_SESSIONS_PER_PROJECT = 5
 
 const PHASE_LABEL: Record<string, string> = {
   idle: '在线',
@@ -85,7 +67,10 @@ function readCollapsedProjectDirs(): Set<string> {
 interface SidebarProps {
   activeView: MainView
   onToggleSidebar: () => void
+  onGoBack: () => void
+  onGoForward: () => void
   onOpenChat: () => void
+  onSelectSession: (sessionId: string) => void
   onOpenExtensionView: (extensionId: string, viewId: string) => void
   onOpenPlugins: () => void
   onOpenSettings: () => void
@@ -94,7 +79,10 @@ interface SidebarProps {
 export default function Sidebar({
   activeView,
   onToggleSidebar,
+  onGoBack,
+  onGoForward,
   onOpenChat,
+  onSelectSession,
   onOpenExtensionView,
   onOpenPlugins,
   onOpenSettings,
@@ -109,10 +97,16 @@ export default function Sidebar({
   )
   const workingDir = useAppStore((s) => s.workingDir)
   const createSession = useAppStore((s) => s.createSession)
-  const switchSession = useAppStore((s) => s.switchSession)
   const deleteSession = useAppStore((s) => s.deleteSession)
   const deleteProject = useAppStore((s) => s.deleteProject)
   const forkSession = useAppStore((s) => s.forkSession)
+
+  const canGoBack = useNavigationStore((s) => s.historyIndex > 0)
+  const canGoForward = useNavigationStore(
+    (s) => s.historyIndex < s.history.length - 1
+  )
+  const openCommandPalette = useNavigationStore((s) => s.openCommandPalette)
+  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
 
   const [showNewProject, setShowNewProject] = useState(false)
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(
@@ -122,8 +116,9 @@ export default function Sidebar({
   const [collapsedProjectDirs, setCollapsedProjectDirs] = useState(
     readCollapsedProjectDirs
   )
-  const [sectionsCollapsed, setSectionsCollapsed] =
-    useState<CollapsedSectionsState>(readCollapsedSections)
+  const [expandedProjectLimits, setExpandedProjectLimits] = useState<
+    Set<string>
+  >(() => new Set())
   const [resolvedTheme, setResolvedTheme] =
     useState<ResolvedTheme>(getResolvedTheme)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -153,38 +148,38 @@ export default function Sidebar({
     null
   const orderedWorkingDirs = useMemo(() => {
     const active = new Set(projectGroups.keys())
-    const ordered = projectFolderOrder.filter((workingDir) =>
-      active.has(workingDir)
-    )
-    for (const workingDir of active) {
-      if (!ordered.includes(workingDir)) {
-        ordered.push(workingDir)
+    const ordered = projectFolderOrder.filter((dir) => active.has(dir))
+    for (const dir of active) {
+      if (!ordered.includes(dir)) {
+        ordered.push(dir)
       }
     }
     return ordered
   }, [projectFolderOrder, projectGroups])
   const visibleCollapsedProjectDirs = useMemo(() => {
     const active = new Set(orderedWorkingDirs)
-    return new Set(
-      [...collapsedProjectDirs].filter((workingDir) => active.has(workingDir))
-    )
+    return new Set([...collapsedProjectDirs].filter((dir) => active.has(dir)))
   }, [collapsedProjectDirs, orderedWorkingDirs])
 
-  const handleSelectSession = useCallback(
-    (sessionId: string) => {
-      onOpenChat()
-      void switchSession(sessionId)
-    },
-    [onOpenChat, switchSession]
-  )
-
-  const toggleProjectCollapsed = useCallback((workingDir: string) => {
+  const toggleProjectCollapsed = useCallback((dir: string) => {
     setCollapsedProjectDirs((current) => {
       const next = new Set(current)
-      if (next.has(workingDir)) {
-        next.delete(workingDir)
+      if (next.has(dir)) {
+        next.delete(dir)
       } else {
-        next.add(workingDir)
+        next.add(dir)
+      }
+      return next
+    })
+  }, [])
+
+  const toggleProjectExpandedLimit = useCallback((dir: string) => {
+    setExpandedProjectLimits((current) => {
+      const next = new Set(current)
+      if (next.has(dir)) {
+        next.delete(dir)
+      } else {
+        next.add(dir)
       }
       return next
     })
@@ -206,13 +201,13 @@ export default function Sidebar({
   )
 
   const handleProjectContextMenu = useCallback(
-    (event: React.MouseEvent, workingDir: string) => {
+    (event: React.MouseEvent, dir: string) => {
       event.preventDefault()
       event.stopPropagation()
       setConfirmDelete(false)
       setContextMenu({
         kind: 'project',
-        id: workingDir,
+        id: dir,
         x: Math.min(event.clientX, window.innerWidth - 190),
         y: Math.min(event.clientY, window.innerHeight - 96),
       })
@@ -249,16 +244,9 @@ export default function Sidebar({
     )
   }, [visibleCollapsedProjectDirs])
 
-  useEffect(() => {
-    window.localStorage.setItem(
-      COLLAPSED_SECTIONS_STORAGE_KEY,
-      JSON.stringify(sectionsCollapsed)
-    )
-  }, [sectionsCollapsed])
-
   const handleNewProject = useCallback(
-    async (workingDir: string) => {
-      await createSession(workingDir)
+    async (dir: string) => {
+      await createSession(dir)
       onOpenChat()
       setShowNewProject(false)
     },
@@ -302,6 +290,15 @@ export default function Sidebar({
     return entries
   }, [extensions])
 
+  const primaryWorkbenchViews = useMemo(
+    () => workbenchViews.filter(({ view }) => view.placement === 'primary_nav'),
+    [workbenchViews]
+  )
+  const secondaryWorkbenchViews = useMemo(
+    () => workbenchViews.filter(({ view }) => view.placement !== 'primary_nav'),
+    [workbenchViews]
+  )
+
   const enabledExtensionCount = useMemo(
     () => extensions.filter((extension) => extension.enabled).length,
     [extensions]
@@ -309,366 +306,398 @@ export default function Sidebar({
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-sidebar-bg text-text-secondary">
-      {/* 顶部品牌栏 */}
-      <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-border px-3.5">
-        <div
-          className="flex min-w-0 flex-1 items-center gap-2.5"
-          title={`AstrCode · ${PHASE_LABEL[phase] ?? phase}`}
-        >
-          <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
+      {/* 紧凑顶栏：品牌 + 侧栏切换 + 前进后退 + 全局搜索 */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-1 px-2.5">
+        <div className="flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onOpenChat}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-primary transition-colors hover:bg-surface-muted"
+            title={`AstrCode · ${PHASE_LABEL[phase] ?? phase}`}
+            aria-label="AstrCode"
+          >
             <Icon name="spark" size={16} />
-          </span>
-          <span className="truncate text-[16px] font-semibold tracking-[-0.015em] text-text-primary">
-            AstrCode
-          </span>
+          </button>
+          <IconButton
+            icon="sidebar"
+            label="切换边栏"
+            title="切换边栏 (Ctrl+B)"
+            onClick={onToggleSidebar}
+            className="h-7 w-7"
+          />
+          <IconButton
+            icon="arrow-left"
+            label="后退"
+            title="后退"
+            disabled={!canGoBack}
+            onClick={onGoBack}
+            className="h-7 w-7 disabled:opacity-35"
+          />
+          <IconButton
+            icon="arrow-right"
+            label="前进"
+            title="前进"
+            disabled={!canGoForward}
+            onClick={onGoForward}
+            className="h-7 w-7 disabled:opacity-35"
+          />
+          <IconButton
+            icon="search"
+            label="搜索"
+            title="搜索会话与命令 (Ctrl+K)"
+            onClick={openCommandPalette}
+            className="h-7 w-7"
+          />
         </div>
-        <IconButton icon="sidebar" label="切换边栏" onClick={onToggleSidebar} />
       </div>
 
-      {/* 可折叠工作台一级导航组（包含插件注册的工作台页面） */}
-      <nav
-        aria-label="主导航"
-        className="shrink-0 border-b border-border px-2.5 py-2.5"
-      >
+      {/* 主操作与导航 */}
+      <nav aria-label="主导航" className="shrink-0 space-y-0.5 px-2 pb-2">
+        <button
+          type="button"
+          className="flex h-8 w-full items-center gap-2 rounded-lg border border-border bg-surface-soft/80 px-2.5 text-left text-[13px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-surface-muted"
+          onClick={handleCreateConversation}
+        >
+          <Icon
+            name="plus"
+            size={14}
+            className="shrink-0 text-text-secondary"
+          />
+          <span className="truncate">New Conversation</span>
+        </button>
+
+        <div className="space-y-0.5 pt-1.5">
+          {primaryWorkbenchViews.map(({ extension, view }) => {
+            const isSelected =
+              activeView.kind === 'extension' &&
+              activeView.extensionId === extension.extensionId &&
+              activeView.viewId === view.id
+            return (
+              <button
+                key={`${extension.extensionId}:${view.id}`}
+                type="button"
+                className={cn(
+                  'flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13px] outline-none transition-colors duration-150',
+                  isSelected
+                    ? 'bg-surface-muted font-medium text-text-primary'
+                    : 'text-text-secondary hover:bg-surface-muted/70 hover:text-text-primary'
+                )}
+                onClick={() =>
+                  onOpenExtensionView(extension.extensionId, view.id)
+                }
+                title={`${view.title} · ${extension.extensionId}`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Icon
+                    name={resolveWorkbenchIcon(view.icon)}
+                    size={14}
+                    className="shrink-0 opacity-85"
+                  />
+                  <span className="truncate">{view.title}</span>
+                </span>
+              </button>
+            )
+          })}
+
+          <button
+            type="button"
+            className={cn(
+              'flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[13px] outline-none transition-colors duration-150',
+              activeView.kind === 'plugins'
+                ? 'bg-surface-muted font-medium text-text-primary'
+                : 'text-text-secondary hover:bg-surface-muted/70 hover:text-text-primary'
+            )}
+            onClick={onOpenPlugins}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Icon name="plug" size={14} className="shrink-0 opacity-85" />
+              <span className="truncate">Plugins</span>
+            </span>
+            {extensions.length > 0 && (
+              <span className="font-mono text-[11px] text-text-muted tabular-nums">
+                {enabledExtensionCount}
+              </span>
+            )}
+          </button>
+
+          {secondaryWorkbenchViews.map(({ extension, view }) => {
+            const isSelected =
+              activeView.kind === 'extension' &&
+              activeView.extensionId === extension.extensionId &&
+              activeView.viewId === view.id
+            const opensInDock = view.placement === 'dock_tab'
+            return (
+              <div
+                key={`${extension.extensionId}:${view.id}`}
+                className={cn(
+                  'group flex h-8 w-full items-center rounded-lg pr-1 text-[13px] transition-colors duration-150',
+                  isSelected
+                    ? 'bg-surface-muted font-medium text-text-primary'
+                    : 'text-text-secondary hover:bg-surface-muted/70 hover:text-text-primary'
+                )}
+              >
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1 text-left outline-none"
+                  onClick={() => {
+                    if (opensInDock && activeSessionId) {
+                      openExtensionDockTab(
+                        activeSessionId,
+                        extension.extensionId,
+                        view.id,
+                        view.title,
+                        view.icon
+                      )
+                    } else {
+                      onOpenExtensionView(extension.extensionId, view.id)
+                    }
+                  }}
+                  title={`${view.title} · ${extension.extensionId}`}
+                >
+                  <Icon
+                    name={resolveWorkbenchIcon(view.icon)}
+                    size={14}
+                    className="shrink-0 opacity-85"
+                  />
+                  <span className="truncate">{view.title}</span>
+                </button>
+                {activeSessionId && !opensInDock ? (
+                  <button
+                    type="button"
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100"
+                    onClick={() =>
+                      openExtensionDockTab(
+                        activeSessionId,
+                        extension.extensionId,
+                        view.id,
+                        view.title,
+                        view.icon
+                      )
+                    }
+                    title={`在右侧工作区打开 ${view.title}`}
+                    aria-label={`在右侧工作区打开 ${view.title}`}
+                  >
+                    <Icon name="panel-right" size={12} />
+                  </button>
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
+      </nav>
+
+      {/* 项目与会话列表 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 pt-1">
+        <div className="mb-1 flex items-center justify-between px-1.5">
+          <span className="text-[11px] font-medium tracking-wide text-text-muted">
+            Projects
+          </span>
+          <button
+            type="button"
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
+            onClick={() => setShowNewProject(true)}
+            aria-label="新项目"
+            title="打开本地项目目录"
+          >
+            <Icon name="folder-plus" size={13} />
+          </button>
+        </div>
+
+        <div className="space-y-1.5">
+          {orderedWorkingDirs.map((dir) => {
+            const orderedSessions = projectGroups.get(dir) ?? []
+            const latestSession = orderedSessions[0]
+            const isCollapsed = visibleCollapsedProjectDirs.has(dir)
+            const isExpandedLimit = expandedProjectLimits.has(dir)
+            const hasOverflow =
+              orderedSessions.length > DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
+            const visibleSessions = isExpandedLimit
+              ? orderedSessions
+              : (() => {
+                  const slice = orderedSessions.slice(
+                    0,
+                    DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
+                  )
+                  if (
+                    activeSessionId &&
+                    !slice.some((s) => s.sessionId === activeSessionId)
+                  ) {
+                    const activeInGroup = orderedSessions.find(
+                      (s) => s.sessionId === activeSessionId
+                    )
+                    if (activeInGroup) return [...slice, activeInGroup]
+                  }
+                  return slice
+                })()
+            const hiddenCount = orderedSessions.length - visibleSessions.length
+
+            return (
+              <div key={dir}>
+                <div
+                  className="group flex h-7 w-full items-center rounded-md text-[12.5px] font-medium text-text-muted transition-colors hover:bg-surface-muted/60 hover:text-text-primary"
+                  onContextMenu={(event) =>
+                    handleProjectContextMenu(event, dir)
+                  }
+                >
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1 text-left outline-none"
+                    onClick={() => {
+                      if (latestSession) {
+                        onSelectSession(latestSession.sessionId)
+                      }
+                    }}
+                    title={dir}
+                  >
+                    <Icon
+                      name="folder"
+                      size={13}
+                      className="shrink-0 opacity-80"
+                    />
+                    <span className="truncate">{projectNameFromDir(dir)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity hover:bg-surface-muted hover:text-text-primary group-hover:opacity-100"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onOpenChat()
+                      void createSession(dir)
+                    }}
+                    aria-label={`在 ${projectNameFromDir(dir)} 中新建对话`}
+                    title="在此项目新建对话"
+                  >
+                    <Icon name="plus" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      toggleProjectCollapsed(dir)
+                    }}
+                    aria-label={
+                      isCollapsed
+                        ? `展开 ${projectNameFromDir(dir)}`
+                        : `折叠 ${projectNameFromDir(dir)}`
+                    }
+                    aria-expanded={!isCollapsed}
+                  >
+                    <Icon
+                      name="chevron-right"
+                      size={12}
+                      className={cn(
+                        'transition-transform duration-150',
+                        !isCollapsed && 'rotate-90'
+                      )}
+                    />
+                  </button>
+                </div>
+
+                {!isCollapsed && (
+                  <div className="mt-0.5 space-y-px pl-3">
+                    {visibleSessions.map((session) => {
+                      const isSessionActive =
+                        session.sessionId === activeSessionId
+                      const relativeTime = formatRelativeTime(session.updatedAt)
+                      return (
+                        <button
+                          key={session.sessionId}
+                          type="button"
+                          className={cn(
+                            'grid h-7 w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-md px-2 text-left text-[12.5px] outline-none transition-colors duration-100',
+                            isSessionActive && activeView.kind === 'chat'
+                              ? 'bg-surface-muted font-medium text-text-primary'
+                              : 'text-text-secondary hover:bg-surface-muted/65 hover:text-text-primary'
+                          )}
+                          onClick={() => onSelectSession(session.sessionId)}
+                          onContextMenu={(event) =>
+                            handleSessionContextMenu(event, session.sessionId)
+                          }
+                          title={
+                            session.title ||
+                            session.firstUserMessage ||
+                            '新对话'
+                          }
+                        >
+                          <span className="truncate">
+                            {session.firstUserMessage ||
+                              session.title ||
+                              '新对话'}
+                          </span>
+                          {relativeTime ? (
+                            <span className="shrink-0 font-mono text-[11px] text-text-muted tabular-nums">
+                              {relativeTime}
+                            </span>
+                          ) : null}
+                        </button>
+                      )
+                    })}
+
+                    {hasOverflow && (
+                      <button
+                        type="button"
+                        className="flex h-6 w-full items-center rounded-md px-2 text-left text-[11.5px] text-text-muted transition-colors hover:bg-surface-muted/50 hover:text-text-secondary"
+                        onClick={() => toggleProjectExpandedLimit(dir)}
+                      >
+                        {hiddenCount > 0
+                          ? `Show ${hiddenCount} More`
+                          : 'Show Less'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {orderedWorkingDirs.length === 0 && (
+            <div className="px-2 py-2 text-[12.5px] text-text-muted">
+              暂无项目
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 底部固定 Settings + 状态 + 主题切换 */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-t border-border px-2">
         <button
           type="button"
           className={cn(
-            'flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[12px] font-semibold tracking-wide text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary',
-            !sectionsCollapsed.workbench && 'mb-1.5'
+            'flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[12.5px] transition-colors',
+            activeView.kind === 'settings'
+              ? 'bg-surface-muted font-medium text-text-primary'
+              : 'text-text-secondary hover:bg-surface-muted/70 hover:text-text-primary'
           )}
-          aria-expanded={!sectionsCollapsed.workbench}
-          onClick={() =>
-            setSectionsCollapsed((prev) => ({
-              ...prev,
-              workbench: !prev.workbench,
-            }))
-          }
+          onClick={onOpenSettings}
         >
-          <Icon
-            name="chevron-right"
-            size={13}
-            className={cn(
-              'shrink-0 transition-transform duration-150',
-              !sectionsCollapsed.workbench && 'rotate-90'
-            )}
-          />
-          <span>工作台</span>
+          <Icon name="settings" size={14} className="shrink-0 opacity-85" />
+          <span className="truncate">Settings</span>
         </button>
 
-        {!sectionsCollapsed.workbench && (
-          <div className="space-y-1">
-            <div
-              className={cn(
-                'group flex min-h-[38px] items-center gap-1 rounded-xl pr-1 transition-colors duration-150',
-                activeView.kind === 'chat'
-                  ? 'bg-accent-soft text-accent'
-                  : 'text-text-secondary hover:bg-surface-muted hover:text-text-primary'
-              )}
-            >
-              <button
-                type="button"
-                className={cn(
-                  'flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[14px] outline-none',
-                  activeView.kind === 'chat' ? 'font-semibold' : 'font-medium'
-                )}
-                onClick={onOpenChat}
-              >
-                <Icon name="chat" size={16} className="shrink-0" />
-                <span className="truncate">对话</span>
-              </button>
-              <button
-                type="button"
-                className={cn(
-                  'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors',
-                  activeView.kind === 'chat'
-                    ? 'text-accent hover:bg-surface/60'
-                    : 'text-text-muted hover:bg-surface-soft hover:text-text-primary'
-                )}
-                onClick={handleCreateConversation}
-                aria-label="新对话"
-                title="新对话"
-              >
-                <Icon name="plus" size={14} />
-              </button>
-            </div>
-
-            <button
-              type="button"
-              className={cn(
-                'flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[14px] outline-none transition-colors duration-150',
-                activeView.kind === 'plugins'
-                  ? 'bg-accent-soft font-semibold text-accent'
-                  : 'font-medium text-text-secondary hover:bg-surface-muted hover:text-text-primary'
-              )}
-              onClick={onOpenPlugins}
-            >
-              <span className="flex min-w-0 items-center gap-2.5">
-                <Icon name="plug" size={16} className="shrink-0" />
-                <span className="truncate">插件管理</span>
-              </span>
-              {extensions.length > 0 && (
-                <span
-                  className={cn(
-                    'rounded-full px-2 py-0.5 font-mono text-[12px] leading-none tabular-nums',
-                    activeView.kind === 'plugins'
-                      ? 'bg-surface/75 text-accent'
-                      : 'bg-surface-muted text-text-muted'
-                  )}
-                >
-                  {enabledExtensionCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              className={cn(
-                'flex min-h-[38px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[14px] outline-none transition-colors duration-150',
-                activeView.kind === 'settings'
-                  ? 'bg-accent-soft font-semibold text-accent'
-                  : 'font-medium text-text-secondary hover:bg-surface-muted hover:text-text-primary'
-              )}
-              onClick={onOpenSettings}
-            >
-              <Icon name="settings" size={16} className="shrink-0" />
-              <span className="truncate">系统设置</span>
-            </button>
-
-            {workbenchViews.length > 0 && (
-              <div className="mt-2 space-y-1 border-t border-border/60 pt-2">
-                {workbenchViews.map(({ extension, view }) => {
-                  const isSelected =
-                    activeView.kind === 'extension' &&
-                    activeView.extensionId === extension.extensionId &&
-                    activeView.viewId === view.id
-                  return (
-                    <button
-                      key={`${extension.extensionId}:${view.id}`}
-                      type="button"
-                      className={cn(
-                        'flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[14px] outline-none transition-colors duration-150',
-                        isSelected
-                          ? 'bg-accent-soft font-semibold text-accent'
-                          : 'font-medium text-text-secondary hover:bg-surface-muted hover:text-text-primary'
-                      )}
-                      onClick={() =>
-                        onOpenExtensionView(extension.extensionId, view.id)
-                      }
-                      title={`${view.title} · ${extension.extensionId}`}
-                    >
-                      <span className="flex min-w-0 items-center gap-2.5">
-                        <Icon
-                          name={resolveWorkbenchIcon(view.icon)}
-                          size={16}
-                          className="shrink-0"
-                        />
-                        <span className="truncate">{view.title}</span>
-                      </span>
-                      <span
-                        aria-hidden="true"
-                        className="mr-1 h-2 w-2 shrink-0 rounded-full bg-success"
-                      />
-                    </button>
-                  )
-                })}
-              </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <span
+            aria-label={PHASE_LABEL[phase] ?? phase}
+            title={PHASE_LABEL[phase] ?? phase}
+            className={cn(
+              'mx-1 h-1.5 w-1.5 shrink-0 rounded-full',
+              phase === 'idle'
+                ? 'bg-success'
+                : (PHASE_BG_CLASS[phase] ?? 'bg-phase-idle')
             )}
-          </div>
-        )}
-      </nav>
-
-      {/* 项目与历史会话树（整组可折叠，项目目录亦可独立折叠） */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-5 pt-3">
-        <div
-          className={cn(
-            'flex items-center justify-between gap-1 px-1',
-            !sectionsCollapsed.projects && 'mb-2'
-          )}
-        >
-          <button
-            type="button"
-            className="inline-flex items-center gap-1.5 rounded-lg px-1 py-1 text-[12px] font-semibold tracking-wide text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
-            aria-expanded={!sectionsCollapsed.projects}
-            onClick={() =>
-              setSectionsCollapsed((prev) => ({
-                ...prev,
-                projects: !prev.projects,
-              }))
+          />
+          <IconButton
+            icon={resolvedTheme === 'dark' ? 'sun' : 'moon'}
+            label={
+              resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'
             }
-          >
-            <Icon
-              name="chevron-right"
-              size={13}
-              className={cn(
-                'shrink-0 transition-transform duration-150',
-                !sectionsCollapsed.projects && 'rotate-90'
-              )}
-            />
-            <span>项目与会话</span>
-          </button>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
-            onClick={() => setShowNewProject(true)}
-            aria-label="新项目"
-            title="新项目"
-          >
-            <Icon name="folder-plus" size={14} />
-            <span>新项目</span>
-          </button>
-        </div>
-
-        {!sectionsCollapsed.projects && (
-          <div className="space-y-1">
-            {orderedWorkingDirs.map((dir) => {
-              const orderedSessions = projectGroups.get(dir) ?? []
-              const latestSession = orderedSessions[0]
-              const isActive = dir === activeWorkingDir
-              const isCollapsed = visibleCollapsedProjectDirs.has(dir)
-              return (
-                <div key={dir} className="mb-2">
-                  <div
-                    className={cn(
-                      'group flex min-h-[34px] w-full items-center rounded-[10px] text-[13px] font-medium outline-none transition-colors duration-150',
-                      isActive && activeView.kind === 'chat'
-                        ? 'bg-surface-muted text-text-primary'
-                        : 'text-text-secondary hover:bg-surface-muted hover:text-text-primary'
-                    )}
-                    onContextMenu={(event) =>
-                      handleProjectContextMenu(event, dir)
-                    }
-                  >
-                    <button
-                      type="button"
-                      className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left outline-none"
-                      onClick={() => {
-                        if (latestSession)
-                          handleSelectSession(latestSession.sessionId)
-                      }}
-                      title={dir}
-                    >
-                      <Icon name="folder" size={15} className="shrink-0" />
-                      <span className="truncate">
-                        {projectNameFromDir(dir)}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-muted outline-none transition-colors hover:bg-surface-soft hover:text-text-primary"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        toggleProjectCollapsed(dir)
-                      }}
-                      aria-label={
-                        isCollapsed
-                          ? `展开 ${projectNameFromDir(dir)}`
-                          : `折叠 ${projectNameFromDir(dir)}`
-                      }
-                      aria-expanded={!isCollapsed}
-                      title={isCollapsed ? '展开项目' : '折叠项目'}
-                    >
-                      <Icon
-                        name="chevron-right"
-                        size={15}
-                        className={cn(
-                          'transition-transform duration-150',
-                          !isCollapsed && 'rotate-90'
-                        )}
-                      />
-                    </button>
-                  </div>
-
-                  {!isCollapsed && (
-                    <div className="mt-0.5 space-y-0.5 pl-7">
-                      {orderedSessions.map((session) => {
-                        const isSessionActive =
-                          session.sessionId === activeSessionId
-                        return (
-                          <button
-                            key={session.sessionId}
-                            type="button"
-                            className={cn(
-                              'grid min-h-8 w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-lg px-2.5 text-left text-[13px] outline-none transition-colors duration-150',
-                              isSessionActive && activeView.kind === 'chat'
-                                ? 'bg-surface-muted font-medium text-text-primary'
-                                : 'text-text-secondary hover:bg-surface-muted hover:text-text-primary'
-                            )}
-                            onClick={() =>
-                              handleSelectSession(session.sessionId)
-                            }
-                            onContextMenu={(event) =>
-                              handleSessionContextMenu(event, session.sessionId)
-                            }
-                            title={
-                              session.title ||
-                              session.firstUserMessage ||
-                              '新对话'
-                            }
-                          >
-                            <span className="truncate">
-                              {session.firstUserMessage ||
-                                session.title ||
-                                '新对话'}
-                            </span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-            {orderedWorkingDirs.length === 0 && (
-              <div className="px-3 py-2 text-[13px] text-text-muted">
-                暂无项目
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* 底部运行状态与一键亮/暗切换 */}
-      <div className="shrink-0 border-t border-border px-3 py-2.5">
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <span
-              aria-hidden="true"
-              className={cn(
-                'h-2 w-2 shrink-0 rounded-full',
-                phase === 'idle'
-                  ? 'bg-success'
-                  : (PHASE_BG_CLASS[phase] ?? 'bg-phase-idle')
-              )}
-            />
-            <span className="truncate text-[13px] font-medium text-text-secondary">
-              {PHASE_LABEL[phase] ?? phase}
-            </span>
-          </div>
-          <div className="flex items-center gap-1">
-            <IconButton
-              icon={resolvedTheme === 'dark' ? 'sun' : 'moon'}
-              label={
-                resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'
-              }
-              title={
-                resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'
-              }
-              onClick={() =>
-                setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
-              }
-            />
-            <IconButton
-              icon="settings"
-              label="系统设置"
-              title="系统设置"
-              onClick={onOpenSettings}
-              className={
-                activeView.kind === 'settings'
-                  ? 'bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent'
-                  : undefined
-              }
-            />
-          </div>
+            title={
+              resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'
+            }
+            onClick={() =>
+              setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
+            }
+            className="h-7 w-7"
+          />
         </div>
       </div>
 
@@ -688,7 +717,7 @@ export default function Sidebar({
         >
           {confirmDelete ? (
             <div className="px-3 py-2">
-              <div className="mb-2 text-[13px] text-text-secondary">
+              <div className="mb-2 text-[12.5px] text-text-secondary">
                 {contextMenu.kind === 'project'
                   ? '确认删除此项目及其所有会话？'
                   : '确认删除此会话？'}
@@ -696,7 +725,7 @@ export default function Sidebar({
               <div className="flex gap-2">
                 <button
                   type="button"
-                  className="rounded-lg border border-border bg-surface-soft px-2.5 py-1 text-[13px] font-semibold text-text-secondary hover:bg-surface-muted"
+                  className="rounded-lg border border-border bg-surface-soft px-2.5 py-1 text-[12px] font-semibold text-text-secondary hover:bg-surface-muted"
                   onClick={() => {
                     setContextMenu(null)
                     setConfirmDelete(false)
@@ -706,7 +735,7 @@ export default function Sidebar({
                 </button>
                 <button
                   type="button"
-                  className="rounded-lg border border-danger/20 bg-danger-soft px-2.5 py-1 text-[13px] font-semibold text-danger hover:brightness-98"
+                  className="rounded-lg border border-danger/20 bg-danger-soft px-2.5 py-1 text-[12px] font-semibold text-danger hover:brightness-98"
                   onClick={() => {
                     const target = contextMenu
                     setContextMenu(null)
@@ -727,23 +756,23 @@ export default function Sidebar({
               {contextMenu.kind === 'session' && (
                 <button
                   type="button"
-                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-text-secondary transition-colors duration-100 hover:bg-surface-muted hover:text-text-primary"
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] text-text-secondary transition-colors duration-100 hover:bg-surface-muted hover:text-text-primary"
                   onClick={() => {
                     const target = contextMenu
                     setContextMenu(null)
                     void forkSession(target.id)
                   }}
                 >
-                  <Icon name="branch" size={14} />
+                  <Icon name="branch" size={13} />
                   Fork 会话
                 </button>
               )}
               <button
                 type="button"
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-text-secondary transition-colors duration-100 hover:bg-danger-soft hover:text-danger"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] text-text-secondary transition-colors duration-100 hover:bg-danger-soft hover:text-danger"
                 onClick={() => setConfirmDelete(true)}
               >
-                <Icon name="trash" size={14} />
+                <Icon name="trash" size={13} />
                 {contextMenu.kind === 'project' ? '删除项目' : '删除会话'}
               </button>
             </>

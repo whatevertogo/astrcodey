@@ -91,8 +91,8 @@ pub use crate::{
     manifest::{ExtensionManifest, ExtensionManifestError},
     transport::TransportFeature,
     wire::{
-        MAX_WORKBENCH_ASSET_BYTES, WorkbenchAsset, WorkbenchView, WorkbenchViewSurface,
-        validate_workbench_asset, validate_workbench_view,
+        MAX_WORKBENCH_ASSET_BYTES, WorkbenchAsset, WorkbenchPlacement, WorkbenchView,
+        WorkbenchViewSurface, validate_workbench_asset, validate_workbench_view,
     },
 };
 

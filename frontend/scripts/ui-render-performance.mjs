@@ -210,8 +210,6 @@ const reactStats = measure(RUNS, 1, () => {
     const renderer = getToolRenderer(ctx)
     if (renderer) {
       matchedRenderers += 1
-      const summary = renderer.summary?.(ctx) ?? ''
-      bytes += summary.length
       if (renderer.render) {
         const element = renderer.render(ctx)
         if (element) {

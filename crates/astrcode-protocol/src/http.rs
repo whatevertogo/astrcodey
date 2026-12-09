@@ -813,6 +813,17 @@ pub struct ExtensionDeclarationDto {
     pub workbench_views: Vec<WorkbenchViewDto>,
 }
 
+/// 扩展工作台视图建议挂载槽位。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchPlacementDto {
+    PrimaryNav,
+    #[default]
+    Extension,
+    DockTab,
+}
+
 /// 扩展向前端工作台/侧边栏声明的视图入口。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -823,6 +834,8 @@ pub struct WorkbenchViewDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub order: i32,
+    #[serde(default)]
+    pub placement: WorkbenchPlacementDto,
     pub surface: WorkbenchViewSurfaceDto,
 }
 
@@ -1323,7 +1336,6 @@ pub struct ModelTestResponseDto {
     pub message: String,
 }
 
-
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1403,6 +1415,159 @@ pub struct CreateDirectoryRequest {
 pub struct CreateDirectoryResponseDto {
     pub name: String,
     pub path: String,
+}
+
+// ─── Session Workspace API ───────────────────────────────────────────────
+
+/// 工作区文件树节点类型。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTreeEntryKindDto {
+    Directory,
+    File,
+}
+
+/// 工作区文件树单条节点。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTreeEntryDto {
+    pub name: String,
+    pub path: String,
+    pub kind: WorkspaceTreeEntryKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub has_children: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/tree 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTreeResponseDto {
+    pub path: String,
+    pub entries: Vec<WorkspaceTreeEntryDto>,
+    pub truncated: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/file 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileResponseDto {
+    pub path: String,
+    pub content: String,
+    pub etag: String,
+    pub bytes: u64,
+    pub total_lines: usize,
+    pub is_binary: bool,
+    pub truncated: bool,
+}
+
+/// PUT /api/sessions/{id}/workspace/file 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteWorkspaceFileRequest {
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_etag: Option<String>,
+}
+
+/// PUT /api/sessions/{id}/workspace/file 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteWorkspaceFileResponseDto {
+    pub path: String,
+    pub etag: String,
+    pub bytes: u64,
+    pub total_lines: usize,
+}
+
+/// 工作区文件模糊搜索命中项。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchItemDto {
+    pub path: String,
+    pub name: String,
+}
+
+/// GET /api/sessions/{id}/workspace/search 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchResponseDto {
+    pub items: Vec<WorkspaceSearchItemDto>,
+    pub truncated: bool,
+}
+
+/// 工作区变更列表数据来源。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceChangeSourceDto {
+    Git,
+    Session,
+}
+
+/// 单个变更文件的状态。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceChangeStatusDto {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+/// 工作区变更文件摘要。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileChangeDto {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: WorkspaceChangeStatusDto,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/changes 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChangesResponseDto {
+    pub source: WorkspaceChangeSourceDto,
+    pub files: Vec<WorkspaceFileChangeDto>,
+    pub total_insertions: usize,
+    pub total_deletions: usize,
+}
+
+/// GET /api/sessions/{id}/workspace/diff 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileDiffResponseDto {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: WorkspaceChangeStatusDto,
+    pub source: WorkspaceChangeSourceDto,
+    pub original_content: String,
+    pub modified_content: String,
+    pub unified_diff: String,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+    pub truncated: bool,
 }
 
 #[cfg(test)]

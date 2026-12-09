@@ -1,5 +1,5 @@
 import type { RenderSpec } from '../../../types/render-spec'
-import { arrayValue, compactLine, type JsonRecord } from './helpers'
+import { arrayValue, type JsonRecord } from './helpers'
 
 type TodoStatus = 'pending' | 'in_progress' | 'completed'
 
@@ -61,33 +61,6 @@ export function todoItemsFromContext(
     const parsed = parseTodoItem(item)
     return parsed ? [parsed] : []
   })
-}
-
-export function buildTodoSummary(items: TodoItem[]): string {
-  if (items.length === 0) return 'todoWrite · no items'
-
-  let pending = 0
-  let inProgress = 0
-  let completed = 0
-  for (const item of items) {
-    switch (item.status) {
-      case 'pending':
-        pending += 1
-        break
-      case 'in_progress':
-        inProgress += 1
-        break
-      case 'completed':
-        completed += 1
-        break
-    }
-  }
-
-  const parts = ['todoWrite']
-  if (pending > 0) parts.push(`${pending} pending`)
-  if (inProgress > 0) parts.push(`${inProgress} in-progress`)
-  if (completed > 0) parts.push(`${completed} done`)
-  return parts.join(' · ')
 }
 
 export function buildTodoRenderSpec(items: TodoItem[]): RenderSpec {
@@ -163,23 +136,7 @@ export function todoWriteRenderSpec(
   args: JsonRecord,
   meta: JsonRecord
 ): RenderSpec | undefined {
-  return buildTodoRenderSpecFromContext(args, meta)
-}
-
-export function buildTodoRenderSpecFromContext(
-  args: JsonRecord,
-  meta: JsonRecord
-): RenderSpec | undefined {
   const items = todoItemsFromContext(args, meta)
   if (items.length === 0) return undefined
   return buildTodoRenderSpec(items)
-}
-
-export function todoWriteSummaryLine(
-  args: JsonRecord,
-  meta: JsonRecord
-): string | undefined {
-  const items = todoItemsFromContext(args, meta)
-  if (items.length === 0) return undefined
-  return compactLine(buildTodoSummary(items))
 }

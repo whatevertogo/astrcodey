@@ -217,6 +217,13 @@
       openSession: function (sessionId) {
         return callHost('host.openSession', { sessionId: sessionId });
       },
+      openFile: function (path, lineStart, lineEnd) {
+        return callHost('host.openFile', {
+          path: path,
+          lineStart: lineStart,
+          lineEnd: lineEnd,
+        });
+      },
       openPlugins: function () {
         return callHost('host.openPlugins', {});
       },

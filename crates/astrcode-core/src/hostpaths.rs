@@ -11,6 +11,80 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use crate::config::defaults::{astrcode_dir, user_home_dir};
 
+/// Default VCS and build directories excluded from workspace tree and file search views.
+pub const WORKSPACE_IGNORED_DIRECTORIES: &[&str] = &[
+    ".git",
+    ".svn",
+    ".hg",
+    ".bzr",
+    ".jj",
+    ".sl",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".gradle",
+    ".dart_tool",
+    "Pods",
+    ".swiftbuild",
+];
+
+/// Errors produced when validating or canonicalizing a relative path inside a workspace root.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspacePathError {
+    #[error("empty path")]
+    EmptyPath,
+    #[error("path contains NUL")]
+    ContainsNul,
+    #[error("absolute paths are not allowed")]
+    AbsolutePathNotAllowed,
+    #[error("path escapes workspace root")]
+    EscapesWorkspaceRoot,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Validate a relative workspace path's components: rejects empty paths, absolute components,
+/// and parent-directory (`..`) traversal.
+pub fn validate_relative_path_components(relative: &Path) -> Result<(), WorkspacePathError> {
+    if relative.as_os_str().is_empty() {
+        return Err(WorkspacePathError::EmptyPath);
+    }
+    for component in relative.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(WorkspacePathError::AbsolutePathNotAllowed);
+            },
+            Component::ParentDir => {
+                return Err(WorkspacePathError::EscapesWorkspaceRoot);
+            },
+            Component::CurDir | Component::Normal(_) => {},
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize an existing relative path under `root`, rejecting traversal and symlink escapes.
+pub fn canonicalize_workspace_path(
+    root: impl AsRef<Path>,
+    relative: &str,
+) -> Result<PathBuf, WorkspacePathError> {
+    if relative.contains('\0') {
+        return Err(WorkspacePathError::ContainsNul);
+    }
+    let relative = Path::new(relative);
+    if relative.is_absolute() {
+        return Err(WorkspacePathError::AbsolutePathNotAllowed);
+    }
+    validate_relative_path_components(relative)?;
+
+    let root = root.as_ref().canonicalize()?;
+    let path = root.join(relative).canonicalize()?;
+    if !path.starts_with(&root) {
+        return Err(WorkspacePathError::EscapesWorkspaceRoot);
+    }
+    Ok(path)
+}
+
 /// Resolve `path` against `base_dir` unless it is already absolute.
 pub fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -549,5 +623,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonicalize_workspace_path_enforces_sandbox_boundaries() {
+        let temp = std::env::temp_dir().join(format!(
+            "astrcode-hostpaths-sandbox-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let root = temp.join("workspace");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file.txt"), "ok").unwrap();
+
+        let resolved = canonicalize_workspace_path(&root, "nested/file.txt").unwrap();
+        assert_eq!(
+            resolved,
+            root.canonicalize().unwrap().join("nested/file.txt")
+        );
+
+        assert!(matches!(
+            canonicalize_workspace_path(&root, ""),
+            Err(WorkspacePathError::EmptyPath)
+        ));
+        assert!(matches!(
+            canonicalize_workspace_path(&root, "../outside.txt"),
+            Err(WorkspacePathError::EscapesWorkspaceRoot)
+        ));
+        assert!(matches!(
+            canonicalize_workspace_path(&root, "nested/file\0.txt"),
+            Err(WorkspacePathError::ContainsNul)
+        ));
+        assert!(matches!(
+            canonicalize_workspace_path(&root, "/etc/passwd"),
+            Err(WorkspacePathError::AbsolutePathNotAllowed)
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

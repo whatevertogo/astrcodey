@@ -22,6 +22,13 @@ import type {
   UpdateModelOptionsResponseDto,
   UpsertProfileRequest,
   UpsertProfileResponseDto,
+  WorkspaceChangesResponseDto,
+  WorkspaceFileDiffResponseDto,
+  WorkspaceFileResponseDto,
+  WorkspaceSearchResponseDto,
+  WorkspaceTreeResponseDto,
+  WriteWorkspaceFileRequest,
+  WriteWorkspaceFileResponseDto,
 } from './generated'
 import type {
   ApprovalMode,
@@ -570,5 +577,111 @@ export async function submitToolGateApproval(
       method: 'POST',
       body: JSON.stringify(body),
     }
+  )
+}
+
+// ── Session Workspace API ──
+
+export class WorkspaceConflictError extends Error {
+  readonly currentEtag?: string
+
+  constructor(message: string, currentEtag?: string) {
+    super(message)
+    this.name = 'WorkspaceConflictError'
+    this.currentEtag = currentEtag
+  }
+}
+
+export async function getWorkspaceTree(
+  sessionId: string,
+  params?: { path?: string; depth?: number; includeIgnored?: boolean }
+): Promise<WorkspaceTreeResponseDto> {
+  const query = new URLSearchParams()
+  if (params?.path) query.set('path', params.path)
+  if (params?.depth != null) query.set('depth', String(params.depth))
+  if (params?.includeIgnored != null) {
+    query.set('includeIgnored', String(params.includeIgnored))
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  return request<WorkspaceTreeResponseDto>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/tree${suffix}`
+  )
+}
+
+export async function readWorkspaceFile(
+  sessionId: string,
+  path: string
+): Promise<WorkspaceFileResponseDto> {
+  const query = new URLSearchParams({ path })
+  return request<WorkspaceFileResponseDto>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/file?${query.toString()}`
+  )
+}
+
+export async function writeWorkspaceFile(
+  sessionId: string,
+  payload: WriteWorkspaceFileRequest
+): Promise<WriteWorkspaceFileResponseDto> {
+  const fetchFn = await resolveFetch()
+  const response = await fetchFn(
+    `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/workspace/file`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  )
+  if (response.status === 409) {
+    const body = await response.text().catch(() => '')
+    try {
+      const parsed = JSON.parse(body) as {
+        code?: string
+        message?: string
+        currentEtag?: string
+      }
+      if (parsed.code === 'workspace_etag_conflict') {
+        throw new WorkspaceConflictError(
+          parsed.message || '文件已被外部修改，请先重载或对比',
+          parsed.currentEtag
+        )
+      }
+    } catch (error) {
+      if (error instanceof WorkspaceConflictError) throw error
+    }
+    throw new Error(await formatRequestError(response, body))
+  }
+  if (!response.ok) {
+    const body = await response.text().catch(() => '')
+    throw new Error(await formatRequestError(response, body))
+  }
+  return (await response.json()) as WriteWorkspaceFileResponseDto
+}
+
+export async function searchWorkspaceFiles(
+  sessionId: string,
+  q: string,
+  limit = 40
+): Promise<WorkspaceSearchResponseDto> {
+  const query = new URLSearchParams({ q, limit: String(limit) })
+  return request<WorkspaceSearchResponseDto>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/search?${query.toString()}`
+  )
+}
+
+export async function getWorkspaceChanges(
+  sessionId: string
+): Promise<WorkspaceChangesResponseDto> {
+  return request<WorkspaceChangesResponseDto>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/changes`
+  )
+}
+
+export async function getWorkspaceFileDiff(
+  sessionId: string,
+  path: string
+): Promise<WorkspaceFileDiffResponseDto> {
+  const query = new URLSearchParams({ path })
+  return request<WorkspaceFileDiffResponseDto>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/diff?${query.toString()}`
   )
 }

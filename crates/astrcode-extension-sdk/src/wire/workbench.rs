@@ -7,6 +7,19 @@ const MAX_WORKBENCH_TITLE_CHARS: usize = 64;
 const MAX_WORKBENCH_ICON_CHARS: usize = 32;
 pub const MAX_WORKBENCH_ASSET_BYTES: usize = 2 * 1024 * 1024;
 
+/// Preferred UI slot for a contributed workbench view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchPlacement {
+    /// Promoted into the primary top navigation beside Plugins (e.g. Automations).
+    PrimaryNav,
+    /// Standard extension view in the sidebar navigation.
+    #[default]
+    Extension,
+    /// Opens inside the right-hand collapsible Workspace Dock alongside the conversation.
+    DockTab,
+}
+
 /// A top-level workbench view contributed by an extension to the sidebar and main workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +30,8 @@ pub struct WorkbenchView {
     pub icon: Option<String>,
     #[serde(default)]
     pub order: i32,
+    #[serde(default)]
+    pub placement: WorkbenchPlacement,
     pub surface: WorkbenchViewSurface,
 }
 
@@ -83,6 +98,7 @@ impl WorkbenchView {
             title: title.into(),
             icon: None,
             order: 0,
+            placement: WorkbenchPlacement::Extension,
             surface: WorkbenchViewSurface::Webview {
                 entry: entry.into(),
             },
@@ -101,11 +117,12 @@ impl WorkbenchView {
             title: title.into(),
             icon: None,
             order: 0,
+            placement: WorkbenchPlacement::Extension,
             surface: WorkbenchViewSurface::RenderSpec { path: path.into() },
         }
     }
 
-    /// Set the optional sidebar icon name (e.g. `"radio"`, `"plug"`, `"globe"`).
+    /// Set the optional sidebar icon name (e.g. `"radio"`, `"plug"`, `"globe"`, `"clock"`).
     pub fn icon(mut self, icon: impl Into<String>) -> Self {
         let trimmed = icon.into().trim().to_owned();
         self.icon = (!trimmed.is_empty()).then_some(trimmed);
@@ -115,6 +132,12 @@ impl WorkbenchView {
     /// Set sidebar sort priority (lower numbers appear earlier).
     pub const fn order(mut self, order: i32) -> Self {
         self.order = order;
+        self
+    }
+
+    /// Set the preferred host UI slot (`primary_nav`, `extension`, or `dock_tab`).
+    pub const fn placement(mut self, placement: WorkbenchPlacement) -> Self {
+        self.placement = placement;
         self
     }
 

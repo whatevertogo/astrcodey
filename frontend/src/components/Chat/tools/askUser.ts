@@ -145,20 +145,3 @@ export function recoveredAskUserBlock(
     status: 'running',
   }
 }
-
-export function askUserSummary(
-  block: AskUserBlock,
-  args: JsonRecord
-): string | undefined {
-  if (block.name !== 'askUser') return undefined
-  const input = parseAskUserInput(args)
-  if (!input) return undefined
-  const first = input.questions[0]
-  return [
-    block.name,
-    first.header,
-    input.questions.length === 1
-      ? '1 question'
-      : `${input.questions.length} questions`,
-  ].join(' · ')
-}

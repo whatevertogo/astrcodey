@@ -195,6 +195,20 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         ListDirectoriesResponseDto,
         CreateDirectoryRequest,
         CreateDirectoryResponseDto,
+        WorkspaceTreeEntryKindDto,
+        WorkspaceTreeEntryDto,
+        WorkspaceTreeResponseDto,
+        WorkspaceFileResponseDto,
+        WriteWorkspaceFileRequest,
+        WriteWorkspaceFileResponseDto,
+        WorkspaceSearchItemDto,
+        WorkspaceSearchResponseDto,
+        WorkspaceChangeSourceDto,
+        WorkspaceChangeStatusDto,
+        WorkspaceFileChangeDto,
+        WorkspaceChangesResponseDto,
+        WorkspaceFileDiffResponseDto,
+        WorkbenchPlacementDto,
     );
     Ok(())
 }

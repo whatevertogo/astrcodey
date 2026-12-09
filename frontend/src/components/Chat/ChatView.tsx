@@ -3,6 +3,7 @@ import { useAppStore } from '../../store/conversation'
 import MessageList from './MessageList'
 import InputBar from './InputBar'
 import TopBar from './TopBar'
+import { ChangedFilesBar } from './ChangedFilesBar'
 import { PendingAskUserBanner } from './PendingAskUserBanner'
 import { useKeybindings } from '../../hooks/useKeybindings'
 import { projectNameFromDir } from '../../lib/utils'
@@ -121,6 +122,7 @@ export default function ChatView({
             onLoadOlderHistory={loadOlderConversationItems}
             onReturnToLatest={returnToLatestConversation}
           />
+          <ChangedFilesBar sessionId={activeSessionId} />
           <InputBar presentation="docked" />
         </>
       )}

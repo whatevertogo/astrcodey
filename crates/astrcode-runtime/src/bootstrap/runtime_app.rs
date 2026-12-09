@@ -7,7 +7,7 @@ use tokio::sync::OnceCell;
 use super::ServerRuntime;
 use crate::{
     runtime_event_bus::RuntimeEventBus, session_command_service::SessionCommandService,
-    turn_scheduler::TurnScheduler,
+    turn_scheduler::TurnScheduler, workspace::WorkspaceService,
 };
 
 /// Fully initialized protocol-free runtime application shared by any gateway.
@@ -18,6 +18,7 @@ use crate::{
 pub struct RuntimeApp {
     runtime: Arc<ServerRuntime>,
     session_commands: SessionCommandService,
+    workspace: WorkspaceService,
     initialized: OnceCell<()>,
     shutdown: OnceCell<()>,
 }
@@ -25,9 +26,14 @@ pub struct RuntimeApp {
 impl RuntimeApp {
     pub fn new(runtime: Arc<ServerRuntime>) -> Arc<Self> {
         let session_commands = SessionCommandService::new(Arc::clone(&runtime));
+        let workspace = WorkspaceService::new(
+            Arc::clone(runtime.session_manager()),
+            Arc::clone(runtime.event_store()),
+        );
         Arc::new(Self {
             runtime,
             session_commands,
+            workspace,
             initialized: OnceCell::new(),
             shutdown: OnceCell::new(),
         })
@@ -43,6 +49,10 @@ impl RuntimeApp {
 
     pub fn session_commands(&self) -> &SessionCommandService {
         &self.session_commands
+    }
+
+    pub fn workspace(&self) -> &WorkspaceService {
+        &self.workspace
     }
 
     pub fn scheduler(&self) -> &Arc<TurnScheduler> {

@@ -17,6 +17,9 @@ const SUPPORTED_WORKBENCH_ICONS: Readonly<Record<string, IconName>> = {
   search: 'search',
   edit: 'edit',
   refresh: 'refresh',
+  clock: 'clock',
+  code: 'code',
+  diff: 'diff',
 }
 
 export function resolveWorkbenchIcon(icon?: string | null): IconName {

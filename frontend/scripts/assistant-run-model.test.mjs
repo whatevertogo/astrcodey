@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 
 import {
+  activityGroupSummary,
   assistantRunCompletedReply,
   assistantRunCopyText,
   assistantVisibleText,
   buildAssistantRunModel,
   buildMessageListItems,
+  groupProcessEntries,
   processSummaryTitle,
+  toolActivityFor,
 } from '../../target/frontend-assistant-run/assistantRunModel.js'
 import {
   pendingAskUserHasVisibleBlock,
@@ -346,3 +349,79 @@ for (const status of ['error', 'cancelled']) {
   assert.equal(assistantRunCompletedReply(partial), null)
   assert.equal(assistantRunCopyText(partial), 'partial answer')
 }
+
+// Low-noise activity timeline: actual tool names, line ranges, shell intent/exitCode, grouping
+const readWithRange = toolActivityFor(
+  tool('read-range', 'read', 'complete', {
+    argumentsJson: {
+      path: 'crates/astrcode-runtime/src/bootstrap/runtime_app.rs',
+    },
+    metadata: {
+      path: 'crates/astrcode-runtime/src/bootstrap/runtime_app.rs',
+      startLine: 1,
+      shownLines: 111,
+      totalLines: 111,
+    },
+  })
+)
+assert.equal(readWithRange.toolName, 'read')
+assert.equal(readWithRange.label, 'runtime_app.rs')
+assert.equal(readWithRange.lineRange, '#L1-111')
+assert.equal(readWithRange.lineStart, 1)
+assert.equal(readWithRange.lineEnd, 111)
+
+const failedShellWithIntent = toolActivityFor(
+  tool('shell-fail', 'shell', 'failed', {
+    argumentsJson: {
+      command: 'rg -n WorkbenchViewDto crates/',
+      intent: 'locate WorkbenchViewDto and mapping functions',
+    },
+    metadata: {
+      exitCode: 1,
+      durationMs: 1200,
+    },
+  })
+)
+assert.equal(failedShellWithIntent.toolName, 'shell')
+assert.equal(
+  failedShellWithIntent.label,
+  'locate WorkbenchViewDto and mapping functions'
+)
+assert.equal(failedShellWithIntent.exitStatus, 'Exited with code 1')
+
+const customTerminalTool = toolActivityFor(
+  tool('acme-deploy', 'acme_deploy', 'complete', {
+    argumentsJson: { target: 'prod' },
+    metadata: { presentation: 'terminal', command: 'deploy --prod' },
+  })
+)
+assert.equal(customTerminalTool.kind, 'command')
+assert.equal(customTerminalTool.toolName, 'acme_deploy')
+assert.equal(customTerminalTool.label, 'deploy --prod')
+
+const groupedTimeline = groupProcessEntries([
+  { type: 'tool', id: 'r1', activity: readWithRange },
+  { type: 'tool', id: 'r2', activity: readWithRange },
+  { type: 'tool', id: 's1', activity: failedShellWithIntent },
+  {
+    type: 'thinking',
+    id: 'th-1',
+    entry: {
+      key: 'th-1',
+      blockId: 'a1',
+      text: 'check results',
+      streaming: false,
+    },
+  },
+  { type: 'tool', id: 'c1', activity: customTerminalTool },
+])
+assert.deepEqual(
+  groupedTimeline.map((node) => node.type),
+  ['toolGroup', 'thinking', 'toolGroup']
+)
+assert.equal(groupedTimeline[0].summary, 'read ×2 · shell')
+assert.equal(groupedTimeline[0].hasError, true)
+assert.equal(
+  activityGroupSummary([readWithRange, failedShellWithIntent]),
+  'read · shell'
+)

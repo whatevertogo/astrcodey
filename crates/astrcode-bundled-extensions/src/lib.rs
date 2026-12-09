@@ -123,6 +123,13 @@ const BUNDLED_EXTENSION_CATALOG: &[BundledExtensionSpec] = &[
         factory: astrcode_extension_web_tools::extension,
         validate_config: astrcode_extension_web_tools::validate_config,
     },
+    #[cfg(feature = "automation")]
+    BundledExtensionSpec {
+        id: "astrcode-automation",
+        default_enabled: true,
+        factory: astrcode_extension_automation::extension,
+        validate_config: astrcode_extension_automation::validate_config,
+    },
 ];
 
 /// Source for all enabled first-party bundled extensions.

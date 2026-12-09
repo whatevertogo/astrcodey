@@ -4,14 +4,14 @@ use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
     CommandAvailability, CustomEventDeclaration, CustomEventSourceFilter, CustomEventSubscription,
     ExtensionCapability, ExtensionHttpMethod, Keybinding, SlashCommand, StatusItem,
-    TransportFeature, WorkbenchView, WorkbenchViewSurface,
+    TransportFeature, WorkbenchPlacement, WorkbenchView, WorkbenchViewSurface,
 };
 use astrcode_protocol::{
     agent_session_link::{AgentSessionLinkDto, AgentSessionStatusDto, AgentSessionUpdateDto},
     http::{
         CustomEventDeclarationDto, CustomEventDeliveryDto, CustomEventSourceFilterDto,
         CustomEventSubscriptionDto, KeybindingDto, SlashCommandInfoDto, StatusItemDto,
-        TransportFeatureDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
+        TransportFeatureDto, WorkbenchPlacementDto, WorkbenchViewDto, WorkbenchViewSurfaceDto,
     },
     wire::{CommandAvailabilityDto, ExtensionCapabilityDto, ExtensionHttpMethodDto},
 };
@@ -123,6 +123,11 @@ pub(crate) fn workbench_view_to_dto(view: WorkbenchView) -> WorkbenchViewDto {
         title: view.title,
         icon: view.icon,
         order: view.order,
+        placement: match view.placement {
+            WorkbenchPlacement::PrimaryNav => WorkbenchPlacementDto::PrimaryNav,
+            WorkbenchPlacement::Extension => WorkbenchPlacementDto::Extension,
+            WorkbenchPlacement::DockTab => WorkbenchPlacementDto::DockTab,
+        },
         surface: match view.surface {
             WorkbenchViewSurface::Webview { entry } => WorkbenchViewSurfaceDto::Webview { entry },
             WorkbenchViewSurface::RenderSpec { path } => {

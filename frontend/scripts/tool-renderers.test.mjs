@@ -38,10 +38,13 @@ const resultContext = toolContext(
 )
 const resultRenderer = getToolRenderer(resultContext)
 assert.equal(resultRenderer?.id, 'builtin:read-tool-result')
-assert.equal(
-  resultRenderer.summary?.(resultContext),
-  'read tool result result-abc.txt 20 B/100 B more at byte 40'
+const resultMarkup = renderToStaticMarkup(
+  resultRenderer.render?.(resultContext)
 )
+assert.match(resultMarkup, /result-abc\.txt/)
+assert.match(resultMarkup, /100 B/)
+assert.match(resultMarkup, /20 B/)
+assert.match(resultMarkup, /more at byte 40/)
 
 const readContext = toolContext('read', { path: 'src/lib.rs' }, {})
 assert.equal(getToolRenderer(readContext)?.id, 'builtin:read')
@@ -64,10 +67,6 @@ const shellPollContext = toolContext(
   'partial output'
 )
 assert.equal(getToolRenderer(shellPollContext)?.id, 'builtin:shell')
-assert.equal(
-  getToolRenderer(shellPollContext)?.summary?.(shellPollContext),
-  'poll process-1'
-)
 assert.match(
   renderToStaticMarkup(
     getToolRenderer(shellPollContext)?.render?.(shellPollContext)

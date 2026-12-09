@@ -236,6 +236,7 @@ version = "0.4.1"
 dependencies = [
  "astrcode-builtin-extensions",
  "astrcode-extension-ask-user",
+ "astrcode-extension-automation",
  "astrcode-extension-channels",
  "astrcode-extension-coding",
  "astrcode-extension-lsp",
@@ -367,6 +368,23 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "astrcode-extension-automation"
+version = "0.4.1"
+dependencies = [
+ "astrcode-extension-sdk",
+ "async-trait",
+ "jiff",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -590,9 +608,12 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "ignore",
  "image",
  "parking_lot",
  "serde_json",
+ "sha2 0.11.3",
+ "similar",
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
