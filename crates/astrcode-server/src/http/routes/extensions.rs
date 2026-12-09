@@ -236,12 +236,7 @@ pub(in crate::http) async fn dispatch_authenticated_http(
         .app
         .runtime()
         .extension_runner()
-        .dispatch_authenticated_http_route_with_session(
-            &extension_id,
-            session_scope,
-            request,
-            &body,
-        )
+        .dispatch_authenticated_http_route(&extension_id, session_scope, request, &body)
         .await;
     extension_http_response(result)
 }

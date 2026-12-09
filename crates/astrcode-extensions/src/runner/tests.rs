@@ -3249,7 +3249,7 @@ async fn authenticated_http_routes_are_capability_checked_and_extension_scoped()
 
     let request = ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/items/item-1");
     let result = runner
-        .dispatch_authenticated_http_route("authenticated-two", request.clone(), &[])
+        .dispatch_authenticated_http_route("authenticated-two", None, request.clone(), &[])
         .await
         .expect("dispatch authenticated route");
     let ExtensionHttpDispatchResult::Response(response) = result else {

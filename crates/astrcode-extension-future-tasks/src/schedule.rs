@@ -14,9 +14,7 @@ const MAX_SCAN_SECONDS: i64 = 4 * 366 * 24 * 3600;
 /// Format a [`Timestamp`] as a fixed-width whole-second UTC RFC-3339 string
 /// (`YYYY-MM-DDTHH:MM:SSZ`) so SQLite lexicographical range comparisons stay exact.
 pub(crate) fn format_utc_second(ts: Timestamp) -> String {
-    Timestamp::from_second(ts.as_second())
-        .unwrap_or(ts)
-        .to_string()
+    truncate_to_second(ts).to_string()
 }
 
 /// Normalize a timestamp down to whole seconds.
@@ -84,21 +82,21 @@ impl CronSchedule {
             ));
         }
         let mut minutes = [false; 60];
-        parse_numeric_field(fields[0], 0, 59, &mut minutes, |v| v)?;
+        parse_cron_field(fields[0], 0, 59, &mut minutes, parse_numeric_token, |v| v)?;
 
         let mut hours = [false; 24];
-        parse_numeric_field(fields[1], 0, 23, &mut hours, |v| v)?;
+        parse_cron_field(fields[1], 0, 23, &mut hours, parse_numeric_token, |v| v)?;
 
         let day_wildcard = fields[2] == "*";
         let mut days = [false; 32];
-        parse_numeric_field(fields[2], 1, 31, &mut days, |v| v)?;
+        parse_cron_field(fields[2], 1, 31, &mut days, parse_numeric_token, |v| v)?;
 
         let mut months = [false; 13];
-        parse_named_field(fields[3], 1, 12, &mut months, parse_month_token, |v| v)?;
+        parse_cron_field(fields[3], 1, 12, &mut months, parse_month_token, |v| v)?;
 
         let weekday_wildcard = fields[4] == "*";
         let mut weekdays = [false; 7];
-        parse_named_field(fields[4], 0, 7, &mut weekdays, parse_weekday_token, |v| {
+        parse_cron_field(fields[4], 0, 7, &mut weekdays, parse_weekday_token, |v| {
             if v == 7 { 0 } else { v }
         })?;
 
@@ -152,31 +150,13 @@ impl CronSchedule {
     }
 }
 
-fn parse_numeric_field<F>(
-    raw: &str,
-    min: usize,
-    max: usize,
-    out: &mut [bool],
-    map_idx: F,
-) -> Result<(), String>
-where
-    F: Fn(usize) -> usize,
-{
-    parse_named_field(
-        raw,
-        min,
-        max,
-        out,
-        |token, _| {
-            token
-                .parse::<usize>()
-                .map_err(|_| format!("invalid cron number `{token}`"))
-        },
-        map_idx,
-    )
+fn parse_numeric_token(token: &str) -> Result<usize, String> {
+    token
+        .parse::<usize>()
+        .map_err(|_| format!("invalid cron number `{token}`"))
 }
 
-fn parse_named_field<P, F>(
+fn parse_cron_field<P, F>(
     raw: &str,
     min: usize,
     max: usize,
@@ -185,7 +165,7 @@ fn parse_named_field<P, F>(
     map_idx: F,
 ) -> Result<(), String>
 where
-    P: Fn(&str, bool) -> Result<usize, String>,
+    P: Fn(&str) -> Result<usize, String>,
     F: Fn(usize) -> usize,
 {
     if raw.is_empty() {
@@ -208,8 +188,8 @@ where
         let (start, end) = if base == "*" {
             (min, max)
         } else if let Some((a, b)) = base.split_once('-') {
-            let start = parse_token(a, false)?;
-            let mut end = parse_token(b, true)?;
+            let start = parse_token(a)?;
+            let mut end = parse_token(b)?;
             if end == 0 && b.eq_ignore_ascii_case("sun") && start > 0 {
                 end = 7;
             }
@@ -218,7 +198,7 @@ where
             }
             (start, end)
         } else {
-            let val = parse_token(base, false)?;
+            let val = parse_token(base)?;
             if val < min || val > max {
                 return Err(format!("cron value `{val}` out of bounds ({min}..={max})"));
             }
@@ -241,7 +221,7 @@ where
     Ok(())
 }
 
-fn parse_month_token(raw: &str, _is_range_end: bool) -> Result<usize, String> {
+fn parse_month_token(raw: &str) -> Result<usize, String> {
     if let Ok(num) = raw.parse::<usize>() {
         return Ok(num);
     }
@@ -262,7 +242,7 @@ fn parse_month_token(raw: &str, _is_range_end: bool) -> Result<usize, String> {
     }
 }
 
-fn parse_weekday_token(raw: &str, _is_range_end: bool) -> Result<usize, String> {
+fn parse_weekday_token(raw: &str) -> Result<usize, String> {
     if let Ok(num) = raw.parse::<usize>() {
         return Ok(num);
     }

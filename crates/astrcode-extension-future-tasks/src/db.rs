@@ -81,30 +81,63 @@ pub(crate) struct FutureTaskRun {
     pub finished_at: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CreateTaskInput {
     pub name: String,
+    #[serde(default)]
     pub run_once: bool,
+    #[serde(default, alias = "cronExpression")]
     pub cron_expr: Option<String>,
+    #[serde(default)]
     pub run_at: Option<String>,
+    #[serde(default)]
     pub timezone: Option<String>,
     pub working_dir: String,
+    #[serde(alias = "note")]
     pub prompt: String,
+    #[serde(default)]
     pub model_preference: Option<String>,
+    #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct UpdateTaskInput {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub run_once: Option<bool>,
+    #[serde(
+        default,
+        alias = "cronExpression",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub cron_expr: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub run_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub timezone: Option<Option<String>>,
+    #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default, alias = "note")]
     pub prompt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model_preference: Option<Option<String>>,
+    #[serde(default)]
     pub enabled: Option<bool>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 pub(crate) struct FutureTaskDb {
@@ -199,12 +232,10 @@ impl FutureTaskDb {
                           updated_at DESC",
             )
             .map_err(storage_err)?;
-        let rows = stmt.query_map([], row_to_task).map_err(storage_err)?;
-        let mut tasks = Vec::new();
-        for row in rows {
-            tasks.push(row.map_err(storage_err)?);
-        }
-        Ok(tasks)
+        stmt.query_map([], row_to_task)
+            .map_err(storage_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_err)
     }
 
     pub(crate) fn get_task(&self, id: &str) -> Result<Option<FutureTask>, DbError> {
@@ -312,38 +343,33 @@ impl FutureTaskDb {
             || patch.timezone.is_some()
             || matches!(patch.enabled, Some(value) if value != existing.enabled);
 
-        let name = match patch.name {
-            Some(value) => require_non_empty(&value, "name")?,
-            None => existing.name.clone(),
-        };
-        let working_dir = match patch.working_dir {
-            Some(value) => require_non_empty(&value, "workingDir")?,
-            None => existing.working_dir.clone(),
-        };
-        let prompt = match patch.prompt {
-            Some(value) => require_non_empty(&value, "prompt")?,
-            None => existing.prompt.clone(),
-        };
+        let name = patch
+            .name
+            .map(|value| require_non_empty(&value, "name"))
+            .transpose()?
+            .unwrap_or(existing.name);
+        let working_dir = patch
+            .working_dir
+            .map(|value| require_non_empty(&value, "workingDir"))
+            .transpose()?
+            .unwrap_or(existing.working_dir);
+        let prompt = patch
+            .prompt
+            .map(|value| require_non_empty(&value, "prompt"))
+            .transpose()?
+            .unwrap_or(existing.prompt);
         let run_once = patch.run_once.unwrap_or(existing.run_once);
-        let timezone = match patch.timezone {
-            Some(value) => normalize_optional(value),
-            None => existing.timezone.clone(),
-        };
-        let model_preference = match patch.model_preference {
-            Some(value) => normalize_optional(value),
-            None => existing.model_preference.clone(),
-        };
+        let timezone = patch.timezone.map_or(existing.timezone, normalize_optional);
+        let model_preference = patch
+            .model_preference
+            .map_or(existing.model_preference, normalize_optional);
         let enabled = patch.enabled.unwrap_or(existing.enabled);
 
-        let raw_cron = match patch.cron_expr {
-            Some(value) => normalize_optional(value),
-            None => existing.cron_expr.clone(),
-        };
+        let raw_cron = patch
+            .cron_expr
+            .map_or(existing.cron_expr, normalize_optional);
         let run_at_patched = patch.run_at.is_some();
-        let raw_run_at = match patch.run_at {
-            Some(value) => normalize_optional(value),
-            None => existing.run_at.clone(),
-        };
+        let raw_run_at = patch.run_at.map_or(existing.run_at, normalize_optional);
 
         let resolved = if schedule_touched {
             let require_future_run_at = enabled
@@ -361,9 +387,9 @@ impl FutureTaskDb {
             )?
         } else {
             ResolvedSchedule {
-                cron_expr: existing.cron_expr.clone(),
-                run_at: existing.run_at.clone(),
-                next_run_at: existing.next_run_at.clone(),
+                cron_expr: raw_cron,
+                run_at: raw_run_at,
+                next_run_at: existing.next_run_at,
             }
         };
 
@@ -428,8 +454,7 @@ impl FutureTaskDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
 
-        let mut due = Vec::new();
-        {
+        let due = {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, name, run_once, cron_expr, run_at, timezone, working_dir, prompt,
@@ -439,13 +464,11 @@ impl FutureTaskDb {
                      WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1",
                 )
                 .map_err(storage_err)?;
-            let rows = stmt
-                .query_map(params![now_str], row_to_task)
-                .map_err(storage_err)?;
-            for row in rows {
-                due.push(row.map_err(storage_err)?);
-            }
-        }
+            stmt.query_map(params![now_str], row_to_task)
+                .map_err(storage_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage_err)?
+        };
 
         let mut claimed = Vec::with_capacity(due.len());
         for mut task in due {
@@ -592,26 +615,22 @@ impl FutureTaskDb {
                  LIMIT ?1",
             )
             .map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params![limit], |row| {
-                Ok(FutureTaskRun {
-                    id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    task_name: row.get(2)?,
-                    session_id: row.get(3)?,
-                    trigger: row.get(4)?,
-                    status: row.get(5)?,
-                    error: row.get(6)?,
-                    started_at: row.get(7)?,
-                    finished_at: row.get(8)?,
-                })
+        stmt.query_map(params![limit], |row| {
+            Ok(FutureTaskRun {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                task_name: row.get(2)?,
+                session_id: row.get(3)?,
+                trigger: row.get(4)?,
+                status: row.get(5)?,
+                error: row.get(6)?,
+                started_at: row.get(7)?,
+                finished_at: row.get(8)?,
             })
-            .map_err(storage_err)?;
-        let mut runs = Vec::new();
-        for row in rows {
-            runs.push(row.map_err(storage_err)?);
-        }
-        Ok(runs)
+        })
+        .map_err(storage_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage_err)
     }
 }
 
@@ -716,7 +735,7 @@ fn require_non_empty(raw: &str, field: &str) -> Result<String, DbError> {
     Ok(trimmed.to_owned())
 }
 
-fn normalize_optional(value: Option<String>) -> Option<String> {
+pub(crate) fn normalize_optional(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 

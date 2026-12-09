@@ -336,67 +336,25 @@ impl ToolResult {
 
     /// 原地写入或清除 [`WORKBENCH_VIEW_METADATA_KEY`] 元数据；`view_id` 为空时移除该键。
     pub fn set_workbench_view(&mut self, view: ToolWorkbenchViewRef) {
-        let view_id = view.view_id.trim();
-        if view_id.is_empty() {
-            self.metadata.remove(WORKBENCH_VIEW_METADATA_KEY);
-            return;
-        }
-        let mut map = serde_json::Map::new();
-        if let Some(extension_id) = view
-            .extension_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        match view
+            .normalized()
+            .and_then(|normalized| serde_json::to_value(normalized).ok())
         {
-            map.insert(
-                "extensionId".to_owned(),
-                serde_json::Value::String(extension_id.to_owned()),
-            );
+            Some(value) => {
+                self.metadata
+                    .insert(WORKBENCH_VIEW_METADATA_KEY.to_owned(), value);
+            },
+            None => {
+                self.metadata.remove(WORKBENCH_VIEW_METADATA_KEY);
+            },
         }
-        map.insert(
-            "viewId".to_owned(),
-            serde_json::Value::String(view_id.to_owned()),
-        );
-        if let Some(label) = view
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            map.insert(
-                "label".to_owned(),
-                serde_json::Value::String(label.to_owned()),
-            );
-        }
-        self.metadata.insert(
-            WORKBENCH_VIEW_METADATA_KEY.to_owned(),
-            serde_json::Value::Object(map),
-        );
     }
 
     /// 读取结果声明的关联工作台视图；未声明或值非法时返回 `None`。
     pub fn workbench_view(&self) -> Option<ToolWorkbenchViewRef> {
-        let mut view =
-            ToolWorkbenchViewRef::deserialize(self.metadata.get(WORKBENCH_VIEW_METADATA_KEY)?)
-                .ok()?;
-        let view_id = view.view_id.trim();
-        if view_id.is_empty() {
-            return None;
-        }
-        view.view_id = view_id.to_owned();
-        view.extension_id = view
-            .extension_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        view.label = view
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        Some(view)
+        ToolWorkbenchViewRef::deserialize(self.metadata.get(WORKBENCH_VIEW_METADATA_KEY)?)
+            .ok()?
+            .normalized()
     }
 }
 
@@ -441,6 +399,20 @@ impl ToolWorkbenchViewRef {
         let trimmed = extension_id.trim();
         self.extension_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         self
+    }
+
+    fn normalized(self) -> Option<Self> {
+        let view_id = self.view_id.trim();
+        if view_id.is_empty() {
+            return None;
+        }
+        let trim_opt =
+            |value: Option<String>| value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        Some(Self {
+            extension_id: trim_opt(self.extension_id),
+            view_id: view_id.to_owned(),
+            label: trim_opt(self.label),
+        })
     }
 }
 

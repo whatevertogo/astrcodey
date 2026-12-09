@@ -103,10 +103,21 @@ impl FutureTaskRuntime {
         *self.db.write() = None;
     }
 
-    pub(crate) fn db(&self) -> Result<Arc<FutureTaskDb>, ExtensionError> {
+    fn db(&self) -> Result<Arc<FutureTaskDb>, ExtensionError> {
         self.db.read().as_ref().cloned().ok_or_else(|| {
             ExtensionError::Internal("future tasks database is not initialized".into())
         })
+    }
+
+    pub(crate) async fn with_db<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&FutureTaskDb) -> Result<T, DbError> + Send + 'static,
+    ) -> Result<T, ExtensionError> {
+        let db = self.db()?;
+        tokio::task::spawn_blocking(move || op(&db))
+            .await
+            .map_err(|err| ExtensionError::Internal(err.to_string()))?
+            .map_err(map_db_error)
     }
 
     pub(crate) fn notify_schedule_changed(&self) {
@@ -115,7 +126,6 @@ impl FutureTaskRuntime {
 
     /// Delete a task while cancelling any queued or launching runs for that task.
     pub(crate) async fn delete_task(&self, task_id: &str) -> Result<bool, ExtensionError> {
-        let db = self.db()?;
         let task_id_owned = task_id.to_owned();
 
         self.deleting_tasks.lock().insert(task_id_owned.clone());
@@ -129,14 +139,12 @@ impl FutureTaskRuntime {
         }
 
         let delete_id = task_id_owned.clone();
-        let result = tokio::task::spawn_blocking(move || db.delete_task(&delete_id))
-            .await
-            .map_err(|err| ExtensionError::Internal(err.to_string()));
+        let result = self.with_db(move |db| db.delete_task(&delete_id)).await;
 
         self.deleting_tasks.lock().remove(&task_id_owned);
         self.notify_schedule_changed();
 
-        result?.map_err(map_db_error)
+        result
     }
 
     pub(crate) async fn trigger_task_now(
@@ -148,30 +156,26 @@ impl FutureTaskRuntime {
                 "future task `{task_id}` is being deleted"
             )));
         }
-        let db = self.db()?;
         let lookup_id = task_id.to_owned();
-        let record_db = Arc::clone(&db);
-        let (task, run) = tokio::task::spawn_blocking(move || {
-            let task = record_db
-                .get_task(&lookup_id)?
-                .ok_or_else(|| DbError::NotFound(format!("future task `{lookup_id}` not found")))?;
-            let run = record_db.record_run_started(&task, "manual")?;
-            Ok::<_, DbError>((task, run))
-        })
-        .await
-        .map_err(|err| ExtensionError::Internal(err.to_string()))?
-        .map_err(map_db_error)?;
+        let (task, run) = self
+            .with_db(move |db| {
+                let task = db.get_task(&lookup_id)?.ok_or_else(|| {
+                    DbError::NotFound(format!("future task `{lookup_id}` not found"))
+                })?;
+                let run = db.record_run_started(&task, "manual")?;
+                Ok((task, run))
+            })
+            .await?;
 
         if let Err(error) = self.spawn_run(task, run.clone()) {
             let message = format!("failed to start run: {error}");
-            let _ = finish_run_async(
-                &db,
-                &run.id,
-                &run.task_id,
-                RUN_STATUS_FAILED,
-                Some(&message),
-            )
-            .await;
+            let run_id = run.id.clone();
+            let task_id = run.task_id.clone();
+            let _ = self
+                .with_db(move |db| {
+                    db.finish_run(&run_id, &task_id, RUN_STATUS_FAILED, Some(&message))
+                })
+                .await;
             return Err(error);
         }
         Ok(run)
@@ -350,7 +354,7 @@ impl Drop for TokenCleanup {
     }
 }
 
-pub(crate) fn map_db_error(err: DbError) -> ExtensionError {
+fn map_db_error(err: DbError) -> ExtensionError {
     match err {
         DbError::InvalidInput(msg) => ExtensionError::invalid_input(msg, None),
         DbError::NotFound(msg) => ExtensionError::NotFound(msg),

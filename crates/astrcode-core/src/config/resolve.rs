@@ -237,7 +237,7 @@ pub fn resolve_model_limits(
 
 /// 按进程环境变量与可选远端 `/models` 限制提示解析单个 `(profile, model)` 对的完整
 /// [`LlmSettings`]。
-pub fn resolve_llm_settings_for_profile_model_with_hints(
+pub fn resolve_llm_settings_for_profile_model(
     profiles: &[Profile],
     profile_name: &str,
     model_name: &str,
@@ -251,22 +251,6 @@ pub fn resolve_llm_settings_for_profile_model_with_hints(
         runtime,
         remote_hints,
         &process_env_lookup,
-    )
-}
-
-/// 按进程环境变量解析单个 `(profile, model)` 对的完整 [`LlmSettings`]。
-pub fn resolve_llm_settings_for_profile_model(
-    profiles: &[Profile],
-    profile_name: &str,
-    model_name: &str,
-    runtime: &RuntimeSection,
-) -> Result<LlmSettings, ResolveError> {
-    resolve_llm_settings_for_profile_model_with_hints(
-        profiles,
-        profile_name,
-        model_name,
-        runtime,
-        None,
     )
 }
 
@@ -882,6 +866,7 @@ mod tests {
             "anthropic",
             "claude-haiku-4-5-20251001",
             &RuntimeSection::default(),
+            None,
         )
         .unwrap();
         assert_eq!(resolved.model_id, "claude-haiku-4-5-20251001");

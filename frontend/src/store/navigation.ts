@@ -35,8 +35,6 @@ export interface NavigationState {
 
   navigate: (view: MainView, sessionId: string | null) => void
   recordSessionVisit: (sessionId: string | null) => void
-  canGoBack: () => boolean
-  canGoForward: () => boolean
   goBack: () => NavigationEntry | null
   goForward: () => NavigationEntry | null
   openCommandPalette: () => void
@@ -44,7 +42,6 @@ export interface NavigationState {
   toggleCommandPalette: () => void
   setDockOpen: (open: boolean) => void
   toggleDock: () => void
-  setDockMaximized: (maximized: boolean) => void
   toggleDockMaximized: () => void
 }
 
@@ -114,15 +111,6 @@ export const useNavigationStore = create<NavigationState>((set, get) => ({
     })
   },
 
-  canGoBack() {
-    return get().historyIndex > 0
-  },
-
-  canGoForward() {
-    const state = get()
-    return state.historyIndex < state.history.length - 1
-  },
-
   goBack() {
     const state = get()
     if (state.historyIndex <= 0) return null
@@ -170,13 +158,6 @@ export const useNavigationStore = create<NavigationState>((set, get) => ({
     set((state) => ({
       dockOpen: !state.dockOpen,
       dockMaximized: !state.dockOpen ? state.dockMaximized : false,
-    }))
-  },
-
-  setDockMaximized(maximized) {
-    set((state) => ({
-      dockOpen: maximized ? true : state.dockOpen,
-      dockMaximized: maximized,
     }))
   },
 

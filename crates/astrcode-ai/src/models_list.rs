@@ -219,8 +219,9 @@ fn nested_positive_usize(
 }
 
 fn extract_context_limit(obj: &serde_json::Map<String, serde_json::Value>) -> Option<usize> {
-    // 兼容 Anthropic (`max_input_tokens`)、Gemini (`inputTokenLimit`)、DeepSeek (`context_window`)、
-    // OpenRouter (`context_length` / `top_provider.context_length`)、vLLM (`max_model_len`) 及常见网关格式。
+    // 兼容 Anthropic (`max_input_tokens`)、Gemini (`inputTokenLimit`)、DeepSeek
+    // (`context_window`)、 OpenRouter (`context_length` / `top_provider.context_length`)、vLLM
+    // (`max_model_len`) 及常见网关格式。
     first_positive_usize(
         obj,
         &[

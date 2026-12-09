@@ -42,7 +42,8 @@ export interface AppState {
   workingDir: string | null
 
   blocks: ConversationBlock[]
-  /** 仅在可能修改工作区的工具调用进入终态时递增，供工作区刷新订阅而不触发 App 扫描 blocks。 */
+  /** 工具调用进入终态时 O(1) 递增，供工作区/扩展面板订阅而不每帧扫描 blocks。 */
+  settledToolCount: number
   settledMutationCount: number
   /** Live preview block id -> owning turn id. Durable blocks never appear here. */
   transientBlockOwners: Record<string, string>

@@ -5,15 +5,45 @@ import {
   selectSessionActiveTabId,
   selectSessionTabs,
   useWorkspaceStore,
+  type DockTab,
 } from '../../store/workspace'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, IconButton } from '../ui'
 import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
-import { ensureBuiltinDockProviders } from './builtinDockProviders'
-import { getDockProvider, type DockTab } from './dockRegistry'
+import { CodeEditorPane } from './CodeEditorPane'
+import { DiffReviewPane } from './DiffReviewPane'
+import { ExtensionDockPane } from './ExtensionDockPane'
 import { WorkspaceDockLauncher } from './WorkspaceDockLauncher'
 
-ensureBuiltinDockProviders()
+function renderDockTab(
+  tab: DockTab,
+  sessionId: string | null,
+  workingDir: string | null
+) {
+  switch (tab.kind) {
+    case 'file':
+      return sessionId ? (
+        <CodeEditorPane
+          key={`${sessionId}:${tab.path}`}
+          sessionId={sessionId}
+          workingDir={workingDir}
+          path={tab.path}
+        />
+      ) : null
+    case 'diff':
+      return sessionId ? (
+        <DiffReviewPane key={`${sessionId}:diff`} sessionId={sessionId} />
+      ) : null
+    case 'extension':
+      return (
+        <ExtensionDockPane
+          key={`${tab.extensionId}:${tab.viewId}`}
+          extensionId={tab.extensionId}
+          viewId={tab.viewId}
+        />
+      )
+  }
+}
 
 function TabIcon({ tab }: { tab: DockTab }) {
   if (tab.kind === 'file') {
@@ -53,7 +83,6 @@ export default function WorkspaceDock() {
     ? (tabs.find((tab) => tab.id === activeTabId) ?? null)
     : null
   const isLauncherActive = activeTab === null
-  const provider = activeTab ? getDockProvider(activeTab) : undefined
 
   return (
     <aside
@@ -150,12 +179,8 @@ export default function WorkspaceDock() {
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {activeTab && provider ? (
-          provider.render({
-            tab: activeTab,
-            sessionId: activeSessionId,
-            workingDir,
-          })
+        {activeTab ? (
+          renderDockTab(activeTab, activeSessionId, workingDir)
         ) : (
           <WorkspaceDockLauncher sessionId={activeSessionId} />
         )}

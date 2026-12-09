@@ -24,15 +24,11 @@ function isWorkspaceMutatingTool(name: string): boolean {
   )
 }
 
-function isNewlySettledWorkspaceMutation(
+function isNewlySettledToolCall(
   blocks: ConversationBlock[],
   block: ConversationBlock
-): boolean {
-  if (
-    block.kind !== 'toolCall' ||
-    !isWorkspaceMutatingTool(block.name) ||
-    !toolCallIsTerminal(block.status)
-  ) {
+): block is Extract<ConversationBlock, { kind: 'toolCall' }> {
+  if (block.kind !== 'toolCall' || !toolCallIsTerminal(block.status)) {
     return false
   }
   return !blocks.some(
@@ -58,6 +54,7 @@ export type ConversationRenderState = Pick<
   | 'transientHint'
   | 'timelineDetachedFromLatest'
 > & {
+  settledToolCount?: number
   settledMutationCount?: number
 }
 
@@ -166,8 +163,16 @@ export function reduceConversationDeltas(
   cursor?: string | null
 ): ConversationRenderPatch {
   let blocks = current.blocks
+  const initialSettledToolCount = current.settledToolCount ?? 0
+  let settledToolCount = initialSettledToolCount
   const initialSettledMutationCount = current.settledMutationCount ?? 0
   let settledMutationCount = initialSettledMutationCount
+  const recordSettledTool = (name: string) => {
+    settledToolCount += 1
+    if (isWorkspaceMutatingTool(name)) {
+      settledMutationCount += 1
+    }
+  }
   const initialTransientBlockOwners = current.transientBlockOwners ?? {}
   let transientBlockOwners = initialTransientBlockOwners
   let control = current.control
@@ -237,11 +242,10 @@ export function reduceConversationDeltas(
         )
         if (
           existingTool &&
-          isWorkspaceMutatingTool(existingTool.name) &&
           !toolCallIsTerminal(existingTool.status) &&
           toolCallIsTerminal(delta.status)
         ) {
-          settledMutationCount += 1
+          recordSettledTool(existingTool.name)
         }
         blocks = updateToolCall(blocks, delta.callId, (block) => ({
           ...block,
@@ -255,8 +259,8 @@ export function reduceConversationDeltas(
       }
       case 'appendBlock': {
         if (!updateVisibleBlocks) break
-        if (isNewlySettledWorkspaceMutation(blocks, delta.block)) {
-          settledMutationCount += 1
+        if (isNewlySettledToolCall(blocks, delta.block)) {
+          recordSettledTool(delta.block.name)
         }
         const baseBlocks =
           delta.block.kind === 'compactSummary'
@@ -300,8 +304,8 @@ export function reduceConversationDeltas(
 
       case 'finalizeBlock':
         if (!updateVisibleBlocks) break
-        if (isNewlySettledWorkspaceMutation(blocks, delta.block)) {
-          settledMutationCount += 1
+        if (isNewlySettledToolCall(blocks, delta.block)) {
+          recordSettledTool(delta.block.name)
         }
         blocks = upsertBlock(blocks, delta.block)
         promoteTransientBlock(delta.block.id)
@@ -447,6 +451,9 @@ export function reduceConversationDeltas(
 
   const patch: ConversationRenderPatch = {}
   if (blocks !== current.blocks) patch.blocks = blocks
+  if (settledToolCount !== initialSettledToolCount) {
+    patch.settledToolCount = settledToolCount
+  }
   if (settledMutationCount !== initialSettledMutationCount) {
     patch.settledMutationCount = settledMutationCount
   }

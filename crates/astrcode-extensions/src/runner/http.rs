@@ -67,16 +67,6 @@ impl ExtensionView {
     pub(crate) async fn dispatch_authenticated_http_route(
         &self,
         extension_id: &str,
-        request: ExtensionHttpRequest,
-        body: &[u8],
-    ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
-        self.dispatch_authenticated_http_route_with_session(extension_id, None, request, body)
-            .await
-    }
-
-    pub(crate) async fn dispatch_authenticated_http_route_with_session(
-        &self,
-        extension_id: &str,
         session: Option<ExtensionHttpSessionScope>,
         request: ExtensionHttpRequest,
         body: &[u8],
@@ -255,25 +245,13 @@ impl ExtensionRunner {
     pub async fn dispatch_authenticated_http_route(
         &self,
         extension_id: &str,
-        request: ExtensionHttpRequest,
-        body: &[u8],
-    ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
-        self.extension_view()
-            .await
-            .dispatch_authenticated_http_route(extension_id, request, body)
-            .await
-    }
-
-    pub async fn dispatch_authenticated_http_route_with_session(
-        &self,
-        extension_id: &str,
         session: Option<ExtensionHttpSessionScope>,
         request: ExtensionHttpRequest,
         body: &[u8],
     ) -> Result<ExtensionHttpDispatchResult, ExtensionError> {
         self.extension_view()
             .await
-            .dispatch_authenticated_http_route_with_session(extension_id, session, request, body)
+            .dispatch_authenticated_http_route(extension_id, session, request, body)
             .await
     }
 
@@ -435,7 +413,7 @@ mod tests {
         };
 
         let result = runner
-            .dispatch_authenticated_http_route_with_session(
+            .dispatch_authenticated_http_route(
                 "session-dir-probe",
                 Some(scope),
                 ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/dir"),

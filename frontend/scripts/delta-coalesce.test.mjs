@@ -588,6 +588,7 @@ assert.deepEqual(
     pendingAskUserRefreshInFlight: undefined,
     askUserEventRevision: undefined,
     transientHint: undefined,
+    settledToolCount: undefined,
     settledMutationCount: undefined,
   },
   {
@@ -598,6 +599,7 @@ assert.deepEqual(
     pendingAskUserRefreshInFlight: undefined,
     askUserEventRevision: undefined,
     transientHint: undefined,
+    settledToolCount: undefined,
     settledMutationCount: undefined,
   },
   'the frontend reducer must converge to the shared wire fixture state'
@@ -731,12 +733,13 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
   ])
 }
 
-// settledMutationCount only bumps when mutating tools transition to terminal state.
+// settledToolCount / settledMutationCount track tool settlements O(1).
 {
   let mutationState = {
     ...frameState,
     blocks: [],
     transientBlockOwners: {},
+    settledToolCount: 0,
     settledMutationCount: 0,
   }
   const apply = (deltas) => {
@@ -745,7 +748,7 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
     return patch
   }
 
-  // Read-only tool settling must not bump settledMutationCount.
+  // Read-only tool settling bumps settledToolCount but not settledMutationCount.
   let patch = apply([
     {
       kind: 'appendBlock',
@@ -765,6 +768,7 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
       text: 'ok',
     },
   ])
+  assert.equal(patch.settledToolCount, 1)
   assert.equal(patch.settledMutationCount, undefined)
   assert.equal(mutationState.settledMutationCount, 0)
 
@@ -791,6 +795,7 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
       text: 'edited',
     },
   ])
+  assert.equal(patch.settledToolCount, 2)
   assert.equal(patch.settledMutationCount, 1)
   patch = apply([
     {
@@ -800,10 +805,11 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
       text: 'edited again',
     },
   ])
+  assert.equal(patch.settledToolCount, undefined)
   assert.equal(patch.settledMutationCount, undefined)
   assert.equal(mutationState.settledMutationCount, 1)
 
-  // Direct terminal finalizeBlock for a mutating tool increments 1 -> 2.
+  // Direct terminal finalizeBlock for a mutating tool increments both counters.
   patch = apply([
     {
       kind: 'finalizeBlock',
@@ -817,5 +823,6 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
       },
     },
   ])
+  assert.equal(patch.settledToolCount, 3)
   assert.equal(patch.settledMutationCount, 2)
 }

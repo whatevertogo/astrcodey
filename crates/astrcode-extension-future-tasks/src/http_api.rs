@@ -6,13 +6,12 @@ use astrcode_extension_sdk::extension::{
     ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpResponse, HttpContext,
 };
 use jiff::Timestamp;
-use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     db::{CreateTaskInput, UpdateTaskInput},
     schedule::system_timezone_name,
-    scheduler::{FutureTaskRuntime, map_db_error},
+    scheduler::FutureTaskRuntime,
 };
 
 pub(crate) struct FutureTasksHttpHandler {
@@ -51,15 +50,10 @@ impl ExtensionHttpHandler for FutureTasksHttpHandler {
 
 impl FutureTasksHttpHandler {
     async fn handle_overview(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let db = self.runtime.db()?;
-        let (tasks, runs) = tokio::task::spawn_blocking(move || {
-            let tasks = db.list_tasks()?;
-            let runs = db.list_runs(50)?;
-            Ok::<_, crate::db::DbError>((tasks, runs))
-        })
-        .await
-        .map_err(|err| ExtensionError::Internal(err.to_string()))?
-        .map_err(map_db_error)?;
+        let (tasks, runs) = self
+            .runtime
+            .with_db(|db| Ok((db.list_tasks()?, db.list_runs(50)?)))
+            .await?;
         Ok(ExtensionHttpResponse::json(
             200,
             json!({
@@ -71,11 +65,7 @@ impl FutureTasksHttpHandler {
     }
 
     async fn handle_list_tasks(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let db = self.runtime.db()?;
-        let tasks = tokio::task::spawn_blocking(move || db.list_tasks())
-            .await
-            .map_err(|err| ExtensionError::Internal(err.to_string()))?
-            .map_err(map_db_error)?;
+        let tasks = self.runtime.with_db(|db| db.list_tasks()).await?;
         Ok(ExtensionHttpResponse::json(200, json!({ "tasks": tasks })))
     }
 
@@ -83,23 +73,11 @@ impl FutureTasksHttpHandler {
         &self,
         ctx: &HttpContext,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let body: CreateTaskBody = ctx.json()?;
-        let db = self.runtime.db()?;
-        let input = CreateTaskInput {
-            name: body.name,
-            run_once: body.run_once,
-            cron_expr: body.cron_expr,
-            run_at: body.run_at,
-            timezone: body.timezone,
-            working_dir: body.working_dir,
-            prompt: body.prompt,
-            model_preference: body.model_preference,
-            enabled: body.enabled,
-        };
-        let task = tokio::task::spawn_blocking(move || db.create_task(input, Timestamp::now()))
-            .await
-            .map_err(|err| ExtensionError::Internal(err.to_string()))?
-            .map_err(map_db_error)?;
+        let input: CreateTaskInput = ctx.json()?;
+        let task = self
+            .runtime
+            .with_db(move |db| db.create_task(input, Timestamp::now()))
+            .await?;
         self.runtime.notify_schedule_changed();
         Ok(ExtensionHttpResponse::json(201, json!({ "task": task })))
     }
@@ -109,24 +87,11 @@ impl FutureTasksHttpHandler {
         ctx: &HttpContext,
         id: String,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let body: UpdateTaskBody = ctx.json()?;
-        let db = self.runtime.db()?;
-        let patch = UpdateTaskInput {
-            name: body.name,
-            run_once: body.run_once,
-            cron_expr: body.cron_expr,
-            run_at: body.run_at,
-            timezone: body.timezone,
-            working_dir: body.working_dir,
-            prompt: body.prompt,
-            model_preference: body.model_preference,
-            enabled: body.enabled,
-        };
-        let task =
-            tokio::task::spawn_blocking(move || db.update_task(&id, patch, Timestamp::now()))
-                .await
-                .map_err(|err| ExtensionError::Internal(err.to_string()))?
-                .map_err(map_db_error)?;
+        let patch: UpdateTaskInput = ctx.json()?;
+        let task = self
+            .runtime
+            .with_db(move |db| db.update_task(&id, patch, Timestamp::now()))
+            .await?;
         self.runtime.notify_schedule_changed();
         Ok(ExtensionHttpResponse::json(200, json!({ "task": task })))
     }
@@ -150,11 +115,7 @@ impl FutureTasksHttpHandler {
     }
 
     async fn handle_list_runs(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let db = self.runtime.db()?;
-        let runs = tokio::task::spawn_blocking(move || db.list_runs(50))
-            .await
-            .map_err(|err| ExtensionError::Internal(err.to_string()))?
-            .map_err(map_db_error)?;
+        let runs = self.runtime.with_db(|db| db.list_runs(50)).await?;
         Ok(ExtensionHttpResponse::json(200, json!({ "runs": runs })))
     }
 }
@@ -166,65 +127,6 @@ fn require_path_id(ctx: &HttpContext) -> Result<String, ExtensionError> {
         .cloned()
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| ExtensionError::invalid_input("missing task id", None))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateTaskBody {
-    name: String,
-    #[serde(default)]
-    run_once: bool,
-    #[serde(default, alias = "cronExpression")]
-    cron_expr: Option<String>,
-    #[serde(default)]
-    run_at: Option<String>,
-    #[serde(default)]
-    timezone: Option<String>,
-    working_dir: String,
-    #[serde(alias = "note")]
-    prompt: String,
-    #[serde(default)]
-    model_preference: Option<String>,
-    #[serde(default = "default_enabled")]
-    enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateTaskBody {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    run_once: Option<bool>,
-    #[serde(
-        default,
-        alias = "cronExpression",
-        deserialize_with = "deserialize_double_option"
-    )]
-    cron_expr: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    run_at: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    timezone: Option<Option<String>>,
-    #[serde(default)]
-    working_dir: Option<String>,
-    #[serde(default, alias = "note")]
-    prompt: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    model_preference: Option<Option<String>>,
-    #[serde(default)]
-    enabled: Option<bool>,
-}
-
-fn default_enabled() -> bool {
-    true
-}
-
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]

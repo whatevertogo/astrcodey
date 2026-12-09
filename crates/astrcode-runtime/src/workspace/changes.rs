@@ -16,7 +16,7 @@ use similar::TextDiff;
 use tokio::process::Command;
 
 use super::{
-    MAX_WORKSPACE_FILE_BYTES, WorkspaceError, file::count_lines, normalize_rel_display,
+    MAX_WORKSPACE_FILE_BYTES, WorkspaceError, normalize_rel_display,
     resolve_existing_workspace_path,
 };
 
@@ -255,20 +255,12 @@ async fn git_changes(
         parsed.truncate(MAX_WORKSPACE_CHANGES_FILES);
     }
 
-    let has_head = has_git_head(root).await?;
-    let numstat_bytes = if has_head {
-        run_git(
-            root,
-            &["diff", "--numstat", "--relative", "HEAD", "--", "."],
-        )
-        .await?
+    let numstat_args: &[&str] = if has_git_head(root).await? {
+        &["diff", "--numstat", "--relative", "HEAD", "--", "."]
     } else {
-        run_git(
-            root,
-            &["diff", "--numstat", "--relative", "--cached", "--", "."],
-        )
-        .await?
+        &["diff", "--numstat", "--relative", "--cached", "--", "."]
     };
+    let numstat_bytes = run_git(root, numstat_args).await?;
     let stats = parse_numstat(&numstat_bytes);
 
     let untracked_paths: Vec<String> = parsed
@@ -405,8 +397,7 @@ async fn git_file_diff(
     } else if orig_trunc {
         // Original blob exceeded the in-memory cap; request git's own bounded unified diff so the
         // caller still sees a real diff instead of comparing against an empty baseline.
-        let pathspec = rel_path;
-        match run_git(root, &["diff", "--no-color", "HEAD", "--", pathspec]).await {
+        match run_git(root, &["diff", "--no-color", "HEAD", "--", rel_path]).await {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let (ins, del) = count_unified_diff_stats(&text);
@@ -496,7 +487,7 @@ struct PorcelainEntry {
 
 fn parse_porcelain_z(raw: &[u8]) -> Vec<PorcelainEntry> {
     let mut entries = Vec::new();
-    let mut iter = raw.split(|&b| b == 0).peekable();
+    let mut iter = raw.split(|&b| b == 0);
     while let Some(chunk) = iter.next() {
         if chunk.len() < 4 {
             continue;
@@ -567,7 +558,7 @@ fn count_untracked_file_lines_blocking(root: &Path, rel_path: &str) -> (usize, u
         return (0, 0, true);
     }
     let text = String::from_utf8_lossy(&prefix.bytes);
-    (count_lines(&text), 0, false)
+    (text.lines().count(), 0, false)
 }
 
 fn decode_diff_bytes(bytes: &[u8], already_truncated: bool) -> (String, bool, bool) {

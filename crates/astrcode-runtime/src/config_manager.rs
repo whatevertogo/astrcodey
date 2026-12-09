@@ -21,7 +21,7 @@ use astrcode_core::{
     config::{
         Config, ConfigStore, ConfigStoreError, EffectiveConfig, LlmSettings, ModelLimitHints,
         ModelSelection, ProviderWireFormat, ResolveError, SessionModelOverride, defaults,
-        resolve_llm_settings_for_profile_model_with_hints, resolve_profile_connection_api_key,
+        resolve_llm_settings_for_profile_model, resolve_profile_connection_api_key,
     },
     llm::{
         ConfiguredModelInfo, LlmClientConfig, LlmProvider, ModelProviderResolver, ProviderExtras,
@@ -42,27 +42,30 @@ use tracing::Instrument;
 
 use crate::runtime_event_bus::RuntimeEventBus;
 
+struct CachedProfileLimits {
+    base_url: String,
+    models: HashMap<String, ModelLimitHints>,
+}
+
 /// 进程内缓存上游 `/models` 返回的模型上下文/输出上限，不落盘污染 `config.toml`。
 #[derive(Default)]
 struct RemoteModelLimitsCache {
-    by_model: HashMap<SessionModelOverride, ModelLimitHints>,
-    profile_base_urls: HashMap<String, String>,
+    profiles: HashMap<String, CachedProfileLimits>,
 }
 
 impl RemoteModelLimitsCache {
     fn get(&self, profile_name: &str, model_id: &str) -> Option<ModelLimitHints> {
-        self.by_model
-            .get(&SessionModelOverride {
-                profile_name: profile_name.to_owned(),
-                model_id: model_id.to_owned(),
-            })
+        self.profiles
+            .get(profile_name)?
+            .models
+            .get(model_id)
             .copied()
     }
 
     fn is_probed_at(&self, profile_name: &str, base_url: &str) -> bool {
-        self.profile_base_urls
+        self.profiles
             .get(profile_name)
-            .is_some_and(|cached| cached == base_url.trim())
+            .is_some_and(|entry| entry.base_url == base_url.trim())
     }
 
     /// 替换指定 profile 的远端模型限制缓存；返回实际模型限制是否发生变化。
@@ -72,51 +75,38 @@ impl RemoteModelLimitsCache {
         base_url: &str,
         models: &[RemoteModelInfo],
     ) -> bool {
-        let mut previous = HashMap::new();
-        self.by_model.retain(|key, value| {
-            if key.profile_name == profile_name {
-                previous.insert(key.model_id.clone(), *value);
-                false
-            } else {
-                true
-            }
-        });
-
-        let mut next = HashMap::new();
-        for model in models {
-            let hints = ModelLimitHints {
-                context_limit: model.context_limit.filter(|&v| v > 0),
-                max_tokens: model.max_tokens.filter(|&v| v > 0),
-            };
-            if hints.is_empty() {
-                continue;
-            }
-            next.insert(model.id.clone(), hints);
-            self.by_model.insert(
-                SessionModelOverride {
-                    profile_name: profile_name.to_owned(),
-                    model_id: model.id.clone(),
-                },
-                hints,
-            );
-        }
-        self.profile_base_urls
-            .insert(profile_name.to_owned(), base_url.trim().to_owned());
-        previous != next
+        let next: HashMap<String, ModelLimitHints> = models
+            .iter()
+            .filter_map(|model| {
+                let hints = ModelLimitHints {
+                    context_limit: model.context_limit.filter(|&v| v > 0),
+                    max_tokens: model.max_tokens.filter(|&v| v > 0),
+                };
+                (!hints.is_empty()).then(|| (model.id.clone(), hints))
+            })
+            .collect();
+        let changed = self
+            .profiles
+            .get(profile_name)
+            .map_or(!next.is_empty(), |prev| prev.models != next);
+        self.profiles.insert(
+            profile_name.to_owned(),
+            CachedProfileLimits {
+                base_url: base_url.trim().to_owned(),
+                models: next,
+            },
+        );
+        changed
     }
 
     /// 清理已删除或 `base_url` 已变更的 profile 的陈旧缓存。
     fn prune_stale_profiles(&mut self, config: &Config) {
-        let active_urls: HashMap<&str, &str> = config
-            .profiles
-            .iter()
-            .map(|p| (p.name.as_str(), p.base_url.trim()))
-            .collect();
-        self.profile_base_urls.retain(|name, cached_url| {
-            active_urls.get(name.as_str()) == Some(&cached_url.as_str())
+        self.profiles.retain(|name, entry| {
+            config
+                .profiles
+                .iter()
+                .any(|p| p.name == *name && p.base_url.trim() == entry.base_url)
         });
-        self.by_model
-            .retain(|key, _| self.profile_base_urls.contains_key(&key.profile_name));
     }
 }
 
@@ -132,7 +122,7 @@ pub struct ConfigManager {
     runtime_services: Arc<SessionRuntimeServices>,
     /// 弱引用事件总线，避免与 ServerRuntime/SessionManager 形成引用环。
     event_bus: Arc<RwLock<Weak<RuntimeEventBus>>>,
-    //TODO: 放在更好的位置，避免 ConfigManager 过度膨胀
+    // TODO: 放在更好的位置，避免 ConfigManager 过度膨胀
     remote_model_limits: Arc<RwLock<RemoteModelLimitsCache>>,
     /// 运行时停机令牌；仅在非测试引导路径绑定，用于托管后台远端 `/models` 发现任务生命周期。
     remote_refresh_shutdown: Arc<RwLock<Option<CancellationToken>>>,
@@ -328,7 +318,7 @@ impl ModelProviderResolver for GenerationProviderPool {
         }
 
         let remote_hints = self.remote_limits.read().get(&target_profile, model_id);
-        let settings = resolve_llm_settings_for_profile_model_with_hints(
+        let settings = resolve_llm_settings_for_profile_model(
             &self.raw.profiles,
             &target_profile,
             model_id,
@@ -613,7 +603,7 @@ impl ConfigManager {
     ) -> Result<Arc<dyn LlmProvider>, String> {
         let raw = self.raw_config_snapshot();
         let remote_hints = self.remote_limits_for(profile_name, model_id);
-        let settings = resolve_llm_settings_for_profile_model_with_hints(
+        let settings = resolve_llm_settings_for_profile_model(
             &raw.profiles,
             profile_name,
             model_id,

@@ -195,11 +195,7 @@ pub(super) fn resolve_existing_workspace_path(
     root: &Path,
     relative: &str,
 ) -> Result<(PathBuf, String), WorkspaceError> {
-    let trimmed = relative.trim();
-    if trimmed.is_empty() {
-        return Err(WorkspaceError::InvalidPath("path must not be empty".into()));
-    }
-    let normalized = trimmed.replace('\\', "/");
+    let normalized = relative.trim().replace('\\', "/");
     let stripped = normalized.trim_start_matches("./");
     if stripped.is_empty() {
         return Err(WorkspaceError::InvalidPath("path must not be empty".into()));

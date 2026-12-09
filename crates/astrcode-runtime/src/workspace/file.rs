@@ -59,11 +59,8 @@ pub(super) fn read_file_blocking(
         });
     }
 
-    let text = match std::str::from_utf8(&prefix.bytes) {
-        Ok(valid) => valid.to_owned(),
-        Err(_) => String::from_utf8_lossy(&prefix.bytes).into_owned(),
-    };
-    let total_lines = count_lines(&text);
+    let text = String::from_utf8_lossy(&prefix.bytes).into_owned();
+    let total_lines = text.lines().count();
 
     Ok(WorkspaceFileContent {
         path: rel_str,
@@ -108,13 +105,6 @@ pub(super) fn write_file_blocking(
         path: rel_str,
         etag,
         bytes: new_bytes.len() as u64,
-        total_lines: count_lines(content),
+        total_lines: content.lines().count(),
     })
-}
-
-pub(super) fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    text.lines().count()
 }

@@ -66,6 +66,7 @@ const DEFAULT_SESSION_STATE = {
   activeSessionId: null,
   activeSessionTitle: null,
   blocks: [],
+  settledToolCount: 0,
   settledMutationCount: 0,
   transientBlockOwners: {},
   control: null,

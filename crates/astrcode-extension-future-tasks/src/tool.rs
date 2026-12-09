@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    db::{CreateTaskInput, FutureTask, UpdateTaskInput},
-    scheduler::{FutureTaskRuntime, map_db_error},
+    db::{CreateTaskInput, FutureTask, UpdateTaskInput, normalize_optional},
+    scheduler::FutureTaskRuntime,
 };
 
 pub(crate) const FUTURE_TASK_TOOL_NAME: &str = "future_task";
@@ -167,20 +167,11 @@ impl FutureTaskToolHandler {
         if prompt.is_empty() {
             return Ok(tool_error("prompt is required when action='create'"));
         }
-        let name = args
-            .name
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| derive_default_name(&prompt));
-        let working_dir = args
-            .working_dir
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(default_working_dir);
+        let name = normalize_optional(args.name).unwrap_or_else(|| derive_default_name(&prompt));
+        let working_dir = normalize_optional(args.working_dir).unwrap_or(default_working_dir);
         let run_once = args.run_once.unwrap_or(false);
         let enabled = args.enabled.unwrap_or(true);
 
-        let db = self.runtime.db()?;
         let input = CreateTaskInput {
             name,
             run_once,
@@ -192,10 +183,10 @@ impl FutureTaskToolHandler {
             model_preference: args.model_preference,
             enabled,
         };
-        let task = tokio::task::spawn_blocking(move || db.create_task(input, Timestamp::now()))
-            .await
-            .map_err(|err| ExtensionError::Internal(err.to_string()))?
-            .map_err(map_db_error)?;
+        let task = self
+            .runtime
+            .with_db(move |db| db.create_task(input, Timestamp::now()))
+            .await?;
         self.runtime.notify_schedule_changed();
 
         let summary = format!(
@@ -220,11 +211,7 @@ impl FutureTaskToolHandler {
     }
 
     async fn handle_edit(&self, args: FutureTaskToolArgs) -> Result<ToolResult, ExtensionError> {
-        let Some(task_id) = args
-            .task_id
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(task_id) = normalize_optional(args.task_id) else {
             return Ok(tool_error("taskId is required when action='edit'"));
         };
 
@@ -243,7 +230,6 @@ impl FutureTaskToolHandler {
             ));
         }
 
-        let db = self.runtime.db()?;
         let patch = UpdateTaskInput {
             name: args.name,
             run_once: args.run_once,
@@ -255,11 +241,10 @@ impl FutureTaskToolHandler {
             model_preference: args.model_preference.map(Some),
             enabled: args.enabled,
         };
-        let task =
-            tokio::task::spawn_blocking(move || db.update_task(&task_id, patch, Timestamp::now()))
-                .await
-                .map_err(|err| ExtensionError::Internal(err.to_string()))?
-                .map_err(map_db_error)?;
+        let task = self
+            .runtime
+            .with_db(move |db| db.update_task(&task_id, patch, Timestamp::now()))
+            .await?;
         self.runtime.notify_schedule_changed();
 
         let summary = format!(
@@ -283,11 +268,7 @@ impl FutureTaskToolHandler {
     }
 
     async fn handle_list(&self) -> Result<ToolResult, ExtensionError> {
-        let db = self.runtime.db()?;
-        let tasks = tokio::task::spawn_blocking(move || db.list_tasks())
-            .await
-            .map_err(|err| ExtensionError::Internal(err.to_string()))?
-            .map_err(map_db_error)?;
+        let tasks = self.runtime.with_db(|db| db.list_tasks()).await?;
 
         let count = tasks.len();
         let text = if tasks.is_empty() {
@@ -318,11 +299,7 @@ impl FutureTaskToolHandler {
     }
 
     async fn handle_delete(&self, args: FutureTaskToolArgs) -> Result<ToolResult, ExtensionError> {
-        let Some(task_id) = args
-            .task_id
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(task_id) = normalize_optional(args.task_id) else {
             return Ok(tool_error("taskId is required when action='delete'"));
         };
 
@@ -348,10 +325,7 @@ fn tool_error(message: impl Into<String>) -> ToolResult {
 
 fn derive_default_name(prompt: &str) -> String {
     let first_line = prompt.lines().next().unwrap_or(prompt).trim();
-    let mut out = String::new();
-    for ch in first_line.chars().take(40) {
-        out.push(ch);
-    }
+    let out: String = first_line.chars().take(40).collect();
     if out.is_empty() {
         "Future task".to_owned()
     } else {
