@@ -120,17 +120,6 @@ _HANDLER_ID_KINDS = frozenset({"tool", "hook", "command", "http", "event", "serv
 
 MAX_CUSTOM_EVENT_SUBSCRIPTION_ID_LEN = 64
 
-_FIXED_HOOK_HINTS = {
-    LifecycleEvent.TOOL_INPUT_TRANSFORM: "use Worker.on_tool_input_transform(...) instead",
-    LifecycleEvent.PRE_TOOL_USE: "use Worker.on_pre_tool_use(...) instead",
-    LifecycleEvent.AFTER_PROVIDER_RESPONSE: "use Worker.on_after_provider_response(...) instead",
-    LifecycleEvent.PROVIDER_CONTRIBUTION: "use Worker.on_provider_contribution(...) instead",
-    LifecycleEvent.PROVIDER_REQUEST_ERROR: "use Worker.on_provider_request_error(...) instead",
-    LifecycleEvent.CONTINUE_AFTER_STOP: "use Worker.on_continue_after_stop(...) instead",
-    LifecycleEvent.USER_MESSAGE_ENVELOPE: "use Worker.on_user_message_envelope(...) instead",
-    LifecycleEvent.PROMPT_BUILD: "use Worker.on_prompt_build(...) instead",
-}
-
 
 async def _resolve(value: Any) -> Any:
     if inspect.isawaitable(value):
@@ -399,21 +388,15 @@ class Worker:
             raise S5rError.of(WireErrorCode.INVALID_HOOK_MODE, f"unknown hook mode {mode!r}")
         fixed = FIXED_HOOK_MODES.get(on)
         if fixed is not None:
-            hint = _FIXED_HOOK_HINTS.get(
-                on, "use the dedicated fixed-mode Worker registration method instead"
-            )
             raise S5rError.of(
                 WireErrorCode.TYPED_HOOK_REQUIRED,
-                f"{on} has fixed {fixed} mode; {hint}",
+                f"{on} has fixed {fixed} mode; use Worker.on_{on}(...) instead",
             )
         if not hook_mode_is_supported(on, mode):
             raise S5rError.of(
                 WireErrorCode.INVALID_HOOK_MODE, f"{on} does not support {mode} mode"
             )
-        declaration = _hook_declaration(on, mode, priority, tools)
-        self._insert_hook(on, handler)
-        self._hook_manifest.append(declaration)
-        return handler
+        return self._register_hook(on, mode, handler, priority, tools)
 
     def on_tool_input_transform(
         self,
@@ -477,13 +460,13 @@ class Worker:
                 WireErrorCode.INVALID_INPUT,
                 "provider_request_error max_retries must be a non-negative integer",
             )
-        declaration = _hook_declaration(
-            LifecycleEvent.PROVIDER_REQUEST_ERROR, HookMode.BLOCKING, priority
+        return self._register_hook(
+            LifecycleEvent.PROVIDER_REQUEST_ERROR,
+            HookMode.BLOCKING,
+            handler,
+            priority,
+            options={"max_retries": max_retries},
         )
-        declaration["options"] = {"max_retries": max_retries}
-        self._insert_hook(LifecycleEvent.PROVIDER_REQUEST_ERROR, handler)
-        self._hook_manifest.append(declaration)
-        return handler
 
     def on_prompt_build(
         self, handler: HookHandlerFn, *, priority: int | None = None
@@ -516,13 +499,13 @@ class Worker:
                 WireErrorCode.INVALID_INPUT,
                 "continue_after_stop max_per_turn must be -1 or a non-negative integer",
             )
-        declaration = _hook_declaration(
-            LifecycleEvent.CONTINUE_AFTER_STOP, HookMode.BLOCKING, priority
+        return self._register_hook(
+            LifecycleEvent.CONTINUE_AFTER_STOP,
+            HookMode.BLOCKING,
+            handler,
+            priority,
+            options={"max_per_turn": max_per_turn},
         )
-        declaration["options"] = {"max_per_turn": max_per_turn}
-        self._insert_hook(LifecycleEvent.CONTINUE_AFTER_STOP, handler)
-        self._hook_manifest.append(declaration)
-        return handler
 
     def command(
         self,
@@ -667,8 +650,11 @@ class Worker:
         handler: HookHandlerFn,
         priority: int | None = None,
         tools: list[str] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> HookHandlerFn:
         declaration = _hook_declaration(event, mode, priority, tools)
+        if options is not None:
+            declaration["options"] = options
         self._insert_hook(event, handler)
         self._hook_manifest.append(declaration)
         return handler
@@ -956,18 +942,13 @@ class Worker:
     async def _dispatch_handler_invoke(self, input: Any, token: CancelToken) -> HandlerResult:
         if token.is_cancelled():
             raise S5rError.of(WireErrorCode.CANCELLED, "handler invocation cancelled")
-        if not isinstance(input, Mapping):
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT, "invalid handler invocation: expected an object"
-            )
-        unknown = set(input) - {"handler_id", "event"}
-        if unknown:
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT,
-                f"invalid handler invocation: unknown fields {sorted(unknown)}",
-            )
-        handler_id = input.get("handler_id")
-        event = input.get("event")
+        payload = _require_object(
+            input,
+            allowed={"handler_id", "event"},
+            context="invalid handler invocation",
+        )
+        handler_id = payload.get("handler_id")
+        event = payload.get("event")
         parts = _split_handler_id(handler_id)
         if parts is None:
             raise S5rError.of(
@@ -996,22 +977,12 @@ class Worker:
         if entry is None:
             raise S5rError.of(WireErrorCode.UNKNOWN_HANDLER, f"unknown tool: {name}")
         planner, handler = entry
-        if not isinstance(event, Mapping):
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT, "invalid tool invocation: expected an object"
-            )
-        unknown = set(event) - {"phase", "arguments", "scope"}
-        if unknown:
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT,
-                f"invalid tool invocation: unknown fields {sorted(unknown)}",
-            )
-        for required in ("phase", "arguments", "scope"):
-            if required not in event:
-                raise S5rError.of(
-                    WireErrorCode.INVALID_INPUT,
-                    f"invalid tool invocation: missing field {required!r}",
-                )
+        event = _require_object(
+            event,
+            allowed={"phase", "arguments", "scope"},
+            required=("phase", "arguments", "scope"),
+            context="invalid tool invocation",
+        )
         phase = event["phase"]
         if phase not in ("plan", "execute"):
             raise S5rError.of(
@@ -1073,16 +1044,11 @@ class Worker:
         working_dir = facts.require("command", "working_dir")
         # `WorkerCommandEvent` in Rust derives Deserialize without
         # deny_unknown_fields: extra keys (e.g. session facts) are tolerated.
-        if not isinstance(event, Mapping):
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT, "invalid command invocation: expected an object"
-            )
+        event = _require_object(event, allowed=None, context="invalid command invocation")
         on = event.get("on")
-        command_input = event.get("input")
-        if not isinstance(command_input, Mapping):
-            raise S5rError.of(
-                WireErrorCode.INVALID_INPUT, "invalid command invocation input"
-            )
+        command_input = _require_object(
+            event.get("input"), allowed=None, context="invalid command invocation input"
+        )
         command_name = command_input.get("command_name")
         argument = command_input.get("argument")
         model = command_input.get("model")
@@ -1149,9 +1115,13 @@ class Worker:
         handler = self._services.get(name)
         if handler is None:
             raise S5rError.of(WireErrorCode.UNKNOWN_HANDLER, f"unknown service: {name}")
-        fields = {"caller_extension_id", "working_dir", "session_id", "input"}
-        if not isinstance(event, dict) or set(event) != fields:
-            raise S5rError.of(WireErrorCode.INVALID_INPUT, "invalid service invocation")
+        service_fields = ("caller_extension_id", "working_dir", "session_id", "input")
+        event = _require_object(
+            event,
+            allowed=set(service_fields),
+            required=service_fields,
+            context="invalid service invocation",
+        )
         if not isinstance(event["caller_extension_id"], str) or any(
             event[field] is not None and not isinstance(event[field], str)
             for field in ("working_dir", "session_id")
@@ -1198,19 +1168,33 @@ def _split_handler_id(handler_id: Any) -> tuple[str, str, str] | None:
 _HTTP_REQUEST_FIELDS = frozenset({"method", "path", "path_params", "query", "body"})
 
 
+def _require_object(
+    value: Any,
+    *,
+    allowed: frozenset[str] | set[str] | None,
+    required: tuple[str, ...] = (),
+    context: str,
+    code: str = WireErrorCode.INVALID_INPUT,
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise S5rError.of(code, f"{context}: expected an object")
+    if allowed is not None:
+        unknown = set(value) - allowed
+        if unknown:
+            raise S5rError.of(code, f"{context}: unknown fields {sorted(unknown)}")
+    for field_name in required:
+        if field_name not in value:
+            raise S5rError.of(code, f"{context}: missing field {field_name!r}")
+    return value
+
+
 def _parse_http_request(event: Any) -> dict[str, Any]:
     """Strict-decode a wire `ExtensionHttpRequest`, serde defaults applied."""
-    if not isinstance(event, Mapping):
-        raise S5rError.of(
-            WireErrorCode.INVALID_INPUT,
-            "invalid HTTP request payload: expected an object",
-        )
-    unknown = set(event) - _HTTP_REQUEST_FIELDS
-    if unknown:
-        raise S5rError.of(
-            WireErrorCode.INVALID_INPUT,
-            f"invalid HTTP request payload: unknown fields {sorted(unknown)}",
-        )
+    event = _require_object(
+        event,
+        allowed=_HTTP_REQUEST_FIELDS,
+        context="invalid HTTP request payload",
+    )
     method = event.get("method")
     if method not in ALL_EXTENSION_HTTP_METHODS:
         raise S5rError.of(
@@ -1249,22 +1233,13 @@ def _parse_http_request(event: Any) -> dict[str, Any]:
 
 def _http_response_json(response: Any) -> dict[str, Any]:
     """Validate a handler-returned `ExtensionHttpResponse` for the wire."""
-    if not isinstance(response, Mapping):
-        raise S5rError.of(
-            WireErrorCode.SERIALIZATION_FAILED,
-            "HTTP handler must return a response mapping with status and body",
-        )
-    unknown = set(response) - {"status", "body"}
-    if unknown:
-        raise S5rError.of(
-            WireErrorCode.SERIALIZATION_FAILED,
-            f"HTTP response has unknown fields {sorted(unknown)}",
-        )
-    if "status" not in response or "body" not in response:
-        raise S5rError.of(
-            WireErrorCode.SERIALIZATION_FAILED,
-            "HTTP response requires status and body",
-        )
+    response = _require_object(
+        response,
+        allowed={"status", "body"},
+        required=("status", "body"),
+        context="invalid HTTP response",
+        code=WireErrorCode.SERIALIZATION_FAILED,
+    )
     status = response["status"]
     if not isinstance(status, int) or isinstance(status, bool) or not 100 <= status <= 599:
         raise S5rError.of(
@@ -1275,16 +1250,11 @@ def _http_response_json(response: Any) -> dict[str, Any]:
 
 
 def _parse_tool_scope(scope: Any) -> tuple[str, str, str | None, str | None]:
-    if not isinstance(scope, Mapping):
-        raise S5rError.of(
-            WireErrorCode.INVALID_INPUT, "invalid tool invocation: scope must be an object"
-        )
-    unknown = set(scope) - {"session_id", "working_dir", "turn_id", "tool_call_id"}
-    if unknown:
-        raise S5rError.of(
-            WireErrorCode.INVALID_INPUT,
-            f"invalid tool invocation scope: unknown fields {sorted(unknown)}",
-        )
+    scope = _require_object(
+        scope,
+        allowed={"session_id", "working_dir", "turn_id", "tool_call_id"},
+        context="invalid tool invocation scope",
+    )
     session_id = scope.get("session_id")
     working_dir = scope.get("working_dir")
     turn_id = scope.get("turn_id")
@@ -1760,7 +1730,6 @@ class _Driver:
     ) -> None:
         pending.terminal = True
         self._pop_pending(request_id)
-        pending.release_permit()
         self._stop_forward(pending)
         self._enqueue_stream_terminal(pending, error)
         if cancel_reason is not None:
@@ -1864,21 +1833,7 @@ class _Driver:
             return
         finally:
             self._inbound.pop(message.id, None)
-        if kind == "stream":
-            if not message.stream:
-                await self._write(
-                    result_failure(
-                        message.id,
-                        "invoke",
-                        ErrorPayload(
-                            WireErrorCode.INVALID_RESPONSE,
-                            "handler response mode does not match invoke mode",
-                        ),
-                    )
-                )
-                return
-            await self._write_stream_events(message.id, token, payload)
-        elif message.stream:
+        if (kind == "stream") != message.stream:
             await self._write(
                 result_failure(
                     message.id,
@@ -1889,6 +1844,8 @@ class _Driver:
                     ),
                 )
             )
+        elif kind == "stream":
+            await self._write_stream_events(message.id, token, payload)
         else:
             await self._write(result_success(message.id, "invoke", payload))
 

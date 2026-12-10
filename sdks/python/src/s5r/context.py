@@ -42,12 +42,8 @@ class CancelToken:
         self._event.set()
 
 
-@dataclass(frozen=True)
-class WorkerCallContext:
-    """Facts shared by worker calls without session/workspace scope."""
-
-    extension_id: str
-    cancel_token: CancelToken
+class _HostContextMixin:
+    """Host and storage accessors shared by non-planning invocation contexts."""
 
     @property
     def host(self) -> WorkerHost:
@@ -60,6 +56,14 @@ class WorkerCallContext:
         from .host import _STORAGE
 
         return _STORAGE
+
+
+@dataclass(frozen=True)
+class WorkerCallContext(_HostContextMixin):
+    """Facts shared by worker calls without session/workspace scope."""
+
+    extension_id: str
+    cancel_token: CancelToken
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ class WorkerServiceContext(WorkerCallContext):
 
 
 @dataclass(frozen=True)
-class WorkerInvocationContext:
+class WorkerInvocationContext(_HostContextMixin):
     """Host-attributed facts guaranteed for a session/workspace invocation."""
 
     extension_id: str
@@ -79,18 +83,6 @@ class WorkerInvocationContext:
     turn_id: str | None
     tool_call_id: str | None
     cancel_token: CancelToken
-
-    @property
-    def host(self) -> WorkerHost:
-        from .host import _WORKER_HOST
-
-        return _WORKER_HOST
-
-    @property
-    def storage(self) -> StorageClient:
-        from .host import _STORAGE
-
-        return _STORAGE
 
     async def defer_context(self, content: str) -> Any:
         """Defer `content` into this invocation's own session (next step boundary).
@@ -135,7 +127,7 @@ class WorkerCommandInvocation:
 
 
 @dataclass(frozen=True)
-class WorkerCommandContext:
+class WorkerCommandContext(_HostContextMixin):
     """Host-attributed facts guaranteed for a command invocation."""
 
     extension_id: str
@@ -147,37 +139,13 @@ class WorkerCommandContext:
     invocation: WorkerCommandInvocation
     cancel_token: CancelToken
 
-    @property
-    def host(self) -> WorkerHost:
-        from .host import _WORKER_HOST
-
-        return _WORKER_HOST
-
-    @property
-    def storage(self) -> StorageClient:
-        from .host import _STORAGE
-
-        return _STORAGE
-
 
 @dataclass(frozen=True)
-class WorkerCustomEventContext:
+class WorkerCustomEventContext(_HostContextMixin):
     extension_id: str
     session_id: str
     turn_id: str | None
     cancel_token: CancelToken
-
-    @property
-    def host(self) -> WorkerHost:
-        from .host import _WORKER_HOST
-
-        return _WORKER_HOST
-
-    @property
-    def storage(self) -> StorageClient:
-        from .host import _STORAGE
-
-        return _STORAGE
 
 
 @dataclass(frozen=True)

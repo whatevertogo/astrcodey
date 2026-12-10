@@ -6,7 +6,7 @@ rules in `astrcode_extension_sdk::extension::registration_validation`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 
@@ -205,6 +205,13 @@ class ToolDefinition:
         return manifest
 
 
+def _dataclass_to_manifest(entry: Any) -> dict[str, Any]:
+    return {
+        entry_field.name: getattr(entry, entry_field.name)
+        for entry_field in fields(entry)
+    }
+
+
 @dataclass
 class SlashCommand:
     """Slash command manifest entry. All fields are wire-required."""
@@ -218,15 +225,7 @@ class SlashCommand:
     availability: str = CommandAvailability.ALL_TRANSPORTS
 
     def to_manifest(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "args_schema": self.args_schema,
-            "requires_idle": self.requires_idle,
-            "argument_completions": self.argument_completions,
-            "priority": self.priority,
-            "availability": self.availability,
-        }
+        return _dataclass_to_manifest(self)
 
 
 @dataclass
@@ -237,12 +236,7 @@ class CustomEventDeclaration:
     max_payload_bytes: int
 
     def to_manifest(self) -> dict[str, Any]:
-        return {
-            "event_type": self.event_type,
-            "schema_version": self.schema_version,
-            "delivery": self.delivery,
-            "max_payload_bytes": self.max_payload_bytes,
-        }
+        return _dataclass_to_manifest(self)
 
 
 @dataclass
@@ -253,12 +247,7 @@ class CustomEventSubscription:
     source: dict[str, Any] = field(default_factory=lambda: {"kind": "any"})
 
     def to_manifest(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "consumer_version": self.consumer_version,
-            "event_type": self.event_type,
-            "source": self.source,
-        }
+        return _dataclass_to_manifest(self)
 
 
 @dataclass
@@ -280,13 +269,7 @@ class ExtensionHttpRoute:
         return cls(method=method, path=path, access=ExtensionHttpAccess.AUTHENTICATED)
 
     def to_manifest(self) -> dict[str, Any]:
-        return {
-            "method": self.method,
-            "path": self.path,
-            "access": self.access,
-            "description": self.description,
-            "max_body_bytes": self.max_body_bytes,
-        }
+        return _dataclass_to_manifest(self)
 
 
 def validate_extension_http_route(route: ExtensionHttpRoute) -> str | None:

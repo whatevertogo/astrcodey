@@ -216,12 +216,19 @@ def _root_create_request(
     return request or None
 
 
-class SessionControlClient:
-    async def list_models(self) -> Any:
-        return await _call(HostOperation.LLM_LIST_MODELS, None)
+class _RootSessionClientBase:
+    """Root-session RPC wrappers shared by `SessionControlClient` and `BackgroundRootSessionClient`."""
 
-    async def configure_root_model(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.SESSION_ROOT_CONFIGURE_MODEL, request)
+    def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]]):
+        self._invoke = invoke
+
+    async def list_models(self) -> Any:
+        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
+
+    async def configure_model(self, request: Mapping[str, Any]) -> Any:
+        return await self._invoke(
+            HostOperation.SESSION_ROOT_CONFIGURE_MODEL, dict(request)
+        )
 
     async def create_root(
         self,
@@ -243,17 +250,17 @@ class SessionControlClient:
         request = _root_create_request(
             working_dir, system_prompt, model_preference, tool_selection
         )
-        return await _call(HostOperation.SESSION_ROOT_CREATE, request)
+        return await self._invoke(HostOperation.SESSION_ROOT_CREATE, request or {})
 
     async def submit_root_turn(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.SESSION_ROOT_SUBMIT_TURN, request)
+        return await self._invoke(HostOperation.SESSION_ROOT_SUBMIT_TURN, dict(request))
 
     async def root_state(self, request: Mapping[str, Any]) -> Any:
-        return await _call(HostOperation.SESSION_ROOT_STATE, request)
+        return await self._invoke(HostOperation.SESSION_ROOT_STATE, dict(request))
 
     async def dispose_root(self, target_session_id: str) -> None:
         """Dispose a root session; the host must answer `{"ok": true}`."""
-        await _dispose_root(_call, target_session_id)
+        await _dispose_root(self._invoke, target_session_id)
 
     async def fork_root(
         self, source_session_id: str, *, at_cursor: str | None = None
@@ -269,7 +276,15 @@ class SessionControlClient:
         request: dict[str, Any] = {"source_session_id": source_session_id}
         if at_cursor is not None:
             request["at_cursor"] = at_cursor
-        return await _call(HostOperation.SESSION_ROOT_FORK, request)
+        return await self._invoke(HostOperation.SESSION_ROOT_FORK, request)
+
+
+class SessionControlClient(_RootSessionClientBase):
+    def __init__(self) -> None:
+        super().__init__(_call)
+
+    async def configure_root_model(self, request: Mapping[str, Any]) -> Any:
+        return await super().configure_model(request)
 
     async def inject_or_start(self, request: Mapping[str, Any]) -> Any:
         return await _call(HostOperation.SESSION_CONTROL_INJECT_OR_START, request)
@@ -509,49 +524,8 @@ class BackgroundHost:
         return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
 
 
-class BackgroundRootSessionClient:
+class BackgroundRootSessionClient(_RootSessionClientBase):
     """Root-session domain of `BackgroundHost` (no session-scoped methods)."""
-
-    def __init__(self, invoke: Callable[[str, Any], Awaitable[Any]]):
-        self._invoke = invoke
-
-    async def list_models(self) -> Any:
-        return await self._invoke(HostOperation.LLM_LIST_MODELS, {})
-
-    async def configure_model(self, request: Mapping[str, Any]) -> Any:
-        return await self._invoke(HostOperation.SESSION_ROOT_CONFIGURE_MODEL, dict(request))
-
-    async def create_root(
-        self,
-        working_dir: str | None = None,
-        *,
-        system_prompt: str | None = None,
-        model_preference: str | None = None,
-        tool_selection: Mapping[str, Any] | None = None,
-    ) -> Any:
-        """Create a customized top-level session (see `SessionControlClient.create_root`)."""
-        request = _root_create_request(
-            working_dir, system_prompt, model_preference, tool_selection
-        )
-        return await self._invoke(HostOperation.SESSION_ROOT_CREATE, request or {})
-
-    async def submit_root_turn(self, request: Mapping[str, Any]) -> Any:
-        return await self._invoke(HostOperation.SESSION_ROOT_SUBMIT_TURN, dict(request))
-
-    async def root_state(self, request: Mapping[str, Any]) -> Any:
-        return await self._invoke(HostOperation.SESSION_ROOT_STATE, dict(request))
-
-    async def dispose_root(self, target_session_id: str) -> None:
-        await _dispose_root(self._invoke, target_session_id)
-
-    async def fork_root(
-        self, source_session_id: str, *, at_cursor: str | None = None
-    ) -> Any:
-        """Fork an owned top-level session (see `SessionControlClient.fork_root`)."""
-        request: dict[str, Any] = {"source_session_id": source_session_id}
-        if at_cursor is not None:
-            request["at_cursor"] = at_cursor
-        return await self._invoke(HostOperation.SESSION_ROOT_FORK, request)
 
 
 _EVENTS = EventClient()
@@ -565,68 +539,11 @@ _WORKSPACE = WorkspaceClient()
 _TOOL_RESULTS = ToolResultClient()
 _PROCESS = ProcessClient()
 _NETWORK = NetworkClient()
+_SERVICES = ServiceClient()
 _EXTENSION_HTTP = ExtensionHttpClient()
 
 
-class WorkerHost:
-    """Explicit request-scoped host capability handle (`ctx.host`)."""
-
-    def supports(self, operation: str) -> bool:
-        return _binding().supports(operation)
-
-    def events(self) -> EventClient:
-        return _EVENTS
-
-    def models(self) -> ModelClient:
-        return _MODELS
-
-    def session_control(self) -> SessionControlClient:
-        return _SESSION_CONTROL
-
-    def session_history(self) -> SessionHistoryClient:
-        return _SESSION_HISTORY
-
-    def session_state(self) -> SessionStateClient:
-        return _SESSION_STATE
-
-    def storage(self) -> StorageClient:
-        return _STORAGE
-
-    def session_inspect(self) -> SessionInspectClient:
-        return _SESSION_INSPECT
-
-    def workspace(self) -> WorkspaceClient:
-        return _WORKSPACE
-
-    def tool_results(self) -> ToolResultClient:
-        return _TOOL_RESULTS
-
-    def process(self) -> ProcessClient:
-        return _PROCESS
-
-    def network(self) -> NetworkClient:
-        return _NETWORK
-
-    def services(self) -> ServiceClient:
-        return ServiceClient()
-
-    def extension_http(self) -> ExtensionHttpClient:
-        return _EXTENSION_HTTP
-
-
-_WORKER_HOST = WorkerHost()
-
-
-class HostClient:
-    """Worker-side entry point for typed host domains.
-
-    Only usable inside a running handler invocation; see module docstring.
-    """
-
-    @staticmethod
-    def host_supports(operation: str) -> bool:
-        return _binding().supports(operation)
-
+class _HostDomainsMixin:
     @staticmethod
     def events() -> EventClient:
         return _EVENTS
@@ -673,8 +590,29 @@ class HostClient:
 
     @staticmethod
     def services() -> ServiceClient:
-        return ServiceClient()
+        return _SERVICES
 
     @staticmethod
     def extension_http() -> ExtensionHttpClient:
         return _EXTENSION_HTTP
+
+
+class WorkerHost(_HostDomainsMixin):
+    """Explicit request-scoped host capability handle (`ctx.host`)."""
+
+    def supports(self, operation: str) -> bool:
+        return _binding().supports(operation)
+
+
+_WORKER_HOST = WorkerHost()
+
+
+class HostClient(_HostDomainsMixin):
+    """Worker-side entry point for typed host domains.
+
+    Only usable inside a running handler invocation; see module docstring.
+    """
+
+    @staticmethod
+    def host_supports(operation: str) -> bool:
+        return _binding().supports(operation)
