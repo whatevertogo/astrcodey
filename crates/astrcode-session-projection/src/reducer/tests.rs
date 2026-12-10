@@ -71,10 +71,11 @@ fn a_pending_input_can_only_be_settled_once_in_a_batch_or_on_replay() {
         PreparedProjectionBatch::prepare(&model, batch).err(),
         Some(expected.clone())
     );
-    assert_eq!(
-        replay(sid, &[initial, accepted, discarded, consumed]).err(),
-        Some(expected)
-    );
+    let stream = [initial, accepted, discarded, consumed];
+    assert_eq!(replay(sid.clone(), &stream).err(), Some(expected.clone()));
+    let mut summary = SessionSummaryProjection::new(sid);
+    let summary_err = stream.iter().try_for_each(|ev| summary.apply(ev)).err();
+    assert_eq!(summary_err, Some(expected));
 }
 
 #[test]
@@ -1335,4 +1336,59 @@ fn summary_projection_matches_read_model_and_repair_checks_match_interruption_li
     .unwrap();
     assert!(idle_model.tool_calls_needing_interruption().is_empty());
     assert!(!idle_model.needs_startup_repair());
+}
+
+#[test]
+fn duplicate_tool_call_request_in_unanswered_tail_is_rejected_on_prepare_reduce_and_replay() {
+    let session_id = SessionId::new("tail-duplicate-tool-call");
+    let turn_id = TurnId::from("turn-1");
+    let call_id = ToolCallId::new("call-tail");
+    let request = DurableEventPayload::ToolCallRequested {
+        provider_call_id: "provider-call".into(),
+        call_id: call_id.clone(),
+        tool_name: "read".into(),
+        arguments: "{}".into(),
+    };
+    let history = vec![
+        started(0, &session_id),
+        turn_event(1, &session_id, &turn_id, DurableEventPayload::TurnStarted),
+        turn_event(2, &session_id, &turn_id, request.clone()),
+        // Closing the turn clears `execution.pending_tool_calls` while leaving the unanswered
+        // tool call at the tail of `model_context`.
+        turn_event(
+            3,
+            &session_id,
+            &turn_id,
+            DurableEventPayload::TurnEnded {
+                reason: astrcode_core::event::TurnEndReason::Interrupted {
+                    reason: "process interrupted".into(),
+                },
+            },
+        ),
+    ];
+
+    let mut model = replay(session_id.clone(), &history).unwrap();
+    assert!(model.execution.pending_tool_calls.is_empty());
+    assert!(
+        model
+            .model_context
+            .has_tail_unanswered_tool_call(call_id.as_str())
+    );
+
+    let duplicate = event(4, &session_id, request);
+    assert_eq!(
+        PreparedProjectionBatch::prepare(&model, vec![duplicate.event.clone()]).err(),
+        Some(ProjectionError::ToolCallAlreadyPending(4))
+    );
+    assert_eq!(
+        reduce(&duplicate, &mut model),
+        Err(ProjectionError::ToolCallAlreadyPending(4))
+    );
+
+    let mut full_stream = history;
+    full_stream.push(duplicate);
+    assert_eq!(
+        replay(session_id, &full_stream).err(),
+        Some(ProjectionError::ToolCallAlreadyPending(4))
+    );
 }

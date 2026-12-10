@@ -40,17 +40,82 @@ pub struct ActiveStepView {
     pub end_reason: Option<StepEndReason>,
 }
 
+/// 推进 `phase` / `unsettled_turn_id` / `pending_tool_calls` 状态机，返回本事件是否触发了
+/// turn 收口（`TurnEnded` 命中或 `SessionForked`），供完整读模型同步清理审批与活跃 step。
+pub(crate) fn apply_phase_transition(
+    event: &StoredEvent,
+    phase: &mut Phase,
+    unsettled_turn_id: &mut Option<TurnId>,
+    pending_tool_calls: &mut HashSet<ToolCallId>,
+) -> bool {
+    match &event.payload {
+        DurableEventPayload::TurnStarted => {
+            *phase = Phase::Thinking;
+            *unsettled_turn_id = event.turn_id.clone();
+            false
+        },
+        DurableEventPayload::UserMessage { .. } | DurableEventPayload::AssistantMessage { .. } => {
+            *phase = Phase::Thinking;
+            false
+        },
+        DurableEventPayload::ToolCallRequested { call_id, .. } => {
+            pending_tool_calls.insert(call_id.clone());
+            *phase = Phase::CallingTool;
+            false
+        },
+        DurableEventPayload::ToolApprovalRequested { .. } => {
+            *phase = Phase::CallingTool;
+            false
+        },
+        DurableEventPayload::ToolCallSettled { call_id, .. } => {
+            pending_tool_calls.remove(call_id);
+            *phase = if pending_tool_calls.is_empty() {
+                Phase::Thinking
+            } else {
+                Phase::CallingTool
+            };
+            false
+        },
+        DurableEventPayload::TurnEnded { .. }
+            if event.turn_id.is_none()
+                || unsettled_turn_id.is_none()
+                || event.turn_id.as_ref() == unsettled_turn_id.as_ref() =>
+        {
+            *phase = Phase::Idle;
+            *unsettled_turn_id = None;
+            pending_tool_calls.clear();
+            true
+        },
+        DurableEventPayload::SessionForked { .. } => {
+            *phase = Phase::Idle;
+            *unsettled_turn_id = None;
+            pending_tool_calls.clear();
+            true
+        },
+        DurableEventPayload::ErrorOccurred { .. } => {
+            *phase = Phase::Error;
+            false
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn apply_event(event: &StoredEvent, execution: &mut SessionExecutionState) {
     if let Some(accepted_seq) = settled_input_seq(&event.payload) {
         execution
             .pending_inputs
             .retain(|input| input.accepted_seq != accepted_seq);
     }
+    if apply_phase_transition(
+        event,
+        &mut execution.phase,
+        &mut execution.unsettled_turn_id,
+        &mut execution.pending_tool_calls,
+    ) {
+        execution.pending_tool_approvals.clear();
+        execution.active_step = None;
+    }
     match &event.payload {
-        DurableEventPayload::TurnStarted => {
-            execution.phase = Phase::Thinking;
-            execution.unsettled_turn_id = event.turn_id.clone();
-        },
         DurableEventPayload::StepStarted {
             step_index,
             attempt,
@@ -80,16 +145,6 @@ pub(crate) fn apply_event(event: &StoredEvent, execution: &mut SessionExecutionS
                 turn_id: event.turn_id.clone(),
             });
         },
-        DurableEventPayload::UserMessage { .. } => {
-            execution.phase = Phase::Thinking;
-        },
-        DurableEventPayload::AssistantMessage { .. } => {
-            execution.phase = Phase::Thinking;
-        },
-        DurableEventPayload::ToolCallRequested { call_id, .. } => {
-            execution.pending_tool_calls.insert(call_id.clone());
-            execution.phase = Phase::CallingTool;
-        },
         DurableEventPayload::ToolApprovalRequested {
             call_id,
             arguments,
@@ -105,30 +160,10 @@ pub(crate) fn apply_event(event: &StoredEvent, execution: &mut SessionExecutionS
                     rule_key: rule_key.clone(),
                 },
             );
-            execution.phase = Phase::CallingTool;
         },
-        DurableEventPayload::ToolApprovalResolved { call_id, .. } => {
+        DurableEventPayload::ToolApprovalResolved { call_id, .. }
+        | DurableEventPayload::ToolCallSettled { call_id, .. } => {
             execution.pending_tool_approvals.remove(call_id);
-        },
-        DurableEventPayload::ToolCallSettled { call_id, .. } => {
-            execution.pending_tool_calls.remove(call_id);
-            execution.pending_tool_approvals.remove(call_id);
-            execution.phase = if execution.pending_tool_calls.is_empty() {
-                Phase::Thinking
-            } else {
-                Phase::CallingTool
-            };
-        },
-        DurableEventPayload::TurnEnded { .. }
-            if event.turn_id.is_none()
-                || execution.unsettled_turn_id.is_none()
-                || event.turn_id.as_ref() == execution.unsettled_turn_id.as_ref() =>
-        {
-            settle(execution, Phase::Idle);
-        },
-        DurableEventPayload::SessionForked { .. } => settle(execution, Phase::Idle),
-        DurableEventPayload::ErrorOccurred { .. } => {
-            execution.phase = Phase::Error;
         },
         _ => {},
     }
@@ -140,14 +175,6 @@ pub(crate) fn settled_input_seq(payload: &DurableEventPayload) -> Option<u64> {
         DurableEventPayload::UserInputDiscarded { accepted_seq, .. } => Some(*accepted_seq),
         _ => None,
     }
-}
-
-fn settle(execution: &mut SessionExecutionState, phase: Phase) {
-    execution.phase = phase;
-    execution.unsettled_turn_id = None;
-    execution.pending_tool_calls.clear();
-    execution.pending_tool_approvals.clear();
-    execution.active_step = None;
 }
 
 #[cfg(test)]

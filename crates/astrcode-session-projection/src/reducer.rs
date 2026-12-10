@@ -10,13 +10,13 @@ use astrcode_core::{
         CustomEventAudience, DurableEvent, DurableEventPayload, Phase, SessionStarted, StoredEvent,
     },
     time::format_rfc3339,
-    types::SessionId,
+    types::{SessionId, ToolCallId, TurnId},
 };
 use jiff::Timestamp;
 
 use crate::{
-    PendingInput, ProjectionError, SessionExecutionState, SessionReadModel, SessionSummary, agents,
-    execution, model_context, model_context::ModelContextValidationState, presentation,
+    ProjectionError, SessionReadModel, SessionSummary, agents, execution, model_context,
+    model_context::ModelContextValidationState, presentation,
 };
 
 #[derive(Clone)]
@@ -29,7 +29,10 @@ pub struct SessionReadModelProjection {
 pub struct SessionSummaryProjection {
     session_id: SessionId,
     summary: Option<SessionSummary>,
-    execution: SessionExecutionState,
+    phase: Phase,
+    unsettled_turn_id: Option<TurnId>,
+    pending_tool_calls: HashSet<ToolCallId>,
+    pending_input_seqs: Vec<u64>,
     updated_at: Option<Timestamp>,
     last_seq: u64,
 }
@@ -68,37 +71,7 @@ impl PreparedProjectionBatch {
         }
 
         if let [single] = stored_events.as_slice() {
-            validate_next_event_details(
-                single.seq,
-                &single.event,
-                &model.identity.session_id,
-                model.stats.last_seq,
-            )?;
-            validate_pending_input(single.seq, &single.payload, &model.execution.pending_inputs)?;
-            match &single.payload {
-                DurableEventPayload::ToolCallRequested { call_id, .. }
-                    if model.execution.pending_tool_calls.contains(call_id)
-                        || model
-                            .model_context
-                            .has_tail_unanswered_tool_call(call_id.as_str()) =>
-                {
-                    return Err(ProjectionError::ToolCallAlreadyPending(single.seq));
-                },
-                DurableEventPayload::ToolCallSettled { call_id, .. }
-                    if !model.execution.pending_tool_calls.contains(call_id)
-                        && !model
-                            .model_context
-                            .has_tail_unanswered_tool_call(call_id.as_str()) =>
-                {
-                    return Err(ProjectionError::UnmatchedToolCallSettlement(single.seq));
-                },
-                _ => {},
-            }
-            model_context::validate_rewrite_fingerprint(
-                &single.event,
-                &model.system_prompt,
-                &model.model_context,
-            )?;
+            validate_next_event(single.seq, &single.event, model)?;
             return Ok(Self {
                 first_seq,
                 events: stored_events,
@@ -251,7 +224,10 @@ impl SessionSummaryProjection {
         Self {
             session_id,
             summary: None,
-            execution: SessionExecutionState::default(),
+            phase: Phase::default(),
+            unsettled_turn_id: None,
+            pending_tool_calls: HashSet::new(),
+            pending_input_seqs: Vec::new(),
             updated_at: None,
             last_seq: 0,
         }
@@ -278,7 +254,7 @@ impl SessionSummaryProjection {
                     .parent
                     .as_ref()
                     .map(|parent| parent.session_id.clone()),
-                phase: self.execution.phase,
+                phase: self.phase,
                 latest_cursor: String::new(),
                 first_user_message: None,
                 source_extension: started.source_extension.clone(),
@@ -289,8 +265,21 @@ impl SessionSummaryProjection {
         };
 
         validate_next_event_details(event.seq, &event.event, &self.session_id, self.last_seq)?;
-        validate_pending_input(event.seq, &event.payload, &self.execution.pending_inputs)?;
-        execution::apply_event(event, &mut self.execution);
+        validate_pending_input(event.seq, &event.payload, |accepted_seq| {
+            self.pending_input_seqs.contains(&accepted_seq)
+        })?;
+        if let Some(accepted_seq) = execution::settled_input_seq(&event.payload) {
+            self.pending_input_seqs.retain(|&seq| seq != accepted_seq);
+        }
+        if matches!(event.payload, DurableEventPayload::UserInputAccepted { .. }) {
+            self.pending_input_seqs.push(event.seq);
+        }
+        execution::apply_phase_transition(
+            event,
+            &mut self.phase,
+            &mut self.unsettled_turn_id,
+            &mut self.pending_tool_calls,
+        );
         match &event.payload {
             DurableEventPayload::ModelIdChanged { model_id } => {
                 summary.model_id.clone_from(model_id);
@@ -320,27 +309,13 @@ impl SessionSummaryProjection {
         let mut summary = self
             .summary
             .ok_or(ProjectionError::MissingSessionStarted(self.session_id))?;
-        finalize_summary(
-            &mut summary,
-            self.updated_at,
-            self.last_seq,
-            self.execution.phase,
-        );
+        if let Some(updated_at) = self.updated_at {
+            summary.updated_at = format_rfc3339(updated_at);
+        }
+        summary.latest_cursor = self.last_seq.to_string();
+        summary.phase = self.phase;
         Ok(summary)
     }
-}
-
-fn finalize_summary(
-    summary: &mut SessionSummary,
-    updated_at: Option<Timestamp>,
-    last_seq: u64,
-    phase: Phase,
-) {
-    if let Some(updated_at) = updated_at {
-        summary.updated_at = format_rfc3339(updated_at);
-    }
-    summary.latest_cursor = last_seq.to_string();
-    summary.phase = phase;
 }
 
 pub fn replay(
@@ -394,19 +369,31 @@ fn validate_next_event(
     model: &SessionReadModel,
 ) -> Result<(), ProjectionError> {
     validate_next_event_details(seq, event, &model.identity.session_id, model.stats.last_seq)?;
-    validate_pending_input(seq, &event.payload, &model.execution.pending_inputs)?;
-    if let DurableEventPayload::ToolCallSettled { call_id, .. } = &event.payload
-        && !model.execution.pending_tool_calls.contains(call_id)
-        && !model
-            .model_context
-            .has_tail_unanswered_tool_call(call_id.as_str())
-    {
-        return Err(ProjectionError::UnmatchedToolCallSettlement(seq));
-    }
-    if let DurableEventPayload::ToolCallRequested { call_id, .. } = &event.payload
-        && model.execution.pending_tool_calls.contains(call_id)
-    {
-        return Err(ProjectionError::ToolCallAlreadyPending(seq));
+    validate_pending_input(seq, &event.payload, |accepted_seq| {
+        model
+            .execution
+            .pending_inputs
+            .iter()
+            .any(|input| input.accepted_seq == accepted_seq)
+    })?;
+    match &event.payload {
+        DurableEventPayload::ToolCallRequested { call_id, .. }
+            if model.execution.pending_tool_calls.contains(call_id)
+                || model
+                    .model_context
+                    .has_tail_unanswered_tool_call(call_id.as_str()) =>
+        {
+            return Err(ProjectionError::ToolCallAlreadyPending(seq));
+        },
+        DurableEventPayload::ToolCallSettled { call_id, .. }
+            if !model.execution.pending_tool_calls.contains(call_id)
+                && !model
+                    .model_context
+                    .has_tail_unanswered_tool_call(call_id.as_str()) =>
+        {
+            return Err(ProjectionError::UnmatchedToolCallSettlement(seq));
+        },
+        _ => {},
     }
     model_context::validate_rewrite_fingerprint(event, &model.system_prompt, &model.model_context)
 }
@@ -414,12 +401,10 @@ fn validate_next_event(
 fn validate_pending_input(
     seq: u64,
     payload: &DurableEventPayload,
-    pending: &[PendingInput],
+    mut has_pending: impl FnMut(u64) -> bool,
 ) -> Result<(), ProjectionError> {
     if let Some(accepted_seq) = execution::settled_input_seq(payload)
-        && !pending
-            .iter()
-            .any(|input| input.accepted_seq == accepted_seq)
+        && !has_pending(accepted_seq)
     {
         return Err(ProjectionError::InputNotPending { seq, accepted_seq });
     }
