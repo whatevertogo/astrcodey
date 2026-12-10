@@ -182,6 +182,12 @@ fn path_covers(
     if granted == required {
         return granted_recursive || !required_recursive;
     }
+    // On Unix `std::path::Path` collapses a leading `//` into a single `RootDir`,
+    // which would otherwise let UNC paths (`//server/share/...`) match POSIX paths
+    // (`/server/share/...`).
+    if granted.starts_with("//") != required.starts_with("//") {
+        return false;
+    }
     granted_recursive && Path::new(&required).starts_with(Path::new(&granted))
 }
 
@@ -283,10 +289,17 @@ mod tests {
             r"\\server\share\dir",
             true,
         )]));
+        assert!(unc_lease.permits(&ResourceAccess::search_file(
+            r"\\server\share\dir\file.txt",
+            false,
+        )));
         assert!(!unc_lease.permits(&ResourceAccess::search_file(
             "/server/share/dir/file.txt",
             false,
         )));
+        let root_lease =
+            ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::search_file("/", true)]));
+        assert!(!root_lease.permits(&ResourceAccess::search_file(r"\\server\share\dir", false,)));
 
         let dot_lease =
             ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::search_file(".", true)]));
