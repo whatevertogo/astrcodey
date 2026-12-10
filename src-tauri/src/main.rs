@@ -121,7 +121,6 @@ fn run() -> anyhow::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::start_server,
-            commands::stop_server,
             commands::select_directory,
             commands::minimize_window,
             commands::maximize_window,

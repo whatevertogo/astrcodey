@@ -50,6 +50,9 @@ let pendingAskRefreshGeneration = 0
 let pendingAskUserPoller: PendingAskUserPoller | null = null
 let pendingQueueFlusher: PendingQueueFlusher | null = null
 let webDaemonLease: ActiveDaemonLease | null = null
+let desktopDaemonEventUnlisten: (() => void) | null = null
+
+const DAEMON_RECONNECTED_EVENT = 'astrcode://daemon-reconnected'
 
 function createPromptSubmitFollowUp(get: () => AppState): PromptSubmitFollowUp {
   return {
@@ -134,6 +137,44 @@ export const useAppStore = create<AppState>((set, get) => ({
       isDesktopHost = bridge.isDesktopHost
 
       if (bridge.isDesktopHost) {
+        try {
+          const { listen } = await import('@tauri-apps/api/event')
+          const unlisten = await listen<{ port: number }>(
+            DAEMON_RECONNECTED_EVENT,
+            (event) => {
+              const port = event.payload?.port
+              if (!Number.isInteger(port) || port <= 0) {
+                return
+              }
+              api.setServerPort(port)
+              set({
+                serverPort: port,
+                connectionStatus: 'connected',
+                connectionError: null,
+              })
+              if (!pendingAskUserPoller) {
+                pendingAskUserPoller = new PendingAskUserPoller({
+                  readState: get,
+                  refresh: () => void get().refreshPendingAskUserQuestions(),
+                  scheduler: pendingAskUserPollScheduler,
+                })
+                pendingAskUserPoller.start()
+              }
+              void get().refreshExtensionData()
+              void get().refreshPendingAskUserQuestions()
+              void get().refreshSessions()
+              const activeSessionId = get().activeSessionId
+              if (activeSessionId) {
+                void get().switchSession(activeSessionId)
+              }
+            }
+          )
+          desktopDaemonEventUnlisten?.()
+          desktopDaemonEventUnlisten = unlisten
+        } catch (err) {
+          console.warn('Failed to register daemon reconnect listener:', err)
+        }
+
         try {
           const { invoke } = await import('@tauri-apps/api/core')
           const result = await withTimeout(

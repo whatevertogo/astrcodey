@@ -16,6 +16,7 @@ use tauri_plugin_shell::ShellExt;
 use crate::tray::TrayController;
 
 const SIDECAR_NAME: &str = "astrcode-http-server";
+pub const DAEMON_RECONNECTED_EVENT: &str = "astrcode://daemon-reconnected";
 const BOOTSTRAP_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -36,7 +37,7 @@ struct ConnectionInner {
     lease: Option<DaemonLeaseHandle>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartServerResponse {
     port: i32,
@@ -333,18 +334,6 @@ pub async fn start_server(
     state: State<'_, Arc<DaemonConnectionState>>,
 ) -> Result<StartServerResponse, String> {
     state.attach_or_spawn(&app).await
-}
-
-#[tauri::command]
-pub async fn stop_server(
-    app: AppHandle,
-    state: State<'_, Arc<DaemonConnectionState>>,
-) -> Result<(), String> {
-    state.shutdown_daemon_blocking();
-    if let Some(tray) = app.try_state::<Arc<TrayController>>() {
-        tray.set_disconnected("后台服务: 已停止");
-    }
-    Ok(())
 }
 
 #[tauri::command]

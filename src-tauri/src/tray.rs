@@ -6,13 +6,13 @@ use std::sync::{
 };
 
 use tauri::{
-    AppHandle, Manager, Wry,
+    AppHandle, Emitter, Manager, Wry,
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
 
-use crate::commands::DaemonConnectionState;
+use crate::commands::{DAEMON_RECONNECTED_EVENT, DaemonConnectionState};
 
 const TRAY_ID: &str = "astrcode-tray";
 const MENU_SHOW_ID: &str = "tray_show";
@@ -200,8 +200,19 @@ fn handle_menu_event(app: &AppHandle, tray: &Arc<TrayController>, menu_id: &str)
             if let Some(daemon) = app.try_state::<Arc<DaemonConnectionState>>() {
                 let daemon = Arc::clone(&daemon);
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = daemon.attach_or_spawn(&app_handle).await {
-                        tracing::warn!(%error, "tray reconnect to shared daemon failed");
+                    match daemon.attach_or_spawn(&app_handle).await {
+                        Ok(response) => {
+                            if let Err(error) = app_handle.emit(DAEMON_RECONNECTED_EVENT, &response)
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "failed to notify frontend of reconnected daemon port"
+                                );
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(%error, "tray reconnect to shared daemon failed");
+                        },
                     }
                 });
             }
