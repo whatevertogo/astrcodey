@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
@@ -11,7 +12,7 @@ use astrcode_core::{
     },
     tool::{
         Tool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolExecutionResult,
-        ToolPlanningContext,
+        ToolPlanningContext, WORKBENCH_VIEW_METADATA_KEY,
     },
 };
 use astrcode_extension_sdk::{
@@ -381,7 +382,7 @@ impl Tool for HandlerTool {
             },
             None => execution.await,
         };
-        let result = match execution {
+        let mut result = match execution {
             Ok(result) => result,
             Err(err) => {
                 return Ok(extension_error_result(
@@ -393,8 +394,44 @@ impl Tool for HandlerTool {
             },
         };
 
+        normalize_workbench_view_metadata(
+            result.result_mut(),
+            &generation.extension_id,
+            &generation.workbench_view_ids,
+        );
+
         Ok(result)
     }
+}
+
+/// 在扩展工具返回边界校验并归一化 `workbenchView` 元数据：
+/// 仅允许指向本扩展已注册的 `WorkbenchView`，并强制写入归属 `extensionId` 防止跨扩展伪造。
+fn normalize_workbench_view_metadata(
+    result: &mut ToolResult,
+    extension_id: &str,
+    registered_view_ids: &BTreeSet<String>,
+) {
+    if !result.metadata.contains_key(WORKBENCH_VIEW_METADATA_KEY) {
+        return;
+    }
+    let Some(view_ref) = result.workbench_view() else {
+        result.metadata.remove(WORKBENCH_VIEW_METADATA_KEY);
+        tracing::warn!(
+            extension_id,
+            "dropping malformed workbenchView metadata from extension tool result"
+        );
+        return;
+    };
+    if !registered_view_ids.contains(&view_ref.view_id) {
+        result.metadata.remove(WORKBENCH_VIEW_METADATA_KEY);
+        tracing::warn!(
+            extension_id,
+            view_id = %view_ref.view_id,
+            "dropping undeclared workbenchView metadata from extension tool result"
+        );
+        return;
+    }
+    result.set_workbench_view(view_ref.with_extension_id(extension_id));
 }
 
 fn extension_plan_error(error: ExtensionError) -> ToolError {
@@ -589,5 +626,43 @@ mod tests {
                 expected_details.as_ref()
             );
         }
+    }
+
+    #[test]
+    fn normalize_workbench_view_stamps_owner_and_drops_undeclared_or_malformed() {
+        use astrcode_extension_sdk::tool::{ToolWorkbenchViewRef, tool_metadata};
+
+        let declared = BTreeSet::from(["plan".to_owned()]);
+
+        let mut spoofed = ToolResult::success("ok").with_workbench_view(
+            ToolWorkbenchViewRef::new("plan")
+                .with_extension_id("other-extension")
+                .with_label("Implementation Plan"),
+        );
+        normalize_workbench_view_metadata(&mut spoofed, "astrcode-mode", &declared);
+        assert_eq!(
+            spoofed.workbench_view(),
+            Some(ToolWorkbenchViewRef {
+                extension_id: Some("astrcode-mode".into()),
+                view_id: "plan".into(),
+                label: Some("Implementation Plan".into()),
+            })
+        );
+
+        let mut undeclared = ToolResult::success("ok")
+            .with_workbench_view(ToolWorkbenchViewRef::new("not-registered"));
+        normalize_workbench_view_metadata(&mut undeclared, "astrcode-mode", &declared);
+        assert!(
+            !undeclared
+                .metadata
+                .contains_key(WORKBENCH_VIEW_METADATA_KEY)
+        );
+
+        let mut malformed = ToolResult::success("ok").with_metadata(tool_metadata([(
+            WORKBENCH_VIEW_METADATA_KEY,
+            serde_json::json!("bad-shape"),
+        )]));
+        normalize_workbench_view_metadata(&mut malformed, "astrcode-mode", &declared);
+        assert!(!malformed.metadata.contains_key(WORKBENCH_VIEW_METADATA_KEY));
     }
 }

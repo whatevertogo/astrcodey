@@ -23,6 +23,7 @@ import {
   asRecord,
   type ToolCall,
 } from './helpers'
+import { FileChip } from '../../ui/FileChip'
 import { CodePreview, MetaGrid, MetaRow, ReadContentPreview } from './shared'
 
 export function FileToolDetails({ block }: { block: ToolCall }) {
@@ -46,7 +47,19 @@ export function FileToolDetails({ block }: { block: ToolCall }) {
     <div className="min-w-0 divide-y divide-border/70">
       <div className="pb-3">
         <MetaGrid>
-          <MetaRow label="path" value={path} />
+          <MetaRow
+            label="path"
+            value={
+              path ? (
+                <FileChip
+                  path={path}
+                  label={path}
+                  openDiff={block.name === 'edit' || block.name === 'write'}
+                  compact
+                />
+              ) : undefined
+            }
+          />
           <MetaRow
             label="action"
             value={
@@ -240,7 +253,19 @@ export function ReadToolDetails({ block }: { block: ToolCall }) {
     <div className="min-w-0 divide-y divide-border/70">
       <div className="pb-3">
         <MetaGrid>
-          <MetaRow label="path" value={path} />
+          <MetaRow
+            label="path"
+            value={
+              path ? (
+                <FileChip
+                  path={path}
+                  label={path}
+                  lineStart={offset != null ? offset + 1 : undefined}
+                  compact
+                />
+              ) : undefined
+            }
+          />
           <MetaRow
             label="lines"
             value={

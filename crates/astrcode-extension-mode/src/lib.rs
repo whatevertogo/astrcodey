@@ -27,11 +27,12 @@ use astrcode_extension_sdk::{
     extension::{
         CommandContext, CommandHandler, CompactContributions, CompactRetainedContext, Extension,
         ExtensionCall, ExtensionCapability, ExtensionCommandResult, ExtensionError,
-        ExtensionManifest, PreCompactContext, PreCompactHandler, PreCompactResult,
+        ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpResponse, ExtensionHttpRoute,
+        ExtensionManifest, HttpContext, PreCompactContext, PreCompactHandler, PreCompactResult,
         PreToolUseContext, PreToolUseHandler, PreToolUseResult, PreparedProviderContribution,
         PreparedProviderEffect, ProviderContext, ProviderContributionHandler,
-        ProviderContributionId, ProviderSettlementContext, Registrar, SlashCommand,
-        StatusItemUpdatePayload, ToolContext, ToolHandler, ToolPlanContext,
+        ProviderContributionId, ProviderSettlementContext, Registrar, SlashCommand, ToolContext,
+        ToolHandler, ToolPlanContext, WorkbenchPlacement, WorkbenchView,
     },
     llm::LlmMessage,
     permission::ApprovalMode,
@@ -47,6 +48,9 @@ use crate::{
         upsert_plan_tool_definition,
     },
 };
+
+pub(crate) const PLAN_WORKBENCH_VIEW_ID: &str = "plan";
+pub(crate) const PLAN_WORKBENCH_VIEW_TITLE: &str = "Implementation Plan";
 
 pub fn extension() -> Arc<dyn Extension> {
     Arc::new(ModeExtension {
@@ -67,6 +71,7 @@ impl Extension for ModeExtension {
             .capability(ExtensionCapability::ProviderRequest)
             .capability(ExtensionCapability::SessionHistory)
             .capability(ExtensionCapability::ToolIntercept)
+            .capability(ExtensionCapability::AuthenticatedHttp)
             .build()
     }
 
@@ -102,13 +107,6 @@ impl Extension for ModeExtension {
             arguments: String::new(),
             description: "Toggle plan/code mode".into(),
         });
-        // 注册状态栏项：显示当前模式
-        reg.status_item(astrcode_extension_sdk::extension::StatusItem {
-            id: "mode".into(),
-            text: "code".into(),
-            priority: 0,
-            tooltip: Some("Current working mode (Shift+Tab to toggle)".into()),
-        });
         // 注册 /mode 斜杠命令
         reg.command(
             SlashCommand {
@@ -123,6 +121,17 @@ impl Extension for ModeExtension {
             Arc::new(ModeSlashCommandHandler {
                 catalog: Arc::clone(&catalog),
             }),
+        );
+        // 向右侧工作区 Dock 贡献当前会话的 Implementation Plan 视图。
+        reg.workbench_view(
+            WorkbenchView::render_spec(PLAN_WORKBENCH_VIEW_ID, PLAN_WORKBENCH_VIEW_TITLE, "/plan")
+                .icon("file-text")
+                .order(10)
+                .placement(WorkbenchPlacement::DockTab),
+        );
+        reg.http_route(
+            ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/plan"),
+            Arc::new(ModePlanHttpHandler),
         );
     }
 }
@@ -251,7 +260,7 @@ async fn execute_mode_command(
 
     let trimmed_owned = trimmed.to_owned();
     let catalog = catalog.clone();
-    let (switched, target_mode) = store::update_mode_state(mode_root, move |state| {
+    store::update_mode_state(mode_root, move |state| {
         let target_id = if trimmed_owned.is_empty() {
             // 切换：code → plan, plan → code
             if state.current_mode == "plan" {
@@ -268,24 +277,12 @@ async fn execute_mode_command(
             &target_id,
             ModeTransitionSource::SlashCommand,
         )?;
-        Ok((changed, (changed, target_id.to_string())))
+        Ok((changed, ()))
     })
     .await
     .map_err(ExtensionError::Internal)?;
 
-    let message = if switched {
-        format!("Switched to {target_mode} mode")
-    } else {
-        format!("Already in {target_mode} mode")
-    };
-    Ok(ExtensionCommandResult::display_with_status(
-        message,
-        false,
-        StatusItemUpdatePayload {
-            id: "mode".into(),
-            text: target_mode,
-        },
-    ))
+    Ok(ExtensionCommandResult::handled(String::new()))
 }
 
 #[async_trait::async_trait]
@@ -319,6 +316,129 @@ impl ProviderContributionHandler for ModeProviderHandler {
     }
 }
 
+struct ModePlanHttpHandler;
+
+#[async_trait::async_trait]
+impl ExtensionHttpHandler for ModePlanHttpHandler {
+    async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
+        let Ok(base) = ctx.paths().session_data_dir() else {
+            return Ok(ExtensionHttpResponse::json(
+                200,
+                build_plan_render_spec(None, None),
+            ));
+        };
+        let mode_root = store::mode_dir_from_base(base);
+        let plan_dir = store::plan_dir_from_base(base);
+        let state = store::load_mode_state(&mode_root)
+            .await
+            .map_err(ExtensionError::Internal)?;
+        let plan = store::load_plan(&plan_dir).map_err(ExtensionError::Internal)?;
+        Ok(ExtensionHttpResponse::json(
+            200,
+            build_plan_render_spec(Some(&state), plan.as_deref()),
+        ))
+    }
+}
+
+fn count_plan_checklist_items(markdown: &str) -> (usize, usize) {
+    let mut done = 0usize;
+    let mut total = 0usize;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "));
+        let Some(rest) = rest else {
+            continue;
+        };
+        if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+            done += 1;
+            total += 1;
+        } else if rest.starts_with("[ ] ") {
+            total += 1;
+        }
+    }
+    (done, total)
+}
+
+fn build_plan_render_spec(
+    state: Option<&store::ModeState>,
+    plan: Option<&str>,
+) -> serde_json::Value {
+    let Some(state) = state else {
+        return json!({
+            "type": "box",
+            "title": PLAN_WORKBENCH_VIEW_TITLE,
+            "children": [
+                {
+                    "type": "text",
+                    "tone": "muted",
+                    "text": "当前未绑定活动会话。请先选择一个会话，再打开 Implementation Plan。"
+                }
+            ]
+        });
+    };
+
+    let mode_tone = if state.current_mode == "plan" {
+        "accent"
+    } else {
+        "muted"
+    };
+    let trimmed_plan = plan.map(str::trim).filter(|text| !text.is_empty());
+    let mut entries = vec![
+        json!({ "key": "当前模式", "value": state.current_mode, "tone": mode_tone }),
+        json!({
+            "key": "计划状态",
+            "value": if trimmed_plan.is_some() { "已生成" } else { "未创建" },
+            "tone": if trimmed_plan.is_some() { "success" } else { "muted" }
+        }),
+    ];
+
+    let mut children = Vec::new();
+    if let Some(plan_text) = trimmed_plan {
+        let (done, total) = count_plan_checklist_items(plan_text);
+        if total > 0 {
+            entries.push(json!({
+                "key": "清单进度",
+                "value": format!("{done}/{total}"),
+                "tone": if done == total { "success" } else { "accent" }
+            }));
+        }
+        children.push(json!({
+            "type": "key_value",
+            "entries": entries
+        }));
+        if total > 0 {
+            children.push(json!({
+                "type": "progress",
+                "label": "计划执行进度",
+                "status": format!("{done}/{total}"),
+                "value": (done as f64) / (total as f64),
+                "tone": if done == total { "success" } else { "accent" }
+            }));
+        }
+        children.push(json!({
+            "type": "markdown",
+            "text": plan_text
+        }));
+    } else {
+        children.push(json!({
+            "type": "key_value",
+            "entries": entries
+        }));
+        children.push(json!({
+            "type": "markdown",
+            "text": "当前会话尚未生成实现计划。\n\n- 按 `Shift+Tab` 或输入 `/mode plan` 切换到 **Plan 模式**；\n- Agent 调用 `upsertSessionPlan` 后，计划正文会实时同步到此面板，文中引用的文件路径可直接点击在右侧编辑器中打开。"
+        }));
+    }
+
+    json!({
+        "type": "box",
+        "title": PLAN_WORKBENCH_VIEW_TITLE,
+        "children": children
+    })
+}
+
 fn mode_tool_prompt() -> ToolPromptMetadata {
     ToolPromptMetadata::new(String::new()).prompt_tag(ToolPromptTag::Planning)
 }
@@ -334,9 +454,15 @@ mod tests {
         let plan_dir = dir.path().join("plan");
         let catalog = builtin_catalog();
 
-        execute_mode_command("", &mode_root, &catalog)
+        let toggled = execute_mode_command("", &mode_root, &catalog)
             .await
             .unwrap();
+        match toggled {
+            ExtensionCommandResult::Handled { message } => {
+                assert!(message.is_empty());
+            },
+            other => panic!("expected silent handled mode toggle, got {other:?}"),
+        }
         let entered = store::load_mode_state(&mode_root).await.unwrap();
         assert_eq!(entered.current_mode, "plan");
         assert_eq!(entered.previous_mode.as_deref(), Some("code"));
@@ -390,5 +516,23 @@ mod tests {
                 .map(|pending| pending.context.as_str()),
             Some(prompts::plan_exit_prompt().trim())
         );
+    }
+
+    #[test]
+    fn plan_render_spec_reflects_empty_and_populated_checklist_states() {
+        let mut state = store::ModeState::initial();
+        let empty = build_plan_render_spec(Some(&state), None);
+        assert_eq!(empty["type"], "box");
+        assert_eq!(empty["title"], "Implementation Plan");
+        assert_eq!(empty["children"][0]["entries"][1]["value"], "未创建");
+
+        state.current_mode = "plan".into();
+        let plan_md = "# Upgrade Workbench\n\n- [x] Fix split scrollbar\n- [ ] Add Side Question\n";
+        let populated = build_plan_render_spec(Some(&state), Some(plan_md));
+        assert_eq!(populated["children"][0]["entries"][0]["value"], "plan");
+        assert_eq!(populated["children"][0]["entries"][2]["value"], "1/2");
+        assert_eq!(populated["children"][1]["type"], "progress");
+        assert_eq!(populated["children"][2]["type"], "markdown");
+        assert_eq!(populated["children"][2]["text"], plan_md.trim());
     }
 }

@@ -9,9 +9,9 @@ export function MetaRow({
   value,
 }: {
   label: string
-  value?: string | number
+  value?: ReactNode
 }) {
-  if (value === undefined || value === '') return null
+  if (value === undefined || value === null || value === '') return null
   return (
     <div className="flex min-w-0 items-baseline gap-2">
       <dt className="shrink-0 text-text-muted">{label}</dt>

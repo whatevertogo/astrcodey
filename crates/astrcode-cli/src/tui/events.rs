@@ -57,18 +57,10 @@ pub(crate) fn apply_runtime_event(state: &mut AppState, event: &RuntimeStreamEve
                 };
                 state.transcript.push_notice(title, content.clone(), tone);
             },
-            RuntimeNotification::StatusItemUpdate { id, text } => {
-                if text.is_empty() {
-                    state.status_items.remove(id);
-                } else {
-                    state.status_items.insert(id.clone(), text.clone());
-                }
-            },
             RuntimeNotification::ExtensionRegistryChanged => {
                 state.extension_commands.clear();
                 state.extension_command_names.clear();
                 state.keybindings.clear();
-                state.status_items.clear();
                 state.needs_extension_refresh = true;
                 state.status_text = "Reloading commands…".to_string();
             },
@@ -110,9 +102,6 @@ pub(crate) fn apply_command_surface(state: &mut AppState, surface: InteractiveCo
             arguments: kb.arguments,
         })
         .collect();
-    for item in surface.status_items {
-        state.status_items.insert(item.id, item.text);
-    }
     if state.status_text == "Starting runtime…" || state.status_text == "Reloading commands…" {
         state.status_text = "Ready".to_string();
     }

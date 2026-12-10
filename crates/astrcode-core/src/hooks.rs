@@ -316,13 +316,6 @@ impl std::fmt::Display for ProviderContributionId {
     }
 }
 
-/// Status bar update attached to a command result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusItemUpdatePayload {
-    pub id: String,
-    pub text: String,
-}
-
 /// Summary of the current user/assistant message exchange; only populated for TurnEnd.
 #[derive(Debug, Clone)]
 pub struct ExchangeSummary {

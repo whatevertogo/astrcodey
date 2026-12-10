@@ -1,13 +1,18 @@
 //! 扩展查看 / 重载 / 启停路由。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
+use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
     Extension, ExtensionConfigUpdate, ExtensionError, ExtensionHttpAccess, ExtensionHttpMethod,
     ExtensionHttpRequest, validate_workbench_asset,
 };
 use astrcode_extensions::runner::{
-    ExtensionHttpDispatchResult, ExtensionStageDiagnostics, ExtensionStageStatus,
+    ExtensionHttpDispatchResult, ExtensionHttpSessionScope, ExtensionStageDiagnostics,
+    ExtensionStageStatus,
 };
 use astrcode_protocol::{
     http::{
@@ -20,10 +25,11 @@ use astrcode_protocol::{
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{OriginalUri, Path, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 
 use super::{
     super::{
@@ -34,7 +40,7 @@ use super::{
 };
 use crate::protocol_mapping::{
     custom_event_declaration_to_dto, custom_event_subscription_to_dto, extension_capability_to_dto,
-    extension_http_method_to_dto, keybinding_to_dto, slash_command_to_dto, status_item_to_dto,
+    extension_http_method_to_dto, keybinding_to_dto, slash_command_to_dto,
     transport_feature_to_dto, workbench_view_to_dto,
 };
 
@@ -159,15 +165,65 @@ pub(in crate::http) async fn dispatch_public_http(
     extension_http_response(result)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(in crate::http) struct OptionalExtensionSessionQuery {
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+}
+
 pub(in crate::http) async fn dispatch_authenticated_http(
     State(state): State<HttpState>,
     Path((extension_id, path)): Path<(String, String)>,
+    Query(session_query): Query<OptionalExtensionSessionQuery>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Response {
     let Some(method) = extension_http_method(&method) else {
         return not_found_response("route_not_found", "route not found");
+    };
+    let session_scope = match session_query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw_session_id) => {
+            let session_id = SessionId::from(raw_session_id.to_owned());
+            let read_model = match state
+                .app
+                .runtime()
+                .session_manager()
+                .read_model(&session_id)
+                .await
+            {
+                Ok(model) => model,
+                Err(error) if error.is_not_found() => {
+                    return not_found_response("session_not_found", "session not found");
+                },
+                Err(error) => {
+                    return internal_error_response("session_lookup_failed", error);
+                },
+            };
+            let session_store_dir = match state
+                .app
+                .runtime()
+                .event_store()
+                .session_store_dir(&session_id)
+                .await
+            {
+                Ok(dir) => dir,
+                Err(error) => {
+                    return internal_error_response("session_store_dir_failed", error);
+                },
+            };
+            Some(ExtensionHttpSessionScope {
+                session_id,
+                working_dir: PathBuf::from(&read_model.identity.working_dir),
+                session_store_dir,
+            })
+        },
+        None => None,
     };
     let request = ExtensionHttpRequest {
         method,
@@ -180,7 +236,7 @@ pub(in crate::http) async fn dispatch_authenticated_http(
         .app
         .runtime()
         .extension_runner()
-        .dispatch_authenticated_http_route(&extension_id, request, &body)
+        .dispatch_authenticated_http_route(&extension_id, session_scope, request, &body)
         .await;
     extension_http_response(result)
 }
@@ -629,11 +685,6 @@ fn extension_declaration_dto(
             .keybindings
             .into_iter()
             .map(keybinding_to_dto)
-            .collect(),
-        status_items: declaration
-            .status_items
-            .into_iter()
-            .map(status_item_to_dto)
             .collect(),
         custom_events: declaration
             .custom_events

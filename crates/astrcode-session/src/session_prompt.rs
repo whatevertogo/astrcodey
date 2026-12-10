@@ -383,12 +383,19 @@ fn read_git_workspace_context(working_dir: &Path) -> Option<GitWorkspaceContext>
 }
 
 fn run_git_trimmed(working_dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(working_dir)
         .args(args)
-        .output()
-        .ok()?;
+        .stdin(std::process::Stdio::null());
+    // Prevent console window popups when spawned from the Windows GUI HTTP server process.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }

@@ -169,17 +169,6 @@
     {
       "sessionId": "session-contract",
       "cursor": {
-        "value": "13"
-      },
-      "delta": {
-        "kind": "statusItemUpdate",
-        "id": "branch",
-        "text": "main"
-      }
-    },
-    {
-      "sessionId": "session-contract",
-      "cursor": {
         "value": "14"
       },
       "delta": {
@@ -229,9 +218,6 @@
         "phase": "calling_tool",
         "currentTool": "read"
       }
-    ],
-    "statusItems": {
-      "branch": "main"
-    }
+    ]
   }
 }

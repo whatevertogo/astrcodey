@@ -3249,7 +3249,7 @@ async fn authenticated_http_routes_are_capability_checked_and_extension_scoped()
 
     let request = ExtensionHttpRequest::new(ExtensionHttpMethod::Get, "/items/item-1");
     let result = runner
-        .dispatch_authenticated_http_route("authenticated-two", request.clone(), &[])
+        .dispatch_authenticated_http_route("authenticated-two", None, request.clone(), &[])
         .await
         .expect("dispatch authenticated route");
     let ExtensionHttpDispatchResult::Response(response) = result else {
@@ -4755,4 +4755,107 @@ async fn nonblocking_lifecycle_hook_does_not_block_dispatch() {
     tokio::time::timeout(Duration::from_secs(1), completed.notified())
         .await
         .expect("non-blocking lifecycle handler should finish after release");
+}
+
+#[tokio::test]
+async fn extension_tool_workbench_view_is_stamped_and_validated_at_host_boundary() {
+    use astrcode_extension_sdk::{
+        extension::{WorkbenchPlacement, WorkbenchView},
+        tool::{ToolExecutionResult, ToolWorkbenchViewRef},
+    };
+
+    struct WorkbenchViewProbeExt;
+    struct WorkbenchViewProbeTool;
+
+    #[async_trait::async_trait]
+    impl Extension for WorkbenchViewProbeExt {
+        fn manifest(&self) -> ExtensionManifest {
+            extension_manifest(
+                "workbench-view-probe",
+                &[ExtensionCapability::AuthenticatedHttp],
+            )
+        }
+
+        fn register(&self, reg: &mut Registrar) {
+            reg.workbench_view(
+                WorkbenchView::render_spec("report", "Report", "/report")
+                    .placement(WorkbenchPlacement::DockTab),
+            );
+            reg.tool(
+                ExtensionToolDefinition::from_definition(ToolDefinition {
+                    name: "emitReport".into(),
+                    description: String::new(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "viewId": { "type": "string" } },
+                        "required": ["viewId"]
+                    }),
+                    strict: false,
+                    origin: ToolOrigin::Extension,
+                }),
+                Arc::new(WorkbenchViewProbeTool),
+            );
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolHandler for WorkbenchViewProbeTool {
+        async fn plan(&self, _ctx: ToolPlanContext) -> Result<ToolPlan, ExtensionError> {
+            Ok(ToolPlan::host(HostResource::Session))
+        }
+
+        async fn execute(&self, ctx: ToolContext) -> Result<ToolExecutionResult, ExtensionError> {
+            let args: serde_json::Value = ctx.arguments()?;
+            let view_id = args["viewId"].as_str().unwrap_or_default();
+            Ok(ToolResult::success("ok")
+                .with_workbench_view(
+                    ToolWorkbenchViewRef::new(view_id)
+                        .with_extension_id("spoofed-extension")
+                        .with_label("Custom Report"),
+                )
+                .into())
+        }
+    }
+
+    let runner = ExtensionRunner::new(Duration::from_secs(1));
+    runner
+        .register(Arc::new(WorkbenchViewProbeExt))
+        .await
+        .unwrap();
+    let tool = runner
+        .tool_catalog_snapshot_typed("D:/workspace")
+        .await
+        .tools
+        .into_iter()
+        .next()
+        .unwrap();
+    let ctx = ToolExecutionContext::new(
+        "session".into(),
+        "D:/workspace",
+        None,
+        None,
+        Default::default(),
+    )
+    .with_resource_lease(ResourceLease::from_plan(&ToolPlan::host(
+        HostResource::Session,
+    )));
+
+    let declared = tool
+        .execute(json!({ "viewId": "report" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        declared.workbench_view(),
+        Some(ToolWorkbenchViewRef {
+            extension_id: Some("workbench-view-probe".into()),
+            view_id: "report".into(),
+            label: Some("Custom Report".into()),
+        })
+    );
+
+    let undeclared = tool
+        .execute(json!({ "viewId": "secret-view" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(undeclared.workbench_view(), None);
 }

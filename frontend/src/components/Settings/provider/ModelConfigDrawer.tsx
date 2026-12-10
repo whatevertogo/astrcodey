@@ -9,6 +9,7 @@ import {
   deriveThinkingFormValue,
   effortOptions,
   isToggleOnlyThinking,
+  modelLimitSourceTag,
   thinkingFormToRequest,
   type ThinkingFormValue,
 } from '../settingsSupport'
@@ -145,6 +146,15 @@ function ModelConfigDrawerBody({
     }
   }
 
+  const autoMaxTokensPlaceholder =
+    model.maxTokensSource !== 'explicit'
+      ? `自动：${model.effectiveMaxTokens.toLocaleString()}（${modelLimitSourceTag(model.maxTokensSource)}）`
+      : '留空恢复自动读取'
+  const autoContextLimitPlaceholder =
+    model.contextLimitSource !== 'explicit'
+      ? `自动：${model.effectiveContextLimit.toLocaleString()}（${modelLimitSourceTag(model.contextLimitSource)}）`
+      : '留空恢复自动读取'
+
   return (
     <form
       id="model-config-drawer-form"
@@ -156,7 +166,7 @@ function ModelConfigDrawerBody({
           <h3 className="text-[13px] font-semibold text-text-primary">
             上下文与输出限制
           </h3>
-          <span className="text-[12px] text-text-muted">留空使用默认值</span>
+          <span className="text-[12px] text-text-muted">留空自动读取</span>
         </div>
 
         <div className="space-y-1.5">
@@ -167,7 +177,7 @@ function ModelConfigDrawerBody({
             type="number"
             min={1}
             className={fieldInput}
-            placeholder="例如 16384"
+            placeholder={autoMaxTokensPlaceholder}
             value={maxTokensInput}
             disabled={busy}
             onChange={(event) => setMaxTokensInput(event.target.value)}
@@ -182,7 +192,7 @@ function ModelConfigDrawerBody({
             type="number"
             min={1}
             className={fieldInput}
-            placeholder="例如 131072"
+            placeholder={autoContextLimitPlaceholder}
             value={contextLimitInput}
             disabled={busy}
             onChange={(event) => setContextLimitInput(event.target.value)}

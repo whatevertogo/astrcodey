@@ -617,11 +617,7 @@ async fn s5r_demo_command() {
         .await
         .unwrap();
     match result {
-        ExtensionCommandResult::Display {
-            content,
-            is_error,
-            status_update: _,
-        } => {
+        ExtensionCommandResult::Display { content, is_error } => {
             assert!(!is_error);
             assert!(content.contains("s5r guest demo"));
         },

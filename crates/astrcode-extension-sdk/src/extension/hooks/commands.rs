@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::types::StatusItemUpdatePayload;
 pub use crate::wire::command::{CommandAvailability, SlashCommand};
 
 /// Completion item for slash command arguments.
@@ -27,14 +26,9 @@ pub struct CommandCompletions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExtensionCommandResult {
-    /// Display text only, without starting an agent turn.
-    Display {
-        content: String,
-        is_error: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status_update: Option<StatusItemUpdatePayload>,
-    },
-    /// Synchronously handled to completion, without starting an agent turn.
+    /// Display text in the conversation transcript, without starting an agent turn.
+    Display { content: String, is_error: bool },
+    /// Synchronously handled without adding a conversation transcript block.
     Handled { message: String },
     /// Start an agent turn, merging the additional instructions into the user message.
     StartTurn { instructions: String },
@@ -45,19 +39,6 @@ impl ExtensionCommandResult {
         Self::Display {
             content: content.into(),
             is_error,
-            status_update: None,
-        }
-    }
-
-    pub fn display_with_status(
-        content: impl Into<String>,
-        is_error: bool,
-        status_update: StatusItemUpdatePayload,
-    ) -> Self {
-        Self::Display {
-            content: content.into(),
-            is_error,
-            status_update: Some(status_update),
         }
     }
 

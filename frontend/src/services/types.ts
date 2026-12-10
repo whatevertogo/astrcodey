@@ -26,6 +26,7 @@ import type {
   ListDirectoriesResponseDto,
   LlmRetryStatusDto,
   ModelDto,
+  ModelLimitSourceDto,
   ModelTestRequest,
   ModelTestResponseDto,
   PhaseDto,
@@ -91,6 +92,7 @@ export type {
   CreateDirectoryRequest,
   FetchProfileModelsResponseDto,
   ModelDto,
+  ModelLimitSourceDto,
   ModelTestRequest,
   ProfileCapabilitiesDto,
   ProfileModelInputDto,
@@ -295,7 +297,6 @@ export type ConversationDelta =
   | { kind: 'thinkingDelta'; blockId: string; delta: string }
   | { kind: 'agentSessionUpdated'; agentSession: AgentSessionUpdate }
   | { kind: 'agentSessionRemoved'; childSessionId: string }
-  | { kind: 'statusItemUpdate'; id: string; text: string }
   | { kind: 'extensionRegistryChanged' }
   | {
       kind: 'customEvent'

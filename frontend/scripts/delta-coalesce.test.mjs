@@ -84,8 +84,6 @@ const transientLifecycle = reduceConversationDeltas(
     cursor: '1',
     compactSubmitting: false,
     agentSessions: [],
-    statusItems: {},
-    statusItemRevisions: {},
     pendingAskUserQuestions: {},
     resolvedAskUserCallIds: {},
     pendingAskUserRefreshInFlight: false,
@@ -167,8 +165,6 @@ const frameState = {
       currentTool: 'read',
     },
   ],
-  statusItems: {},
-  statusItemRevisions: {},
   pendingAskUserQuestions: {},
   resolvedAskUserCallIds: {},
   pendingAskUserRefreshInFlight: false,
@@ -196,7 +192,6 @@ const framePatch = reduceConversationDeltas(
         canRequestCompact: true,
       },
     },
-    { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
     { kind: 'patchBlock', blockId: 'assistant-frame', textDelta: 'world' },
   ],
   '6'
@@ -205,8 +200,6 @@ const framePatch = reduceConversationDeltas(
 assert.equal(framePatch.blocks?.[0].text, 'hello world')
 assert.equal(framePatch.control?.phase, 'streaming')
 assert.equal(framePatch.cursor, '6')
-assert.deepEqual(framePatch.statusItems, { branch: 'main' })
-assert.deepEqual(framePatch.statusItemRevisions, { branch: 1 })
 assert.equal(
   'agentSessions' in framePatch,
   false,
@@ -234,21 +227,6 @@ const retryControlPatch = reduceConversationDeltas(
   ]
 )
 assert.equal(retryControlPatch.control?.retryStatus?.maxRetries, 5)
-
-const statusAbaPatch = reduceConversationDeltas(frameState, [
-  { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
-  { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
-  { kind: 'statusItemUpdate', id: 'branch', text: 'feature' },
-  { kind: 'statusItemUpdate', id: 'branch', text: 'main' },
-  { kind: 'statusItemUpdate', id: 'transient', text: 'visible' },
-  { kind: 'statusItemUpdate', id: 'transient', text: '' },
-  { kind: 'statusItemUpdate', id: 'transient', text: '' },
-])
-assert.deepEqual(statusAbaPatch.statusItems, { branch: 'main' })
-assert.deepEqual(statusAbaPatch.statusItemRevisions, {
-  branch: 4,
-  transient: 3,
-})
 
 const approvalState = {
   ...frameState,
@@ -589,8 +567,6 @@ const reducerInitialState = {
   cursor: '1',
   compactSubmitting: false,
   agentSessions: [],
-  statusItems: {},
-  statusItemRevisions: {},
   pendingAskUserQuestions: {},
   resolvedAskUserCallIds: {},
   pendingAskUserRefreshInFlight: false,
@@ -607,22 +583,24 @@ assert.deepEqual(
     ...reducerInitialState,
     ...reducerPatch,
     compactSubmitting: undefined,
-    statusItemRevisions: undefined,
     pendingAskUserQuestions: undefined,
     resolvedAskUserCallIds: undefined,
     pendingAskUserRefreshInFlight: undefined,
     askUserEventRevision: undefined,
     transientHint: undefined,
+    settledToolCount: undefined,
+    settledMutationCount: undefined,
   },
   {
     ...reducerFixture.expected,
     compactSubmitting: undefined,
-    statusItemRevisions: undefined,
     pendingAskUserQuestions: undefined,
     resolvedAskUserCallIds: undefined,
     pendingAskUserRefreshInFlight: undefined,
     askUserEventRevision: undefined,
     transientHint: undefined,
+    settledToolCount: undefined,
+    settledMutationCount: undefined,
   },
   'the frontend reducer must converge to the shared wire fixture state'
 )
@@ -669,18 +647,14 @@ assert.equal(lifecycle.blocks[1].status, 'pending')
 applyLifecycle([{ kind: 'toolExecutionStarted', callId: 'runtime-new' }])
 assert.equal(lifecycle.blocks[1].status, 'running')
 applyLifecycle([
-  { kind: 'statusItemUpdate', id: 'progress', text: 'running' },
   {
     kind: 'toolCallSettled',
     callId: 'runtime-new',
     status: 'interrupted',
     text: 'process stopped',
   },
-  { kind: 'statusItemUpdate', id: 'progress', text: 'stopped' },
 ])
 assert.equal(lifecycle.blocks[1].arguments, '{"command":"echo new"}')
-assert.deepEqual(lifecycle.statusItems, { progress: 'stopped' })
-assert.deepEqual(lifecycle.statusItemRevisions, { progress: 2 })
 applyLifecycle([
   { kind: 'toolArgumentsDelta', callId: 'runtime-new', delta: 'stale' },
   { kind: 'toolExecutionStarted', callId: 'runtime-new' },
@@ -757,4 +731,98 @@ assert.deepEqual(lifecycle.blocks[0], priorTool)
     'refreshCommands',
     'returnToLatestConversation',
   ])
+}
+
+// settledToolCount / settledMutationCount track tool settlements O(1).
+{
+  let mutationState = {
+    ...frameState,
+    blocks: [],
+    transientBlockOwners: {},
+    settledToolCount: 0,
+    settledMutationCount: 0,
+  }
+  const apply = (deltas) => {
+    const patch = reduceConversationDeltas(mutationState, deltas)
+    mutationState = { ...mutationState, ...patch }
+    return patch
+  }
+
+  // Read-only tool settling bumps settledToolCount but not settledMutationCount.
+  let patch = apply([
+    {
+      kind: 'appendBlock',
+      block: {
+        kind: 'toolCall',
+        id: 'read-1',
+        name: 'read',
+        arguments: '{}',
+        text: '',
+        status: 'running',
+      },
+    },
+    {
+      kind: 'toolCallSettled',
+      callId: 'read-1',
+      status: 'complete',
+      text: 'ok',
+    },
+  ])
+  assert.equal(patch.settledToolCount, 1)
+  assert.equal(patch.settledMutationCount, undefined)
+  assert.equal(mutationState.settledMutationCount, 0)
+
+  // Mutating tool settling transitions 0 -> 1 once, and repeat terminal updates do not double-count.
+  patch = apply([
+    {
+      kind: 'appendBlock',
+      block: {
+        kind: 'toolCall',
+        id: 'edit-1',
+        name: 'edit',
+        arguments: '{}',
+        text: '',
+        status: 'running',
+      },
+    },
+  ])
+  assert.equal(patch.settledMutationCount, undefined)
+  patch = apply([
+    {
+      kind: 'toolCallSettled',
+      callId: 'edit-1',
+      status: 'complete',
+      text: 'edited',
+    },
+  ])
+  assert.equal(patch.settledToolCount, 2)
+  assert.equal(patch.settledMutationCount, 1)
+  patch = apply([
+    {
+      kind: 'toolCallSettled',
+      callId: 'edit-1',
+      status: 'complete',
+      text: 'edited again',
+    },
+  ])
+  assert.equal(patch.settledToolCount, undefined)
+  assert.equal(patch.settledMutationCount, undefined)
+  assert.equal(mutationState.settledMutationCount, 1)
+
+  // Direct terminal finalizeBlock for a mutating tool increments both counters.
+  patch = apply([
+    {
+      kind: 'finalizeBlock',
+      block: {
+        kind: 'toolCall',
+        id: 'write-1',
+        name: 'write',
+        arguments: '{}',
+        text: 'written',
+        status: 'complete',
+      },
+    },
+  ])
+  assert.equal(patch.settledToolCount, 3)
+  assert.equal(patch.settledMutationCount, 2)
 }

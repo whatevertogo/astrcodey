@@ -44,10 +44,6 @@ pub enum RuntimeNotification {
         content: String,
         is_error: bool,
     },
-    StatusItemUpdate {
-        id: String,
-        text: String,
-    },
     GlobalCustomEvent {
         session_id: SessionId,
         extension_id: String,
@@ -191,10 +187,6 @@ impl RuntimeEventBus {
         self.broadcast_notification(notification);
     }
 
-    pub(crate) fn send_status_item_update(&self, id: String, text: String) {
-        self.send_notification(RuntimeNotification::StatusItemUpdate { id, text });
-    }
-
     pub(crate) fn send_extension_command_result(
         &self,
         command_name: String,
@@ -274,7 +266,6 @@ impl RuntimeEventBus {
             },
             RuntimeNotification::SessionResumed { .. }
             | RuntimeNotification::ExtensionCommandResult { .. }
-            | RuntimeNotification::StatusItemUpdate { .. }
             | RuntimeNotification::ExtensionRegistryChanged => {
                 let send_global = self.global_notifications.receiver_count() > 0;
                 let send_all = self.all_notifications.receiver_count() > 0;
@@ -639,12 +630,11 @@ mod tests {
         });
 
         bus.send_session_resumed(Arc::new(session_read_model("session-1")));
-        bus.send_status_item_update("mode".into(), "plan".into());
         bus.send_extension_command_result("review".into(), "done".into(), false);
         bus.notify_extension_registry_changed();
 
         let captured = seen.lock();
-        assert_eq!(captured.len(), 4);
+        assert_eq!(captured.len(), 3);
         assert!(matches!(
             &captured[0],
             RuntimeNotification::SessionResumed { session_id, state }
@@ -653,11 +643,6 @@ mod tests {
         ));
         assert!(matches!(
             &captured[1],
-            RuntimeNotification::StatusItemUpdate { id, text }
-                if id == "mode" && text == "plan"
-        ));
-        assert!(matches!(
-            &captured[2],
             RuntimeNotification::ExtensionCommandResult {
                 command_name,
                 content,
@@ -665,7 +650,7 @@ mod tests {
             } if command_name == "review" && content == "done"
         ));
         assert!(matches!(
-            &captured[3],
+            &captured[2],
             RuntimeNotification::ExtensionRegistryChanged
         ));
     }
@@ -820,14 +805,14 @@ mod tests {
         ));
         assert!(matches!(global_rx.try_recv(), Err(TryRecvError::Empty)));
 
-        bus.send_status_item_update("mode".into(), "plan".into());
+        bus.notify_extension_registry_changed();
         assert!(matches!(
             all_rx.try_recv().as_deref(),
-            Ok(RuntimeNotification::StatusItemUpdate { id, text }) if id == "mode" && text == "plan"
+            Ok(RuntimeNotification::ExtensionRegistryChanged)
         ));
         assert!(matches!(
             global_rx.try_recv().as_deref(),
-            Ok(RuntimeNotification::StatusItemUpdate { id, text }) if id == "mode" && text == "plan"
+            Ok(RuntimeNotification::ExtensionRegistryChanged)
         ));
 
         bus.publish_event(live(

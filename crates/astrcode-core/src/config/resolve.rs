@@ -163,28 +163,104 @@ pub fn resolve_profile_connection_api_key(
     )
 }
 
-/// 按进程环境变量解析单个 `(profile, model)` 对的完整 [`LlmSettings`]。
+/// 从远端 `/models` 发现的可选模型限制提示。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelLimitHints {
+    pub context_limit: Option<usize>,
+    pub max_tokens: Option<u32>,
+}
+
+impl ModelLimitHints {
+    pub const fn is_empty(&self) -> bool {
+        self.context_limit.is_none() && self.max_tokens.is_none()
+    }
+}
+
+/// 单项模型限制最终生效值的来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelLimitSource {
+    /// 用户在配置中显式覆盖。
+    Explicit,
+    /// 从上游 `/models` 端点自动读取。
+    Remote,
+    /// 全局兜底默认值。
+    Default,
+}
+
+/// 模型最终生效的上下文窗口、最大输出及其来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedModelLimits {
+    pub context_limit: usize,
+    pub context_limit_source: ModelLimitSource,
+    pub max_tokens: u32,
+    pub max_tokens_source: ModelLimitSource,
+}
+
+/// 按统一优先级解析模型最终生效的上下文与输出上限：
+/// `显式配置 > 远端 /models 自动读取 > 全局兜底默认值`。
+pub fn resolve_model_limits(
+    model: &ModelConfig,
+    remote_hints: Option<ModelLimitHints>,
+) -> ResolvedModelLimits {
+    let (context_limit, context_limit_source) = if let Some(value) = model.context_limit {
+        (value, ModelLimitSource::Explicit)
+    } else if let Some(value) = remote_hints
+        .and_then(|hints| hints.context_limit)
+        .filter(|&value| value > 0)
+    {
+        (value, ModelLimitSource::Remote)
+    } else {
+        (
+            defaults::DEFAULT_LLM_CONTEXT_LIMIT,
+            ModelLimitSource::Default,
+        )
+    };
+
+    let (max_tokens, max_tokens_source) = if let Some(value) = model.max_tokens {
+        (value, ModelLimitSource::Explicit)
+    } else if let Some(value) = remote_hints
+        .and_then(|hints| hints.max_tokens)
+        .filter(|&value| value > 0)
+    {
+        (value, ModelLimitSource::Remote)
+    } else {
+        (defaults::DEFAULT_LLM_MAX_TOKENS, ModelLimitSource::Default)
+    };
+
+    ResolvedModelLimits {
+        context_limit,
+        context_limit_source,
+        max_tokens,
+        max_tokens_source,
+    }
+}
+
+/// 按进程环境变量与可选远端 `/models` 限制提示解析单个 `(profile, model)` 对的完整
+/// [`LlmSettings`]。
 pub fn resolve_llm_settings_for_profile_model(
     profiles: &[Profile],
     profile_name: &str,
     model_name: &str,
     runtime: &RuntimeSection,
+    remote_hints: Option<ModelLimitHints>,
 ) -> Result<LlmSettings, ResolveError> {
-    resolve_llm_settings(
+    resolve_llm_settings_with_hints(
         profiles,
         profile_name,
         model_name,
         runtime,
+        remote_hints,
         &process_env_lookup,
     )
 }
 
 /// 解析单个 profile + model 对为 [`LlmSettings`]。
-fn resolve_llm_settings(
+fn resolve_llm_settings_with_hints(
     profiles: &[Profile],
     profile_name: &str,
     model_name: &str,
     runtime: &RuntimeSection,
+    remote_hints: Option<ModelLimitHints>,
     env: EnvLookup<'_>,
 ) -> Result<LlmSettings, ResolveError> {
     if profile_name.is_empty() && model_name.is_empty() {
@@ -244,6 +320,8 @@ fn resolve_llm_settings(
         }
     }
 
+    let resolved_limits = resolve_model_limits(model, remote_hints);
+
     Ok(LlmSettings {
         provider_kind: profile.provider_kind.clone(),
         wire_format: profile.wire_format,
@@ -251,10 +329,8 @@ fn resolve_llm_settings(
         base_url: profile.base_url.clone(),
         api_key,
         model_id: model_name.into(),
-        max_tokens: model.max_tokens.unwrap_or(defaults::DEFAULT_LLM_MAX_TOKENS),
-        context_limit: model
-            .context_limit
-            .unwrap_or(defaults::DEFAULT_LLM_CONTEXT_LIMIT),
+        max_tokens: resolved_limits.max_tokens,
+        context_limit: resolved_limits.context_limit,
         connect_timeout_secs: runtime
             .llm_connect_timeout_secs
             .unwrap_or(defaults::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
@@ -294,11 +370,20 @@ impl Config {
     /// 3. 解析 API 密钥（支持 `env:` 前缀和环境变量名）
     /// 4. 合并运行时配置段的超时/重试参数与默认值
     pub fn effective_from(&self) -> Result<EffectiveConfig, ResolveError> {
-        let llm = resolve_llm_settings(
+        self.effective_from_with_limits(None)
+    }
+
+    /// 将原始配置与主模型的可选远端 `/models` 限制提示解析为 [`EffectiveConfig`]。
+    pub fn effective_from_with_limits(
+        &self,
+        remote_hints: Option<ModelLimitHints>,
+    ) -> Result<EffectiveConfig, ResolveError> {
+        let llm = resolve_llm_settings_with_hints(
             &self.profiles,
             &self.active_profile,
             &self.active_model,
             &self.runtime,
+            remote_hints,
             &process_env_lookup,
         )?;
 
@@ -781,6 +866,7 @@ mod tests {
             "anthropic",
             "claude-haiku-4-5-20251001",
             &RuntimeSection::default(),
+            None,
         )
         .unwrap();
         assert_eq!(resolved.model_id, "claude-haiku-4-5-20251001");
@@ -999,5 +1085,51 @@ mod tests {
                 expected_retention
             );
         }
+    }
+
+    #[test]
+    fn resolve_model_limits_follows_explicit_remote_default_precedence() {
+        let model = ModelConfig {
+            id: "any-model".into(),
+            max_tokens: None,
+            context_limit: None,
+            model_options: None,
+            thinking_capability: None,
+        };
+
+        let fallback = resolve_model_limits(&model, None);
+        assert_eq!(fallback.context_limit, defaults::DEFAULT_LLM_CONTEXT_LIMIT);
+        assert_eq!(fallback.context_limit_source, ModelLimitSource::Default);
+        assert_eq!(fallback.max_tokens, defaults::DEFAULT_LLM_MAX_TOKENS);
+        assert_eq!(fallback.max_tokens_source, ModelLimitSource::Default);
+
+        let remote = resolve_model_limits(
+            &model,
+            Some(ModelLimitHints {
+                context_limit: Some(512_000),
+                max_tokens: Some(64_000),
+            }),
+        );
+        assert_eq!(remote.context_limit, 512_000);
+        assert_eq!(remote.context_limit_source, ModelLimitSource::Remote);
+        assert_eq!(remote.max_tokens, 64_000);
+        assert_eq!(remote.max_tokens_source, ModelLimitSource::Remote);
+
+        let explicit_model = ModelConfig {
+            context_limit: Some(200_000),
+            max_tokens: Some(16_384),
+            ..model
+        };
+        let explicit = resolve_model_limits(
+            &explicit_model,
+            Some(ModelLimitHints {
+                context_limit: Some(512_000),
+                max_tokens: Some(64_000),
+            }),
+        );
+        assert_eq!(explicit.context_limit, 200_000);
+        assert_eq!(explicit.context_limit_source, ModelLimitSource::Explicit);
+        assert_eq!(explicit.max_tokens, 16_384);
+        assert_eq!(explicit.max_tokens_source, ModelLimitSource::Explicit);
     }
 }

@@ -8,8 +8,9 @@ publish.workspace = true
 description = "First-party bundled extension registration"
 
 [features]
-default = ["agent-tools", "coding", "lsp", "mcp", "skill", "todo-tool", "mode", "ask-user", "goal", "memory", "channels", "web-tools"]
+default = ["agent-tools", "future-tasks", "coding", "lsp", "mcp", "skill", "todo-tool", "mode", "ask-user", "goal", "memory", "channels", "web-tools"]
 agent-tools = ["dep:astrcode-builtin-extensions", "astrcode-builtin-extensions/agent-tools"]
+future-tasks = ["dep:astrcode-extension-future-tasks"]
 coding = ["dep:astrcode-extension-coding"]
 lsp = ["dep:astrcode-extension-lsp"]
 mcp = ["dep:astrcode-extension-mcp"]
@@ -28,6 +29,7 @@ astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 async-trait = { workspace = true }
 astrcode-extension-ask-user = { path = "../astrcode-extension-ask-user", optional = true, default-features = false }
+astrcode-extension-future-tasks = { path = "../astrcode-extension-future-tasks", optional = true, default-features = false }
 astrcode-extension-coding = { path = "../astrcode-extension-coding", optional = true, default-features = false }
 astrcode-extension-lsp = { path = "../astrcode-extension-lsp", optional = true, default-features = false }
 astrcode-extension-mcp = { path = "../astrcode-extension-mcp", optional = true, default-features = false }

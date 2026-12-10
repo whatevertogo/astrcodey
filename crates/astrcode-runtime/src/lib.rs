@@ -10,6 +10,7 @@ pub mod session_manager;
 mod session_operations;
 mod turn_registry;
 pub mod turn_scheduler;
+pub mod workspace;
 
 pub use bootstrap::{BootstrapError, BootstrapOptions, RuntimeApp, ServerRuntime, bootstrap_with};
 pub use config_manager::ConfigManager;
@@ -18,6 +19,7 @@ pub use session_command_contract::HandlerError;
 pub use session_command_service::SessionCommandService;
 pub use session_manager::{SessionManager, SessionManagerError};
 pub use turn_scheduler::{TurnScheduleError, TurnScheduler};
+pub use workspace::{WorkspaceError, WorkspaceService};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test_support;

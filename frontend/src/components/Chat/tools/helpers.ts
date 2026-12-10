@@ -1,30 +1,10 @@
 import {
   toolCallIsTerminal,
   type ConversationBlock,
-  type ToolCallStatus,
 } from '../../../services/types'
 
 export type ToolCall = Extract<ConversationBlock, { kind: 'toolCall' }>
 export type JsonRecord = Record<string, unknown>
-
-export function statusLabel(status: ToolCallStatus): string {
-  switch (status) {
-    case 'complete':
-      return '完成'
-    case 'failed':
-      return '执行失败'
-    case 'cancelled':
-      return '已取消'
-    case 'preparing':
-      return '准备中'
-    case 'pending':
-      return '等待结果'
-    case 'running':
-      return '运行中'
-    case 'interrupted':
-      return '执行中断'
-  }
-}
 
 export function compactLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim()

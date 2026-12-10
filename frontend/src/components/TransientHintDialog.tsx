@@ -13,6 +13,9 @@ function hintTitle(message: string): string {
   if (message.includes('接口不存在')) {
     return '服务版本过旧'
   }
+  if (message.includes('压缩')) {
+    return '未执行压缩'
+  }
   return '提示'
 }
 

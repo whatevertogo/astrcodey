@@ -7,19 +7,29 @@ import { ghostIconButton } from '../../lib/styles'
 import { cn } from '../../lib/utils'
 import { toolCallHasError, toolCallIsTerminal } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
-import { Icon, type IconName } from '../ui/Icon'
+import { useWorkspaceStore } from '../../store/workspace'
+import { normalizeWorkspaceRelativePath } from '../../lib/workspacePaths'
+import { Icon } from '../ui/Icon'
+import { FileTypeBadge } from '../ui/FileTypeBadge'
+import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
 import { AssistantMessageContent } from './AssistantMessage'
 import { MarkdownContent, StreamingMarkdown } from './MarkdownContent'
 import ToolCallBlock from './ToolCallBlock'
 import { AskUserCard } from './tools/AskUserCard'
 import { toolArgs } from './tools/helpers'
 import {
+  activityGroupSummary,
   assistantRunCompletedReply,
   assistantRunCopyText,
   buildAssistantRunModel,
+  collectResolvedWorkbenchViews,
+  groupProcessEntries,
+  resolveToolWorkbenchView,
   type AssistantLikeBlock,
   type AssistantRunSegment,
   type ProcessEntry,
+  type ProcessTimelineNode,
+  type ResolvedToolWorkbenchView,
   type ToolActivity,
   processSummaryTitle,
 } from './assistantRunModel'
@@ -96,43 +106,166 @@ function toolNeedsAttention(block: ToolActivity['block']) {
   return block.approval != null || isPendingAskUser(block)
 }
 
-function activityIconName(activity: ToolActivity): IconName {
-  if (activity.kind === 'command') return 'monitor'
-  if (activity.kind === 'tool') return 'plug'
-  return 'edit'
-}
-
-function ActivitySummaryContent({ activity }: { activity: ToolActivity }) {
+function ActivitySummaryContent({
+  activity,
+  sessionId,
+  resolvedWorkbenchView,
+  onOpenWorkbenchView,
+}: {
+  activity: ToolActivity
+  sessionId: string | null
+  resolvedWorkbenchView: ResolvedToolWorkbenchView | null
+  onOpenWorkbenchView: () => void
+}) {
   const streaming = activity.block.status === 'running'
   const elapsed = useElapsedSeconds(streaming)
-  const commandRuntime =
+  const workingDir = useAppStore((s) => s.workingDir)
+  const openFile = useWorkspaceStore((s) => s.openFile)
+  const openDiff = useWorkspaceStore((s) => s.openDiff)
+  const showFileBadge =
+    Boolean(activity.fullPath) &&
+    (activity.kind === 'read' ||
+      activity.kind === 'edited' ||
+      activity.kind === 'created')
+  const relPath =
+    showFileBadge && activity.fullPath
+      ? normalizeWorkspaceRelativePath(activity.fullPath, workingDir)
+      : null
+  const runtimeDetail =
     activity.kind === 'command' && streaming
-      ? runningElapsedLabel(elapsed, 'zh').replace('运行中', '已持续')
+      ? runningElapsedLabel(elapsed, 'en')
       : activity.detail
+  const displayLabel =
+    resolvedWorkbenchView?.label ??
+    (activity.label && activity.label !== activity.toolName
+      ? activity.label
+      : '')
 
   return (
-    <span
-      className={cn(
-        'flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-1 text-[14px] leading-snug',
-        toolCallHasError(activity.block.status)
-          ? 'text-danger'
-          : 'text-text-secondary'
-      )}
-    >
-      <span className="min-w-0 overflow-wrap-anywhere font-medium text-accent">
-        {activity.label}
+    <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12.5px] leading-snug">
+      <span className="shrink-0 font-mono text-[12px] text-text-muted">
+        {activity.toolName}
       </span>
+      {resolvedWorkbenchView ? (
+        <Icon
+          name={resolveWorkbenchIcon(resolvedWorkbenchView.view.icon)}
+          size={12}
+          className="shrink-0 text-text-muted"
+        />
+      ) : showFileBadge && activity.fullPath ? (
+        <FileTypeBadge path={activity.fullPath} />
+      ) : null}
+      {displayLabel ? (
+        resolvedWorkbenchView && sessionId ? (
+          <span
+            role="button"
+            tabIndex={0}
+            className={cn(
+              'inline-flex min-w-0 items-center gap-1 rounded px-0.5 transition-colors hover:bg-surface-muted hover:underline',
+              toolCallHasError(activity.block.status)
+                ? 'text-danger'
+                : 'text-text-secondary group-hover/row:text-text-primary'
+            )}
+            title={`在右侧打开 ${resolvedWorkbenchView.view.title}`}
+            onClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              onOpenWorkbenchView()
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              event.stopPropagation()
+              onOpenWorkbenchView()
+            }}
+          >
+            <span className="truncate">{displayLabel}</span>
+            <Icon
+              name="panel-right"
+              size={11}
+              className="shrink-0 text-text-muted/75 opacity-70 transition-opacity group-hover/row:opacity-100"
+            />
+          </span>
+        ) : relPath && sessionId ? (
+          <span
+            role="button"
+            tabIndex={0}
+            className={cn(
+              'min-w-0 truncate rounded px-0.5 transition-colors hover:bg-surface-muted hover:underline',
+              toolCallHasError(activity.block.status)
+                ? 'text-danger'
+                : 'text-text-secondary group-hover/row:text-text-primary'
+            )}
+            title={`在右侧打开 ${relPath}`}
+            onClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              if (activity.kind === 'edited') {
+                void openDiff(sessionId, relPath)
+              } else {
+                void openFile(sessionId, relPath, {
+                  lineStart: activity.lineStart,
+                  lineEnd: activity.lineEnd,
+                })
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              event.stopPropagation()
+              if (activity.kind === 'edited') {
+                void openDiff(sessionId, relPath)
+              } else {
+                void openFile(sessionId, relPath, {
+                  lineStart: activity.lineStart,
+                  lineEnd: activity.lineEnd,
+                })
+              }
+            }}
+          >
+            {displayLabel}
+          </span>
+        ) : (
+          <span
+            className={cn(
+              'min-w-0 truncate',
+              toolCallHasError(activity.block.status)
+                ? 'text-danger'
+                : 'text-text-secondary group-hover/row:text-text-primary'
+            )}
+            title={activity.fullPath ?? displayLabel}
+          >
+            {displayLabel}
+          </span>
+        )
+      ) : null}
+      {activity.lineRange ? (
+        <span className="shrink-0 font-mono text-[11.5px] text-text-muted">
+          {activity.lineRange}
+        </span>
+      ) : null}
       {activity.insertions != null ? (
-        <span className="shrink-0 text-success">+{activity.insertions}</span>
+        <span className="shrink-0 font-mono text-[11.5px] text-success">
+          +{activity.insertions}
+        </span>
       ) : null}
       {activity.deletions != null ? (
-        <span className="shrink-0 text-danger">-{activity.deletions}</span>
+        <span className="shrink-0 font-mono text-[11.5px] text-danger">
+          -{activity.deletions}
+        </span>
       ) : null}
-      {commandRuntime ? (
-        <span className="shrink-0 text-text-muted">，{commandRuntime}</span>
+      {activity.exitStatus ? (
+        <span className="shrink-0 text-[12px] text-danger/90">
+          · {activity.exitStatus}
+        </span>
+      ) : null}
+      {runtimeDetail ? (
+        <span className="shrink-0 text-[11.5px] text-text-muted/85">
+          · {runtimeDetail}
+        </span>
       ) : null}
       {streaming ? (
-        <span className="mt-0.5 h-2 w-2 shrink-0 rounded-full bg-accent/60" />
+        <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
       ) : null}
     </span>
   )
@@ -145,14 +278,96 @@ function ActivityToolRow({
   activity: ToolActivity
   sessionId: string | null
 }) {
+  const extensions = useAppStore((s) => s.extensions)
+  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
+  const resolvedWorkbenchView = resolveToolWorkbenchView(
+    extensions,
+    activity.workbenchView
+  )
+  const handleOpenWorkbenchView = () => {
+    if (!sessionId || !resolvedWorkbenchView) return
+    openExtensionDockTab(
+      sessionId,
+      resolvedWorkbenchView.extensionId,
+      resolvedWorkbenchView.view.id,
+      resolvedWorkbenchView.view.title,
+      resolvedWorkbenchView.view.icon
+    )
+  }
+
   return (
     <ToolCallBlock
       block={activity.block}
       sessionId={sessionId}
-      embedded
-      summaryIconName={activityIconName(activity)}
-      summaryContent={<ActivitySummaryContent activity={activity} />}
+      summaryContent={
+        <ActivitySummaryContent
+          activity={activity}
+          sessionId={sessionId}
+          resolvedWorkbenchView={resolvedWorkbenchView}
+          onOpenWorkbenchView={handleOpenWorkbenchView}
+        />
+      }
+      headerAction={
+        resolvedWorkbenchView && sessionId ? (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
+            onClick={handleOpenWorkbenchView}
+            title={`在右侧打开 ${resolvedWorkbenchView.view.title}`}
+          >
+            <Icon name="panel-right" size={11} />
+            <span>在右侧打开</span>
+          </button>
+        ) : null
+      }
     />
+  )
+}
+
+function ToolGroupNode({
+  node,
+  sessionId,
+  forceOpen,
+}: {
+  node: Extract<ProcessTimelineNode, { type: 'toolGroup' }>
+  sessionId: string | null
+  forceOpen: boolean
+}) {
+  const [groupOpen, setGroupOpen] = useState(true)
+  const open = forceOpen || groupOpen
+
+  return (
+    <details
+      className="group/sub bg-transparent"
+      open={open}
+      onToggle={(event) => {
+        if (forceOpen) {
+          if (!event.currentTarget.open) event.currentTarget.open = true
+          return
+        }
+        setGroupOpen(event.currentTarget.open)
+      }}
+    >
+      <summary className="inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[12.5px] text-text-secondary select-none transition-colors hover:text-text-primary [&::-webkit-details-marker]:hidden">
+        <span className={cn('truncate', node.hasError && 'text-danger')}>
+          {node.summary}
+        </span>
+        <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-text-muted transition-transform duration-150 group-open/sub:rotate-90">
+          <Icon name="chevron-right" size={13} />
+        </span>
+      </summary>
+      {open ? (
+        <div className="mt-0.5 space-y-px pl-2">
+          {node.activities.map((activity) => (
+            <ActivityToolRow
+              key={activity.block.id}
+              activity={activity}
+              sessionId={sessionId}
+            />
+          ))}
+        </div>
+      ) : null}
+    </details>
   )
 }
 
@@ -170,25 +385,38 @@ function ProcessSummary({
   forceOpen: boolean
 }) {
   const [userOpen, setUserOpen] = useState(false)
+  const extensions = useAppStore((s) => s.extensions)
+  const openExtensionDockTab = useWorkspaceStore((s) => s.openExtensionDockTab)
   if (entries.length === 0) return null
   const open = forceOpen || userOpen
   const hasError = entries.some(
     (entry) =>
       entry.type === 'tool' && toolCallHasError(entry.activity.block.status)
   )
-  const latestEntry = entries[entries.length - 1]
-  const latestLabel =
-    latestEntry.type === 'tool'
-      ? `${latestEntry.activity.title} ${latestEntry.activity.label}`
-      : latestEntry.entry.streaming
+  const toolActivities = entries
+    .filter(
+      (entry): entry is Extract<ProcessEntry, { type: 'tool' }> =>
+        entry.type === 'tool'
+    )
+    .map((entry) => entry.activity)
+  const collapsedWorkbenchViews =
+    !open && sessionId
+      ? collectResolvedWorkbenchViews(toolActivities, extensions)
+      : []
+  const lastEntry = entries[entries.length - 1]
+  const summaryPreview =
+    toolActivities.length > 0
+      ? activityGroupSummary(toolActivities)
+      : lastEntry.type === 'thinking' && lastEntry.entry.streaming
         ? '正在思考'
         : '思考过程'
+  const timelineNodes = open ? groupProcessEntries(entries) : []
 
   return (
     <details
       className={cn(
         'group bg-transparent border-none rounded-0 overflow-visible',
-        hasFollowingContent ? 'mb-2.5' : 'my-2.5'
+        hasFollowingContent ? 'mb-2.5' : 'my-2'
       )}
       open={open}
       onToggle={(event) => {
@@ -201,54 +429,96 @@ function ProcessSummary({
         setUserOpen(event.currentTarget.open)
       }}
     >
-      <summary className="inline-flex max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 text-[14px] font-medium leading-relaxed text-text-muted select-none transition-colors duration-150 hover:text-text-secondary [&::-webkit-details-marker]:hidden">
+      <summary className="inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-[13px] font-medium leading-relaxed text-text-muted select-none transition-colors duration-150 hover:text-text-secondary [&::-webkit-details-marker]:hidden">
         <span className={cn('shrink-0', hasError && 'text-danger')}>
           {hasError ? '处理失败' : title}
         </span>
-        <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13px] font-normal text-text-muted/80">
-          {latestLabel}
-        </span>
-        {entries.length > 1 ? (
-          <span className="shrink-0 text-[11px] font-normal text-text-muted/70">
-            {entries.length} 项
+        {!open && summaryPreview ? (
+          <span className="min-w-0 truncate font-mono text-[12px] font-normal text-text-muted/80">
+            · {summaryPreview}
           </span>
         ) : null}
-        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-text-muted/90 transition-transform duration-150 ease-out group-open:rotate-90">
-          <Icon name="chevron-right" size={16} />
+        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-text-muted/80 transition-transform duration-150 ease-out group-open:rotate-90">
+          <Icon name="chevron-right" size={14} />
         </span>
+        {sessionId && collapsedWorkbenchViews.length > 0
+          ? collapsedWorkbenchViews.map((item) => (
+              <span
+                key={`${item.extensionId}:${item.view.id}`}
+                role="button"
+                tabIndex={0}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[12px] font-normal text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
+                title={`在右侧打开 ${item.view.title}`}
+                onClick={(event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  openExtensionDockTab(
+                    sessionId,
+                    item.extensionId,
+                    item.view.id,
+                    item.view.title,
+                    item.view.icon
+                  )
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  openExtensionDockTab(
+                    sessionId,
+                    item.extensionId,
+                    item.view.id,
+                    item.view.title,
+                    item.view.icon
+                  )
+                }}
+              >
+                <Icon
+                  name={resolveWorkbenchIcon(item.view.icon)}
+                  size={12}
+                  className="shrink-0 text-text-muted"
+                />
+                <span className="max-w-[180px] truncate">{item.label}</span>
+                <Icon
+                  name="panel-right"
+                  size={11}
+                  className="shrink-0 text-text-muted/75"
+                />
+              </span>
+            ))
+          : null}
       </summary>
 
       {open ? (
-        <div className="mt-1.5 min-w-0 border-l border-border pb-1 pl-3">
-          <div className="space-y-1.5">
-            {entries.map((entry) => {
-              if (entry.type === 'thinking') {
-                return (
-                  <div
-                    key={entry.id}
-                    className="prose-chat py-1 text-[13.5px] leading-relaxed text-text-secondary"
-                  >
-                    {entry.entry.streaming ? (
-                      <StreamingMarkdown
-                        text={entry.entry.text}
-                        cacheKey={`${entry.entry.blockId}:run-thinking`}
-                      />
-                    ) : (
-                      <MarkdownContent text={entry.entry.text} />
-                    )}
-                  </div>
-                )
-              }
-
+        <div className="mt-1 min-w-0 space-y-1.5 border-l border-border/80 pb-0.5 pl-2.5">
+          {timelineNodes.map((node) => {
+            if (node.type === 'thinking') {
               return (
-                <ActivityToolRow
-                  key={entry.id}
-                  activity={entry.activity}
-                  sessionId={sessionId}
-                />
+                <div
+                  key={node.id}
+                  className="prose-chat px-1.5 py-0.5 text-[13px] leading-relaxed text-text-secondary"
+                >
+                  {node.entry.streaming ? (
+                    <StreamingMarkdown
+                      text={node.entry.text}
+                      cacheKey={`${node.entry.blockId}:run-thinking`}
+                    />
+                  ) : (
+                    <MarkdownContent text={node.entry.text} />
+                  )}
+                </div>
               )
-            })}
-          </div>
+            }
+
+            return (
+              <ToolGroupNode
+                key={node.id}
+                node={node}
+                sessionId={sessionId}
+                forceOpen={forceOpen}
+              />
+            )
+          })}
         </div>
       ) : null}
     </details>

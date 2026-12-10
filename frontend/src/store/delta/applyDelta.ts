@@ -18,6 +18,27 @@ import { applyConversationDeltaEffects } from './effects'
 
 type BlockDelta = Exclude<CoalescedDelta, { kind: 'other' }>
 
+function isWorkspaceMutatingTool(name: string): boolean {
+  return (
+    name === 'write' || name === 'edit' || name === 'patch' || name === 'shell'
+  )
+}
+
+function isNewlySettledToolCall(
+  blocks: ConversationBlock[],
+  block: ConversationBlock
+): block is Extract<ConversationBlock, { kind: 'toolCall' }> {
+  if (block.kind !== 'toolCall' || !toolCallIsTerminal(block.status)) {
+    return false
+  }
+  return !blocks.some(
+    (existing) =>
+      existing.kind === 'toolCall' &&
+      existing.id === block.id &&
+      toolCallIsTerminal(existing.status)
+  )
+}
+
 export type ConversationRenderState = Pick<
   AppState,
   | 'blocks'
@@ -26,15 +47,16 @@ export type ConversationRenderState = Pick<
   | 'cursor'
   | 'compactSubmitting'
   | 'agentSessions'
-  | 'statusItems'
-  | 'statusItemRevisions'
   | 'pendingAskUserQuestions'
   | 'resolvedAskUserCallIds'
   | 'pendingAskUserRefreshInFlight'
   | 'askUserEventRevision'
   | 'transientHint'
   | 'timelineDetachedFromLatest'
->
+> & {
+  settledToolCount?: number
+  settledMutationCount?: number
+}
 
 type ConversationRenderPatch = Partial<ConversationRenderState>
 
@@ -141,12 +163,20 @@ export function reduceConversationDeltas(
   cursor?: string | null
 ): ConversationRenderPatch {
   let blocks = current.blocks
+  const initialSettledToolCount = current.settledToolCount ?? 0
+  let settledToolCount = initialSettledToolCount
+  const initialSettledMutationCount = current.settledMutationCount ?? 0
+  let settledMutationCount = initialSettledMutationCount
+  const recordSettledTool = (name: string) => {
+    settledToolCount += 1
+    if (isWorkspaceMutatingTool(name)) {
+      settledMutationCount += 1
+    }
+  }
   const initialTransientBlockOwners = current.transientBlockOwners ?? {}
   let transientBlockOwners = initialTransientBlockOwners
   let control = current.control
   let agentSessions = current.agentSessions
-  let statusItems = current.statusItems
-  let statusItemRevisions = current.statusItemRevisions
   let pendingAskUserQuestions = current.pendingAskUserQuestions
   let resolvedAskUserCallIds = current.resolvedAskUserCallIds
   let askUserEventRevision = current.askUserEventRevision
@@ -178,7 +208,6 @@ export function reduceConversationDeltas(
       case 'updateControlState':
       case 'agentSessionUpdated':
       case 'agentSessionRemoved':
-      case 'statusItemUpdate':
       case 'extensionRegistryChanged':
         break
       default:
@@ -205,8 +234,19 @@ export function reduceConversationDeltas(
         )
         break
 
-      case 'toolCallSettled':
+      case 'toolCallSettled': {
         if (!updateVisibleBlocks) break
+        const existingTool = blocks.find(
+          (block): block is Extract<ConversationBlock, { kind: 'toolCall' }> =>
+            block.kind === 'toolCall' && block.id === delta.callId
+        )
+        if (
+          existingTool &&
+          !toolCallIsTerminal(existingTool.status) &&
+          toolCallIsTerminal(delta.status)
+        ) {
+          recordSettledTool(existingTool.name)
+        }
         blocks = updateToolCall(blocks, delta.callId, (block) => ({
           ...block,
           status: delta.status,
@@ -216,8 +256,12 @@ export function reduceConversationDeltas(
         }))
         promoteTransientBlock(delta.callId)
         break
+      }
       case 'appendBlock': {
         if (!updateVisibleBlocks) break
+        if (isNewlySettledToolCall(blocks, delta.block)) {
+          recordSettledTool(delta.block.name)
+        }
         const baseBlocks =
           delta.block.kind === 'compactSummary'
             ? blocks.filter((block) => block.kind !== 'compactSummary')
@@ -260,6 +304,9 @@ export function reduceConversationDeltas(
 
       case 'finalizeBlock':
         if (!updateVisibleBlocks) break
+        if (isNewlySettledToolCall(blocks, delta.block)) {
+          recordSettledTool(delta.block.name)
+        }
         blocks = upsertBlock(blocks, delta.block)
         promoteTransientBlock(delta.block.id)
         break
@@ -300,26 +347,6 @@ export function reduceConversationDeltas(
         )
         if (next.length !== agentSessions.length) {
           agentSessions = next
-        }
-        break
-      }
-
-      case 'statusItemUpdate': {
-        const valueChanged = delta.text
-          ? statusItems[delta.id] !== delta.text
-          : statusItems[delta.id] !== undefined
-        if (valueChanged) {
-          const next = { ...statusItems }
-          if (delta.text) {
-            next[delta.id] = delta.text
-          } else {
-            delete next[delta.id]
-          }
-          statusItems = next
-        }
-        statusItemRevisions = {
-          ...statusItemRevisions,
-          [delta.id]: (statusItemRevisions[delta.id] ?? 0) + 1,
         }
         break
       }
@@ -424,16 +451,18 @@ export function reduceConversationDeltas(
 
   const patch: ConversationRenderPatch = {}
   if (blocks !== current.blocks) patch.blocks = blocks
+  if (settledToolCount !== initialSettledToolCount) {
+    patch.settledToolCount = settledToolCount
+  }
+  if (settledMutationCount !== initialSettledMutationCount) {
+    patch.settledMutationCount = settledMutationCount
+  }
   if (transientBlockOwners !== initialTransientBlockOwners) {
     patch.transientBlockOwners = transientBlockOwners
   }
   if (control !== current.control) patch.control = control
   if (agentSessions !== current.agentSessions) {
     patch.agentSessions = agentSessions
-  }
-  if (statusItems !== current.statusItems) patch.statusItems = statusItems
-  if (statusItemRevisions !== current.statusItemRevisions) {
-    patch.statusItemRevisions = statusItemRevisions
   }
   if (pendingAskUserQuestions !== current.pendingAskUserQuestions) {
     patch.pendingAskUserQuestions = pendingAskUserQuestions

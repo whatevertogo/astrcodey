@@ -28,6 +28,27 @@ export interface PromptSubmitFollowUp {
   switchSession: (sessionId: string) => Promise<void>
 }
 
+function compactSkipHint(message: string): string | null {
+  const trimmed = message.trim()
+  if (!trimmed || trimmed.startsWith('compact completed')) {
+    return null
+  }
+  if (trimmed === 'compact skipped: Empty') {
+    return '当前会话暂无可压缩的对话内容。'
+  }
+  if (trimmed === 'compact skipped: NothingToCompact') {
+    return '当前对话内容较少，暂无需压缩上下文。'
+  }
+  if (trimmed.startsWith('compact skipped:')) {
+    const reason = trimmed.slice('compact skipped:'.length).trim()
+    return reason ? `未执行上下文压缩：${reason}` : '未执行上下文压缩。'
+  }
+  if (trimmed.startsWith('compact cancelled')) {
+    return '上下文压缩已取消。'
+  }
+  return trimmed
+}
+
 export async function applyPromptSubmitResponse<S extends StoreStateSlice>(
   response: PromptSubmitResponse,
   options: {
@@ -61,6 +82,7 @@ export async function applyPromptSubmitResponse<S extends StoreStateSlice>(
   }
 
   if (options.compactCommand) {
+    const skipHint = compactSkipHint(response.message)
     await followUp.refreshSessions()
     if (get().activeSessionId !== response.sessionId) {
       return 'handled'
@@ -69,6 +91,9 @@ export async function applyPromptSubmitResponse<S extends StoreStateSlice>(
       await followUp.rehydrateSameSession()
     } else {
       await followUp.switchSession(response.sessionId)
+    }
+    if (skipHint && get().activeSessionId === response.sessionId) {
+      set({ transientHint: skipHint } as Partial<S>)
     }
     return 'handled'
   }

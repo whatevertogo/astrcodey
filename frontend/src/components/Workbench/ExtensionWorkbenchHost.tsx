@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAppStore } from '../../store/conversation'
+import { useWorkspaceStore } from '../../store/workspace'
+import { normalizeWorkspaceRelativePath } from '../../lib/workspacePaths'
 import * as api from '../../services/api'
 import type { WorkbenchViewInfo } from '../../services/types'
 import type { RenderSpec } from '../../types/render-spec'
@@ -16,12 +18,15 @@ interface ExtensionWorkbenchHostProps {
   onToggleSidebar: () => void
   onOpenPlugins: () => void
   onOpenSession?: (sessionId: string) => void
+  embedded?: boolean
+  refreshSignal?: number
 }
 
 const BRIDGE_THEME_VARS = [
   '--app-bg',
   '--panel-bg',
   '--sidebar-bg',
+  '--editor-bg',
   '--surface',
   '--surface-muted',
   '--surface-soft',
@@ -145,6 +150,7 @@ function WebviewWorkbenchView({
   onToggleSidebar,
   onOpenPlugins,
   onOpenSession,
+  embedded = false,
 }: {
   extensionId: string
   view: WorkbenchViewInfo
@@ -153,6 +159,7 @@ function WebviewWorkbenchView({
   onToggleSidebar: () => void
   onOpenPlugins: () => void
   onOpenSession?: (sessionId: string) => void
+  embedded?: boolean
 }) {
   const refreshExtensionData = useAppStore((s) => s.refreshExtensionData)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
@@ -248,11 +255,17 @@ function WebviewWorkbenchView({
               if (!ALLOWED_BRIDGE_METHODS.has(rawMethod as BridgeHttpMethod)) {
                 throw new Error(`Unsupported HTTP method: ${rawMethod}`)
               }
-              const path = typeof payload.path === 'string' ? payload.path : ''
+              const rawPath =
+                typeof payload.path === 'string' ? payload.path : ''
+              const activeSessionId = useAppStore.getState().activeSessionId
+              const pathWithSession =
+                activeSessionId && rawPath && !rawPath.includes('sessionId=')
+                  ? `${rawPath}${rawPath.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(activeSessionId)}`
+                  : rawPath
               return api.requestExtensionHttp(
                 extensionId,
                 rawMethod as BridgeHttpMethod,
-                path,
+                pathWithSession,
                 payload.body
               )
             }
@@ -275,6 +288,27 @@ function WebviewWorkbenchView({
               await refreshExtensionData().catch(() => {})
               return api.getExtensionConfig(extensionId)
             }
+            case 'host.getContext': {
+              const store = useAppStore.getState()
+              const recentWorkingDirs: string[] = []
+              const seen = new Set<string>()
+              const pushDir = (dir: string | null | undefined) => {
+                const trimmed = dir?.trim()
+                if (trimmed && !seen.has(trimmed)) {
+                  seen.add(trimmed)
+                  recentWorkingDirs.push(trimmed)
+                }
+              }
+              pushDir(store.workingDir)
+              for (const session of store.sessions) {
+                pushDir(session.workingDir)
+              }
+              return {
+                activeSessionId: store.activeSessionId,
+                workingDir: store.workingDir,
+                recentWorkingDirs,
+              }
+            }
             case 'host.openSession': {
               const sessionId =
                 typeof payload.sessionId === 'string'
@@ -284,6 +318,30 @@ function WebviewWorkbenchView({
                 throw new Error('host.openSession requires sessionId')
               }
               onOpenSession?.(sessionId)
+              return { opened: true }
+            }
+            case 'host.openFile': {
+              const rawPath =
+                typeof payload.path === 'string' ? payload.path.trim() : ''
+              const sessionId = useAppStore.getState().activeSessionId
+              const workingDir = useAppStore.getState().workingDir
+              const rel = normalizeWorkspaceRelativePath(rawPath, workingDir)
+              if (!sessionId || !rel) {
+                throw new Error(
+                  'host.openFile requires an active session and valid workspace path'
+                )
+              }
+              const lineStart =
+                typeof payload.lineStart === 'number' && payload.lineStart > 0
+                  ? payload.lineStart
+                  : undefined
+              const lineEnd =
+                typeof payload.lineEnd === 'number' && payload.lineEnd > 0
+                  ? payload.lineEnd
+                  : undefined
+              void useWorkspaceStore
+                .getState()
+                .openFile(sessionId, rel, { lineStart, lineEnd })
               return { opened: true }
             }
             case 'host.openPlugins':
@@ -342,49 +400,51 @@ function WebviewWorkbenchView({
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
-      <PageHeader>
-        <div className="flex min-w-0 items-center gap-2.5">
-          {!isSidebarOpen && (
-            <IconButton
-              icon="sidebar"
-              label="展开侧边栏"
-              onClick={onToggleSidebar}
-              className="-ml-1"
-            />
-          )}
-          <Icon
-            name={resolveWorkbenchIcon(view.icon)}
-            size={18}
-            className="text-accent"
-          />
-          <span className="truncate text-[14px] font-semibold text-text-primary">
-            {view.title}
-          </span>
-          <Badge variant="neutral">{extensionId}</Badge>
-        </div>
-
-        <div className="ml-auto flex items-center gap-2">
-          <Button
-            variant="secondary"
-            className="inline-flex h-9 items-center gap-1.5 px-3 text-[13px]"
-            onClick={handleReload}
-          >
+      {!embedded && (
+        <PageHeader>
+          <div className="flex min-w-0 items-center gap-2.5">
+            {!isSidebarOpen && (
+              <IconButton
+                icon="sidebar"
+                label="展开侧边栏"
+                onClick={onToggleSidebar}
+                className="-ml-1"
+              />
+            )}
             <Icon
-              name="refresh"
-              size={14}
-              className={loading ? 'animate-spin' : undefined}
+              name={resolveWorkbenchIcon(view.icon)}
+              size={18}
+              className="text-accent"
             />
-            <span>重新加载</span>
-          </Button>
-          <Button
-            variant="ghost"
-            className="h-9 px-3 text-[13px]"
-            onClick={onOpenPlugins}
-          >
-            插件管理
-          </Button>
-        </div>
-      </PageHeader>
+            <span className="truncate text-[14px] font-semibold text-text-primary">
+              {view.title}
+            </span>
+            <Badge variant="neutral">{extensionId}</Badge>
+          </div>
+
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              variant="secondary"
+              className="inline-flex h-9 items-center gap-1.5 px-3 text-[13px]"
+              onClick={handleReload}
+            >
+              <Icon
+                name="refresh"
+                size={14}
+                className={loading ? 'animate-spin' : undefined}
+              />
+              <span>重新加载</span>
+            </Button>
+            <Button
+              variant="ghost"
+              className="h-9 px-3 text-[13px]"
+              onClick={onOpenPlugins}
+            >
+              插件管理
+            </Button>
+          </div>
+        </PageHeader>
+      )}
 
       <div className="relative min-h-0 flex-1 bg-panel-bg">
         {loading && (
@@ -416,16 +476,22 @@ function RenderSpecWorkbenchView({
   extensionId,
   view,
   path,
+  sessionId,
   isSidebarOpen,
   onToggleSidebar,
   onOpenPlugins,
+  embedded = false,
+  refreshSignal = 0,
 }: {
   extensionId: string
   view: WorkbenchViewInfo
   path: string
+  sessionId: string | null
   isSidebarOpen: boolean
   onToggleSidebar: () => void
   onOpenPlugins: () => void
+  embedded?: boolean
+  refreshSignal?: number
 }) {
   const [spec, setSpec] = useState<RenderSpec | null>(null)
   const [loading, setLoading] = useState(true)
@@ -433,8 +499,8 @@ function RenderSpecWorkbenchView({
   const [error, setError] = useState<string | null>(null)
 
   const fetchSpec = useCallback(async () => {
-    return api.getExtensionWorkbenchRenderSpec(extensionId, path)
-  }, [extensionId, path])
+    return api.getExtensionWorkbenchRenderSpec(extensionId, path, sessionId)
+  }, [extensionId, path, sessionId])
 
   useEffect(() => {
     let active = true
@@ -459,7 +525,7 @@ function RenderSpecWorkbenchView({
     return () => {
       active = false
     }
-  }, [fetchSpec])
+  }, [fetchSpec, refreshSignal])
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true)
@@ -473,6 +539,52 @@ function RenderSpecWorkbenchView({
       setRefreshing(false)
     }
   }, [fetchSpec])
+
+  if (embedded) {
+    return (
+      <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-editor-bg">
+        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-[12px]">
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon
+              name={resolveWorkbenchIcon(view.icon)}
+              size={13}
+              className="shrink-0 text-accent"
+            />
+            <span className="truncate font-medium text-text-primary">
+              {view.title}
+            </span>
+            <span className="rounded bg-surface-muted px-1.5 py-px font-mono text-[10.5px] text-text-muted">
+              {extensionId}
+            </span>
+          </div>
+          <IconButton
+            icon="refresh"
+            label="刷新面板"
+            title="刷新面板"
+            disabled={refreshing || loading}
+            onClick={() => void handleRefresh()}
+            className={refreshing ? 'h-6 w-6 animate-spin' : 'h-6 w-6'}
+          />
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          {error && (
+            <div className="mb-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-[12px] text-danger">
+              加载面板失败：{error}
+            </div>
+          )}
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-text-muted">
+              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border border-t-accent" />
+              <span>正在加载 {view.title}…</span>
+            </div>
+          ) : (
+            spec && <RenderSpecViewer spec={spec} />
+          )}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
@@ -554,8 +666,11 @@ export default function ExtensionWorkbenchHost({
   onToggleSidebar,
   onOpenPlugins,
   onOpenSession,
+  embedded = false,
+  refreshSignal = 0,
 }: ExtensionWorkbenchHostProps) {
   const extensions = useAppStore((s) => s.extensions)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
 
   const extension = useMemo(
     () => extensions.find((item) => item.extensionId === extensionId) ?? null,
@@ -594,6 +709,7 @@ export default function ExtensionWorkbenchHost({
         onToggleSidebar={onToggleSidebar}
         onOpenPlugins={onOpenPlugins}
         onOpenSession={onOpenSession}
+        embedded={embedded}
       />
     )
   }
@@ -604,9 +720,12 @@ export default function ExtensionWorkbenchHost({
       extensionId={extensionId}
       view={view}
       path={view.surface.path}
+      sessionId={activeSessionId}
       isSidebarOpen={isSidebarOpen}
       onToggleSidebar={onToggleSidebar}
       onOpenPlugins={onOpenPlugins}
+      embedded={embedded}
+      refreshSignal={refreshSignal}
     />
   )
 }

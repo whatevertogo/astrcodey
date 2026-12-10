@@ -12,12 +12,14 @@ import {
   composerInterruptButton,
   ghostIconButton,
 } from '../../lib/styles'
-import { cn, projectNameFromDir } from '../../lib/utils'
+import { cn } from '../../lib/utils'
 import ModelSelector from './ModelSelector'
 import CommandSelector from './CommandSelector'
 import ArgumentCompletionSelector from './ArgumentCompletionSelector'
+import MentionSelector from './MentionSelector'
 import PendingMessagesPanel from './PendingMessagesPanel'
 import ComposerAttachments from './ComposerAttachments'
+import type { WorkspaceSearchItemDto } from '../../services/generated'
 import {
   MAX_ATTACHMENTS,
   readImageFiles,
@@ -45,7 +47,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const submitPrompt = useAppStore((s) => s.submitPrompt)
   const abortCurrentTurn = useAppStore((s) => s.abortCurrentTurn)
   const control = useAppStore((s) => s.control)
-  const workingDir = useAppStore((s) => s.workingDir)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const modelRefreshKey = useAppStore((s) => s.modelRefreshKey)
   const bumpModelRefreshKey = useAppStore((s) => s.bumpModelRefreshKey)
@@ -53,7 +54,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const phase = useAppStore((state) =>
     effectiveConversationPhase(state.control, state.compactSubmitting)
   )
-  const statusItems = useAppStore((s) => s.statusItems)
   const slashCommands = useAppStore((s) => s.slashCommands)
   const refreshCommands = useAppStore((s) => s.refreshCommands)
   const restorePendingMessage = useAppStore((s) => s.restorePendingMessage)
@@ -112,6 +112,17 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const [argLoading, setArgLoading] = useState(false)
   const argSeqRef = useRef(0)
 
+  // ── @ file mention completion state ──
+  const [mentionTrigger, setMentionTrigger] = useState<{
+    triggerStart: number
+    triggerEnd: number
+    query: string
+  } | null>(null)
+  const [mentionItems, setMentionItems] = useState<WorkspaceSearchItemDto[]>([])
+  const [mentionTruncated, setMentionTruncated] = useState(false)
+  const [mentionLoading, setMentionLoading] = useState(false)
+  const mentionSeqRef = useRef(0)
+
   const [prevSessionId, setPrevSessionId] = useState(activeSessionId)
   if (prevSessionId !== activeSessionId) {
     setPrevSessionId(activeSessionId)
@@ -125,6 +136,10 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     setArgItems([])
     setArgTruncated(false)
     setArgLoading(false)
+    setMentionTrigger(null)
+    setMentionItems([])
+    setMentionTruncated(false)
+    setMentionLoading(false)
   }
 
   useEffect(() => {
@@ -187,6 +202,84 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     setArgTruncated(false)
     setArgLoading(false)
   }, [])
+
+  const closeMentionTrigger = useCallback(() => {
+    mentionSeqRef.current += 1
+    setMentionTrigger(null)
+    setMentionItems([])
+    setMentionTruncated(false)
+    setMentionLoading(false)
+  }, [])
+
+  function findMentionTrigger(
+    currentValue: string,
+    cursorPos: number
+  ): { triggerStart: number; triggerEnd: number; query: string } | null {
+    const lineStart = Math.max(
+      0,
+      currentValue.lastIndexOf('\n', cursorPos - 1) + 1
+    )
+    const segment = currentValue.slice(lineStart, cursorPos)
+    const atIdx = segment.lastIndexOf('@')
+    if (atIdx === -1) return null
+    const beforeAt = atIdx === 0 ? '' : segment[atIdx - 1]
+    if (beforeAt !== '' && !/\s/.test(beforeAt)) return null
+    const afterAt = segment.slice(atIdx + 1)
+    if (/\s/.test(afterAt)) return null
+    return {
+      triggerStart: lineStart + atIdx,
+      triggerEnd: cursorPos,
+      query: afterAt,
+    }
+  }
+
+  useEffect(() => {
+    if (!mentionTrigger || !activeSessionId) return
+    const seq = ++mentionSeqRef.current
+    const timer = window.setTimeout(() => {
+      setMentionLoading(true)
+      api
+        .searchWorkspaceFiles(activeSessionId, mentionTrigger.query, 20)
+        .then((response) => {
+          if (mentionSeqRef.current !== seq) return
+          setMentionItems(response.items)
+          setMentionTruncated(response.truncated)
+        })
+        .catch(() => {
+          if (mentionSeqRef.current !== seq) return
+          setMentionItems([])
+          setMentionTruncated(false)
+        })
+        .finally(() => {
+          if (mentionSeqRef.current === seq) setMentionLoading(false)
+        })
+    }, 140)
+    return () => window.clearTimeout(timer)
+  }, [activeSessionId, mentionTrigger])
+
+  const handleMentionSelect = useCallback(
+    (item: WorkspaceSearchItemDto) => {
+      const trigger = mentionTrigger
+      if (!trigger) return
+      const before = value.slice(0, trigger.triggerStart)
+      const after = value.slice(trigger.triggerEnd)
+      const inserted = `@${item.path} `
+      const nextValue = `${before}${inserted}${after}`
+      const nextCursor = trigger.triggerStart + inserted.length
+      setValue(nextValue)
+      closeMentionTrigger()
+
+      requestAnimationFrame(() => {
+        const textarea = textareaRef.current
+        if (!textarea) return
+        textarea.focus()
+        textarea.setSelectionRange(nextCursor, nextCursor)
+        textarea.style.height = 'auto'
+        textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
+      })
+    },
+    [closeMentionTrigger, mentionTrigger, value]
+  )
 
   const updateArgTrigger = useCallback(
     (currentValue: string, cursorPos: number) => {
@@ -318,6 +411,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       const trigger = findSlashTrigger(currentValue, cursorPos)
       if (trigger) {
         setArgTrigger(null)
+        if (mentionTrigger) closeMentionTrigger()
         slashTriggerStartRef.current = trigger.triggerStart
         slashTriggerEndRef.current = trigger.triggerEnd
         setSlashQuery(trigger.query)
@@ -331,9 +425,29 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       if (slashTriggerVisible) {
         closeSlashTrigger()
       }
+
+      const mention = findMentionTrigger(currentValue, cursorPos)
+      if (mention) {
+        if (argTrigger) closeArgTrigger()
+        setMentionTrigger(mention)
+        return
+      }
+      if (mentionTrigger) {
+        closeMentionTrigger()
+      }
+
       updateArgTrigger(currentValue, cursorPos)
     },
-    [activeSessionId, slashTriggerVisible, closeSlashTrigger, updateArgTrigger]
+    [
+      activeSessionId,
+      argTrigger,
+      closeArgTrigger,
+      closeMentionTrigger,
+      closeSlashTrigger,
+      mentionTrigger,
+      slashTriggerVisible,
+      updateArgTrigger,
+    ]
   )
 
   // ── fetch commands when panel opens ──
@@ -514,6 +628,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     }
     closeSlashTrigger()
     closeArgTrigger()
+    closeMentionTrigger()
     const delivery = await submitPrompt(trimmed, attachments)
     if (!delivery) return
     const submittedIds = new Set(attachments.map((attachment) => attachment.id))
@@ -536,6 +651,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     submitPrompt,
     closeSlashTrigger,
     closeArgTrigger,
+    closeMentionTrigger,
   ])
 
   const handleKeyDown = useCallback(
@@ -571,6 +687,24 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         }
       }
 
+      if (mentionTrigger) {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          closeMentionTrigger()
+          return
+        }
+        if (
+          mentionItems.length > 0 &&
+          (event.key === 'ArrowUp' ||
+            event.key === 'ArrowDown' ||
+            event.key === 'Enter' ||
+            event.key === 'Tab')
+        ) {
+          event.preventDefault()
+          return
+        }
+      }
+
       if (
         event.key === 'Enter' &&
         !event.shiftKey &&
@@ -592,6 +726,9 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       argTrigger,
       argItems.length,
       closeArgTrigger,
+      mentionTrigger,
+      mentionItems.length,
+      closeMentionTrigger,
     ]
   )
 
@@ -617,7 +754,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     void flushPendingQueued()
   }, [isBusy, flushPendingQueued])
 
-  const projectName = workingDir ? projectNameFromDir(workingDir) : null
   const approvalMode = configView?.approvalMode ?? null
   const approvalLabel =
     approvalMode === 'yolo'
@@ -625,11 +761,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       : approvalMode === 'manual'
         ? '请求批准'
         : '权限模式'
-  const branchLabel =
-    statusItems['git-branch'] ?? statusItems.branch ?? statusItems.gitBranch
-  const extraStatusItems = Object.entries(statusItems).filter(
-    ([id, text]) => text && !['git-branch', 'branch', 'gitBranch'].includes(id)
-  )
   const retryStatus = control?.retryStatus
 
   return (
@@ -638,7 +769,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         'shrink-0',
         isHero
           ? 'w-full'
-          : 'bg-gradient-to-t from-panel-bg via-panel-bg to-panel-bg/0 px-[var(--layout-page-padding-x)] pb-4 pt-3'
+          : 'bg-gradient-to-t from-panel-bg via-panel-bg to-panel-bg/0 px-[var(--layout-page-padding-x)] pb-3 pt-2'
       )}
     >
       <div
@@ -675,59 +806,28 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
             })
           }}
         />
-        <div className="relative w-full">
-          <div className="mx-4 flex min-h-12 items-start gap-5 overflow-hidden rounded-t-[22px] bg-surface-muted/75 px-6 pb-3 pt-3 text-[13px] text-text-secondary">
-            {projectName && (
-              <div
-                className="flex min-w-0 max-w-[220px] items-center gap-2"
-                title={workingDir ?? undefined}
-              >
-                <Icon name="folder" size={16} className="shrink-0" />
-                <span className="truncate font-medium">{projectName}</span>
-              </div>
-            )}
-            <div className="flex shrink-0 items-center gap-2">
-              <Icon name="monitor" size={16} />
-              <span>本地</span>
-            </div>
-            {branchLabel && (
-              <div className="flex min-w-0 max-w-[180px] items-center gap-2">
-                <Icon name="branch" size={16} className="shrink-0" />
-                <span className="truncate">{branchLabel}</span>
-              </div>
-            )}
-            {retryStatus && (
-              <div
-                className="flex shrink-0 items-center gap-2 text-warning"
-                role="status"
-                aria-live="polite"
-              >
-                <Icon name="retry" size={16} />
-                <span>
-                  {retryStatus.status == null
-                    ? '连接中断'
-                    : `远端 ${retryStatus.status}`}{' '}
-                  · 重试 {retryStatus.attempt}/{retryStatus.maxRetries} · 退避{' '}
-                  {(retryStatus.delayMs / 1000).toFixed(1)} 秒
-                </span>
-              </div>
-            )}
-            {extraStatusItems.map(([id, text]) => (
-              <span
-                key={id}
-                className="hidden min-w-0 max-w-[160px] truncate xl:inline"
-              >
-                {text}
-              </span>
-            ))}
+        {retryStatus ? (
+          <div
+            className="mb-1.5 flex items-center gap-2 px-1 text-[12px] text-warning"
+            role="status"
+            aria-live="polite"
+          >
+            <Icon name="retry" size={14} />
+            <span>
+              {retryStatus.status == null
+                ? '连接中断'
+                : `远端 ${retryStatus.status}`}{' '}
+              · 重试 {retryStatus.attempt}/{retryStatus.maxRetries} · 退避{' '}
+              {(retryStatus.delayMs / 1000).toFixed(1)} 秒
+            </span>
           </div>
-          <div className={cn(composerShell, 'relative z-10 -mt-2')}>
+        ) : null}
+        <div className="relative w-full">
+          <div className={cn(composerShell, 'relative z-10')}>
             <div
               className={cn(
                 'relative',
-                isHero
-                  ? 'px-[var(--layout-content-inset-x)] pb-3 pt-4'
-                  : 'px-4 pb-3 pt-3.5'
+                isHero ? 'px-4 pb-2.5 pt-3.5' : 'px-3.5 pb-2 pt-3'
               )}
             >
               <ComposerAttachments
@@ -744,10 +844,14 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                 className={cn(
                   'w-full resize-none overflow-y-auto border-0 bg-transparent p-0 text-text-primary placeholder:text-text-muted focus:outline-none disabled:cursor-not-allowed disabled:opacity-60',
                   isHero
-                    ? 'mb-5 max-h-44 min-h-12 text-[16px] leading-[1.55]'
-                    : 'mb-3 max-h-60 min-h-10 text-[15px] leading-[1.6]'
+                    ? 'mb-3.5 max-h-44 min-h-10 text-[15px] leading-[1.55]'
+                    : 'mb-2 max-h-60 min-h-8 text-[14px] leading-[1.55]'
                 )}
-                placeholder={isHero ? '输入任务或问题…' : '向 AstrCode 提问…'}
+                placeholder={
+                  isHero
+                    ? '输入任务或问题，/ 执行命令…'
+                    : '输入问题，@ 引用文件，/ 执行命令…'
+                }
                 value={value}
                 rows={1}
                 onChange={handleInput}
@@ -767,22 +871,34 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                 className="hidden"
                 onChange={handleAttachFromPicker}
               />
-              <div className="flex min-h-10 items-center justify-between gap-3">
-                <div className="flex min-w-0 shrink items-center gap-2.5">
+              <div className="flex min-h-8 items-center justify-between gap-2">
+                <div className="flex min-w-0 shrink items-center gap-1.5">
                   <button
                     type="button"
-                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-muted hover:text-text-primary"
                     onClick={() => fileInputRef.current?.click()}
                     aria-label="添加图片"
                     title="添加图片"
                     disabled={!activeSessionId}
                   >
-                    <Icon name="plus" size={22} />
+                    <Icon name="plus" size={16} />
                   </button>
+                  <ModelSelector
+                    scopeKey={activeSessionId ?? 'global'}
+                    refreshKey={modelRefreshKey}
+                    getCurrentModel={getScopedCurrentModel}
+                    listAvailableModels={api.listModels}
+                    setModel={setScopedModel}
+                    resetToGlobalDefault={
+                      activeSessionId ? resetSessionModelToDefault : undefined
+                    }
+                  />
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
                     className={cn(
-                      'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[13px] font-medium transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-60',
+                      'inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-60',
                       approvalMode === 'yolo'
                         ? 'text-accent'
                         : 'text-text-secondary'
@@ -796,27 +912,15 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                         : '当前为手动确认，点击切换为 YOLO / 完全访问'
                     }
                   >
-                    <Icon name="shield" size={15} />
+                    <Icon name="shield" size={13} />
                     {approvalLabel}
                   </button>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <ModelSelector
-                    scopeKey={activeSessionId ?? 'global'}
-                    refreshKey={modelRefreshKey}
-                    getCurrentModel={getScopedCurrentModel}
-                    listAvailableModels={api.listModels}
-                    setModel={setScopedModel}
-                    resetToGlobalDefault={
-                      activeSessionId ? resetSessionModelToDefault : undefined
-                    }
-                  />
                   {isBusy && (
                     <button
                       type="button"
                       className={cn(
                         ghostIconButton,
-                        'gap-1 px-2 py-1.5 text-[12px]',
+                        'gap-1 px-2 py-1 text-[11.5px]',
                         composerDeliveryMode === 'inject' && 'text-accent',
                         composerDeliveryMode === 'inject' &&
                           !canInject &&
@@ -836,7 +940,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                             : 'Inject 需要 Agent 正在运行'
                       }
                     >
-                      <Icon name="send" size={13} />
+                      <Icon name="send" size={12} />
                       <span className="font-medium">
                         {composerDeliveryMode === 'queued' ? 'Queue' : 'Inject'}
                       </span>
@@ -871,7 +975,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
                     aria-label={submitActionLabel}
                     title={submitActionLabel}
                   >
-                    <Icon name="send" size={14} />
+                    <Icon name="send" size={13} />
                   </button>
                 </div>
               </div>
@@ -898,13 +1002,18 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
               onClose={closeArgTrigger}
             />
           )}
+          {activeSessionId && mentionTrigger && (
+            <MentionSelector
+              visible={true}
+              items={mentionItems}
+              loading={mentionLoading}
+              truncated={mentionTruncated}
+              onSelect={handleMentionSelect}
+              onClose={closeMentionTrigger}
+            />
+          )}
         </div>
       </div>
-      {!isHero && (
-        <p className="mx-auto mt-2 w-full max-w-[var(--layout-content-max-width)] text-center text-[12px] text-text-muted">
-          AI 可能会产生误导性信息，请核实重要内容
-        </p>
-      )}
     </div>
   )
 }

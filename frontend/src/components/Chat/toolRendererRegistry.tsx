@@ -20,7 +20,6 @@ export interface ToolRenderer {
   id: string
   priority?: number
   match: (context: ToolRendererContext) => boolean
-  summary?: (context: ToolRendererContext) => string
   render?: (context: ToolRendererContext) => ReactNode
 }
 

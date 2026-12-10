@@ -301,13 +301,29 @@ impl SessionRuntimeServices {
     /// Publish a plugin failure transition without replacing configuration or providers.
     /// The extension owner serializes this with configuration publication.
     pub fn publish_extension_generation(&self, extension_generation: u64) {
-        let current = self.runtime_generation.load_full();
-        self.runtime_generation.store(Arc::new(RuntimeGeneration {
+        self.runtime_generation.rcu(|current| RuntimeGeneration {
             llm: current.llm.clone(),
             effective_config: current.effective_config.clone(),
             extension_generation,
             provider_resolver: current.provider_resolver.clone(),
-        }));
+        });
+    }
+
+    /// 仅原子刷新生效配置与 provider 解析器，保持当前 `extension_generation` 不变
+    /// （例如远端 `/models` 发现补全模型上下文/输出上限后热生效）。
+    pub fn publish_runtime_providers_preserving_extension(
+        &self,
+        effective_config: EffectiveConfig,
+        llm: Arc<dyn LlmProvider>,
+        provider_resolver: Arc<dyn ModelProviderResolver>,
+    ) {
+        let effective_config = Arc::new(effective_config);
+        self.runtime_generation.rcu(|current| RuntimeGeneration {
+            llm: Arc::clone(&llm),
+            effective_config: Arc::clone(&effective_config),
+            extension_generation: current.extension_generation,
+            provider_resolver: Some(Arc::clone(&provider_resolver)),
+        });
     }
 
     pub fn publish_runtime_generation_for_extension(

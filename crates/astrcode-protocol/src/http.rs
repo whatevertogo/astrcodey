@@ -254,8 +254,6 @@ pub struct SlashCommandListResponseDto {
     pub commands: Vec<SlashCommandInfoDto>,
     /// 插件注册的快捷键绑定。
     pub keybindings: Vec<KeybindingDto>,
-    /// 插件注册的状态栏项（含初始值）。
-    pub status_items: Vec<StatusItemDto>,
 }
 
 /// 插件注册的快捷键绑定。
@@ -271,21 +269,6 @@ pub struct KeybindingDto {
     pub arguments: String,
     /// 人类可读描述。
     pub description: String,
-}
-
-/// 状态栏项 DTO。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatusItemDto {
-    /// 唯一标识。
-    pub id: String,
-    /// 显示文本。
-    pub text: String,
-    /// 排序优先级。
-    pub priority: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tooltip: Option<String>,
 }
 
 /// 可执行斜杠命令信息（命令列表与扩展声明共用的全保真视图）。
@@ -623,12 +606,7 @@ pub enum ConversationDeltaDto {
     AgentSessionRemoved {
         child_session_id: String,
     },
-    /// 插件状态栏项更新。
-    StatusItemUpdate {
-        id: String,
-        text: String,
-    },
-    /// 扩展注册表发生变化，客户端应重新拉取命令/快捷键/状态栏快照。
+    /// 扩展注册表发生变化，客户端应重新拉取命令与快捷键快照。
     ExtensionRegistryChanged,
     ToolApprovalRequested {
         approval: ToolApprovalDto,
@@ -805,12 +783,22 @@ pub struct ExtensionDeclarationDto {
     pub commands: Vec<SlashCommandInfoDto>,
     pub dynamic_commands: bool,
     pub keybindings: Vec<KeybindingDto>,
-    pub status_items: Vec<StatusItemDto>,
     pub custom_events: Vec<CustomEventDeclarationDto>,
     pub custom_event_subscriptions: Vec<CustomEventSubscriptionDto>,
     pub http_routes: Vec<ExtensionHttpRouteDto>,
     #[serde(default)]
     pub workbench_views: Vec<WorkbenchViewDto>,
+}
+
+/// 扩展工作台视图建议挂载槽位。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchPlacementDto {
+    PrimaryNav,
+    #[default]
+    Extension,
+    DockTab,
 }
 
 /// 扩展向前端工作台/侧边栏声明的视图入口。
@@ -823,6 +811,8 @@ pub struct WorkbenchViewDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub order: i32,
+    #[serde(default)]
+    pub placement: WorkbenchPlacementDto,
     pub surface: WorkbenchViewSurfaceDto,
 }
 
@@ -1092,6 +1082,26 @@ pub struct ModelOptionsDto {
     pub thinking: Option<ThinkingConfigDto>,
 }
 
+/// 单项模型限制（上下文窗口 / 最大输出）的生效来源。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLimitSourceDto {
+    Explicit,
+    Remote,
+    Default,
+}
+
+impl From<astrcode_core::config::ModelLimitSource> for ModelLimitSourceDto {
+    fn from(source: astrcode_core::config::ModelLimitSource) -> Self {
+        match source {
+            astrcode_core::config::ModelLimitSource::Explicit => Self::Explicit,
+            astrcode_core::config::ModelLimitSource::Remote => Self::Remote,
+            astrcode_core::config::ModelLimitSource::Default => Self::Default,
+        }
+    }
+}
+
 /// Profile 中的模型信息。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1102,6 +1112,12 @@ pub struct ModelDto {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_limit: Option<usize>,
+    /// 当前实际生效的最大输出 token（按显式 > 远端 /models > 全局默认解析）。
+    pub effective_max_tokens: u32,
+    pub max_tokens_source: ModelLimitSourceDto,
+    /// 当前实际生效的上下文窗口上限（按显式 > 远端 /models > 全局默认解析）。
+    pub effective_context_limit: usize,
+    pub context_limit_source: ModelLimitSourceDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_options: Option<ModelOptionsDto>,
     /// 当前模型已解析的 thinking 能力（显式覆盖优先，其次内置查找）。
@@ -1175,6 +1191,10 @@ pub struct RemoteModelDto {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_capability: Option<ThinkingCapabilityDto>,
 }
@@ -1323,7 +1343,6 @@ pub struct ModelTestResponseDto {
     pub message: String,
 }
 
-
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1403,6 +1422,161 @@ pub struct CreateDirectoryRequest {
 pub struct CreateDirectoryResponseDto {
     pub name: String,
     pub path: String,
+}
+
+// ─── Session Workspace API ───────────────────────────────────────────────
+
+/// 工作区文件树节点类型。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTreeEntryKindDto {
+    Directory,
+    File,
+}
+
+/// 工作区文件树单条节点。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTreeEntryDto {
+    pub name: String,
+    pub path: String,
+    pub kind: WorkspaceTreeEntryKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub has_children: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/tree 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTreeResponseDto {
+    pub path: String,
+    pub entries: Vec<WorkspaceTreeEntryDto>,
+    pub truncated: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/file 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileResponseDto {
+    pub path: String,
+    pub content: String,
+    pub etag: String,
+    pub bytes: u64,
+    pub total_lines: usize,
+    pub is_binary: bool,
+    pub truncated: bool,
+}
+
+/// PUT /api/sessions/{id}/workspace/file 请求。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteWorkspaceFileRequest {
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_etag: Option<String>,
+}
+
+/// PUT /api/sessions/{id}/workspace/file 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteWorkspaceFileResponseDto {
+    pub path: String,
+    pub etag: String,
+    pub bytes: u64,
+    pub total_lines: usize,
+}
+
+/// 工作区文件模糊搜索命中项。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchItemDto {
+    pub path: String,
+    pub name: String,
+}
+
+/// GET /api/sessions/{id}/workspace/search 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchResponseDto {
+    pub items: Vec<WorkspaceSearchItemDto>,
+    pub truncated: bool,
+}
+
+/// 工作区变更列表数据来源。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceChangeSourceDto {
+    Git,
+    Session,
+}
+
+/// 单个变更文件的状态。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceChangeStatusDto {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+/// 工作区变更文件摘要。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileChangeDto {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: WorkspaceChangeStatusDto,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/changes 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChangesResponseDto {
+    pub source: WorkspaceChangeSourceDto,
+    pub files: Vec<WorkspaceFileChangeDto>,
+    pub total_insertions: usize,
+    pub total_deletions: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// GET /api/sessions/{id}/workspace/diff 响应。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileDiffResponseDto {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: WorkspaceChangeStatusDto,
+    pub source: WorkspaceChangeSourceDto,
+    pub original_content: String,
+    pub modified_content: String,
+    pub unified_diff: String,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+    pub truncated: bool,
 }
 
 #[cfg(test)]

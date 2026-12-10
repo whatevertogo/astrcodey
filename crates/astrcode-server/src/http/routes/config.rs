@@ -4,7 +4,7 @@ use astrcode_core::{
     config::{
         Config, ModelConfig, ModelOptionsConfig, Profile, ProviderAuthScheme, ProviderCapabilities,
         ProviderSpec, ProviderWireFormat, builtin_provider_catalog,
-        default_supports_prompt_cache_key, profile_has_resolvable_api_key,
+        default_supports_prompt_cache_key, profile_has_resolvable_api_key, resolve_model_limits,
         resolve_thinking_capability,
     },
     llm::thinking::{ThinkingCapability, ThinkingConfig, ThinkingWireMapping, validate_thinking},
@@ -33,15 +33,9 @@ use super::{
 use crate::bootstrap::{self, BootstrapOptions};
 
 pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Response {
-    let (raw, effective) = state.app.runtime().config_manager().config_snapshot().await;
-    let config_path = state
-        .app
-        .runtime()
-        .config_manager()
-        .config_store()
-        .path()
-        .display()
-        .to_string();
+    let config_manager = state.app.runtime().config_manager();
+    let (raw, effective) = config_manager.config_snapshot().await;
+    let config_path = config_manager.config_store().path().display().to_string();
     let profiles: Vec<ProfileDto> = raw
         .profiles
         .iter()
@@ -64,19 +58,27 @@ pub(in crate::http) async fn get_config(State(state): State<HttpState>) -> Respo
             models: p
                 .models
                 .iter()
-                .map(|m| ModelDto {
-                    id: m.id.clone(),
-                    max_tokens: m.max_tokens,
-                    context_limit: m.context_limit,
-                    model_options: m.model_options.as_ref().map(|o| ModelOptionsDto {
-                        thinking: o.thinking.clone().map(Into::into),
-                    }),
-                    thinking_capability: {
-                        let cap = m.thinking_capability.clone().or_else(|| {
-                            resolve_thinking_capability(&p.provider_kind, p.wire_format, &m.id)
-                        });
-                        cap.map(Into::into)
-                    },
+                .map(|m| {
+                    let resolved_limits =
+                        resolve_model_limits(m, config_manager.remote_limits_for(&p.name, &m.id));
+                    ModelDto {
+                        id: m.id.clone(),
+                        max_tokens: m.max_tokens,
+                        context_limit: m.context_limit,
+                        effective_max_tokens: resolved_limits.max_tokens,
+                        max_tokens_source: resolved_limits.max_tokens_source.into(),
+                        effective_context_limit: resolved_limits.context_limit,
+                        context_limit_source: resolved_limits.context_limit_source.into(),
+                        model_options: m.model_options.as_ref().map(|o| ModelOptionsDto {
+                            thinking: o.thinking.clone().map(Into::into),
+                        }),
+                        thinking_capability: {
+                            let cap = m.thinking_capability.clone().or_else(|| {
+                                resolve_thinking_capability(&p.provider_kind, p.wire_format, &m.id)
+                            });
+                            cap.map(Into::into)
+                        },
+                    }
                 })
                 .collect(),
         })
@@ -694,6 +696,12 @@ pub(in crate::http) async fn upsert_profile_route(
         Err(error) => return error.into_response(),
     };
 
+    state
+        .app
+        .runtime()
+        .config_manager()
+        .refresh_unprobed_remote_model_limits();
+
     Json(UpsertProfileResponseDto {
         success: true,
         profile_name,
@@ -732,6 +740,8 @@ pub(in crate::http) async fn fetch_profile_models(
                     id: m.id,
                     display_name: m.display_name,
                     owned_by: m.owned_by,
+                    context_limit: m.context_limit,
+                    max_tokens: m.max_tokens,
                 })
                 .collect();
             Json(FetchProfileModelsResponseDto {

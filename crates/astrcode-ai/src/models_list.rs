@@ -28,6 +28,10 @@ pub struct RemoteModelInfo {
     pub id: String,
     pub display_name: Option<String>,
     pub owned_by: Option<String>,
+    /// 上游 `/models` 声明的输入/上下文窗口上限（tokens）。
+    pub context_limit: Option<usize>,
+    /// 上游 `/models` 声明的单次最大输出 token 上限。
+    pub max_tokens: Option<u32>,
 }
 
 /// 根据 `wire_format` 和 `base_url` 推导远端 `/models` 请求 URL。
@@ -131,6 +135,8 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
                         id: trimmed.to_string(),
                         display_name: None,
                         owned_by: None,
+                        context_limit: None,
+                        max_tokens: None,
                     });
             }
             continue;
@@ -169,16 +175,111 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
             .filter(|v| !v.is_empty())
             .map(str::to_string);
 
+        let context_limit = extract_context_limit(obj);
+        let max_tokens = extract_max_output_tokens(obj);
+
         deduped
             .entry(normalized_id.to_string())
             .or_insert_with(|| RemoteModelInfo {
                 id: normalized_id.to_string(),
                 display_name,
                 owned_by,
+                context_limit,
+                max_tokens,
             });
     }
 
     deduped.into_values().collect()
+}
+
+fn positive_usize(value: Option<&serde_json::Value>) -> Option<usize> {
+    let raw = value?.as_u64()?;
+    if raw == 0 {
+        return None;
+    }
+    usize::try_from(raw).ok()
+}
+
+fn first_positive_usize(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<usize> {
+    keys.iter().find_map(|key| positive_usize(obj.get(*key)))
+}
+
+fn nested_positive_usize(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    containers: &[&str],
+    keys: &[&str],
+) -> Option<usize> {
+    containers.iter().find_map(|container| {
+        let nested = obj.get(*container)?.as_object()?;
+        first_positive_usize(nested, keys)
+    })
+}
+
+fn extract_context_limit(obj: &serde_json::Map<String, serde_json::Value>) -> Option<usize> {
+    // 兼容 Anthropic (`max_input_tokens`)、Gemini (`inputTokenLimit`)、DeepSeek
+    // (`context_window`)、 OpenRouter (`context_length` / `top_provider.context_length`)、vLLM
+    // (`max_model_len`) 及常见网关格式。
+    first_positive_usize(
+        obj,
+        &[
+            "max_input_tokens",
+            "maxInputTokens",
+            "input_token_limit",
+            "inputTokenLimit",
+            "context_length",
+            "contextLength",
+            "context_window",
+            "contextWindow",
+            "context_limit",
+            "contextLimit",
+            "max_context_length",
+            "maxContextLength",
+            "max_model_len",
+            "maxModelLen",
+        ],
+    )
+    .or_else(|| {
+        nested_positive_usize(
+            obj,
+            &["limit", "limits"],
+            &["input", "context", "context_length", "context_window"],
+        )
+    })
+    .or_else(|| nested_positive_usize(obj, &["top_provider"], &["context_length"]))
+}
+
+fn extract_max_output_tokens(obj: &serde_json::Map<String, serde_json::Value>) -> Option<u32> {
+    let raw = first_positive_usize(
+        obj,
+        &[
+            "max_output_tokens",
+            "maxOutputTokens",
+            "max_completion_tokens",
+            "maxCompletionTokens",
+            "output_token_limit",
+            "outputTokenLimit",
+            "max_tokens",
+            "maxTokens",
+        ],
+    )
+    .or_else(|| {
+        nested_positive_usize(
+            obj,
+            &["limit", "limits"],
+            &["output", "max_output_tokens", "max_tokens"],
+        )
+    })
+    .or_else(|| {
+        nested_positive_usize(
+            obj,
+            &["top_provider"],
+            &["max_completion_tokens", "max_output_tokens"],
+        )
+    })?;
+    u32::try_from(raw).ok()
 }
 
 #[cfg(test)]
@@ -267,7 +368,12 @@ mod tests {
             "data": [
                 { "id": "gpt-4.1", "owned_by": "openai" },
                 { "id": "gpt-4.1", "owned_by": "duplicate" },
-                { "id": "deepseek-chat", "owned_by": "deepseek" }
+                {
+                    "id": "deepseek-chat",
+                    "owned_by": "deepseek",
+                    "context_window": 128000,
+                    "max_output_tokens": 8192
+                }
             ]
         });
         assert_eq!(
@@ -277,19 +383,43 @@ mod tests {
                     id: "deepseek-chat".to_string(),
                     display_name: None,
                     owned_by: Some("deepseek".to_string()),
+                    context_limit: Some(128_000),
+                    max_tokens: Some(8192),
                 },
                 RemoteModelInfo {
                     id: "gpt-4.1".to_string(),
                     display_name: None,
                     owned_by: Some("openai".to_string()),
+                    context_limit: None,
+                    max_tokens: None,
                 },
             ]
         );
 
         let wrapped = serde_json::json!({
             "models": [
-                { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6" },
-                { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro" }
+                {
+                    "id": "claude-sonnet-4-6",
+                    "display_name": "Claude Sonnet 4.6",
+                    "max_input_tokens": 200000,
+                    "max_tokens": 64000
+                },
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "displayName": "Gemini 2.5 Pro",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536
+                },
+                {
+                    "id": "openrouter/demo",
+                    "context_length": 256000,
+                    "top_provider": { "max_completion_tokens": 32768 }
+                },
+                {
+                    "id": "local-vllm",
+                    "max_model_len": 131072,
+                    "limit": { "output": 16384 }
+                }
             ]
         });
         assert_eq!(
@@ -299,11 +429,29 @@ mod tests {
                     id: "claude-sonnet-4-6".to_string(),
                     display_name: Some("Claude Sonnet 4.6".to_string()),
                     owned_by: None,
+                    context_limit: Some(200_000),
+                    max_tokens: Some(64_000),
                 },
                 RemoteModelInfo {
                     id: "gemini-2.5-pro".to_string(),
                     display_name: Some("Gemini 2.5 Pro".to_string()),
                     owned_by: None,
+                    context_limit: Some(1_048_576),
+                    max_tokens: Some(65_536),
+                },
+                RemoteModelInfo {
+                    id: "local-vllm".to_string(),
+                    display_name: None,
+                    owned_by: None,
+                    context_limit: Some(131_072),
+                    max_tokens: Some(16_384),
+                },
+                RemoteModelInfo {
+                    id: "openrouter/demo".to_string(),
+                    display_name: None,
+                    owned_by: None,
+                    context_limit: Some(256_000),
+                    max_tokens: Some(32_768),
                 },
             ]
         );

@@ -236,7 +236,6 @@ impl ExtensionView {
         let commands = self.resolve_commands_for_typed(working_dir).await;
         let ui = ExtensionUiContributions {
             keybindings: self.index.keybindings.clone(),
-            status_items: self.index.status_items.clone(),
         };
         ResolvedCommandSurface { commands, ui }
     }

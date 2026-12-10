@@ -8,8 +8,8 @@ use std::{
 
 use astrcode_core::{
     hostpaths::{
-        has_sensitive_path_component, is_sensitive_path_component,
-        pattern_explicitly_targets_sensitive_path,
+        has_sensitive_path_component, is_sensitive_path_component, open_file_no_follow,
+        pattern_explicitly_targets_sensitive_path, read_bounded_file,
     },
     tool::{FileObservation, FileObservationStore, access::ResourceAccess},
 };
@@ -377,9 +377,7 @@ fn read_paginated_text(
     line_limit: Option<usize>,
     max_output_bytes: usize,
 ) -> Result<Option<PaginatedText>, ErrorPayload> {
-    let mut options = no_follow_options();
-    options.read(true);
-    let mut file = options.open(path).map_err(io_error)?;
+    let mut file = open_file_no_follow(path).map_err(io_error)?;
     let mut buffer = [0_u8; 64 * 1024];
     let mut utf8_tail = Vec::new();
     let mut collector = PaginatedLineCollector::new(requested_offset, line_limit, max_output_bytes);
@@ -1889,29 +1887,6 @@ fn searchable_files_with_limit(
     }
     files.sort();
     Ok(SearchableFiles { files, truncated })
-}
-
-fn read_bounded_file(path: &Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut options = no_follow_options();
-    options.read(true);
-    let file = options.open(path)?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() <= max_bytes).then_some(bytes))
-}
-
-#[cfg(unix)]
-fn no_follow_options() -> std::fs::OpenOptions {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.custom_flags(libc::O_NOFOLLOW);
-    options
-}
-
-#[cfg(not(unix))]
-fn no_follow_options() -> std::fs::OpenOptions {
-    std::fs::OpenOptions::new()
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> (String, bool) {

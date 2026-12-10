@@ -846,13 +846,6 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &
             ));
         }
 
-        for val in state.status_items.values() {
-            spans.push(Span::styled(" │ ", palette.subtle().bg(palette.surface_bg)));
-            spans.push(Span::styled(
-                truncate_to_width(val, 24),
-                palette.muted().bg(palette.surface_bg),
-            ));
-        }
         spans
     };
 

@@ -6,6 +6,28 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
 const FORCE_KILL_WAIT: Duration = Duration::from_secs(2);
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct CreateNoWindow;
+
+#[cfg(windows)]
+impl process_wrap::tokio::CommandWrapper for CreateNoWindow {
+    fn pre_spawn(
+        &mut self,
+        command: &mut Command,
+        _core: &process_wrap::tokio::CommandWrap,
+    ) -> io::Result<()> {
+        // Must wrap after `JobObject`: `JobObject::pre_spawn` sets `CREATE_SUSPENDED` via
+        // `Command::creation_flags` (which overwrites prior flags), so re-applying both preserves
+        // job attachment while suppressing console window popups under `windows_subsystem =
+        // "windows"`.
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        Ok(())
+    }
+}
+
 /// A command configured so its child process tree remains owned by the host.
 pub(crate) struct SupervisedCommand {
     #[cfg(windows)]
@@ -27,7 +49,7 @@ impl SupervisedCommand {
             use process_wrap::tokio::{JobObject, KillOnDrop};
 
             let mut inner = process_wrap::tokio::CommandWrap::from(command);
-            inner.wrap(KillOnDrop).wrap(JobObject);
+            inner.wrap(KillOnDrop).wrap(JobObject).wrap(CreateNoWindow);
             Self { inner }
         }
 

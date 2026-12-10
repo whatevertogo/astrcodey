@@ -23,8 +23,6 @@ function deltaTextChars(delta: ConversationDelta): number {
       return delta.delta.length
     case 'toolCallSettled':
       return delta.text.length
-    case 'statusItemUpdate':
-      return delta.text.length
     default:
       return 0
   }

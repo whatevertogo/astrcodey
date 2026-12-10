@@ -38,6 +38,5 @@ pub use types::{
     ContinueAfterStopOptions, ContinueAfterStopRegistration, ExchangeSummary, ExtensionError,
     HookMode, LlmErrorSummary, PromptContributions, ProviderContributionId,
     ProviderRequestErrorOptions, ProviderRequestErrorRegistration, ProviderRequestId,
-    StatusItemUpdatePayload, ToolHookRegistration, ToolHookTarget, ToolUseRegistration,
-    UserMessageEnvelopeRegistration,
+    ToolHookRegistration, ToolHookTarget, ToolUseRegistration, UserMessageEnvelopeRegistration,
 };

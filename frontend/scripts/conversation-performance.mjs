@@ -42,8 +42,6 @@ function makeBaseState() {
     phase: 'streaming',
     compactSubmitting: false,
     agentSessions: [],
-    statusItems: {},
-    statusItemRevisions: {},
     transientHint: null,
   }
 }

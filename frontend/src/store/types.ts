@@ -42,6 +42,9 @@ export interface AppState {
   workingDir: string | null
 
   blocks: ConversationBlock[]
+  /** 工具调用进入终态时 O(1) 递增，供工作区/扩展面板订阅而不每帧扫描 blocks。 */
+  settledToolCount: number
+  settledMutationCount: number
   /** Live preview block id -> owning turn id. Durable blocks never appear here. */
   transientBlockOwners: Record<string, string>
   control: ConversationControlState | null
@@ -58,8 +61,6 @@ export interface AppState {
   sessionStreamError: string | null
   modelRefreshKey: number
   agentSessions: AgentSessionLink[]
-  statusItems: Record<string, string>
-  statusItemRevisions: Record<string, number>
   keybindings: KeybindingInfo[]
   slashCommands: SlashCommandInfo[]
   extensions: ExtensionStateView[]

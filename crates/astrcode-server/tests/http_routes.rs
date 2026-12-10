@@ -18,9 +18,9 @@ use astrcode_extension_sdk::{
     builder::manifest,
     extension::{
         CustomEventContext, CustomEventDisposition, CustomEventHandler, CustomEventSubscription,
-        ExtensionCapability, ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod,
-        ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest, HttpContext,
-        MAX_EXTENSION_HTTP_BODY_BYTES, Registrar,
+        ExtensionCall, ExtensionCapability, ExtensionError, ExtensionHttpHandler,
+        ExtensionHttpMethod, ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest,
+        HttpContext, MAX_EXTENSION_HTTP_BODY_BYTES, Registrar,
     },
 };
 use astrcode_extensions::{Extension, testing::extension_runner_with_extensions};
@@ -34,6 +34,8 @@ use astrcode_protocol::{
         ListDirectoriesResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
         RemoveProfileResponseDto, SessionListResponseDto, SessionModelResponseDto,
         SlashCommandListResponseDto, ToolSelectionDto, UpsertProfileResponseDto,
+        WorkspaceChangesResponseDto, WorkspaceFileDiffResponseDto, WorkspaceFileResponseDto,
+        WorkspaceSearchResponseDto, WorkspaceTreeResponseDto, WriteWorkspaceFileResponseDto,
     },
     wire::{ProviderAuthSchemeDto, ProviderWireFormatDto},
 };
@@ -3506,10 +3508,10 @@ async fn command_routes_list_invoke_and_complete() {
     let response: CommandInvokeResponse =
         serde_json::from_slice(&body_bytes(http_response).await).unwrap();
     match response {
-        CommandInvokeResponse::Display { content, .. } => {
-            assert!(content.contains("plan") || content.contains("Switched"));
+        CommandInvokeResponse::Handled { message, .. } => {
+            assert!(message.is_empty());
         },
-        other => panic!("expected display mode toggle, got {other:?}"),
+        other => panic!("expected silent handled mode toggle, got {other:?}"),
     }
 
     let complete_response = post_json(
@@ -4851,14 +4853,35 @@ async fn acp_websocket_supports_capabilities_list_load_resume_mode_and_delete() 
     .await;
     assert_eq!(bad_mode_msg["error"]["code"], -32602);
 
-    // Slash command through session/prompt executes directly without starting an LLM turn
+    // Slash command through session/prompt executes directly without starting an LLM turn:
+    // `/mode` updates session mode silently without spamming transcript messages, while
+    // display commands such as `/goal` stream an `agent_message_chunk`.
+    let (mode_prompt_msg, mode_notifs) = call_ws_jsonrpc(
+        &mut ws,
+        60,
+        "session/prompt",
+        PromptRequest::new(
+            created.session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new("/mode code"))],
+        ),
+    )
+    .await;
+    let mode_resp: PromptResponse =
+        serde_json::from_value(mode_prompt_msg["result"].clone()).unwrap();
+    assert_eq!(mode_resp.stop_reason, StopReason::EndTurn);
+    assert!(
+        !mode_notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+    );
+
     let (cmd_prompt_msg, cmd_notifs) = call_ws_jsonrpc(
         &mut ws,
         61,
         "session/prompt",
         PromptRequest::new(
             created.session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new("/mode code"))],
+            vec![ContentBlock::Text(TextContent::new("/goal"))],
         ),
     )
     .await;
@@ -5028,4 +5051,395 @@ async fn acp_websocket_cancels_in_flight_prompt_without_blocking_dispatch_loop()
 
     server_app.shutdown().await;
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn workspace_routes_enforce_sandbox_optimistic_lock_and_diff() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn answer() -> u32 {\n    41\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "SECRET=do-not-expose\n").unwrap();
+
+    // Initialize a local git repo so `/changes` and `/diff` exercise the Git path over HTTP.
+    let git_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success());
+    if git_ok {
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@astrcode.local"])
+            .current_dir(root)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "AstrCode Test"])
+            .current_dir(root)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["add", "src/lib.rs"])
+            .current_dir(root)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(root)
+            .status();
+    }
+
+    let runtime = runtime(Arc::new(immediate_llm())).await;
+    let app = router(Arc::clone(&runtime));
+    let created = post_json_owned(
+        app.clone(),
+        "/api/sessions",
+        serde_json::json!({ "workingDir": root.to_string_lossy() }).to_string(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
+        .unwrap()
+        .session_id;
+
+    // 1. Tree listing excludes sensitive files such as `.env`.
+    let tree_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/workspace/tree?depth=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tree_res.status(), StatusCode::OK);
+    let tree: WorkspaceTreeResponseDto =
+        serde_json::from_slice(&body_bytes(tree_res).await).unwrap();
+    assert!(tree.entries.iter().any(|entry| entry.path == "src"));
+    assert!(!tree.entries.iter().any(|entry| entry.name == ".env"));
+
+    // 2. Direct read of `.env` and path traversal are rejected.
+    let env_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/sessions/{session_id}/workspace/file?path=.env"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_res.status(), StatusCode::FORBIDDEN);
+
+    let traversal_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/sessions/{session_id}/workspace/file?path=../secret.txt"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traversal_res.status(), StatusCode::FORBIDDEN);
+
+    let empty_path_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/workspace/file?path="))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_path_res.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Search finds `src/lib.rs` and never leaks `.env`.
+    let search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/workspace/search?q=lib"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_res.status(), StatusCode::OK);
+    let search: WorkspaceSearchResponseDto =
+        serde_json::from_slice(&body_bytes(search_res).await).unwrap();
+    assert!(search.items.iter().any(|item| item.path == "src/lib.rs"));
+    assert!(!search.items.iter().any(|item| item.path == ".env"));
+
+    // 3b. Empty search query returns workspace files without leaking `.env`.
+    let empty_search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{session_id}/workspace/search?q="))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_search_res.status(), StatusCode::OK);
+    let empty_search: WorkspaceSearchResponseDto =
+        serde_json::from_slice(&body_bytes(empty_search_res).await).unwrap();
+    assert!(
+        empty_search
+            .items
+            .iter()
+            .any(|item| item.path == "src/lib.rs")
+    );
+    assert!(!empty_search.items.iter().any(|item| item.path == ".env"));
+
+    // 3c. Files larger than 2 MiB are returned truncated with bounded payload.
+    let huge_content = "x".repeat(2 * 1024 * 1024 + 512);
+    fs::write(root.join("huge.txt"), &huge_content).unwrap();
+    let huge_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/sessions/{session_id}/workspace/file?path=huge.txt"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge_res.status(), StatusCode::OK);
+    let huge_body = to_bytes(huge_res.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let huge_file: WorkspaceFileResponseDto = serde_json::from_slice(&huge_body).unwrap();
+    assert!(huge_file.truncated);
+    assert_eq!(huge_file.content.len(), 2 * 1024 * 1024);
+    assert_eq!(huge_file.bytes, huge_content.len() as u64);
+    assert!(huge_file.etag.is_empty());
+    fs::remove_file(root.join("huge.txt")).unwrap();
+
+    // 4. Read `src/lib.rs`, verify stale-etag conflict returns 409 with currentEtag, then save with
+    //    valid etag.
+    let read_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/sessions/{session_id}/workspace/file?path=src/lib.rs"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_res.status(), StatusCode::OK);
+    let initial_file: WorkspaceFileResponseDto =
+        serde_json::from_slice(&body_bytes(read_res).await).unwrap();
+    assert_eq!(initial_file.total_lines, 3);
+
+    let conflict_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/sessions/{session_id}/workspace/file"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": "src/lib.rs",
+                        "content": "pub fn answer() -> u32 {\n    42\n}\n",
+                        "expectedEtag": "stale-etag"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+    let conflict_json: serde_json::Value =
+        serde_json::from_slice(&body_bytes(conflict_res).await).unwrap();
+    assert_eq!(conflict_json["code"], "workspace_etag_conflict");
+    assert_eq!(conflict_json["currentEtag"], initial_file.etag);
+
+    let save_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/sessions/{session_id}/workspace/file"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": "src/lib.rs",
+                        "content": "pub fn answer() -> u32 {\n    42\n}\n",
+                        "expectedEtag": initial_file.etag
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_res.status(), StatusCode::OK);
+    let saved: WriteWorkspaceFileResponseDto =
+        serde_json::from_slice(&body_bytes(save_res).await).unwrap();
+    assert_ne!(saved.etag, initial_file.etag);
+
+    // 5. Verify `/changes` and `/diff` reflect the edit when git is available.
+    if git_ok {
+        let changes_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/sessions/{session_id}/workspace/changes"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changes_res.status(), StatusCode::OK);
+        let changes: WorkspaceChangesResponseDto =
+            serde_json::from_slice(&body_bytes(changes_res).await).unwrap();
+        assert!(changes.files.iter().any(|f| f.path == "src/lib.rs"));
+
+        let diff_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/sessions/{session_id}/workspace/diff?path=src/lib.rs"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff_res.status(), StatusCode::OK);
+        let diff: WorkspaceFileDiffResponseDto =
+            serde_json::from_slice(&body_bytes(diff_res).await).unwrap();
+        assert_eq!(diff.path, "src/lib.rs");
+        assert!(diff.original_content.contains("41"));
+        assert!(diff.modified_content.contains("42"));
+    }
+}
+
+#[tokio::test]
+async fn authenticated_extension_http_binds_optional_session_scope() {
+    struct SessionProbeExtension;
+    struct SessionProbeHandler;
+
+    #[async_trait::async_trait]
+    impl ExtensionHttpHandler for SessionProbeHandler {
+        async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
+            Ok(ExtensionHttpResponse::json(
+                200,
+                serde_json::json!({
+                    "hasSessionScope": ctx.host().session_state().is_ok(),
+                    "hasSessionDataDir": ctx.paths().session_data_dir().is_ok(),
+                }),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for SessionProbeExtension {
+        fn manifest(&self) -> ExtensionManifest {
+            manifest("session-probe-http")
+                .version("test")
+                .description("Session-scoped HTTP probe extension")
+                .capability(ExtensionCapability::AuthenticatedHttp)
+                .build()
+        }
+
+        fn register(&self, registrar: &mut Registrar) {
+            registrar.http_route(
+                ExtensionHttpRoute::authenticated(ExtensionHttpMethod::Get, "/probe"),
+                Arc::new(SessionProbeHandler),
+            );
+        }
+    }
+
+    let runtime = runtime_with_extensions(
+        Arc::new(immediate_llm()),
+        vec![Arc::new(SessionProbeExtension)],
+    )
+    .await;
+    let app = router(Arc::clone(&runtime));
+    let temp = tempfile::tempdir().unwrap();
+    let created = post_json_owned(
+        app.clone(),
+        "/api/sessions",
+        serde_json::json!({ "workingDir": temp.path().to_string_lossy() }).to_string(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let session_id = serde_json::from_slice::<CreateSessionResponseDto>(&body_bytes(created).await)
+        .unwrap()
+        .session_id;
+
+    // 1. Valid sessionId query binds session context onto HttpContext.
+    let bound = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/extensions/session-probe-http/probe?sessionId={session_id}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), StatusCode::OK);
+    let bound_body: serde_json::Value = serde_json::from_slice(&body_bytes(bound).await).unwrap();
+    assert_eq!(bound_body["hasSessionScope"], true);
+
+    // 2. Unknown sessionId is rejected with 404 before invoking the extension handler.
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/session-probe-http/probe?sessionId=does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 3. Omitting sessionId continues to invoke the handler unscoped.
+    let unscoped = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/extensions/session-probe-http/probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unscoped.status(), StatusCode::OK);
+    let unscoped_body: serde_json::Value =
+        serde_json::from_slice(&body_bytes(unscoped).await).unwrap();
+    assert_eq!(unscoped_body["hasSessionScope"], false);
 }

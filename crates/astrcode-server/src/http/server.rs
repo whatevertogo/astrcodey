@@ -24,6 +24,7 @@ use super::{
     },
     routes::{
         acp, config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
+        workspace,
     },
     stream,
 };
@@ -164,6 +165,30 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route("/api/sessions/{id}/abort", post(sessions::abort_session))
         .route("/api/sessions/{id}/fork", post(sessions::fork_session))
         .route("/api/sessions/{id}", delete(sessions::delete_session))
+        .route(
+            "/api/sessions/{id}/workspace/tree",
+            get(workspace::list_tree),
+        )
+        .route(
+            "/api/sessions/{id}/workspace/file",
+            get(workspace::read_file)
+                .put(workspace::write_file)
+                .layer(DefaultBodyLimit::max(
+                    astrcode_runtime::workspace::MAX_WORKSPACE_WRITE_BYTES + 64 * 1024,
+                )),
+        )
+        .route(
+            "/api/sessions/{id}/workspace/search",
+            get(workspace::search_files),
+        )
+        .route(
+            "/api/sessions/{id}/workspace/changes",
+            get(workspace::list_changes),
+        )
+        .route(
+            "/api/sessions/{id}/workspace/diff",
+            get(workspace::file_diff),
+        )
         .route("/api/projects", delete(sessions::delete_project))
         .route(
             "/api/fs/directories",

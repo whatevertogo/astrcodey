@@ -29,6 +29,7 @@ pub(super) struct ExtensionGenerationEntry {
     pub(super) capabilities: Arc<[ExtensionCapability]>,
     pub(super) service_permissions: std::collections::BTreeSet<ServiceKey>,
     pub(super) custom_event_declarations: Vec<CustomEventDeclaration>,
+    pub(super) workbench_view_ids: std::collections::BTreeSet<String>,
     pub(super) tasks: ExtensionTasks,
     pub(super) admission: ExtensionAdmission,
 }
@@ -83,7 +84,6 @@ pub(super) struct HandlerIndex {
     pub(super) static_commands: Vec<StaticCommandEntry>,
     pub(super) command_discoveries: Vec<SimpleExtensionHandler<dyn CommandDiscoveryHandler>>,
     pub(super) keybindings: Vec<Keybinding>,
-    pub(super) status_items: Vec<StatusItem>,
     pub(super) http_routes: Vec<HttpRouteEntry>,
     pub(super) workbench_assets: HashMap<(String, String), WorkbenchAsset>,
     pub(super) extensions: HashMap<String, Arc<ExtensionGenerationEntry>>,
@@ -115,7 +115,6 @@ pub(super) fn build_handler_index<'a>(
     let mut static_commands = Vec::new();
     let mut command_discoveries = Vec::new();
     let mut keybindings = Vec::new();
-    let mut status_items = Vec::new();
     let mut http_routes = Vec::new();
     let mut workbench_assets = HashMap::new();
     let mut indexed_extensions = HashMap::new();
@@ -135,6 +134,11 @@ pub(super) fn build_handler_index<'a>(
             capabilities: Arc::from(manifest.capabilities()),
             service_permissions: manifest.author.effective_service_permissions(),
             custom_event_declarations: registrations.custom_event_declarations().to_vec(),
+            workbench_view_ids: registrations
+                .workbench_views()
+                .iter()
+                .map(|view| view.id.clone())
+                .collect(),
             tasks: hosted.tasks.clone(),
             admission: hosted.supervisor.admission(),
         });
@@ -268,7 +272,6 @@ pub(super) fn build_handler_index<'a>(
             command_discoveries.push((extension_id.clone(), Arc::clone(discovery)));
         }
         keybindings.extend_from_slice(registrations.keybindings());
-        status_items.extend_from_slice(registrations.status_items());
         http_routes.extend(
             registrations
                 .http_routes()
@@ -307,7 +310,6 @@ pub(super) fn build_handler_index<'a>(
         static_commands,
         command_discoveries,
         keybindings,
-        status_items,
         http_routes,
         workbench_assets,
         extensions: indexed_extensions,

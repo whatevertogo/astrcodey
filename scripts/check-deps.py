@@ -48,6 +48,7 @@ LAYERS: dict[str, int] = {
     "astrcode-extension-worker": 4,
     "astrcode-builtin-extensions": 4,
     "astrcode-extension-ask-user": 4,
+    "astrcode-extension-future-tasks": 4,
     "astrcode-extension-coding": 4,
     "astrcode-extension-lsp": 4,
     "astrcode-extension-mcp": 4,
@@ -122,6 +123,7 @@ CONCRETE_EXTENSION_CRATES: frozenset[str] = frozenset(
     {
         "astrcode-builtin-extensions",
         "astrcode-extension-ask-user",
+        "astrcode-extension-future-tasks",
         "astrcode-extension-channels",
         "astrcode-extension-coding",
         "astrcode-extension-lsp",

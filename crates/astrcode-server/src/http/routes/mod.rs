@@ -15,6 +15,7 @@ pub(in crate::http) mod lifecycle;
 pub(in crate::http) mod models;
 pub(in crate::http) mod sessions;
 pub(in crate::http) mod ui_kit;
+pub(in crate::http) mod workspace;
 
 pub(in crate::http) struct ConfigRequestError {
     pub(in crate::http) code: &'static str,

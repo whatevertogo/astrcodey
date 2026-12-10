@@ -4,4 +4,4 @@ import type { ThinkingCapabilityDto } from "./ThinkingCapabilityDto";
 /**
  * 从上游 `/models` 拉取的单个可用模型。
  */
-export type RemoteModelDto = { id: string, displayName?: string | null, ownedBy?: string | null, thinkingCapability?: ThinkingCapabilityDto | null, };
+export type RemoteModelDto = { id: string, displayName?: string | null, ownedBy?: string | null, contextLimit?: number | null, maxTokens?: number | null, thinkingCapability?: ThinkingCapabilityDto | null, };

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use astrcode_runtime::{RuntimeApp, RuntimeEventBus, ServerRuntime, SessionCommandService};
+use astrcode_runtime::{
+    RuntimeApp, RuntimeEventBus, ServerRuntime, SessionCommandService, WorkspaceService,
+};
 
 /// Fully initialized server application shared by HTTP/SSE and ACP gateways.
 ///
@@ -32,6 +34,10 @@ impl ServerApp {
 
     pub(crate) fn session_commands(&self) -> &SessionCommandService {
         self.runtime_app.session_commands()
+    }
+
+    pub(crate) fn workspace(&self) -> &WorkspaceService {
+        self.runtime_app.workspace()
     }
 
     pub(crate) fn request_shutdown(&self) {

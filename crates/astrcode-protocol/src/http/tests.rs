@@ -68,7 +68,7 @@ fn conversation_reducer_fixture_matches_wire_contract() {
         serde_json::from_str(fixture).expect("reducer fixture should deserialize");
 
     assert_eq!(fixture.initial_blocks.len(), 2);
-    assert_eq!(fixture.envelopes.len(), 13);
+    assert_eq!(fixture.envelopes.len(), 12);
     assert_eq!(
         fixture
             .envelopes

@@ -8,6 +8,9 @@ import {
   ghostIconButton,
 } from '../../lib/styles'
 import { cn } from '../../lib/utils'
+import { parseWorkspaceFileRef } from '../../lib/workspacePaths'
+import { useAppStore } from '../../store/conversation'
+import { FileChip } from '../ui/FileChip'
 
 function CopyButton({ code }: { code: string }) {
   const [copied, setCopied] = useState(false)
@@ -112,8 +115,26 @@ function ExternalLink({
   children,
   ...rest
 }: React.ComponentPropsWithoutRef<'a'>) {
+  const workingDir = useAppStore((s) => s.workingDir)
   if (!href) return <span>{children}</span>
   const isExternal = /^https?:\/\//i.test(href)
+  if (!isExternal) {
+    const fileRef = parseWorkspaceFileRef(href, workingDir)
+    if (fileRef) {
+      const textLabel =
+        typeof children === 'string' && children.trim()
+          ? children.trim()
+          : undefined
+      return (
+        <FileChip
+          path={fileRef.relativePath}
+          label={textLabel}
+          lineStart={fileRef.lineStart}
+          lineEnd={fileRef.lineEnd}
+        />
+      )
+    }
+  }
   return (
     <a
       href={href}

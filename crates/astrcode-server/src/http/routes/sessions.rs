@@ -51,9 +51,7 @@ use super::super::{
     },
     session_read_error_response,
 };
-use crate::protocol_mapping::{
-    keybinding_to_dto, session_command_entry_to_dto, status_item_to_dto,
-};
+use crate::protocol_mapping::{keybinding_to_dto, session_command_entry_to_dto};
 
 const MAX_SESSION_LIST_LIMIT: usize = 500;
 
@@ -707,11 +705,6 @@ pub(in crate::http) async fn list_commands(
                 .into_iter()
                 .map(keybinding_to_dto)
                 .collect();
-            let status_items = command_list
-                .status_items
-                .into_iter()
-                .map(status_item_to_dto)
-                .collect();
             Json(SlashCommandListResponseDto {
                 commands: command_list
                     .commands
@@ -719,7 +712,6 @@ pub(in crate::http) async fn list_commands(
                     .map(session_command_entry_to_dto)
                     .collect(),
                 keybindings,
-                status_items,
             })
             .into_response()
         },

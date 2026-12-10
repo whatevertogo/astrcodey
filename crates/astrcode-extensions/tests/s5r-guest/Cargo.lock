@@ -10,6 +10,7 @@ dependencies = [
  "async-trait",
  "base64",
  "jiff",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",

@@ -8,7 +8,7 @@ import type {
   RemoteModelDto,
 } from '../../../services/types'
 import { Badge, Button, Icon } from '../../ui'
-import { formatCompactTokens } from '../settingsSupport'
+import { formatCompactTokens, modelLimitSourceTag } from '../settingsSupport'
 
 interface ProviderModelsPanelProps {
   savedProfileName?: string
@@ -216,8 +216,20 @@ export function ProviderModelsPanel({
               const testKey = `${savedProfileName ?? ''}:${item.id}`
               const testResult = testResults[testKey]
               const isTesting = testingModelKey === testKey
-              const maxTokensText = formatCompactTokens(item.maxTokens)
-              const contextText = formatCompactTokens(item.contextLimit)
+              const maxTokensText = formatCompactTokens(
+                item.maxTokens ?? savedModel?.effectiveMaxTokens
+              )
+              const contextText = formatCompactTokens(
+                item.contextLimit ?? savedModel?.effectiveContextLimit
+              )
+              const contextSourceTag =
+                item.contextLimit == null && savedModel
+                  ? modelLimitSourceTag(savedModel.contextLimitSource)
+                  : ''
+              const maxTokensSourceTag =
+                item.maxTokens == null && savedModel
+                  ? modelLimitSourceTag(savedModel.maxTokensSource)
+                  : ''
               const cap = savedModel?.thinkingCapability
               const thinkingEnabled =
                 savedModel?.modelOptions?.thinking?.enabled
@@ -264,11 +276,21 @@ export function ProviderModelsPanel({
                       {contextText && (
                         <span className="rounded-md bg-surface px-2 py-0.5 text-text-secondary">
                           上下文 {contextText}
+                          {contextSourceTag ? (
+                            <span className="ml-1 text-text-muted">
+                              · {contextSourceTag}
+                            </span>
+                          ) : null}
                         </span>
                       )}
                       {maxTokensText && (
                         <span className="rounded-md bg-surface px-2 py-0.5 text-text-secondary">
                           输出 {maxTokensText}
+                          {maxTokensSourceTag ? (
+                            <span className="ml-1 text-text-muted">
+                              · {maxTokensSourceTag}
+                            </span>
+                          ) : null}
                         </span>
                       )}
                       {testResult && (
@@ -384,6 +406,16 @@ export function ProviderModelsPanel({
                       )}
                       {remote.thinkingCapability && (
                         <Badge variant="neutral">Thinking</Badge>
+                      )}
+                      {remote.contextLimit != null && (
+                        <Badge variant="neutral">
+                          上下文 {formatCompactTokens(remote.contextLimit)}
+                        </Badge>
+                      )}
+                      {remote.maxTokens != null && (
+                        <Badge variant="neutral">
+                          输出 {formatCompactTokens(remote.maxTokens)}
+                        </Badge>
                       )}
                     </div>
                     {remote.ownedBy && (
