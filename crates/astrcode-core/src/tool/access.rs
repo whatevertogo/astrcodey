@@ -192,9 +192,16 @@ fn path_covers(
 }
 
 fn path_to_access_string(path: &Path) -> String {
+    let raw_input = path.to_string_lossy();
+    // Preserve UNC (`\\server\share` / `//server/share`) across repeated normalization:
+    // on Unix `normalize_lexical_path` collapses a leading `//` into a single `RootDir`.
+    let is_unc = raw_input.starts_with(r"\\")
+        || (raw_input.starts_with("//") && !raw_input.starts_with("///"));
     let normalized = crate::hostpaths::normalize_lexical_path(path);
     let raw = normalized.display().to_string().replace('\\', "/");
-    let (prefix, rest) = if let Some(stripped) = raw.strip_prefix("//") {
+    let (prefix, rest) = if is_unc {
+        ("//", raw.trim_start_matches('/'))
+    } else if let Some(stripped) = raw.strip_prefix("//") {
         ("//", stripped)
     } else {
         ("", raw.as_str())
@@ -285,6 +292,7 @@ mod tests {
 
         let unc = path_to_access_string(Path::new(r"\\server\share\dir"));
         assert_eq!(unc, "//server/share/dir");
+        assert_eq!(path_to_access_string(Path::new(&unc)), "//server/share/dir");
         let unc_lease = ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::search_file(
             r"\\server\share\dir",
             true,
