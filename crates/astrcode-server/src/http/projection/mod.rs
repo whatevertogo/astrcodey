@@ -4,7 +4,7 @@
 //! - `args`: 工具参数 → 折叠摘要文本。
 //! - `blocks`: payload/message → ConversationBlockDto。
 //! - `live`: 实时与历史重放 event → ConversationDeltaDto。
-//! - `snapshot`: session read model → ConversationSnapshotResponseDto。
+//! - `snapshot`: session read model → ConversationStateResponseDto 与最新时间线装饰。
 
 use std::collections::BTreeMap;
 

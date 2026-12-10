@@ -100,10 +100,6 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             post(sessions::create_session).get(sessions::list_sessions),
         )
         .route(
-            "/api/sessions/{id}/conversation",
-            get(sessions::conversation_snapshot),
-        )
-        .route(
             "/api/sessions/{id}/conversation/state",
             get(sessions::conversation_state),
         )

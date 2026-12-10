@@ -16,12 +16,14 @@ use astrcode_core::{
         AssistantDelta, CompactionOutcome, DurableEventPayload, EventPayload, LiveEventPayload,
         ToolCallOutcome, ToolOutputStream, TranscriptRewriteReason,
     },
-    llm::{LlmContent, LlmRole},
+    llm::LlmContent,
     time::format_rfc3339,
     types::inline_preview,
 };
 use astrcode_runtime::session_command_contract::SessionCommandEntry;
-use astrcode_session_projection::SessionReadModel;
+use astrcode_session_projection::{
+    SessionReadModel, TranscriptItem, TranscriptWalkOptions, walk_sequenced_messages,
+};
 
 /// ACP schema 的 `ToolCallStatus` 没有 Cancelled；取消以 `Failed` + raw_output
 /// 中的此标记表达（生命周期之外的结果语义字段不受影响）。
@@ -165,11 +167,11 @@ pub(super) fn replay_read_model_notifications(
 ) -> Vec<SessionNotification> {
     let mut updates = Vec::new();
 
-    for sequenced in &read_model.model_context.messages {
-        let message = sequenced.message.as_ref();
-        match message.role {
-            LlmRole::System => {},
-            LlmRole::User => {
+    walk_sequenced_messages(
+        &read_model.model_context.messages,
+        TranscriptWalkOptions::default(),
+        |item| match item {
+            TranscriptItem::User { message, .. } => {
                 for block in &message.content {
                     match block {
                         LlmContent::Text { text } if !text.is_empty() => {
@@ -199,7 +201,7 @@ pub(super) fn replay_read_model_notifications(
                     }
                 }
             },
-            LlmRole::Assistant => {
+            TranscriptItem::AssistantMessage { message, .. } => {
                 if let Some(reasoning) = &message.reasoning_content
                     && !reasoning.is_empty()
                 {
@@ -213,59 +215,56 @@ pub(super) fn replay_read_model_notifications(
                         LlmContent::Text { text } if !text.is_empty() => {
                             updates.push(text_chunk(text.clone()));
                         },
-                        LlmContent::ToolCall {
-                            call_id,
-                            name,
-                            arguments,
-                            ..
-                        } => {
-                            let locations = extract_tool_locations(arguments);
-                            let mut call = ToolCall::new(
-                                ToolCallId::new(call_id.as_str()),
-                                format_tool_title(name, arguments),
-                            )
-                            .kind(infer_tool_kind(name))
-                            .status(ToolCallStatus::Pending)
-                            .raw_input(arguments.clone());
-                            if !locations.is_empty() {
-                                call = call.locations(locations);
-                            }
-                            updates.push(SessionUpdate::ToolCall(call));
-                        },
                         _ => {},
                     }
                 }
             },
-            LlmRole::Tool => {
-                for block in &message.content {
-                    if let LlmContent::ToolResult {
-                        tool_call_id,
-                        content,
-                        is_error,
-                    } = block
-                    {
-                        let status = if *is_error {
-                            ToolCallStatus::Failed
-                        } else {
-                            ToolCallStatus::Completed
-                        };
-                        let fields = settled_tool_fields(
-                            status,
-                            content,
-                            serde_json::json!({
-                                "content": content,
-                                "is_error": is_error,
-                            }),
-                        );
-                        updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                            ToolCallId::new(tool_call_id.as_str()),
-                            fields,
-                        )));
-                    }
+            TranscriptItem::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => {
+                let locations = extract_tool_locations(arguments);
+                let mut call =
+                    ToolCall::new(ToolCallId::new(call_id), format_tool_title(name, arguments))
+                        .kind(infer_tool_kind(name))
+                        .status(ToolCallStatus::Pending)
+                        .raw_input(arguments.clone());
+                if !locations.is_empty() {
+                    call = call.locations(locations);
                 }
+                updates.push(SessionUpdate::ToolCall(call));
             },
-        }
-    }
+            TranscriptItem::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let status = if is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                };
+                let fields = settled_tool_fields(
+                    status,
+                    content,
+                    serde_json::json!({
+                        "content": content,
+                        "is_error": is_error,
+                    }),
+                );
+                updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    ToolCallId::new(tool_call_id),
+                    fields,
+                )));
+            },
+            TranscriptItem::CompactSummary { .. }
+            | TranscriptItem::System { .. }
+            | TranscriptItem::UnstructuredTool { .. } => {},
+        },
+    );
 
     if let Some(anchor) = &read_model.model_context.usage
         && anchor.model_context_window > 0

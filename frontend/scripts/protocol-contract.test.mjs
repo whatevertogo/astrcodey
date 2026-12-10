@@ -6,7 +6,6 @@ import {
   decodeConversationBlock,
   decodeConversationDelta,
   decodeConversationItemsPage,
-  decodeConversationSnapshot,
   decodeConversationState,
   decodeConversationStreamEnvelope,
 } from '../../target/frontend-contract/services/protocol.js'
@@ -277,10 +276,10 @@ assert.throws(
   ProtocolDecodeError
 )
 
-const snapshot = decodeConversationSnapshot({
+const state = decodeConversationState({
   sessionId: 's-1',
   sessionTitle: 'title',
-  cursor: { value: '0' },
+  cursor: { value: '8' },
   control: {
     phase: 'idle',
     canSubmitPrompt: true,
@@ -292,14 +291,8 @@ const snapshot = decodeConversationSnapshot({
       delayMs: 2000,
     },
   },
-  blocks: [
-    { kind: 'user', id: 'u-1', text: 'prior message', attachments: [] },
-    {
-      kind: 'assistant',
-      id: 'a-1',
-      text: 'reply',
-      status: 'complete',
-    },
+  transientBlocks: [
+    { kind: 'assistant', id: 'streaming', text: 'hello', status: 'streaming' },
   ],
   agentSessions: [
     {
@@ -311,29 +304,25 @@ const snapshot = decodeConversationSnapshot({
     },
   ],
 })
-assert.equal(snapshot.blocks.length, 2)
-assert.equal(snapshot.agentSessions[0].agentName, 'explorer')
-assert.deepEqual(snapshot.control.retryStatus, {
+assert.equal(state.transientBlocks[0].id, 'streaming')
+assert.equal(state.agentSessions[0].agentName, 'explorer')
+assert.deepEqual(state.control.retryStatus, {
   status: 503,
   attempt: 2,
   maxRetries: 5,
   delayMs: 2000,
 })
 
-const state = decodeConversationState({
-  sessionId: 's-1',
-  sessionTitle: 'title',
-  cursor: { value: '8' },
-  control: snapshot.control,
-  transientBlocks: [
-    { kind: 'assistant', id: 'streaming', text: 'hello', status: 'streaming' },
-  ],
-  agentSessions: snapshot.agentSessions,
-})
-assert.equal(state.transientBlocks[0].id, 'streaming')
-
 const itemsPage = decodeConversationItemsPage({
-  items: snapshot.blocks,
+  items: [
+    { kind: 'user', id: 'u-1', text: 'prior message', attachments: [] },
+    {
+      kind: 'assistant',
+      id: 'a-1',
+      text: 'reply',
+      status: 'complete',
+    },
+  ],
   olderCursor: { value: 'timeline-v1:2' },
   hasOlder: true,
   snapshotCursor: { value: '8' },
@@ -341,10 +330,10 @@ const itemsPage = decodeConversationItemsPage({
 assert.equal(itemsPage.items.length, 2)
 assert.equal(itemsPage.olderCursor?.value, 'timeline-v1:2')
 
-const transportRetrySnapshot = decodeConversationSnapshot({
-  ...snapshot,
+const transportRetryState = decodeConversationState({
+  ...state,
   control: {
-    ...snapshot.control,
+    ...state.control,
     retryStatus: {
       attempt: 1,
       maxRetries: 3,
@@ -352,7 +341,7 @@ const transportRetrySnapshot = decodeConversationSnapshot({
     },
   },
 })
-assert.deepEqual(transportRetrySnapshot.control.retryStatus, {
+assert.deepEqual(transportRetryState.control.retryStatus, {
   status: undefined,
   attempt: 1,
   maxRetries: 3,
@@ -363,8 +352,8 @@ for (const [description, decode] of [
   [
     'unknown agent status',
     () =>
-      decodeConversationSnapshot({
-        ...snapshot,
+      decodeConversationState({
+        ...state,
         agentSessions: [
           {
             childSessionId: 'child',
@@ -408,10 +397,10 @@ for (const [description, decode] of [
       }),
   ],
   [
-    'snapshot without agent sessions',
+    'conversation state without agent sessions',
     () =>
-      decodeConversationSnapshot({
-        ...snapshot,
+      decodeConversationState({
+        ...state,
         agentSessions: undefined,
       }),
   ],

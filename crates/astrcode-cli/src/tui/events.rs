@@ -1,17 +1,19 @@
 //! Pure runtime notification reducer: maps `RuntimeStreamEvent` onto `AppState`.
 
 use astrcode_core::{
-    compaction::is_compact_summary_message,
     event::{
         AgentSessionOutcome, AssistantDelta, CompactionOutcome, CustomEventData,
         DurableEventPayload, Event, EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,
     },
-    llm::{LlmContent, LlmMessage, LlmRole},
+    llm::LlmContent,
     tool::parse_tool_arguments,
     types::inline_preview,
 };
 use astrcode_runtime::{RuntimeNotification, session_command_contract::InteractiveCommandSurface};
-use astrcode_session_projection::{SessionReadModel, SessionSummary};
+use astrcode_session_projection::{
+    SessionReadModel, SessionSummary, TranscriptItem, TranscriptWalkOptions,
+    walk_sequenced_messages,
+};
 use serde_json::Value;
 
 use crate::{
@@ -606,120 +608,114 @@ fn apply_session_resumed(state: &mut AppState, session_id: &str, read_model: &Se
     state.transcript.clear();
     state.jump_to_latest();
 
-    for (idx, entry) in read_model.model_context.messages.iter().enumerate() {
-        rebuild_resumed_message(state, idx, &entry.message);
-    }
-
-    state.status_text = format!("Resumed {}", short_id(session_id));
-    state.show_toast(
-        format!("Resumed session {}", short_id(session_id)),
-        NoticeTone::Success,
-    );
-}
-
-fn rebuild_resumed_message(state: &mut AppState, idx: usize, message: &LlmMessage) {
-    if is_compact_summary_message(message) {
-        let body = message
-            .content
-            .iter()
-            .map(LlmContent::to_display_text)
-            .collect::<String>();
-        state
-            .transcript
-            .push_notice("Compacted summary", body, NoticeTone::Info);
-        return;
-    }
-
-    match message.role {
-        LlmRole::System => {
-            let body = message
-                .content
-                .iter()
-                .map(LlmContent::to_display_text)
-                .collect::<String>();
-            if !body.trim().is_empty() {
+    walk_sequenced_messages(
+        &read_model.model_context.messages,
+        TranscriptWalkOptions {
+            skip_synthetic: false,
+            distinguish_compact_summary: true,
+        },
+        |item| match item {
+            TranscriptItem::CompactSummary { message, .. } => {
+                let body = message
+                    .content
+                    .iter()
+                    .map(LlmContent::to_display_text)
+                    .collect::<String>();
                 state
                     .transcript
-                    .push_notice("System", body, NoticeTone::Info);
-            }
-        },
-        LlmRole::User => {
-            let mut text = String::new();
-            let mut attachments = Vec::new();
-            for item in &message.content {
-                match item {
-                    LlmContent::Image { .. } => attachments.push("image".to_string()),
-                    other => text.push_str(&other.to_display_text()),
+                    .push_notice("Compacted summary", body, NoticeTone::Info);
+            },
+            TranscriptItem::System { message, .. } => {
+                let body = message
+                    .content
+                    .iter()
+                    .map(LlmContent::to_display_text)
+                    .collect::<String>();
+                if !body.trim().is_empty() {
+                    state
+                        .transcript
+                        .push_notice("System", body, NoticeTone::Info);
                 }
-            }
-            if !text.trim().is_empty() || !attachments.is_empty() {
-                state.transcript.push_user(text, attachments);
-            }
-        },
-        LlmRole::Assistant => {
-            let mut text = String::new();
-            let mut tool_calls = Vec::new();
-            for item in &message.content {
-                match item {
-                    LlmContent::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                        ..
-                    } => {
-                        tool_calls.push((call_id.to_string(), name.clone(), arguments.clone()));
-                    },
-                    other => text.push_str(&other.to_display_text()),
+            },
+            TranscriptItem::User { message, .. } => {
+                let mut text = String::new();
+                let mut attachments = Vec::new();
+                for part in &message.content {
+                    match part {
+                        LlmContent::Image { .. } => attachments.push("image".to_string()),
+                        other => text.push_str(&other.to_display_text()),
+                    }
                 }
-            }
-            let reasoning = message.reasoning_content.clone().unwrap_or_default();
-            if !text.trim().is_empty() || !reasoning.trim().is_empty() {
-                state.transcript.push_completed_assistant(
-                    format!("resumed-{idx}"),
-                    reasoning,
-                    text,
-                );
-            }
-            for (call_id, name, arguments) in tool_calls {
-                let summary = summarize_tool_call(&name, Some(&arguments));
-                let card = state.transcript.ensure_tool_mut(&call_id, &name, summary);
+                if !text.trim().is_empty() || !attachments.is_empty() {
+                    state.transcript.push_user(text, attachments);
+                }
+            },
+            TranscriptItem::AssistantMessage { index, message, .. } => {
+                let mut text = String::new();
+                for part in &message.content {
+                    if !matches!(part, LlmContent::ToolCall { .. }) {
+                        text.push_str(&part.to_display_text());
+                    }
+                }
+                let reasoning = message.reasoning_content.clone().unwrap_or_default();
+                if !text.trim().is_empty() || !reasoning.trim().is_empty() {
+                    state.transcript.push_completed_assistant(
+                        format!("resumed-{index}"),
+                        reasoning,
+                        text,
+                    );
+                }
+            },
+            TranscriptItem::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => {
+                let summary = summarize_tool_call(name, Some(arguments));
+                let card = state.transcript.ensure_tool_mut(call_id, name, summary);
                 card.status = ToolStatus::Completed;
                 if name == "upsertSessionPlan"
                     && let Some(plan) = arguments.get("content").and_then(Value::as_str)
                 {
                     card.plan_content = Some(plan.to_string());
                 }
-                card.arguments_preview = format_arguments_preview(&arguments);
-            }
-        },
-        LlmRole::Tool => {
-            for item in &message.content {
-                if let LlmContent::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                } = item
-                {
-                    if let Some(card) = state.transcript.tool_mut(tool_call_id) {
-                        card.final_content = content.clone();
-                        card.status = if *is_error {
-                            card.error = Some(content.clone());
-                            ToolStatus::Failed
-                        } else {
-                            ToolStatus::Completed
-                        };
+                card.arguments_preview = format_arguments_preview(arguments);
+            },
+            TranscriptItem::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                if let Some(card) = state.transcript.tool_mut(tool_call_id) {
+                    card.final_content = content.to_owned();
+                    card.status = if is_error {
+                        card.error = Some(content.to_owned());
+                        ToolStatus::Failed
                     } else {
-                        let tone = if *is_error {
-                            NoticeTone::Error
-                        } else {
-                            NoticeTone::Info
-                        };
-                        state.transcript.push_notice("Tool", content.clone(), tone);
-                    }
+                        ToolStatus::Completed
+                    };
+                } else {
+                    let tone = if is_error {
+                        NoticeTone::Error
+                    } else {
+                        NoticeTone::Info
+                    };
+                    state
+                        .transcript
+                        .push_notice("Tool", content.to_owned(), tone);
                 }
-            }
+            },
+            TranscriptItem::UnstructuredTool { .. } => {},
         },
-    }
+    );
+
+    state.status_text = format!("Resumed {}", short_id(session_id));
+    state.show_toast(
+        format!("Resumed session {}", short_id(session_id)),
+        NoticeTone::Success,
+    );
 }
 
 fn format_arguments_preview(value: &Value) -> String {

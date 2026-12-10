@@ -23,5 +23,5 @@ tracing = { workspace = true }
 [build-dependencies]
 tauri-build = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = { workspace = true }

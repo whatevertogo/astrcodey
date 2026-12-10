@@ -106,7 +106,6 @@ fn export_types(output_dir: &Path) -> Result<(), Box<dyn Error>> {
         SessionListItemDto,
         SessionListResponseDto,
         ConversationCursorDto,
-        ConversationSnapshotResponseDto,
         ConversationTimelineCursorDto,
         ConversationStateResponseDto,
         ConversationItemsPageResponseDto,

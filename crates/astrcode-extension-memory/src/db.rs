@@ -1,16 +1,15 @@
 //! Single-file SQLite authoritative storage (`memory.db`), atomic bi-temporal graph projection,
-//! soft-preference state machine, undoable soft deletion, profile snapshots, and legacy migration.
+//! soft-preference state machine, undoable soft deletion, and profile snapshots.
 
 use std::{
     collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use astrcode_extension_sdk::{hostpaths, time::format_rfc3339};
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
@@ -74,7 +73,6 @@ impl MemoryDb {
         };
         db.init_schema()?;
         db.ensure_namespace(OWNER_NAMESPACE, EXTENSION_ID, Some("Personal Owner"), None)?;
-        db.migrate_legacy_files_if_needed()?;
         Ok(db)
     }
 
@@ -1551,153 +1549,6 @@ impl MemoryDb {
         }
         Ok(lines.join("\n"))
     }
-
-    // ─── One-Time Lossless Legacy File Migration ────────────────────────
-
-    fn migrate_legacy_files_if_needed(&self) -> DbResult<()> {
-        {
-            let conn = self.conn.lock();
-            let migrated: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM schema_meta WHERE key = 'legacy_migrated'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if migrated.as_deref() == Some("1") {
-                return Ok(());
-            }
-        }
-
-        // 1. User-level legacy files at root_dir.
-        self.import_legacy_dir(&self.root_dir, OWNER_NAMESPACE)?;
-
-        // 2. Project-level legacy files under root_dir/projects/<key>/.
-        let projects_dir = self.root_dir.join("projects");
-        if projects_dir.is_dir() {
-            for entry in std::fs::read_dir(&projects_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(key) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let ns = format!("project:{key}");
-                if validate_namespace(&ns).is_ok() {
-                    self.import_legacy_dir(&path, &ns)?;
-                }
-            }
-        }
-
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('legacy_migrated', '1')",
-            [],
-        )?;
-        Ok(())
-    }
-
-    fn import_legacy_dir(&self, dir: &Path, namespace: &str) -> DbResult<()> {
-        let idx_path = dir.join("memory_index.json");
-        let md_path = dir.join("MEMORY.md");
-        if !idx_path.exists() && !md_path.exists() {
-            return Ok(());
-        }
-
-        self.ensure_namespace(namespace, EXTENSION_ID, None, None)?;
-        let mut imported_norm = HashSet::new();
-
-        #[derive(Deserialize)]
-        struct LegacyIndex {
-            #[serde(default)]
-            records: Vec<LegacyRecord>,
-        }
-        #[derive(Deserialize)]
-        struct LegacyRecord {
-            content: String,
-            category: String,
-            #[serde(default)]
-            entities: Vec<String>,
-        }
-
-        if idx_path.exists()
-            && let Ok(raw) = std::fs::read_to_string(&idx_path)
-            && let Ok(parsed) = serde_json::from_str::<LegacyIndex>(&raw)
-        {
-            for rec in parsed.records {
-                let norm = normalize_content(&rec.content);
-                if norm.is_empty() || !imported_norm.insert(norm) {
-                    continue;
-                }
-                let _ = self.upsert_memory(UpsertMemoryInput {
-                    namespace: namespace.to_owned(),
-                    kind: MemoryKind::Semantic,
-                    domain: MemoryDomain::parse_or_legacy(&rec.category),
-                    subject_id: OWNER_NAMESPACE.to_owned(),
-                    actor_id: None,
-                    memory_key: None,
-                    content: rec.content,
-                    importance: 6,
-                    confidence: 0.9,
-                    source: MemorySource::Manual,
-                    soft_inferred: false,
-                    occurred_at: None,
-                    raw_ref: None,
-                    replaces: None,
-                    entities: rec.entities,
-                    triples: Vec::new(),
-                });
-            }
-        }
-
-        if md_path.exists()
-            && let Ok(raw) = std::fs::read_to_string(&md_path)
-        {
-            let mut cur_domain = if namespace == OWNER_NAMESPACE {
-                MemoryDomain::Preference
-            } else {
-                MemoryDomain::General
-            };
-            for line in raw.lines() {
-                let trimmed = line.trim();
-                if let Some(header) = trimmed.strip_prefix("## ") {
-                    cur_domain = match header.trim().to_ascii_lowercase().as_str() {
-                        "user preferences" => MemoryDomain::Preference,
-                        "project context" => MemoryDomain::ProjectCtx,
-                        "decisions" => MemoryDomain::Decision,
-                        _ => MemoryDomain::General,
-                    };
-                } else if let Some(body) = trimmed.strip_prefix("- ") {
-                    let norm = normalize_content(body);
-                    if norm.is_empty() || !imported_norm.insert(norm) {
-                        continue;
-                    }
-                    let _ = self.upsert_memory(UpsertMemoryInput {
-                        namespace: namespace.to_owned(),
-                        kind: MemoryKind::Semantic,
-                        domain: cur_domain,
-                        subject_id: OWNER_NAMESPACE.to_owned(),
-                        actor_id: None,
-                        memory_key: None,
-                        content: body.to_owned(),
-                        importance: 6,
-                        confidence: 0.9,
-                        source: MemorySource::Manual,
-                        soft_inferred: false,
-                        occurred_at: None,
-                        raw_ref: None,
-                        replaces: None,
-                        entities: Vec::new(),
-                        triples: Vec::new(),
-                    });
-                }
-            }
-        }
-
-        Ok(())
-    }
 }
 
 // ─── Internal Transaction Helpers ───────────────────────────────────────
@@ -2633,18 +2484,28 @@ mod tests {
     }
 
     #[test]
-    fn soft_delete_supports_undo_and_migrates_legacy_files() {
+    fn soft_delete_supports_undo() {
         let dir = TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("MEMORY.md"),
-            "# Memory\n\n## User Preferences\n- 喜欢使用 Rust 写后端\n",
-        )
-        .unwrap();
-
         let db = MemoryDb::open(dir.path()).unwrap();
-        let migrated = db.load_recallable_memories(OWNER_NAMESPACE).unwrap();
-        assert_eq!(migrated.len(), 1);
-        assert!(migrated[0].content.contains("Rust"));
+        db.upsert_memory(UpsertMemoryInput {
+            namespace: OWNER_NAMESPACE.to_owned(),
+            kind: MemoryKind::Semantic,
+            domain: MemoryDomain::Preference,
+            subject_id: OWNER_NAMESPACE.to_owned(),
+            actor_id: None,
+            memory_key: None,
+            content: "喜欢使用 Rust 写后端".to_owned(),
+            importance: 6,
+            confidence: 0.9,
+            source: MemorySource::Manual,
+            soft_inferred: false,
+            occurred_at: None,
+            raw_ref: None,
+            replaces: None,
+            entities: Vec::new(),
+            triples: Vec::new(),
+        })
+        .unwrap();
 
         let (batch_id, deleted) = db
             .soft_delete_memories(OWNER_NAMESPACE, None, Some("Rust"), false)

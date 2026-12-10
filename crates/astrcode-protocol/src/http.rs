@@ -343,19 +343,6 @@ pub struct ConversationCursorDto {
     pub value: String,
 }
 
-/// conversation 全量快照响应。
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationSnapshotResponseDto {
-    pub session_id: String,
-    pub session_title: String,
-    pub cursor: ConversationCursorDto,
-    pub control: ConversationControlStateDto,
-    pub blocks: Vec<ConversationBlockDto>,
-    pub agent_sessions: Vec<AgentSessionLinkDto>,
-}
-
 /// UI timeline 的不透明分页游标。客户端只负责原样回传。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]

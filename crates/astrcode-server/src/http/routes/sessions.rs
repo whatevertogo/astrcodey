@@ -38,13 +38,8 @@ use super::super::{
     },
     handler_error_response, internal_error_response, not_found_response,
     projection::{
-        blocks::{
-            collect_snapshot_externalized_attachments, hydrate_collected_snapshot_user_blocks,
-        },
         session_title_from_working_dir,
-        snapshot::{
-            conversation_state_to_dto, conversation_to_dto, decorate_latest_timeline_items,
-        },
+        snapshot::{conversation_state_to_dto, decorate_latest_timeline_items},
     },
     session_read_error_response,
 };
@@ -280,37 +275,6 @@ pub(in crate::http) async fn list_sessions(
         })
         .into_response(),
         Err(error) => internal_error_response("list_failed", error),
-    }
-}
-
-pub(in crate::http) async fn conversation_snapshot(
-    State(state): State<HttpState>,
-    Path(session_id): Path<String>,
-) -> Response {
-    let session_id = SessionId::from(session_id);
-    match state
-        .app
-        .runtime()
-        .session_manager()
-        .read_model(&session_id)
-        .await
-    {
-        Ok(snapshot) => {
-            let streaming = state.app.event_bus().streaming_snapshot(&session_id);
-            let mut dto = conversation_to_dto(&snapshot, streaming.as_ref());
-            let raw_attachments =
-                collect_snapshot_externalized_attachments(&snapshot.model_context.messages);
-            drop(snapshot);
-            hydrate_collected_snapshot_user_blocks(
-                &session_id,
-                state.app.runtime().event_store().as_ref(),
-                raw_attachments,
-                &mut dto.blocks,
-            )
-            .await;
-            Json(dto).into_response()
-        },
-        Err(error) => session_read_error_response(error),
     }
 }
 

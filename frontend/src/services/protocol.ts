@@ -17,7 +17,6 @@ import type {
   ConversationCursor,
   ConversationDelta,
   ConversationItemsPage,
-  ConversationSnapshot,
   ConversationState,
   ConversationStreamEnvelope,
   PendingAskUserQuestion,
@@ -440,40 +439,18 @@ export function decodeConversationStreamEnvelope(
   }
 }
 
-function decodeConversationBase(object: JsonObject): {
-  sessionId: string
-  sessionTitle: string
-  cursor: ConversationCursor
-  control: ConversationControlState
-  agentSessions: AgentSessionLink[]
-} {
+export function decodeConversationState(value: unknown): ConversationState {
+  const object = decodeObject(value, 'conversation state')
   return {
     sessionId: requiredString(object, 'sessionId'),
     sessionTitle: requiredString(object, 'sessionTitle'),
     cursor: decodeConversationCursor(object.cursor),
     control: decodeConversationControlState(object.control),
-    agentSessions: arrayField(object, 'agentSessions').map(
-      decodeAgentSessionLink
-    ),
-  }
-}
-
-export function decodeConversationSnapshot(
-  value: unknown
-): ConversationSnapshot {
-  const object = decodeObject(value, 'conversation snapshot')
-  return {
-    ...decodeConversationBase(object),
-    blocks: arrayField(object, 'blocks').map(decodeConversationBlock),
-  }
-}
-
-export function decodeConversationState(value: unknown): ConversationState {
-  const object = decodeObject(value, 'conversation state')
-  return {
-    ...decodeConversationBase(object),
     transientBlocks: arrayField(object, 'transientBlocks').map(
       decodeConversationBlock
+    ),
+    agentSessions: arrayField(object, 'agentSessions').map(
+      decodeAgentSessionLink
     ),
   }
 }

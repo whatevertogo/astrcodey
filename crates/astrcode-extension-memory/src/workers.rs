@@ -292,7 +292,7 @@ async fn run_vector_backfill_worker(
     engine: Arc<MemoryEngine>,
 ) {
     let cancellation = tasks.cancellation();
-    // Kick off an initial pass on startup so newly imported/migrated records get embedded.
+    // Kick off an initial pass on startup so any pending unembedded records get embedded.
     notify.notify_one();
 
     loop {

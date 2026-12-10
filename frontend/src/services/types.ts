@@ -205,15 +205,6 @@ export type ConversationBlock =
       transcriptPath?: string
     }
 
-export interface ConversationSnapshot {
-  sessionId: string
-  sessionTitle: string
-  cursor: ConversationCursor
-  control: ConversationControlState
-  blocks: ConversationBlock[]
-  agentSessions: AgentSessionLink[]
-}
-
 export interface ConversationState {
   sessionId: string
   sessionTitle: string

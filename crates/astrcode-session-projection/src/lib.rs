@@ -11,6 +11,7 @@ mod model_context;
 mod presentation;
 mod reducer;
 pub mod session_lineage;
+mod transcript_walk;
 
 pub use agents::{AgentSessionLinkView, AgentSessionStatus};
 pub use error::ProjectionError;
@@ -23,4 +24,7 @@ pub use model_context::{
 pub use presentation::{SessionArtifactView, SessionPresentation};
 pub use reducer::{
     PreparedProjectionBatch, SessionReadModelProjection, SessionSummaryProjection, reduce, replay,
+};
+pub use transcript_walk::{
+    TranscriptItem, TranscriptWalkOptions, walk_persisted_messages, walk_sequenced_messages,
 };

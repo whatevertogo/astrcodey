@@ -31,9 +31,8 @@ use astrcode_protocol::{
     http::{
         CommandCompletionResponse, CommandInvokeResponse, CompactSessionResponse,
         ConfigureSessionToolsResponse, ConversationBlockDto, ConversationErrorEnvelopeDto,
-        ConversationItemsPageResponseDto, ConversationSnapshotResponseDto,
-        ConversationStateResponseDto, CreateDirectoryResponseDto, CreateSessionResponseDto,
-        CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto,
+        ConversationItemsPageResponseDto, ConversationStateResponseDto, CreateDirectoryResponseDto,
+        CreateSessionResponseDto, CustomEventConsumerListResponseDto, CustomEventConsumerStatusDto,
         ListDirectoriesResponseDto, PromptSubmitResponse, ProviderCatalogResponseDto,
         RemoveProfileResponseDto, SessionListResponseDto, SessionModelResponseDto,
         SlashCommandListResponseDto, ToolSelectionDto, UpsertProfileResponseDto,
@@ -2015,24 +2014,7 @@ async fn prompt_route_resizes_large_image_before_persisting_user_message() {
         .unwrap();
     assert_eq!(invalid_blob_response.status(), StatusCode::BAD_REQUEST);
 
-    // Snapshot & timeline routes hydrate the attachment for Web UI rendering.
-    let snapshot_uri = format!("/api/sessions/{session_id}/conversation");
-    let snapshot_dto: ConversationSnapshotResponseDto = get_json(app.clone(), &snapshot_uri).await;
-    let user_block = snapshot_dto
-        .blocks
-        .iter()
-        .find_map(|block| match block {
-            ConversationBlockDto::User { attachments, .. } => Some(attachments),
-            _ => None,
-        })
-        .expect("snapshot must contain hydrated user block");
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(&user_block[0].content)
-            .unwrap(),
-        stored_bytes
-    );
-
+    // Timeline route hydrates the attachment for Web UI rendering.
     let items_uri = format!("/api/sessions/{session_id}/conversation/items");
     let items_dto: ConversationItemsPageResponseDto = get_json(app, &items_uri).await;
     let timeline_attachments = items_dto
@@ -2112,14 +2094,14 @@ async fn create_snapshot_then_stream_receives_live_prompt_delta() {
     let app = router(Arc::clone(&runtime));
     let session_id = create_session(app.clone()).await;
 
-    let snapshot = get_json::<ConversationSnapshotResponseDto>(
+    let state = get_json::<ConversationStateResponseDto>(
         app.clone(),
-        &format!("/api/sessions/{session_id}/conversation"),
+        &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
-    assert_eq!(snapshot.session_id, session_id);
-    assert_eq!(snapshot.cursor.value, "0");
-    assert!(snapshot.blocks.is_empty());
+    assert_eq!(state.session_id, session_id);
+    assert_eq!(state.cursor.value, "0");
+    assert!(state.transient_blocks.is_empty());
 
     let stream_response = app
         .clone()
@@ -2159,12 +2141,12 @@ async fn create_snapshot_then_stream_receives_live_prompt_delta() {
     assert!(body.contains(r#""status":"complete""#));
 
     let after_app = router(runtime);
-    let after = get_json::<ConversationSnapshotResponseDto>(
+    let after = get_json::<ConversationItemsPageResponseDto>(
         after_app,
-        &format!("/api/sessions/{session_id}/conversation"),
+        &format!("/api/sessions/{session_id}/conversation/items"),
     )
     .await;
-    assert_eq!(after.blocks.len(), 2);
+    assert_eq!(after.items.len(), 2);
 }
 
 #[tokio::test]
@@ -2242,12 +2224,7 @@ async fn session_routes_distinguish_incompatible_corrupt_and_missing_event_logs(
             "session_not_found",
         ),
     ] {
-        for suffix in [
-            "/conversation",
-            "/conversation/state",
-            "/conversation/items",
-            "/stream",
-        ] {
+        for suffix in ["/conversation/state", "/conversation/items", "/stream"] {
             let uri = format!("/api/sessions/{id}{suffix}");
             let response = app
                 .clone()
@@ -2566,13 +2543,6 @@ async fn conversation_timeline_pages_history_without_expanding_the_legacy_snapsh
         visible_texts(&forked_older.items),
         ["user-2", "assistant-2"]
     );
-
-    let legacy = get_json::<ConversationSnapshotResponseDto>(
-        app,
-        &format!("/api/sessions/{session_id}/conversation"),
-    )
-    .await;
-    assert_eq!(legacy.blocks.len(), 6);
 }
 
 fn visible_texts(blocks: &[ConversationBlockDto]) -> Vec<&str> {
@@ -3096,12 +3066,17 @@ async fn stream_replays_events_after_snapshot_cursor() {
         .await
         .unwrap();
 
-    let snapshot = get_json::<ConversationSnapshotResponseDto>(
+    let state = get_json::<ConversationStateResponseDto>(
         app.clone(),
-        &format!("/api/sessions/{session_id}/conversation"),
+        &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
-    assert_eq!(snapshot.blocks.len(), 1);
+    let items = get_json::<ConversationItemsPageResponseDto>(
+        app.clone(),
+        &format!("/api/sessions/{session_id}/conversation/items"),
+    )
+    .await;
+    assert_eq!(items.items.len(), 1);
 
     runtime
         .event_store()
@@ -3139,7 +3114,7 @@ async fn stream_replays_events_after_snapshot_cursor() {
                 .method(Method::GET)
                 .uri(format!(
                     "/api/sessions/{session_id}/stream?cursor={}",
-                    snapshot.cursor.value
+                    state.cursor.value
                 ))
                 .body(Body::empty())
                 .unwrap(),
@@ -3174,9 +3149,9 @@ async fn snapshot_and_replay_preserve_durable_errors() {
         ))
         .await
         .unwrap();
-    let before = get_json::<ConversationSnapshotResponseDto>(
+    let before = get_json::<ConversationStateResponseDto>(
         app.clone(),
-        &format!("/api/sessions/{session_id}/conversation"),
+        &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
 
@@ -3242,16 +3217,22 @@ async fn snapshot_and_replay_preserve_durable_errors() {
             < replay_body.find("retry after failure").unwrap()
     );
 
-    let latest = get_json::<ConversationSnapshotResponseDto>(
-        app,
-        &format!("/api/sessions/{session_id}/conversation"),
+    let latest_state = get_json::<ConversationStateResponseDto>(
+        app.clone(),
+        &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
     assert!(
-        latest.cursor.value.parse::<u64>().unwrap() > before.cursor.value.parse::<u64>().unwrap()
+        latest_state.cursor.value.parse::<u64>().unwrap()
+            > before.cursor.value.parse::<u64>().unwrap()
     );
+    let latest_items = get_json::<ConversationItemsPageResponseDto>(
+        app,
+        &format!("/api/sessions/{session_id}/conversation/items"),
+    )
+    .await;
     assert!(matches!(
-        latest.blocks.as_slice(),
+        latest_items.items.as_slice(),
         [
             ConversationBlockDto::User { text: before, .. },
             ConversationBlockDto::Error { message, .. },
@@ -3690,13 +3671,13 @@ async fn compact_route_returns_same_session_and_hydrates_post_compact_context() 
     assert!(restored_context.contains(read_fixture));
     assert!(restored_context.contains("compact_restore_fixture"));
 
-    let snapshot = get_json::<ConversationSnapshotResponseDto>(
+    let state_dto = get_json::<ConversationStateResponseDto>(
         app,
-        &format!("/api/sessions/{session_id}/conversation"),
+        &format!("/api/sessions/{session_id}/conversation/state"),
     )
     .await;
-    assert_eq!(snapshot.session_id, session_id);
-    assert_eq!(snapshot.cursor.value, state.cursor());
+    assert_eq!(state_dto.session_id, session_id);
+    assert_eq!(state_dto.cursor.value, state.cursor());
     let _ = fs::remove_file(read_fixture);
 }
 
