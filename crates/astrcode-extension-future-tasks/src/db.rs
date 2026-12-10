@@ -34,6 +34,10 @@ pub(crate) const RUN_STATUS_CANCELLED: &str = "cancelled";
 
 const INTERRUPTED_RUN_ERROR: &str = "interrupted before completion";
 const NO_NEXT_FIRE_ERROR: &str = "schedule has no upcoming fire time; task disabled";
+const TASK_SELECT_COLS: &str = "\
+    id, name, run_once, cron_expr, run_at, timezone, working_dir, prompt,
+    model_preference, enabled, created_at, updated_at, last_run_at,
+    last_status, last_error, next_run_at";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,16 +225,14 @@ impl FutureTaskDb {
     pub(crate) fn list_tasks(&self) -> Result<Vec<FutureTask>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
-                "SELECT id, name, run_once, cron_expr, run_at, timezone, working_dir, prompt,
-                        model_preference, enabled, created_at, updated_at, last_run_at,
-                        last_status, last_error, next_run_at
+            .prepare(&format!(
+                "SELECT {TASK_SELECT_COLS}
                  FROM future_tasks
                  ORDER BY enabled DESC,
                           CASE WHEN next_run_at IS NULL THEN 1 ELSE 0 END ASC,
                           next_run_at ASC,
-                          updated_at DESC",
-            )
+                          updated_at DESC"
+            ))
             .map_err(storage_err)?;
         stmt.query_map([], row_to_task)
             .map_err(storage_err)?
@@ -241,10 +243,7 @@ impl FutureTaskDb {
     pub(crate) fn get_task(&self, id: &str) -> Result<Option<FutureTask>, DbError> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT id, name, run_once, cron_expr, run_at, timezone, working_dir, prompt,
-                    model_preference, enabled, created_at, updated_at, last_run_at,
-                    last_status, last_error, next_run_at
-             FROM future_tasks WHERE id = ?1",
+            &format!("SELECT {TASK_SELECT_COLS} FROM future_tasks WHERE id = ?1"),
             params![id],
             row_to_task,
         )
@@ -456,13 +455,11 @@ impl FutureTaskDb {
 
         let due = {
             let mut stmt = tx
-                .prepare(
-                    "SELECT id, name, run_once, cron_expr, run_at, timezone, working_dir, prompt,
-                            model_preference, enabled, created_at, updated_at, last_run_at,
-                            last_status, last_error, next_run_at
+                .prepare(&format!(
+                    "SELECT {TASK_SELECT_COLS}
                      FROM future_tasks
-                     WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1",
-                )
+                     WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1"
+                ))
                 .map_err(storage_err)?;
             stmt.query_map(params![now_str], row_to_task)
                 .map_err(storage_err)?
@@ -736,7 +733,7 @@ fn require_non_empty(raw: &str, field: &str) -> Result<String, DbError> {
 }
 
 pub(crate) fn normalize_optional(value: Option<String>) -> Option<String> {
-    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    astrcode_extension_sdk::config::non_empty_trimmed(value.as_deref())
 }
 
 fn storage_err(err: impl std::fmt::Display) -> DbError {

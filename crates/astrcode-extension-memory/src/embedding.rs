@@ -571,18 +571,16 @@ impl EmbeddingBackend for LocalPotionBackend {
     }
 
     fn embed_query<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Vec<f32>, EmbeddingError>> {
-        let owned = text.to_owned();
-        Box::pin(async move { self.embed_sync(&owned) })
+        Box::pin(async move { self.embed_sync(text) })
     }
 
     fn embed_passages<'a>(
         &'a self,
         texts: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
-        let owned = texts.to_vec();
         Box::pin(async move {
-            let mut out = Vec::with_capacity(owned.len());
-            for text in &owned {
+            let mut out = Vec::with_capacity(texts.len());
+            for text in texts {
                 out.push(self.embed_sync(text)?);
             }
             Ok(out)
@@ -1151,6 +1149,7 @@ const CSR_NODE_BYTES: usize = 16;
 
 pub(crate) struct CsrRadixTokenizer {
     unk_id: u32,
+    unk_penalty: f64,
     byte_fallback: bool,
     nodes: Vec<CsrNode>,
     edge_bytes: Vec<u8>,
@@ -1335,8 +1334,16 @@ impl CsrRadixTokenizer {
             }
         }
 
+        let min_score = scores
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .min(-10.0);
+        let unk_penalty = min_score - 10.0;
+
         Ok(Self {
             unk_id,
+            unk_penalty,
             byte_fallback,
             nodes,
             edge_bytes,
@@ -1422,14 +1429,6 @@ impl CsrRadixTokenizer {
         let mut best_tid = vec![NO_TOKEN; n + 1];
         best_score[0] = 0.0;
 
-        let min_score = self
-            .scores
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min)
-            .min(-10.0);
-        let unk_penalty = min_score - 10.0;
-
         for i in 0..n {
             if !best_score[i].is_finite() {
                 continue;
@@ -1450,7 +1449,7 @@ impl CsrRadixTokenizer {
                 // Advance one UTF-8 character as unknown / byte fallback.
                 let ch_len = utf8_char_len(bytes[i]).min(n - i);
                 let end = i + ch_len;
-                let cand = best_score[i] + unk_penalty;
+                let cand = best_score[i] + self.unk_penalty;
                 if cand > best_score[end] {
                     best_score[end] = cand;
                     best_prev[end] = i;
@@ -1637,13 +1636,7 @@ pub(crate) fn build_csr_tokenizer_from_json(
     old_to_new[0] = 0;
     while let Some(old_idx) = queue.pop_front() {
         bfs_order.push(old_idx);
-        let mut children: Vec<(u8, usize)> = trie[old_idx]
-            .children
-            .iter()
-            .map(|(&b, &c)| (b, c))
-            .collect();
-        children.sort_by_key(|(b, _)| *b);
-        for (_, child_old) in children {
+        for &child_old in trie[old_idx].children.values() {
             let new_id = (bfs_order.len() + queue.len()) as u32;
             old_to_new[child_old] = new_id;
             queue.push_back(child_old);

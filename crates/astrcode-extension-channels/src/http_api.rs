@@ -12,15 +12,12 @@ use astrcode_extension_sdk::{
 use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{ClientRequestBuilder, http::Uri},
-};
+use tokio_tungstenite::connect_async;
 use url::Url;
 
 use crate::{
     config::{ChannelsConfig, QqOfficialTransportMode, QqTransportMode},
-    qq::transport::OneBotConnectionHub,
+    qq::transport::{OneBotConnectionHub, build_forward_ws_request},
     qq_official::api::{HttpQqOfficialApi, QqOfficialApi},
     router::ChannelRouter,
     status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
@@ -151,19 +148,18 @@ fn json_response(
     Ok(ExtensionHttpResponse::json(status, body))
 }
 
+fn parse_json_or_400<T: DeserializeOwned>(ctx: &HttpContext) -> Result<T, ExtensionHttpResponse> {
+    ctx.json::<T>()
+        .map_err(|error| ExtensionHttpResponse::error(400, "invalid_input", error.to_string()))
+}
+
 async fn handle_unbind(
     ctx: &HttpContext,
     rt: &ChannelsRuntime,
 ) -> Result<ExtensionHttpResponse, ExtensionError> {
-    let payload = match ctx.json::<UnbindSessionRequest>() {
+    let payload: UnbindSessionRequest = match parse_json_or_400(ctx) {
         Ok(req) => req,
-        Err(error) => {
-            return Ok(ExtensionHttpResponse::error(
-                400,
-                "invalid_input",
-                error.to_string(),
-            ));
-        },
+        Err(resp) => return Ok(resp),
     };
     let account_scope = payload.account_scope.trim();
     let umo = payload.umo.trim();
@@ -192,15 +188,9 @@ async fn handle_test(
     ctx: &HttpContext,
     rt: &ChannelsRuntime,
 ) -> Result<ExtensionHttpResponse, ExtensionError> {
-    let req = match ctx.json::<ChannelTestRequest>() {
+    let req: ChannelTestRequest = match parse_json_or_400(ctx) {
         Ok(req) => req,
-        Err(error) => {
-            return Ok(ExtensionHttpResponse::error(
-                400,
-                "invalid_input",
-                error.to_string(),
-            ));
-        },
+        Err(resp) => return Ok(resp),
     };
 
     let response = match req.channel {
@@ -451,20 +441,19 @@ pub(crate) async fn test_qq_forward_ws(
             return ChannelTestResponse::err("qq", format!("invalid qq wsUrl: {error}"));
         },
     };
-    let uri: Uri = match parsed.as_str().parse() {
-        Ok(uri) => uri,
+    let builder = match build_forward_ws_request(parsed.as_str(), access_token) {
+        Ok(builder) => builder,
         Err(error) => {
             return ChannelTestResponse::err("qq", format!("invalid qq wsUrl: {error}"));
         },
     };
 
-    let mut builder = ClientRequestBuilder::new(uri);
-    if let Some(token) = access_token.filter(|token| !token.is_empty()) {
-        builder = builder.with_header("Authorization", format!("Bearer {token}"));
-    }
-
+    let details = Some(json!({
+        "mode": "forwardWs",
+        "wsUrl": ws_url,
+    }));
     let secret = access_token.unwrap_or("");
-    match tokio::time::timeout(
+    let (ok, message) = match tokio::time::timeout(
         Duration::from_secs(TEST_WS_TIMEOUT_SECS),
         connect_async(builder),
     )
@@ -472,37 +461,25 @@ pub(crate) async fn test_qq_forward_ws(
     {
         Ok(Ok((mut ws_stream, _))) => {
             let _ = ws_stream.close(None).await;
-            ChannelTestResponse {
-                ok: true,
-                channel: "qq",
-                message: format!("connected to OneBot forwardWs {ws_url}"),
-                details: Some(json!({
-                    "mode": "forwardWs",
-                    "wsUrl": ws_url,
-                })),
-            }
+            (true, format!("connected to OneBot forwardWs {ws_url}"))
         },
-        Ok(Err(error)) => ChannelTestResponse {
-            ok: false,
-            channel: "qq",
-            message: format!(
+        Ok(Err(error)) => (
+            false,
+            format!(
                 "OneBot forwardWs connection failed: {}",
                 sanitize_secret(&error.to_string(), secret)
             ),
-            details: Some(json!({
-                "mode": "forwardWs",
-                "wsUrl": ws_url,
-            })),
-        },
-        Err(_) => ChannelTestResponse {
-            ok: false,
-            channel: "qq",
-            message: format!("OneBot forwardWs connection timed out after {TEST_WS_TIMEOUT_SECS}s"),
-            details: Some(json!({
-                "mode": "forwardWs",
-                "wsUrl": ws_url,
-            })),
-        },
+        ),
+        Err(_) => (
+            false,
+            format!("OneBot forwardWs connection timed out after {TEST_WS_TIMEOUT_SECS}s"),
+        ),
+    };
+    ChannelTestResponse {
+        ok,
+        channel: "qq",
+        message,
+        details,
     }
 }
 

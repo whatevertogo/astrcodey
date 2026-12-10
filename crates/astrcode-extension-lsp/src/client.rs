@@ -107,6 +107,27 @@ impl LspServerPool {
         guard.retain(|(owner, _, _), _| owner != session_id);
     }
 
+    async fn lock_initialized(
+        &self,
+        ctx: &ToolContext,
+        server: &ResolvedServer,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<LspServerState>, String), ExtensionError> {
+        let workspace_root = ctx.working_dir().to_string_lossy().into_owned();
+        let entry = self.entry(
+            ctx.session_id().as_str(),
+            &workspace_root,
+            &server.language_id,
+        );
+        let mut state = entry.lock_owned().await;
+        ensure_initialized(ctx, &mut state, server, ctx.working_dir()).await?;
+        let process_id = state.process_id.clone().ok_or_else(|| {
+            ExtensionError::Internal(
+                "LSP server process handle disappeared after initialization".into(),
+            )
+        })?;
+        Ok((state, process_id))
+    }
+
     /// Sends one LSP request (syncing `target_path` first if provided) and returns the JSON
     /// `result`.
     pub(crate) async fn request(
@@ -117,24 +138,12 @@ impl LspServerPool {
         method: &str,
         params: Value,
     ) -> Result<Value, ExtensionError> {
-        let workspace_root = ctx.working_dir().to_string_lossy().into_owned();
-        let entry = self.entry(
-            ctx.session_id().as_str(),
-            &workspace_root,
-            &server.language_id,
-        );
-        let mut state = entry.lock().await;
-        ensure_initialized(ctx, &mut state, server, ctx.working_dir()).await?;
+        let (mut state, process_id) = self.lock_initialized(ctx, server).await?;
 
         if let Some(rel_path) = target_path {
             sync_document(ctx, &mut state, &server.language_id, rel_path).await?;
         }
 
-        let Some(process_id) = state.process_id.clone() else {
-            return Err(ExtensionError::Internal(
-                "LSP server process handle disappeared after initialization".into(),
-            ));
-        };
         send_request_and_wait(
             ctx,
             &mut state,
@@ -155,21 +164,9 @@ impl LspServerPool {
         server: &ResolvedServer,
         target_path: &str,
     ) -> Result<Vec<Value>, ExtensionError> {
-        let workspace_root = ctx.working_dir().to_string_lossy().into_owned();
-        let entry = self.entry(
-            ctx.session_id().as_str(),
-            &workspace_root,
-            &server.language_id,
-        );
-        let mut state = entry.lock().await;
-        ensure_initialized(ctx, &mut state, server, ctx.working_dir()).await?;
+        let (mut state, process_id) = self.lock_initialized(ctx, server).await?;
 
         let uri = sync_document(ctx, &mut state, &server.language_id, target_path).await?;
-        let Some(process_id) = state.process_id.clone() else {
-            return Err(ExtensionError::Internal(
-                "LSP server process handle disappeared".into(),
-            ));
-        };
 
         // Try LSP 3.17 pull diagnostics first; ignore MethodNotFound and fall back to push cache.
         if let Ok(pull) = send_request_and_wait(
@@ -415,18 +412,8 @@ async fn send_request_and_wait(
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        while let Some(message) = match state.buffer.pop_message() {
-            Ok(message) => message,
-            Err(error) => {
-                state.reset();
-                return Err(ExtensionError::Internal(error));
-            },
-        } {
-            if let Some(outcome) =
-                handle_incoming_message(ctx, state, process_id, request_id, message).await?
-            {
-                return outcome;
-            }
+        if let Some(outcome) = drain_for_response(ctx, state, process_id, request_id).await? {
+            return outcome;
         }
         let now = Instant::now();
         if now >= deadline {
@@ -448,18 +435,8 @@ async fn send_request_and_wait(
         };
         if !still_running {
             // Drain any final buffered frames before declaring unexpected exit.
-            while let Some(message) = match state.buffer.pop_message() {
-                Ok(message) => message,
-                Err(error) => {
-                    state.reset();
-                    return Err(ExtensionError::Internal(error));
-                },
-            } {
-                if let Some(outcome) =
-                    handle_incoming_message(ctx, state, process_id, request_id, message).await?
-                {
-                    return outcome;
-                }
+            if let Some(outcome) = drain_for_response(ctx, state, process_id, request_id).await? {
+                return outcome;
             }
             let stderr_tail = state.last_stderr.trim().to_owned();
             state.reset();
@@ -471,6 +448,28 @@ async fn send_request_and_wait(
             return Err(ExtensionError::Internal(detail));
         }
     }
+}
+
+async fn drain_for_response(
+    ctx: &ToolContext,
+    state: &mut LspServerState,
+    process_id: &str,
+    request_id: i64,
+) -> Result<Option<Result<Value, ExtensionError>>, ExtensionError> {
+    while let Some(message) = match state.buffer.pop_message() {
+        Ok(message) => message,
+        Err(error) => {
+            state.reset();
+            return Err(ExtensionError::Internal(error));
+        },
+    } {
+        if let Some(outcome) =
+            handle_incoming_message(ctx, state, process_id, request_id, message).await?
+        {
+            return Ok(Some(outcome));
+        }
+    }
+    Ok(None)
 }
 
 async fn read_into_buffer(

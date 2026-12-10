@@ -30,12 +30,16 @@ pub(crate) enum OneBotError {
     SendFailed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct OneBotActionResponse {
+    #[serde(default)]
     pub(crate) status: String,
+    #[serde(default)]
     pub(crate) retcode: i64,
     pub(crate) echo: String,
+    #[serde(default)]
     pub(crate) message: Option<String>,
+    #[serde(default)]
     pub(crate) wording: Option<String>,
 }
 
@@ -56,19 +60,6 @@ impl OneBotActionResponse {
             message,
         })
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct WireOneBotActionResponse {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    retcode: i64,
-    echo: String,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    wording: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,14 +107,7 @@ pub(crate) fn parse_frame(raw_text: &str) -> Result<OneBotFrame, OneBotError> {
         };
     }
     if value.get("echo").and_then(Value::as_str).is_some() {
-        let resp: WireOneBotActionResponse = serde_json::from_value(value)?;
-        return Ok(OneBotFrame::ActionResponse(OneBotActionResponse {
-            status: resp.status,
-            retcode: resp.retcode,
-            echo: resp.echo,
-            message: resp.message,
-            wording: resp.wording,
-        }));
+        return Ok(OneBotFrame::ActionResponse(serde_json::from_value(value)?));
     }
     Ok(OneBotFrame::Ignored)
 }

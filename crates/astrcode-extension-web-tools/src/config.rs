@@ -104,16 +104,10 @@ impl Default for FetchConfig {
 
 pub(crate) fn load_config(config: &ExtensionConfig) -> Result<WebToolsConfig, ExtensionError> {
     let config = config.deserialize_or_default::<WebToolsConfig>()?;
-    if !(1..=MAX_SEARCH_RESULTS).contains(&config.search.default_max_results) {
-        return Err(invalid_search_config(format!(
-            "defaultMaxResults must be between 1 and {MAX_SEARCH_RESULTS}"
-        )));
-    }
-    if config.search.request_timeout_secs == 0 {
-        return Err(invalid_search_config(
-            "requestTimeoutSecs must be greater than zero",
-        ));
-    }
+    validate_search_limits(
+        Some(config.search.default_max_results),
+        Some(config.search.request_timeout_secs),
+    )?;
     if config.fetch.max_output_chars == 0 {
         return Err(invalid_fetch_config(
             "maxOutputChars must be greater than zero",
@@ -125,6 +119,27 @@ pub(crate) fn load_config(config: &ExtensionConfig) -> Result<WebToolsConfig, Ex
         ));
     }
     Ok(config)
+}
+
+fn validate_search_limits(
+    default_max_results: Option<usize>,
+    request_timeout_secs: Option<u64>,
+) -> Result<(), ExtensionError> {
+    if let Some(max_results) = default_max_results
+        && !(1..=MAX_SEARCH_RESULTS).contains(&max_results)
+    {
+        return Err(invalid_search_config(format!(
+            "defaultMaxResults must be between 1 and {MAX_SEARCH_RESULTS}"
+        )));
+    }
+    if let Some(timeout_secs) = request_timeout_secs
+        && timeout_secs == 0
+    {
+        return Err(invalid_search_config(
+            "requestTimeoutSecs must be greater than zero",
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_search_config(message: impl Into<String>) -> ExtensionError {
@@ -216,20 +231,7 @@ pub(crate) fn apply_config_update(
     let request = UpdateWebSearchConfigPatch::deserialize(patch)
         .map_err(|error| invalid_search_config(error.to_string()))?;
 
-    if let Some(max_results) = request.default_max_results
-        && !(1..=MAX_SEARCH_RESULTS).contains(&max_results)
-    {
-        return Err(invalid_search_config(format!(
-            "defaultMaxResults must be between 1 and {MAX_SEARCH_RESULTS}"
-        )));
-    }
-    if let Some(timeout_secs) = request.request_timeout_secs
-        && timeout_secs == 0
-    {
-        return Err(invalid_search_config(
-            "requestTimeoutSecs must be greater than zero",
-        ));
-    }
+    validate_search_limits(request.default_max_results, request.request_timeout_secs)?;
 
     let mut web_tools_obj = take_object_map(current);
 

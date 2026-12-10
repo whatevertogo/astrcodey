@@ -86,6 +86,16 @@ struct RegistryState {
     resolved: HashMap<PendingKey, Arc<()>>,
 }
 
+impl RegistryState {
+    fn missing_error(&self, key: &PendingKey) -> ResolveError {
+        if self.resolved.contains_key(key) {
+            ResolveError::AlreadyResolved
+        } else {
+            ResolveError::NotFound
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PendingRegistry {
     state: Mutex<RegistryState>,
@@ -172,11 +182,7 @@ impl PendingRegistry {
         {
             let state = self.state.lock();
             let Some(entry) = state.pending.get(&key) else {
-                return Err(if state.resolved.contains_key(&key) {
-                    ResolveError::AlreadyResolved
-                } else {
-                    ResolveError::NotFound
-                });
+                return Err(state.missing_error(&key));
             };
             entry
                 .question
@@ -201,11 +207,7 @@ impl PendingRegistry {
         let question = {
             let state = self.state.lock();
             let Some(entry) = state.pending.get(&key) else {
-                return Err(if state.resolved.contains_key(&key) {
-                    ResolveError::AlreadyResolved
-                } else {
-                    ResolveError::NotFound
-                });
+                return Err(state.missing_error(&key));
             };
             entry.question.clone()
         };
@@ -253,11 +255,7 @@ impl PendingRegistry {
         let entry = {
             let mut state = self.state.lock();
             let Some(entry) = state.pending.remove(key) else {
-                return Err(if state.resolved.contains_key(key) {
-                    ResolveError::AlreadyResolved
-                } else {
-                    ResolveError::NotFound
-                });
+                return Err(state.missing_error(key));
             };
             state
                 .resolved

@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::Arc};
 use astrcode_extension_sdk::extension::{
     ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpResponse, HttpContext,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
@@ -34,41 +34,48 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
     async fn handle(&self, ctx: HttpContext) -> Result<ExtensionHttpResponse, ExtensionError> {
         let req = ctx.request();
         let query = parse_query(req.query.as_deref());
-        let body = req.body.clone();
 
         match (req.method, req.path.as_str()) {
             (ExtensionHttpMethod::Get, "/overview") => self.handle_overview().await,
             (ExtensionHttpMethod::Get, "/models") => self.handle_models().await,
             (ExtensionHttpMethod::Get, "/namespaces") => self.handle_list_namespaces().await,
-            (ExtensionHttpMethod::Post, "/namespaces") => self.handle_create_namespace(body).await,
-            (ExtensionHttpMethod::Get, "/records") => self.handle_list_records(&query).await,
-            (ExtensionHttpMethod::Post, "/records") => self.handle_create_record(body).await,
-            (ExtensionHttpMethod::Patch, "/records") => self.handle_update_record(body).await,
-            (ExtensionHttpMethod::Delete, "/records") => self.handle_delete_records(body).await,
-            (ExtensionHttpMethod::Post, "/records/restore") => {
-                self.handle_restore_batch(body).await
+            (ExtensionHttpMethod::Post, "/namespaces") => {
+                self.handle_create_namespace(&req.body).await
             },
-            (ExtensionHttpMethod::Post, "/records/status") => self.handle_set_status(body).await,
+            (ExtensionHttpMethod::Get, "/records") => self.handle_list_records(&query).await,
+            (ExtensionHttpMethod::Post, "/records") => self.handle_create_record(&req.body).await,
+            (ExtensionHttpMethod::Patch, "/records") => self.handle_update_record(&req.body).await,
+            (ExtensionHttpMethod::Delete, "/records") => {
+                self.handle_delete_records(&req.body).await
+            },
+            (ExtensionHttpMethod::Post, "/records/restore") => {
+                self.handle_restore_batch(&req.body).await
+            },
+            (ExtensionHttpMethod::Post, "/records/status") => {
+                self.handle_set_status(&req.body).await
+            },
             (ExtensionHttpMethod::Get, "/trash") => self.handle_list_trash(&query).await,
             (ExtensionHttpMethod::Get, "/soul") => self.handle_get_soul(&query).await,
-            (ExtensionHttpMethod::Put, "/soul") => self.handle_put_soul(body).await,
+            (ExtensionHttpMethod::Put, "/soul") => self.handle_put_soul(&req.body).await,
             (ExtensionHttpMethod::Get, "/profile") => self.handle_get_profile(&query).await,
             (ExtensionHttpMethod::Post, "/profile/rebuild") => {
-                self.handle_rebuild_profile(body).await
+                self.handle_rebuild_profile(&req.body).await
             },
             (ExtensionHttpMethod::Post, "/profile/rollback") => {
-                self.handle_rollback_profile(body).await
+                self.handle_rollback_profile(&req.body).await
             },
             (ExtensionHttpMethod::Get, "/memos") => self.handle_list_memos(&query).await,
-            (ExtensionHttpMethod::Post, "/memos") => self.handle_upsert_memo(body).await,
-            (ExtensionHttpMethod::Patch, "/memos") => self.handle_memo_status(body).await,
-            (ExtensionHttpMethod::Post, "/debug/recall") => self.handle_debug_recall(body).await,
+            (ExtensionHttpMethod::Post, "/memos") => self.handle_upsert_memo(&req.body).await,
+            (ExtensionHttpMethod::Patch, "/memos") => self.handle_memo_status(&req.body).await,
+            (ExtensionHttpMethod::Post, "/debug/recall") => {
+                self.handle_debug_recall(&req.body).await
+            },
             (ExtensionHttpMethod::Get, "/embedding/status") => self.handle_embedding_status().await,
             (ExtensionHttpMethod::Post, "/embedding/test") => {
-                self.handle_embedding_test(body).await
+                self.handle_embedding_test(&req.body).await
             },
             (ExtensionHttpMethod::Post, "/embedding/download") => {
-                self.handle_embedding_download(body).await
+                self.handle_embedding_download(&req.body).await
             },
             (ExtensionHttpMethod::Delete, "/embedding/local") => {
                 self.handle_embedding_delete_local().await
@@ -76,7 +83,7 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
             (ExtensionHttpMethod::Post, "/embedding/reindex") => {
                 self.handle_embedding_reindex().await
             },
-            (ExtensionHttpMethod::Post, "/consolidate") => self.handle_consolidate(body).await,
+            (ExtensionHttpMethod::Post, "/consolidate") => self.handle_consolidate(&req.body).await,
             (ExtensionHttpMethod::Get, "/export") => self.handle_export(&query).await,
             _ => Ok(ExtensionHttpResponse::error(
                 404,
@@ -149,7 +156,7 @@ impl MemoryHttpHandler {
 
     async fn handle_create_namespace(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -158,9 +165,9 @@ impl MemoryHttpHandler {
             #[serde(default)]
             display_name: Option<String>,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         if let Err(msg) = validate_namespace(&req.namespace) {
             return bad_request(msg);
@@ -204,7 +211,7 @@ impl MemoryHttpHandler {
 
     async fn handle_create_record(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -223,9 +230,9 @@ impl MemoryHttpHandler {
             #[serde(default)]
             entities: Vec<String>,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let outcome = self
             .engine
@@ -260,7 +267,7 @@ impl MemoryHttpHandler {
 
     async fn handle_update_record(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -273,9 +280,9 @@ impl MemoryHttpHandler {
             #[serde(default)]
             importance: Option<u8>,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let updated = self
             .engine
@@ -296,7 +303,7 @@ impl MemoryHttpHandler {
 
     async fn handle_delete_records(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -309,9 +316,9 @@ impl MemoryHttpHandler {
             #[serde(default)]
             hard_delete: bool,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let (batch_id, deleted) = self
             .engine
@@ -332,7 +339,7 @@ impl MemoryHttpHandler {
 
     async fn handle_restore_batch(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -340,9 +347,9 @@ impl MemoryHttpHandler {
             namespace: String,
             batch_id: String,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let restored = self
             .engine
@@ -353,7 +360,7 @@ impl MemoryHttpHandler {
 
     async fn handle_set_status(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -362,9 +369,9 @@ impl MemoryHttpHandler {
             id: String,
             status: MemoryStatus,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let updated = self
             .engine
@@ -397,7 +404,7 @@ impl MemoryHttpHandler {
         ok_json(json!({ "soul": soul }))
     }
 
-    async fn handle_put_soul(&self, body: Value) -> Result<ExtensionHttpResponse, ExtensionError> {
+    async fn handle_put_soul(&self, body: &Value) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Req {
@@ -405,9 +412,9 @@ impl MemoryHttpHandler {
             namespace: String,
             content: String,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let soul = self
             .engine
@@ -439,7 +446,7 @@ impl MemoryHttpHandler {
 
     async fn handle_rebuild_profile(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -452,9 +459,9 @@ impl MemoryHttpHandler {
         const fn default_use_llm() -> bool {
             true
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let cfg = self.engine.config();
         let model = if req.use_llm {
@@ -475,7 +482,7 @@ impl MemoryHttpHandler {
 
     async fn handle_rollback_profile(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -483,9 +490,9 @@ impl MemoryHttpHandler {
             namespace: String,
             target_version: u64,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let snap = self
             .engine
@@ -509,7 +516,7 @@ impl MemoryHttpHandler {
 
     async fn handle_upsert_memo(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -529,9 +536,9 @@ impl MemoryHttpHandler {
         const fn default_prio() -> u8 {
             5
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let memo = self
             .engine
@@ -552,7 +559,7 @@ impl MemoryHttpHandler {
 
     async fn handle_memo_status(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -561,9 +568,9 @@ impl MemoryHttpHandler {
             id: String,
             status: MemoStatus,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let memo = self
             .engine
@@ -574,7 +581,7 @@ impl MemoryHttpHandler {
 
     async fn handle_debug_recall(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -591,9 +598,9 @@ impl MemoryHttpHandler {
         fn default_mode() -> RecallMode {
             RecallMode::Auto
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let cfg = self.engine.config();
         let limit = req
@@ -637,7 +644,7 @@ impl MemoryHttpHandler {
 
     async fn handle_embedding_test(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -651,9 +658,9 @@ impl MemoryHttpHandler {
             #[serde(default)]
             api_model: Option<String>,
         }
-        let req: Req = match serde_json::from_value(body) {
+        let req: Req = match parse_body(body) {
             Ok(r) => r,
-            Err(e) => return bad_request(e.to_string()),
+            Err(resp) => return Ok(resp),
         };
         let mut cfg: EmbeddingConfig = self.engine.config().embedding;
         cfg.mode = EmbeddingMode::Api;
@@ -691,7 +698,7 @@ impl MemoryHttpHandler {
 
     async fn handle_embedding_download(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "camelCase")]
@@ -699,7 +706,7 @@ impl MemoryHttpHandler {
             #[serde(default)]
             base_url: Option<String>,
         }
-        let req: Req = serde_json::from_value(body).unwrap_or_default();
+        let req: Req = Req::deserialize(body).unwrap_or_default();
         let cfg = self.engine.config();
         let hub = self.engine.embeddings()?;
         let target_dir = hub.local_dir_for(&cfg.embedding);
@@ -783,7 +790,7 @@ impl MemoryHttpHandler {
 
     async fn handle_consolidate(
         &self,
-        body: Value,
+        body: &Value,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "camelCase")]
@@ -791,7 +798,7 @@ impl MemoryHttpHandler {
             #[serde(default)]
             working_dir: Option<String>,
         }
-        let req: Req = serde_json::from_value(body).unwrap_or_default();
+        let req: Req = Req::deserialize(body).unwrap_or_default();
         self.workers
             .request_workspace_sweep(req.working_dir.unwrap_or_default());
         ok_json(json!({ "ok": true, "message": "Incremental consolidation sweep queued." }))
@@ -834,6 +841,11 @@ fn query_namespace(query: &HashMap<String, String>) -> String {
 
 fn ok_json(payload: Value) -> Result<ExtensionHttpResponse, ExtensionError> {
     Ok(ExtensionHttpResponse::json(200, payload))
+}
+
+fn parse_body<T: DeserializeOwned>(body: &Value) -> Result<T, ExtensionHttpResponse> {
+    T::deserialize(body)
+        .map_err(|error| ExtensionHttpResponse::error(400, "invalid_input", error.to_string()))
 }
 
 fn bad_request(message: impl Into<String>) -> Result<ExtensionHttpResponse, ExtensionError> {

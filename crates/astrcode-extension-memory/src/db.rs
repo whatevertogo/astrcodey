@@ -147,12 +147,9 @@ impl MemoryDb {
              FROM namespaces ORDER BY CASE WHEN namespace = 'owner' THEN 0 ELSE 1 END, namespace \
              ASC",
         )?;
-        let rows = stmt.query_map([], map_namespace_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(stmt
+            .query_map([], map_namespace_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(crate) fn namespace_trust(&self, namespace: &str) -> DbResult<TrustLevel> {
@@ -287,12 +284,7 @@ impl MemoryDb {
 
         let now = now_rfc3339();
         let today = now.get(..10).unwrap_or(&now).to_owned();
-        let content_fp = sha256_hex(&format!(
-            "{}\0{}\0{}",
-            input.namespace,
-            input.subject_id,
-            normalize_content(&content)
-        ));
+        let content_fp = content_fingerprint(&input.namespace, &input.subject_id, &content);
         let memory_key = input
             .memory_key
             .as_deref()
@@ -368,29 +360,15 @@ impl MemoryDb {
                 if existing.status == MemoryStatus::Pending && input.soft_inferred {
                     // Second independent evidence arrives for similar pending preference ->
                     // promote!
-                    let mut refs = existing.evidence_refs.clone();
-                    let new_ref = evidence_from_raw(input.raw_ref.as_ref(), &today);
-                    let independent = is_independent_evidence(&refs, &new_ref);
-                    if independent {
-                        refs.push(new_ref);
-                    }
-                    let new_count = if independent {
-                        existing.evidence_count + 1
-                    } else {
-                        existing.evidence_count
-                    };
+                    let (refs, new_count) =
+                        advance_evidence(&existing, input.raw_ref.as_ref(), &today);
                     let new_status = if new_count >= 2 {
                         MemoryStatus::Usable
                     } else {
                         MemoryStatus::Pending
                     };
                     let refs_json = serde_json::to_string(&refs)?;
-                    let entities = merge_entities(
-                        &content,
-                        memory_key.as_deref(),
-                        input.domain,
-                        &input.entities,
-                    );
+                    let entities = merge_entities(&content, memory_key.as_deref(), &input.entities);
                     let entities_json = serde_json::to_string(&entities)?;
                     tx.execute(
                         "UPDATE memories SET content = ?1, status = ?2, evidence_count = ?3, \
@@ -445,12 +423,7 @@ impl MemoryDb {
         };
         let evidence_refs = vec![evidence_from_raw(input.raw_ref.as_ref(), &today)];
         let evidence_json = serde_json::to_string(&evidence_refs)?;
-        let entities = merge_entities(
-            &content,
-            memory_key.as_deref(),
-            input.domain,
-            &input.entities,
-        );
+        let entities = merge_entities(&content, memory_key.as_deref(), &input.entities);
         let entities_json = serde_json::to_string(&entities)?;
         let half_life = if input.domain.is_safety_domain() {
             36500.0_f32
@@ -548,19 +521,9 @@ impl MemoryDb {
 
         let domain = new_domain.unwrap_or(existing.domain);
         let importance = new_importance.unwrap_or(existing.importance).clamp(1, 10);
-        let entities = merge_entities(
-            &content,
-            existing.memory_key.as_deref(),
-            domain,
-            &existing.entities,
-        );
+        let entities = merge_entities(&content, existing.memory_key.as_deref(), &existing.entities);
         let entities_json = serde_json::to_string(&entities)?;
-        let content_fp = sha256_hex(&format!(
-            "{}\0{}\0{}",
-            existing.namespace,
-            existing.subject_id,
-            normalize_content(&content)
-        ));
+        let content_fp = content_fingerprint(&existing.namespace, &existing.subject_id, &content);
 
         tx.execute(
             "UPDATE memories SET content = ?1, domain = ?2, importance = ?3, entities_json = ?4,
@@ -607,12 +570,8 @@ impl MemoryDb {
 
         let mut rejected_fps = existing.rejected_fingerprints.clone();
         if status == MemoryStatus::Rejected {
-            let fp = sha256_hex(&format!(
-                "{}\0{}\0{}",
-                existing.namespace,
-                existing.subject_id,
-                normalize_content(&existing.content)
-            ));
+            let fp =
+                content_fingerprint(&existing.namespace, &existing.subject_id, &existing.content);
             if !rejected_fps.contains(&fp) {
                 rejected_fps.push(fp);
             }
@@ -856,35 +815,33 @@ impl MemoryDb {
             "SELECT id, norm_name, subject_id
              FROM graph_nodes WHERE namespace = ?1",
         )?;
-        let mut nodes = Vec::new();
-        for row in node_stmt.query_map(params![namespace], |row| {
-            Ok(GraphNode {
-                id: row.get(0)?,
-                norm_name: row.get(1)?,
-                subject_id: row.get(2)?,
-            })
-        })? {
-            nodes.push(row?);
-        }
+        let nodes = node_stmt
+            .query_map(params![namespace], |row| {
+                Ok(GraphNode {
+                    id: row.get(0)?,
+                    norm_name: row.get(1)?,
+                    subject_id: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut edge_stmt = conn.prepare(
             "SELECT source_node_id, target_node_id, weight, confidence, source_memory_id, \
              invalid_at
              FROM graph_edges WHERE namespace = ?1 AND invalid_at IS NULL",
         )?;
-        let mut edges = Vec::new();
-        for row in edge_stmt.query_map(params![namespace], |row| {
-            Ok(GraphEdge {
-                source_node_id: row.get(0)?,
-                target_node_id: row.get(1)?,
-                weight: row.get::<_, f64>(2)? as f32,
-                confidence: row.get::<_, f64>(3)? as f32,
-                source_memory_id: row.get(4)?,
-                invalid_at: row.get(5)?,
-            })
-        })? {
-            edges.push(row?);
-        }
+        let edges = edge_stmt
+            .query_map(params![namespace], |row| {
+                Ok(GraphEdge {
+                    source_node_id: row.get(0)?,
+                    target_node_id: row.get(1)?,
+                    weight: row.get::<_, f64>(2)? as f32,
+                    confidence: row.get::<_, f64>(3)? as f32,
+                    source_memory_id: row.get(4)?,
+                    invalid_at: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((nodes, edges))
     }
 
@@ -1032,17 +989,15 @@ impl MemoryDb {
              ORDER BY m.updated_at DESC
              LIMIT ?2",
         )?;
-        let mut out = Vec::new();
-        for row in stmt.query_map(params![model_id, limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(stmt
+            .query_map(params![model_id, limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(crate) fn count_vector_coverage(&self, model_id: &str) -> DbResult<(usize, usize)> {
@@ -1193,22 +1148,20 @@ impl MemoryDb {
              reason, created_at
              FROM profile_snapshots WHERE namespace = ?1 ORDER BY version DESC LIMIT ?2",
         )?;
-        let mut out = Vec::new();
-        for row in stmt.query_map(params![namespace, MAX_PROFILE_SNAPSHOTS], |row| {
-            Ok(ProfileSnapshot {
-                id: row.get(0)?,
-                namespace: row.get(1)?,
-                version: row.get::<_, i64>(2)? as u64,
-                fingerprint: row.get(3)?,
-                structured_json: row.get(4)?,
-                rendered_prompt: row.get(5)?,
-                reason: row.get(6)?,
-                created_at: row.get(7)?,
-            })
-        })? {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(stmt
+            .query_map(params![namespace, MAX_PROFILE_SNAPSHOTS], |row| {
+                Ok(ProfileSnapshot {
+                    id: row.get(0)?,
+                    namespace: row.get(1)?,
+                    version: row.get::<_, i64>(2)? as u64,
+                    fingerprint: row.get(3)?,
+                    structured_json: row.get(4)?,
+                    rendered_prompt: row.get(5)?,
+                    reason: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(crate) fn rollback_profile_snapshot(
@@ -1306,19 +1259,15 @@ impl MemoryDb {
         limit: usize,
     ) -> DbResult<Vec<MemoItem>> {
         let conn = self.conn.lock();
-        let mut out = Vec::new();
-        if let Some(st) = status {
+        let out = if let Some(st) = status {
             let mut stmt = conn.prepare(
                 "SELECT id, namespace, title, detail, status, priority, due_at,
                         source_session_id, source_seq_from, source_seq_to, created_at, updated_at
                  FROM memos WHERE namespace = ?1 AND status = ?2
                  ORDER BY priority DESC, COALESCE(due_at, '9999') ASC, updated_at DESC LIMIT ?3",
             )?;
-            for row in
-                stmt.query_map(params![namespace, st.as_str(), limit as i64], map_memo_row)?
-            {
-                out.push(row?);
-            }
+            stmt.query_map(params![namespace, st.as_str(), limit as i64], map_memo_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, namespace, title, detail, status, priority, due_at,
@@ -1327,10 +1276,9 @@ impl MemoryDb {
                  ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'snoozed' THEN 1 ELSE 2 END,
                           priority DESC, updated_at DESC LIMIT ?2",
             )?;
-            for row in stmt.query_map(params![namespace, limit as i64], map_memo_row)? {
-                out.push(row?);
-            }
-        }
+            stmt.query_map(params![namespace, limit as i64], map_memo_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         Ok(out)
     }
 
@@ -1413,13 +1361,11 @@ impl MemoryDb {
         let conn = self.conn.lock();
         let mut stmt =
             conn.prepare("SELECT seq_from, seq_to FROM suppressed_turns WHERE session_id = ?1")?;
-        let mut ranges = Vec::new();
-        for row in stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
-        })? {
-            ranges.push(row?);
-        }
-        Ok(ranges)
+        Ok(stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     // ─── Stats & Exports ────────────────────────────────────────────────
@@ -1579,6 +1525,13 @@ fn sha256_hex(input: &str) -> String {
     astrcode_extension_sdk::types::encode_lower_hex(&Sha256::digest(input.as_bytes()))
 }
 
+fn content_fingerprint(namespace: &str, subject_id: &str, content: &str) -> String {
+    sha256_hex(&format!(
+        "{namespace}\0{subject_id}\0{}",
+        normalize_content(content)
+    ))
+}
+
 fn evidence_from_raw(raw_ref: Option<&RawRef>, today: &str) -> EvidenceRef {
     match raw_ref {
         Some(r) => EvidenceRef {
@@ -1603,6 +1556,23 @@ fn is_independent_evidence(existing: &[EvidenceRef], incoming: &EvidenceRef) -> 
     })
 }
 
+fn advance_evidence(
+    existing: &MemoryRecord,
+    raw_ref: Option<&RawRef>,
+    today: &str,
+) -> (Vec<EvidenceRef>, u32) {
+    let mut refs = existing.evidence_refs.clone();
+    let new_ref = evidence_from_raw(raw_ref, today);
+    let independent = is_independent_evidence(&refs, &new_ref);
+    let new_count = if independent {
+        refs.push(new_ref);
+        existing.evidence_count + 1
+    } else {
+        existing.evidence_count
+    };
+    (refs, new_count)
+}
+
 fn reinforce_or_promote_existing(
     tx: &Transaction<'_>,
     existing: &MemoryRecord,
@@ -1611,17 +1581,7 @@ fn reinforce_or_promote_existing(
     now: &str,
     explicit_confirm: bool,
 ) -> DbResult<UpsertMemoryOutcome> {
-    let mut refs = existing.evidence_refs.clone();
-    let new_ref = evidence_from_raw(raw_ref, today);
-    let independent = is_independent_evidence(&refs, &new_ref);
-    if independent {
-        refs.push(new_ref);
-    }
-    let new_count = if independent {
-        existing.evidence_count + 1
-    } else {
-        existing.evidence_count
-    };
+    let (refs, new_count) = advance_evidence(existing, raw_ref, today);
     let mut new_status = existing.status;
     let mut action = "unchanged".to_owned();
     if existing.status == MemoryStatus::Pending && (explicit_confirm || new_count >= 2) {
@@ -1687,12 +1647,7 @@ fn close_edges_for_memory_tx(tx: &Transaction<'_>, memory_id: &str, now: &str) -
     Ok(())
 }
 
-fn merge_entities(
-    content: &str,
-    memory_key: Option<&str>,
-    domain: MemoryDomain,
-    explicit: &[String],
-) -> Vec<String> {
+fn merge_entities(content: &str, memory_key: Option<&str>, explicit: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for e in explicit {
@@ -1701,7 +1656,7 @@ fn merge_entities(
             out.push(norm);
         }
     }
-    for e in extract_deterministic_entities(content, memory_key, domain) {
+    for e in extract_deterministic_entities(content, memory_key) {
         if seen.insert(e.clone()) {
             out.push(e);
         }
@@ -1825,7 +1780,6 @@ fn project_graph_for_memory_tx(
     };
 
     // 1. Explicit relation triples (1.0 * salience).
-    let mut triple_nodes = Vec::new();
     for triple in triples {
         let src_type = triple
             .source_type
@@ -1861,8 +1815,6 @@ fn project_graph_for_memory_tx(
                 EdgeKind::Explicit,
                 triple.confidence,
             )?;
-            triple_nodes.push(src_id);
-            triple_nodes.push(dst_id);
         }
     }
 
@@ -2064,18 +2016,7 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> DbResult<MemoryRecord> {
     let entities_raw: String = row.get(26)?;
     let entities: Vec<String> = serde_json::from_str(&entities_raw)?;
 
-    let raw_ref = match (
-        row.get::<_, Option<String>>(23)?,
-        row.get::<_, Option<i64>>(24)?,
-        row.get::<_, Option<i64>>(25)?,
-    ) {
-        (Some(sid), Some(from), Some(to)) => Some(RawRef {
-            session_id: sid,
-            seq_from: from.max(0) as u64,
-            seq_to: to.max(0) as u64,
-        }),
-        _ => None,
-    };
+    let raw_ref = extract_raw_ref(row, 23, 24, 25)?;
 
     Ok(MemoryRecord {
         id: row.get(0)?,
@@ -2118,29 +2059,46 @@ fn query_namespace(conn: &Connection, namespace: &str) -> DbResult<Option<Namesp
     .map_err(Into::into)
 }
 
+fn extract_raw_ref(
+    row: &rusqlite::Row<'_>,
+    session_col: usize,
+    from_col: usize,
+    to_col: usize,
+) -> rusqlite::Result<Option<RawRef>> {
+    Ok(
+        match (
+            row.get::<_, Option<String>>(session_col)?,
+            row.get::<_, Option<i64>>(from_col)?,
+            row.get::<_, Option<i64>>(to_col)?,
+        ) {
+            (Some(sid), Some(from), Some(to)) => Some(RawRef {
+                session_id: sid,
+                seq_from: from.max(0) as u64,
+                seq_to: to.max(0) as u64,
+            }),
+            _ => None,
+        },
+    )
+}
+
+fn invalid_text_col(col: usize, message: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        col,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )),
+    )
+}
+
 fn map_namespace_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NamespaceInfo> {
     let kind_raw: String = row.get(1)?;
     let trust_raw: String = row.get(4)?;
-    let kind = NamespaceKind::parse(&kind_raw).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            1,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid namespace kind '{kind_raw}'"),
-            )),
-        )
-    })?;
-    let trust_level = TrustLevel::parse(&trust_raw).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            4,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid trust_level '{trust_raw}'"),
-            )),
-        )
-    })?;
+    let kind = NamespaceKind::parse(&kind_raw)
+        .ok_or_else(|| invalid_text_col(1, format!("invalid namespace kind '{kind_raw}'")))?;
+    let trust_level = TrustLevel::parse(&trust_raw)
+        .ok_or_else(|| invalid_text_col(4, format!("invalid trust_level '{trust_raw}'")))?;
     Ok(NamespaceInfo {
         namespace: row.get(0)?,
         kind,
@@ -2166,28 +2124,9 @@ fn query_memo(conn: &Connection, id: &str) -> DbResult<Option<MemoItem>> {
 
 fn map_memo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoItem> {
     let status_raw: String = row.get(4)?;
-    let raw_ref = match (
-        row.get::<_, Option<String>>(7)?,
-        row.get::<_, Option<i64>>(8)?,
-        row.get::<_, Option<i64>>(9)?,
-    ) {
-        (Some(sid), Some(from), Some(to)) => Some(RawRef {
-            session_id: sid,
-            seq_from: from.max(0) as u64,
-            seq_to: to.max(0) as u64,
-        }),
-        _ => None,
-    };
-    let status = MemoStatus::parse(&status_raw).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            4,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid memo status '{status_raw}'"),
-            )),
-        )
-    })?;
+    let raw_ref = extract_raw_ref(row, 7, 8, 9)?;
+    let status = MemoStatus::parse(&status_raw)
+        .ok_or_else(|| invalid_text_col(4, format!("invalid memo status '{status_raw}'")))?;
     Ok(MemoItem {
         id: row.get(0)?,
         namespace: row.get(1)?,

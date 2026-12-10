@@ -1,12 +1,12 @@
 //! Ed25519 signing and signature verification for QQ Official webhook callbacks.
 
+use astrcode_extension_sdk::types::encode_lower_hex;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 
 use super::protocol::QqOfficialError;
 
 const ED25519_SEED_LEN: usize = 32;
 const ED25519_SIGNATURE_LEN: usize = 64;
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn build_ed25519_seed(secret: &str) -> Result<[u8; ED25519_SEED_LEN], QqOfficialError> {
     let bytes = secret.as_bytes();
@@ -33,7 +33,7 @@ pub(crate) fn sign_validation_challenge(
     let mut message = Vec::with_capacity(event_ts.len() + plain_token.len());
     message.extend_from_slice(event_ts.as_bytes());
     message.extend_from_slice(plain_token.as_bytes());
-    Ok(hex_encode(key_pair.sign(&message).as_ref()))
+    Ok(encode_lower_hex(key_pair.sign(&message).as_ref()))
 }
 
 pub(crate) fn verify_webhook_signature(
@@ -62,15 +62,6 @@ pub(crate) fn verify_webhook_signature(
     payload.extend_from_slice(body);
     let public_key = UnparsedPublicKey::new(&ED25519, key_pair.public_key().as_ref());
     public_key.verify(&payload, &signature).is_ok()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
-        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn hex_decode_exact<const N: usize>(hex: &str) -> Option<[u8; N]> {
@@ -156,7 +147,7 @@ mod tests {
 
         let mut malleable = sig_bytes;
         malleable[63] |= 0x20;
-        let malleable_hex = super::hex_encode(&malleable);
+        let malleable_hex = super::encode_lower_hex(&malleable);
         assert!(!verify_webhook_signature(
             short,
             Some(ts),

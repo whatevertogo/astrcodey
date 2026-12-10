@@ -13,7 +13,7 @@ use crate::{
     config::TelegramChannelConfig,
     origin::{ChannelPlatform, ReplyTarget},
     router::{AccessPolicy, ChannelRouter, ChannelSink},
-    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
+    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret, sleep_or_cancel},
 };
 
 const CONFIG_SLEEP_SECS: u64 = 5;
@@ -143,13 +143,6 @@ pub(crate) fn telegram_commands() -> Vec<TelegramBotCommand> {
     ]
 }
 
-async fn wait_to_retry(shutdown: &CancellationToken) -> bool {
-    tokio::select! {
-        () = shutdown.cancelled() => false,
-        () = tokio::time::sleep(Duration::from_secs(CONFIG_SLEEP_SECS)) => true,
-    }
-}
-
 async fn sync_bot_metadata(
     api: &dyn TelegramApi,
     cfg: &TelegramChannelConfig,
@@ -218,6 +211,7 @@ pub(crate) async fn poll_telegram(
 ) {
     let mut state = TelegramPollState::default();
     let policy = AccessPolicy::from_telegram(&cfg);
+    let retry_delay = Duration::from_secs(CONFIG_SLEEP_SECS);
 
     loop {
         if shutdown.is_cancelled() {
@@ -231,7 +225,7 @@ pub(crate) async fn poll_telegram(
                     ChannelHealthStateDto::Error,
                     Some("telegram botToken or botTokenEnv is not configured".to_owned()),
                 );
-                if !wait_to_retry(&shutdown).await {
+                if !sleep_or_cancel(&shutdown, retry_delay).await {
                     break;
                 }
                 continue;
@@ -247,7 +241,7 @@ pub(crate) async fn poll_telegram(
                     error = %error,
                     "telegram bot token is not available"
                 );
-                if !wait_to_retry(&shutdown).await {
+                if !sleep_or_cancel(&shutdown, retry_delay).await {
                     break;
                 }
                 continue;
@@ -302,7 +296,7 @@ pub(crate) async fn poll_telegram(
                     error = %safe_error,
                     "telegram getUpdates failed"
                 );
-                if !wait_to_retry(&shutdown).await {
+                if !sleep_or_cancel(&shutdown, retry_delay).await {
                     break;
                 }
             },

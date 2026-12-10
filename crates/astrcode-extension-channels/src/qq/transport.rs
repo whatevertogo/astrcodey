@@ -22,7 +22,7 @@ use tokio_tungstenite::{
     tungstenite::{
         ClientRequestBuilder, Error as WsError, Message,
         handshake::server::{ErrorResponse, Request, Response},
-        http::{Response as HttpResponse, StatusCode, Uri},
+        http::{Response as HttpResponse, StatusCode, Uri, uri::InvalidUri},
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -34,7 +34,7 @@ use crate::{
     EXTENSION_ID,
     config::QqChannelConfig,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
-    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
+    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret, sleep_or_cancel},
 };
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
@@ -456,11 +456,22 @@ pub(crate) async fn run_forward_ws(
                 );
             },
         }
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            () = tokio::time::sleep(retry_delay) => {},
+        if !sleep_or_cancel(&shutdown, retry_delay).await {
+            break;
         }
     }
+}
+
+pub(crate) fn build_forward_ws_request(
+    ws_url: &str,
+    access_token: Option<&str>,
+) -> Result<ClientRequestBuilder, InvalidUri> {
+    let uri: Uri = ws_url.parse()?;
+    let mut builder = ClientRequestBuilder::new(uri);
+    if let Some(token) = access_token.filter(|token| !token.is_empty()) {
+        builder = builder.with_header("Authorization", format!("Bearer {token}"));
+    }
+    Ok(builder)
 }
 
 pub(crate) async fn run_forward_ws_once(
@@ -469,13 +480,8 @@ pub(crate) async fn run_forward_ws_once(
     access_token: Option<&str>,
     shutdown: &CancellationToken,
 ) -> Result<(), String> {
-    let uri: Uri = ws_url
-        .parse()
+    let builder = build_forward_ws_request(ws_url, access_token)
         .map_err(|error| format!("invalid websocket uri `{ws_url}`: {error}"))?;
-    let mut builder = ClientRequestBuilder::new(uri);
-    if let Some(token) = access_token.filter(|token| !token.is_empty()) {
-        builder = builder.with_header("Authorization", format!("Bearer {token}"));
-    }
 
     let (ws_stream, _) = tokio::select! {
         () = shutdown.cancelled() => return Ok(()),

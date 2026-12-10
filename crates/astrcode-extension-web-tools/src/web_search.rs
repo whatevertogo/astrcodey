@@ -276,13 +276,7 @@ async fn search_brave(
             HostNetworkRedirectPolicy::Manual,
         )
         .await?;
-    if !(200..300).contains(&response.status) {
-        let status = response.status;
-        let body = response_preview(&response.body);
-        return Err(SearchError::Http(format!(
-            "Brave search returned HTTP {status}: {body}"
-        )));
-    }
+    ensure_http_ok("Brave", &response)?;
 
     let payload: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|error| SearchError::Parse(error.to_string()))?;
@@ -315,13 +309,7 @@ async fn search_serper(
             HostNetworkRedirectPolicy::Manual,
         )
         .await?;
-    if !(200..300).contains(&response.status) {
-        let status = response.status;
-        let body = response_preview(&response.body);
-        return Err(SearchError::Http(format!(
-            "Serper search returned HTTP {status}: {body}"
-        )));
-    }
+    ensure_http_ok("Serper", &response)?;
 
     let payload: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|error| SearchError::Parse(error.to_string()))?;
@@ -370,6 +358,10 @@ async fn search_duckduckgo(
     query: &str,
     max_results: usize,
 ) -> Result<Vec<SearchHit>, SearchError> {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("q", query)
+        .finish()
+        .into_bytes();
     let response = backend
         .send(
             "POST",
@@ -381,20 +373,25 @@ async fn search_duckduckgo(
                 ),
                 ("user-agent".into(), HTML_SEARCH_USER_AGENT.into()),
             ]),
-            format!("q={}", urlencoding(query)).into_bytes(),
+            body,
             HostNetworkRedirectPolicy::Follow,
         )
         .await?;
+    ensure_http_ok("DuckDuckGo", &response)?;
+
+    let html = String::from_utf8_lossy(&response.body);
+    Ok(parse_duckduckgo_html(&html, max_results))
+}
+
+fn ensure_http_ok(provider: &str, response: &HostNetworkResponse) -> Result<(), SearchError> {
     if !(200..300).contains(&response.status) {
         let status = response.status;
         let body = response_preview(&response.body);
         return Err(SearchError::Http(format!(
-            "DuckDuckGo search returned HTTP {status}: {body}"
+            "{provider} search returned HTTP {status}: {body}"
         )));
     }
-
-    let html = String::from_utf8_lossy(&response.body);
-    Ok(parse_duckduckgo_html(&html, max_results))
+    Ok(())
 }
 
 fn response_preview(body: &[u8]) -> String {
@@ -469,19 +466,6 @@ fn domain_matches_any(url: &str, domains: &[String]) -> bool {
         let domain = domain.trim().to_ascii_lowercase();
         host == domain || host.ends_with(&format!(".{domain}"))
     })
-}
-
-fn urlencoding(input: &str) -> String {
-    input
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            },
-            b' ' => "+".into(),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
 }
 
 pub(crate) fn render_search_results(outcome: &WebSearchOutcome) -> String {

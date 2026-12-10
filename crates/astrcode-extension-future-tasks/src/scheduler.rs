@@ -168,73 +168,65 @@ impl FutureTaskRuntime {
             .await?;
 
         if let Err(error) = self.spawn_run(task, run.clone()) {
-            let message = format!("failed to start run: {error}");
-            let run_id = run.id.clone();
-            let task_id = run.task_id.clone();
-            let _ = self
-                .with_db(move |db| {
-                    db.finish_run(&run_id, &task_id, RUN_STATUS_FAILED, Some(&message))
-                })
-                .await;
+            self.mark_spawn_failed(&run, &error).await;
             return Err(error);
         }
         Ok(run)
     }
 
+    async fn mark_spawn_failed(&self, run: &FutureTaskRun, error: &ExtensionError) {
+        let message = format!("failed to start run: {error}");
+        let run_id = run.id.clone();
+        let task_id = run.task_id.clone();
+        let _ = self
+            .with_db(move |db| db.finish_run(&run_id, &task_id, RUN_STATUS_FAILED, Some(&message)))
+            .await;
+    }
+
     async fn dispatch_due_tasks(&self) {
-        let Ok(db) = self.db() else {
+        if self.db.read().is_none() {
             return;
-        };
-        let due =
-            match tokio::task::spawn_blocking(move || db.claim_due_tasks(Timestamp::now())).await {
-                Ok(Ok(tasks)) => tasks,
-                Ok(Err(error)) => {
+        }
+        let due = match self
+            .with_db(|db| db.claim_due_tasks(Timestamp::now()))
+            .await
+        {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                if self.db.read().is_some() {
                     tracing::warn!(%error, "failed to query due future tasks");
-                    return;
-                },
-                Err(error) => {
-                    tracing::warn!(%error, "future tasks due-check task panicked");
-                    return;
-                },
-            };
+                }
+                return;
+            },
+        };
 
         for task in due {
             if self.deleting_tasks.lock().contains(&task.id) {
                 continue;
             }
-            let Ok(db) = self.db() else {
+            if self.db.read().is_none() {
                 return;
-            };
+            }
             let task_for_record = task.clone();
-            let record_db = Arc::clone(&db);
-            let recorded = tokio::task::spawn_blocking(move || {
-                record_db.record_run_started(&task_for_record, "schedule")
-            })
-            .await;
-            match recorded {
-                Ok(Ok(run)) => {
+            match self
+                .with_db(move |db| db.record_run_started(&task_for_record, "schedule"))
+                .await
+            {
+                Ok(run) => {
                     if let Err(error) = self.spawn_run(task, run.clone()) {
                         tracing::warn!(
                             run_id = %run.id,
                             %error,
                             "failed to start scheduled future task run"
                         );
-                        let message = format!("failed to start run: {error}");
-                        let _ = finish_run_async(
-                            &db,
-                            &run.id,
-                            &run.task_id,
-                            RUN_STATUS_FAILED,
-                            Some(&message),
-                        )
-                        .await;
+                        self.mark_spawn_failed(&run, &error).await;
                     }
                 },
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "failed to persist scheduled future task run");
-                },
                 Err(error) => {
-                    tracing::warn!(%error, "future task run-record task panicked");
+                    if self.db.read().is_none() {
+                        return;
+                    }
+                    tracing::warn!(%error, "failed to persist scheduled future task run");
                 },
             }
         }

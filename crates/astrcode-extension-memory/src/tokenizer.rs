@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::model::MemoryDomain;
-
 const EN_STOPWORDS: &[&str] = &[
     "a",
     "an",
@@ -417,7 +415,6 @@ pub(crate) fn query_matches_node_name(query_lower: &str, node_norm: &str) -> boo
 pub(crate) fn extract_deterministic_entities(
     content: &str,
     memory_key: Option<&str>,
-    _domain: MemoryDomain,
 ) -> Vec<String> {
     let mut seen = BTreeSet::new();
 
@@ -430,20 +427,9 @@ pub(crate) fn extract_deterministic_entities(
         }
     }
 
-    // Quoted phrases (`"..."`, `“...”`, `` `...` ``, `《...》`).
-    for (open, close) in [('"', '"'), ('`', '`'), ('“', '”'), ('《', '》')] {
-        let mut rest = content;
-        while let Some(start) = rest.find(open) {
-            let after = &rest[start + open.len_utf8()..];
-            let Some(end) = after.find(close) else {
-                break;
-            };
-            let inner = normalize_entity_name(&after[..end]);
-            let char_len = inner.chars().count();
-            if (2..=40).contains(&char_len) && !is_generic_graph_term(&inner) {
-                seen.insert(inner);
-            }
-            rest = &after[end + close.len_utf8()..];
+    for inner in extract_quoted_phrases(content) {
+        if inner.chars().count() <= 40 && !is_generic_graph_term(&inner) {
+            seen.insert(inner);
         }
     }
 
@@ -460,11 +446,7 @@ pub(crate) fn extract_deterministic_entities(
             || trimmed.contains('_')
             || (trimmed.contains('.') && trimmed.chars().any(|c| c.is_ascii_alphabetic()))
             || has_camel_boundary(trimmed);
-        let looks_like_proper = idx > 0
-            && trimmed.len() >= 3
-            && trimmed.as_bytes()[0].is_ascii_uppercase()
-            && trimmed[1..].chars().any(|c| c.is_ascii_lowercase());
-        if looks_like_code || looks_like_proper {
+        if looks_like_code || is_non_initial_proper_noun(idx, trimmed) {
             let norm = trimmed.to_ascii_lowercase();
             if !is_generic_graph_term(&norm) && !is_en_stopword(&norm) {
                 seen.insert(norm);
@@ -478,21 +460,7 @@ pub(crate) fn extract_deterministic_entities(
 /// Extracts hard qualifiers (quoted strings, numeric specs, file paths, mid-sentence proper nouns)
 /// that a pure-vector auto-recall path must not silently bypass.
 pub(crate) fn extract_hard_qualifiers(query: &str) -> Vec<String> {
-    let mut quals = Vec::new();
-    for (open, close) in [('"', '"'), ('`', '`'), ('“', '”'), ('《', '》')] {
-        let mut rest = query;
-        while let Some(start) = rest.find(open) {
-            let after = &rest[start + open.len_utf8()..];
-            let Some(end) = after.find(close) else {
-                break;
-            };
-            let inner = normalize_entity_name(&after[..end]);
-            if inner.chars().count() >= 2 {
-                quals.push(inner);
-            }
-            rest = &after[end + close.len_utf8()..];
-        }
-    }
+    let mut quals = extract_quoted_phrases(query);
     for (idx, raw) in query.split_whitespace().enumerate() {
         let trimmed = raw.trim_matches(|c: char| {
             !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/' | '\\' | '.')
@@ -502,15 +470,38 @@ pub(crate) fn extract_hard_qualifiers(query: &str) -> Vec<String> {
         }
         let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
         let is_path = trimmed.contains('/') || trimmed.contains('\\') || trimmed.ends_with(".rs");
-        let is_non_initial_proper = idx > 0
-            && trimmed.len() >= 3
-            && trimmed.as_bytes()[0].is_ascii_uppercase()
-            && trimmed[1..].chars().any(|c| c.is_ascii_lowercase());
-        if (has_digit && trimmed.len() >= 2) || is_path || is_non_initial_proper {
+        if (has_digit && trimmed.len() >= 2) || is_path || is_non_initial_proper_noun(idx, trimmed)
+        {
             quals.push(trimmed.to_ascii_lowercase());
         }
     }
     quals
+}
+
+fn extract_quoted_phrases(text: &str) -> Vec<String> {
+    let mut phrases = Vec::new();
+    for (open, close) in [('"', '"'), ('`', '`'), ('“', '”'), ('《', '》')] {
+        let mut rest = text;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len_utf8()..];
+            let Some(end) = after.find(close) else {
+                break;
+            };
+            let inner = normalize_entity_name(&after[..end]);
+            if inner.chars().count() >= 2 {
+                phrases.push(inner);
+            }
+            rest = &after[end + close.len_utf8()..];
+        }
+    }
+    phrases
+}
+
+fn is_non_initial_proper_noun(idx: usize, word: &str) -> bool {
+    idx > 0
+        && word.len() >= 3
+        && word.as_bytes()[0].is_ascii_uppercase()
+        && word[1..].chars().any(|c| c.is_ascii_lowercase())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

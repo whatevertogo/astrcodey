@@ -25,7 +25,7 @@ use crate::{
     config::{QqChannelConfig, QqOfficialChannelConfig, TelegramChannelConfig},
     origin::{ChatKind, InboundEnvelope, ReplyTarget},
     session_store::{ChannelSessionBinding, SessionStore},
-    status::ChannelStatusTracker,
+    status::{ChannelStatusTracker, sleep_or_cancel},
 };
 
 const MAX_GLOBAL_INFLIGHT_TURNS: usize = 32;
@@ -736,11 +736,11 @@ async fn send_chunked_reply(
 
     for (index, chunk) in chunks.into_iter().enumerate() {
         sink.send_reply(target, &chunk, index).await?;
-        if index + 1 < total && !chunk_delay.is_zero() {
-            tokio::select! {
-                () = shutdown.cancelled() => return Ok(()),
-                () = tokio::time::sleep(chunk_delay) => {},
-            }
+        if index + 1 < total
+            && !chunk_delay.is_zero()
+            && !sleep_or_cancel(shutdown, chunk_delay).await
+        {
+            return Ok(());
         }
     }
     Ok(())

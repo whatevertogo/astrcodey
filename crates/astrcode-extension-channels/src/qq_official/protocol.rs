@@ -273,44 +273,36 @@ pub(crate) fn build_send_request(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
-    match target.origin.chat_kind {
-        ChatKind::Direct => {
-            let mut body = json!({
+    let (path, mut body) = match target.origin.chat_kind {
+        ChatKind::Direct => (
+            format!("/v2/users/{chat_id}/messages"),
+            json!({
                 "content": text,
                 "msg_type": 0,
                 "msg_seq": msg_seq,
-            });
-            if let Some(msg_id) = reply_msg_id {
-                body["msg_id"] = Value::String(msg_id.to_owned());
-            }
-            Ok((format!("/v2/users/{chat_id}/messages"), body))
-        },
-        ChatKind::Group => {
-            let mut body = json!({
+            }),
+        ),
+        ChatKind::Group => (
+            format!("/v2/groups/{chat_id}/messages"),
+            json!({
                 "content": text,
                 "msg_type": 0,
                 "msg_seq": msg_seq,
-            });
-            if let Some(msg_id) = reply_msg_id {
-                body["msg_id"] = Value::String(msg_id.to_owned());
-            }
-            Ok((format!("/v2/groups/{chat_id}/messages"), body))
-        },
-        ChatKind::GuildChannel => {
-            let mut body = json!({ "content": text });
-            if let Some(msg_id) = reply_msg_id {
-                body["msg_id"] = Value::String(msg_id.to_owned());
-            }
-            Ok((format!("/channels/{chat_id}/messages"), body))
-        },
-        ChatKind::GuildDirect => {
-            let mut body = json!({ "content": text });
-            if let Some(msg_id) = reply_msg_id {
-                body["msg_id"] = Value::String(msg_id.to_owned());
-            }
-            Ok((format!("/dms/{chat_id}/messages"), body))
-        },
+            }),
+        ),
+        ChatKind::GuildChannel => (
+            format!("/channels/{chat_id}/messages"),
+            json!({ "content": text }),
+        ),
+        ChatKind::GuildDirect => (
+            format!("/dms/{chat_id}/messages"),
+            json!({ "content": text }),
+        ),
+    };
+    if let Some(msg_id) = reply_msg_id {
+        body["msg_id"] = Value::String(msg_id.to_owned());
     }
+    Ok((path, body))
 }
 
 fn account_scope(instance_id: &str, app_id: &str) -> String {
@@ -427,12 +419,10 @@ fn parse_mention_tag(input: &str) -> Option<(usize, &str)> {
     if inside.contains('<') {
         return None;
     }
-    if let Some(raw_id) = inside.strip_prefix("@!") {
-        let id = raw_id.trim();
-        return (!id.is_empty() && !id.chars().any(char::is_whitespace))
-            .then_some((gt_idx + 1, id));
-    }
-    if let Some(raw_id) = inside.strip_prefix('@') {
+    if let Some(raw_id) = inside
+        .strip_prefix("@!")
+        .or_else(|| inside.strip_prefix('@'))
+    {
         let id = raw_id.trim();
         return (!id.is_empty() && !id.chars().any(char::is_whitespace))
             .then_some((gt_idx + 1, id));

@@ -9,7 +9,7 @@ use astrcode_extension_sdk::{
         HOST_NETWORK_MAX_BYTES, HostNetworkRedirectPolicy, HostNetworkRequest, HostNetworkResponse,
         ModelClient, NetworkClient, llm_chat_request,
     },
-    llm::{LlmContent, LlmMessage, LlmRole},
+    llm::LlmMessage,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -109,116 +109,100 @@ pub(crate) async fn run_fetch_url(
     let request_url = upgrade_http_to_https(&parsed);
     let cache_key = request_url.to_string();
 
-    let cached = cache.lock().get(&cache_key);
-    if let Some(entry) = cached {
-        let final_url = entry.final_url;
-        let final_url_parsed = Url::parse(&final_url).ok();
-        let result = finalize_result(FinalizeInput {
-            prompt: &args.prompt,
-            original_url: &original_url,
-            final_url: &final_url,
-            status_code: entry.status_code,
-            content_type: &entry.content_type,
-            bytes: entry.bytes,
-            markdown: &entry.content,
-            is_preapproved: final_url_parsed.as_ref().is_some_and(is_preapproved_url),
-            max_output_chars: config.max_output_chars,
-            summarizer_max_output_tokens: config.summarizer_max_output_tokens,
-            llm: llm.as_ref(),
-        })
-        .await?;
-        return Ok(FetchUrlResult::Content(FetchUrlOutcome {
-            url: original_url.clone(),
-            final_url,
-            status_code: entry.status_code,
-            content_type: entry.content_type,
-            bytes: entry.bytes,
-            duration_ms: started.elapsed().as_millis() as u64,
-            cached: true,
-            result,
-        }));
-    }
-
-    let fetched = fetch_with_redirect_policy(
-        &network,
-        &request_url,
-        config.request_timeout_secs,
-        &config.user_agent,
-        config.max_content_bytes,
-        config.max_redirects,
-    )
-    .await?;
-
-    match fetched {
-        FetchResponse::Redirect {
-            original_url,
-            redirect_url,
-            status_code,
-        } => {
-            let message = format!(
-                "REDIRECT DETECTED: The URL redirects to a different host.\n\nOriginal URL: \
-                 {original_url}\nRedirect URL: {redirect_url}\nStatus: {status_code}\n\nTo \
-                 complete your request, fetch the redirected URL instead:\n- url: \
-                 \"{redirect_url}\"\n- prompt: \"{}\"",
-                escape_for_prompt(&args.prompt)
-            );
-            Ok(FetchUrlResult::Redirect(FetchRedirectOutcome {
-                original_url,
-                redirect_url,
-                status_code,
-                duration_ms: started.elapsed().as_millis() as u64,
-                message,
-            }))
-        },
-        FetchResponse::Body {
-            final_url,
-            status_code,
-            content_type,
-            bytes,
-            markdown,
-        } => {
-            if (200..400).contains(&status_code) {
-                cache.lock().insert(
-                    cache_key,
-                    FetchCacheEntry {
-                        content: markdown.clone(),
-                        final_url: final_url.clone(),
-                        content_type: content_type.clone(),
+    let cached_entry = cache.lock().get(&cache_key);
+    let (final_url, status_code, content_type, bytes, markdown, cached) =
+        if let Some(entry) = cached_entry {
+            (
+                entry.final_url,
+                entry.status_code,
+                entry.content_type,
+                entry.bytes,
+                entry.content,
+                true,
+            )
+        } else {
+            match fetch_with_redirect_policy(
+                &network,
+                &request_url,
+                config.request_timeout_secs,
+                &config.user_agent,
+                config.max_content_bytes,
+                config.max_redirects,
+            )
+            .await?
+            {
+                FetchResponse::Redirect {
+                    original_url,
+                    redirect_url,
+                    status_code,
+                } => {
+                    let message = format!(
+                        "REDIRECT DETECTED: The URL redirects to a different host.\n\nOriginal \
+                         URL: {original_url}\nRedirect URL: {redirect_url}\nStatus: \
+                         {status_code}\n\nTo complete your request, fetch the redirected URL \
+                         instead:\n- url: \"{redirect_url}\"\n- prompt: \"{}\"",
+                        escape_for_prompt(&args.prompt)
+                    );
+                    return Ok(FetchUrlResult::Redirect(FetchRedirectOutcome {
+                        original_url,
+                        redirect_url,
                         status_code,
-                        bytes,
-                        cached_at: Instant::now(),
-                    },
-                );
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        message,
+                    }));
+                },
+                FetchResponse::Body {
+                    final_url,
+                    status_code,
+                    content_type,
+                    bytes,
+                    markdown,
+                } => {
+                    if (200..400).contains(&status_code) {
+                        cache.lock().insert(
+                            cache_key,
+                            FetchCacheEntry {
+                                content: markdown.clone(),
+                                final_url: final_url.clone(),
+                                content_type: content_type.clone(),
+                                status_code,
+                                bytes,
+                                cached_at: Instant::now(),
+                            },
+                        );
+                    }
+                    (final_url, status_code, content_type, bytes, markdown, false)
+                },
             }
-            let result = finalize_result(FinalizeInput {
-                prompt: &args.prompt,
-                original_url: &original_url,
-                final_url: &final_url,
-                status_code,
-                content_type: &content_type,
-                bytes,
-                markdown: &markdown,
-                is_preapproved: Url::parse(&final_url)
-                    .ok()
-                    .as_ref()
-                    .is_some_and(is_preapproved_url),
-                max_output_chars: config.max_output_chars,
-                summarizer_max_output_tokens: config.summarizer_max_output_tokens,
-                llm: llm.as_ref(),
-            })
-            .await?;
-            Ok(FetchUrlResult::Content(FetchUrlOutcome {
-                url: original_url,
-                final_url,
-                status_code,
-                content_type,
-                bytes,
-                duration_ms: started.elapsed().as_millis() as u64,
-                cached: false,
-                result,
-            }))
-        },
-    }
+        };
+
+    let result = finalize_result(FinalizeInput {
+        prompt: &args.prompt,
+        original_url: &original_url,
+        final_url: &final_url,
+        status_code,
+        content_type: &content_type,
+        bytes,
+        markdown: &markdown,
+        is_preapproved: Url::parse(&final_url)
+            .ok()
+            .as_ref()
+            .is_some_and(is_preapproved_url),
+        max_output_chars: config.max_output_chars,
+        summarizer_max_output_tokens: config.summarizer_max_output_tokens,
+        llm: llm.as_ref(),
+    })
+    .await?;
+    Ok(FetchUrlResult::Content(FetchUrlOutcome {
+        url: original_url,
+        final_url,
+        status_code,
+        content_type,
+        bytes,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cached,
+        result,
+    }))
 }
 
 enum FetchResponse {
@@ -372,12 +356,7 @@ async fn apply_prompt_to_markdown(
 ) -> Result<String, FetchError> {
     let truncated = truncate_text(markdown, MAX_SUMMARIZER_INPUT_CHARS);
     let user_prompt = make_secondary_model_prompt(&truncated, prompt, is_preapproved);
-    let messages = vec![LlmMessage {
-        role: LlmRole::User,
-        content: vec![LlmContent::Text { text: user_prompt }],
-        name: None,
-        reasoning_content: None,
-    }];
+    let messages = vec![LlmMessage::user(user_prompt)];
     let output = llm
         .chat_collected_request(
             llm_chat_request(messages).with_max_output_tokens(max_output_tokens),

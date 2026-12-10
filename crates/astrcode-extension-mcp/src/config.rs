@@ -65,9 +65,10 @@ struct RawMcpServerConfig {
 }
 
 pub(crate) fn load_config(working_dir: &str) -> McpConfig {
+    let project_path = project_config_path(working_dir);
     load_config_from_paths(
         &global_config_path(),
-        &project_config_path(working_dir),
+        Some(&project_path),
         working_dir,
         project_mcp_enabled(),
     )
@@ -75,22 +76,7 @@ pub(crate) fn load_config(working_dir: &str) -> McpConfig {
 
 /// Load only the global MCP config (no project config).
 pub(crate) fn load_global_only() -> McpConfig {
-    let mut merged = BTreeMap::new();
-    let mut diagnostics = Vec::new();
-    load_one_config(
-        &global_config_path(),
-        ConfigScope::Global,
-        "",
-        &mut merged,
-        &mut diagnostics,
-    );
-    let servers = merged.into_values().collect::<Vec<_>>();
-    let fingerprint = config_fingerprint(&servers, &diagnostics);
-    McpConfig {
-        servers,
-        diagnostics,
-        fingerprint,
-    }
+    load_config_from_paths(&global_config_path(), None, "", false)
 }
 
 fn project_mcp_enabled() -> bool {
@@ -101,7 +87,7 @@ fn project_mcp_enabled() -> bool {
 
 fn load_config_from_paths(
     global_path: &Path,
-    project_path: &Path,
+    project_path: Option<&Path>,
     working_dir: &str,
     project_enabled: bool,
 ) -> McpConfig {
@@ -116,7 +102,9 @@ fn load_config_from_paths(
         &mut diagnostics,
     );
 
-    if project_path.exists() {
+    if let Some(project_path) = project_path
+        && project_path.exists()
+    {
         if project_enabled {
             load_one_config(
                 project_path,
@@ -300,9 +288,10 @@ mod tests {
     fn missing_config_returns_empty_servers() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let project = root.join("project.json");
         let config = load_config_from_paths(
             &root.join("global.json"),
-            &root.join("project.json"),
+            Some(&project),
             &root.to_string_lossy(),
             false,
         );
@@ -328,7 +317,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = load_config_from_paths(&global, &project, &root.to_string_lossy(), true);
+        let config = load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), true);
 
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].command, "project");
@@ -346,14 +335,15 @@ mod tests {
             r#"{"mcpServers":{"same":{"command":"first","args":["a"]}}}"#,
         )
         .unwrap();
-        let first = load_config_from_paths(&global, &project, &root.to_string_lossy(), false);
+        let first = load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         fs::write(
             &global,
             r#"{"mcpServers":{"same":{"command":"second","args":["b"]}}}"#,
         )
         .unwrap();
-        let second = load_config_from_paths(&global, &project, &root.to_string_lossy(), false);
+        let second =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert_ne!(first.fingerprint, second.fingerprint);
     }
@@ -371,7 +361,7 @@ mod tests {
 
         let config = load_config_from_paths(
             &root.join("global.json"),
-            &project,
+            Some(&project),
             &root.to_string_lossy(),
             false,
         );
@@ -387,12 +377,9 @@ mod tests {
         let global = root.join("global.json");
         fs::write(&global, "{not-json").unwrap();
 
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
+        let project = root.join("project.json");
+        let config =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert!(config.servers.is_empty());
         assert!(config.diagnostics[0].contains("parse MCP config"));
@@ -409,12 +396,9 @@ mod tests {
         )
         .unwrap();
 
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
+        let project = root.join("project.json");
+        let config =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].name, "ok");
@@ -434,12 +418,9 @@ mod tests {
         )
         .unwrap();
 
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
+        let project = root.join("project.json");
+        let config =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].name, "web");
@@ -461,12 +442,9 @@ mod tests {
         let global = root.join("global.json");
         fs::write(&global, r#"{"mcpServers":{"bad":{"type":"http"}}}"#).unwrap();
 
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
+        let project = root.join("project.json");
+        let config =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert!(config.servers.is_empty());
         assert!(config.diagnostics[0].contains("url is required"));
@@ -483,12 +461,9 @@ mod tests {
         )
         .unwrap();
 
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
+        let project = root.join("project.json");
+        let config =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert!(config.servers.is_empty());
         assert!(config.diagnostics[0].contains("unknown type"));
@@ -505,12 +480,9 @@ mod tests {
         )
         .unwrap();
 
-        let config = load_config_from_paths(
-            &global,
-            &root.join("project.json"),
-            &root.to_string_lossy(),
-            false,
-        );
+        let project = root.join("project.json");
+        let config =
+            load_config_from_paths(&global, Some(&project), &root.to_string_lossy(), false);
 
         assert_eq!(config.servers.len(), 2);
         let local = config.servers.iter().find(|s| s.name == "local").unwrap();

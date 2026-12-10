@@ -491,6 +491,16 @@ pub(super) fn prepare_shell_command(
     )
 }
 
+pub(super) fn normalized_shell_executable(shell: &ShellInfo) -> String {
+    shell
+        .name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(shell.name.as_str())
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase()
+}
+
 fn supports_pipefail(shell: &ShellInfo) -> bool {
     if shell.family == ShellFamily::Wsl {
         return true;
@@ -498,13 +508,7 @@ fn supports_pipefail(shell: &ShellInfo) -> bool {
     if shell.family != ShellFamily::Posix {
         return false;
     }
-    let executable = shell
-        .name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(shell.name.as_str())
-        .trim_end_matches(".exe")
-        .to_ascii_lowercase();
+    let executable = normalized_shell_executable(shell);
     executable == "bash"
         || executable.starts_with("bash ")
         || executable == "zsh"

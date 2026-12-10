@@ -127,36 +127,27 @@ impl EmbeddingConfig {
                 "embedding.apiChunkChars must be at least 64",
             ));
         }
-        if let Some(base) = self
-            .api_base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let parsed = url::Url::parse(base).map_err(|error| {
-                invalid_memory_config(format!("embedding.apiBaseUrl is invalid: {error}"))
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(invalid_memory_config(
-                    "embedding.apiBaseUrl must use http or https",
-                ));
-            }
-        }
-        let dl = self.local_download_base_url.trim();
-        if !dl.is_empty() {
-            let parsed = url::Url::parse(dl).map_err(|error| {
-                invalid_memory_config(format!(
-                    "embedding.localDownloadBaseUrl is invalid: {error}"
-                ))
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(invalid_memory_config(
-                    "embedding.localDownloadBaseUrl must use http or https",
-                ));
-            }
-        }
+        validate_optional_http_url(self.api_base_url.as_deref(), "embedding.apiBaseUrl")?;
+        validate_optional_http_url(
+            Some(self.local_download_base_url.as_str()),
+            "embedding.localDownloadBaseUrl",
+        )?;
         Ok(())
     }
+}
+
+fn validate_optional_http_url(raw: Option<&str>, field_name: &str) -> Result<(), ExtensionError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let parsed = url::Url::parse(value)
+        .map_err(|error| invalid_memory_config(format!("{field_name} is invalid: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(invalid_memory_config(format!(
+            "{field_name} must use http or https"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

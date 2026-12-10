@@ -506,31 +506,24 @@ async fn spawn_stdio(
         command.current_dir(cwd);
     }
 
+    fn take_pipe<T>(
+        pipe: Option<T>,
+        server: &str,
+        stream: &'static str,
+    ) -> Result<T, McpPoolError> {
+        pipe.ok_or_else(|| McpPoolError::MissingPipe {
+            server: server.to_owned(),
+            stream,
+        })
+    }
+
     let mut child = command.spawn().map_err(|source| McpPoolError::Spawn {
         server: server.name.clone(),
         source,
     })?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| McpPoolError::MissingPipe {
-            server: server.name.clone(),
-            stream: "stdin",
-        })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| McpPoolError::MissingPipe {
-            server: server.name.clone(),
-            stream: "stdout",
-        })?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| McpPoolError::MissingPipe {
-            server: server.name.clone(),
-            stream: "stderr",
-        })?;
+    let stdin = take_pipe(child.stdin.take(), &server.name, "stdin")?;
+    let stdout = take_pipe(child.stdout.take(), &server.name, "stdout")?;
+    let stderr = take_pipe(child.stderr.take(), &server.name, "stderr")?;
 
     let (tx, responses) = mpsc::unbounded_channel();
     let stdout_task = tokio::spawn(read_stdout(stdout, tx));

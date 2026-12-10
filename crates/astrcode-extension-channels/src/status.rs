@@ -82,30 +82,11 @@ impl ChannelMetrics {
 }
 
 #[derive(Debug, Clone)]
-struct TelegramStatusData {
-    enabled: bool,
-    metrics: ChannelMetrics,
-    bot_username: Option<String>,
-    commands_registered: bool,
-}
-
-#[derive(Debug, Clone)]
 struct QqStatusData {
     enabled: bool,
     instance_id: String,
     mode: &'static str,
     endpoint: String,
-    metrics: ChannelMetrics,
-}
-
-#[derive(Debug, Clone)]
-struct QqOfficialStatusData {
-    enabled: bool,
-    instance_id: String,
-    mode: &'static str,
-    sandbox: bool,
-    webhook_endpoint: Option<String>,
-    bot_id: Option<String>,
     metrics: ChannelMetrics,
 }
 
@@ -174,9 +155,9 @@ pub(crate) struct RejectedOriginEntry {
 }
 
 pub(crate) struct ChannelStatusTracker {
-    telegram: ParkingMutex<TelegramStatusData>,
+    telegram: ParkingMutex<TelegramRuntimeStatusDto>,
     qq: ParkingMutex<QqStatusData>,
-    qq_official: ParkingMutex<QqOfficialStatusData>,
+    qq_official: ParkingMutex<QqOfficialRuntimeStatusDto>,
     rejected: ParkingMutex<VecDeque<RejectedOriginEntry>>,
 }
 
@@ -212,7 +193,7 @@ impl ChannelStatusTracker {
         };
 
         Self {
-            telegram: ParkingMutex::new(TelegramStatusData {
+            telegram: ParkingMutex::new(TelegramRuntimeStatusDto {
                 enabled: cfg.telegram.enabled,
                 metrics: ChannelMetrics::new(cfg.telegram.enabled),
                 bot_username: None,
@@ -225,7 +206,7 @@ impl ChannelStatusTracker {
                 endpoint: qq_endpoint,
                 metrics: ChannelMetrics::new(cfg.qq.enabled),
             }),
-            qq_official: ParkingMutex::new(QqOfficialStatusData {
+            qq_official: ParkingMutex::new(QqOfficialRuntimeStatusDto {
                 enabled: cfg.qq_official.enabled,
                 instance_id: cfg.qq_official.instance_id.clone(),
                 mode: official_mode,
@@ -352,12 +333,7 @@ impl ChannelStatusTracker {
             enabled: true,
             active_session_bindings,
             rejected_count,
-            telegram: TelegramRuntimeStatusDto {
-                enabled: telegram.enabled,
-                bot_username: telegram.bot_username,
-                commands_registered: telegram.commands_registered,
-                metrics: telegram.metrics,
-            },
+            telegram,
             qq: QqRuntimeStatusDto {
                 enabled: qq.enabled,
                 instance_id: qq.instance_id,
@@ -367,15 +343,7 @@ impl ChannelStatusTracker {
                 connected_self_ids,
                 metrics: qq_metrics,
             },
-            qq_official: QqOfficialRuntimeStatusDto {
-                enabled: qq_official.enabled,
-                instance_id: qq_official.instance_id,
-                mode: qq_official.mode,
-                sandbox: qq_official.sandbox,
-                webhook_endpoint: qq_official.webhook_endpoint,
-                bot_id: qq_official.bot_id,
-                metrics: qq_official.metrics,
-            },
+            qq_official,
         }
     }
 
@@ -441,6 +409,15 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
+/// Sleeps for `delay` unless `shutdown` is cancelled first.
+/// Returns `true` when the delay elapsed, or `false` if cancelled.
+pub(crate) async fn sleep_or_cancel(shutdown: &CancellationToken, delay: Duration) -> bool {
+    tokio::select! {
+        () = shutdown.cancelled() => false,
+        () = tokio::time::sleep(delay) => true,
+    }
+}
+
 /// Bind a TCP listener, retrying `AddrInUse` briefly so hot-reload candidate tasks
 /// can seamlessly take over a listening port once the retiring generation closes it.
 pub(crate) async fn bind_tcp_listener_with_retry(
@@ -466,14 +443,11 @@ pub(crate) async fn bind_tcp_listener_with_retry(
             Ok(listener) => return Ok(listener),
             Err(error) if error.kind() == ErrorKind::AddrInUse => {
                 on_addr_in_use(&error);
-                tokio::select! {
-                    () = shutdown.cancelled() => {
-                        return Err(std::io::Error::new(
-                            ErrorKind::Interrupted,
-                            "listener bind cancelled",
-                        ));
-                    },
-                    () = tokio::time::sleep(delay) => {},
+                if !sleep_or_cancel(shutdown, delay).await {
+                    return Err(std::io::Error::new(
+                        ErrorKind::Interrupted,
+                        "listener bind cancelled",
+                    ));
                 }
                 delay = delay.saturating_mul(2).min(max_delay);
             },

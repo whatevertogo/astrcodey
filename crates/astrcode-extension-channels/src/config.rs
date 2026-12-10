@@ -443,19 +443,14 @@ fn validate_qq_official_config(cfg: &QqOfficialChannelConfig) -> Result<(), Exte
 }
 
 fn has_configured_secret(inline: Option<&str>, env_var: Option<&str>) -> bool {
-    let valid_inline = inline.map(str::trim).is_some_and(|value| {
-        !value.is_empty()
-            && value
-                .strip_prefix("env:")
-                .is_none_or(|name| !name.trim().is_empty())
-    });
-    let valid_env = env_var.map(str::trim).is_some_and(|value| {
-        !value.is_empty()
-            && value
-                .strip_prefix("env:")
-                .is_none_or(|name| !name.trim().is_empty())
-    });
-    valid_inline || valid_env
+    [inline, env_var].into_iter().any(|raw| {
+        raw.map(str::trim).is_some_and(|value| {
+            !value.is_empty()
+                && value
+                    .strip_prefix("env:")
+                    .is_none_or(|name| !name.trim().is_empty())
+        })
+    })
 }
 
 fn is_valid_instance_id(instance_id: &str) -> bool {

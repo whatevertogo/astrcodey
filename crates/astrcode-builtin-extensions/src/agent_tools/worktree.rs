@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use astrcode_extension_sdk::{
     extension::{ExtensionCall, ExtensionError, ToolContext},
-    host::HostProcessRequest,
+    host::{HostError, HostProcessOutput, HostProcessRequest, ProcessClient},
 };
 
 const GIT_CMD_TIMEOUT_MS: u64 = 15_000;
@@ -35,15 +35,7 @@ impl SubagentWorktree {
         let process = ctx.host().process()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
 
-        let top = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: vec!["rev-parse".into(), "--show-toplevel".into()],
-                cwd: Some(working_dir.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await?;
+        let top = run_git(&process, &working_dir, ["rev-parse", "--show-toplevel"]).await?;
         if !top.success {
             return Err(ExtensionError::invalid_input(
                 format!(
@@ -60,15 +52,7 @@ impl SubagentWorktree {
             ));
         }
 
-        let head = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: vec!["rev-parse".into(), "HEAD".into()],
-                cwd: Some(repo_root.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await?;
+        let head = run_git(&process, &repo_root, ["rev-parse", "HEAD"]).await?;
         let base_commit = head.stdout.trim().to_owned();
         if !head.success || base_commit.is_empty() {
             return Err(ExtensionError::Internal(format!(
@@ -81,21 +65,12 @@ impl SubagentWorktree {
         let worktree_dir = worktree_base.join(format!("agent-{}", unique_worktree_suffix()));
         let worktree_path = worktree_dir.to_string_lossy().into_owned();
 
-        let add = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: vec![
-                    "worktree".into(),
-                    "add".into(),
-                    "--detach".into(),
-                    worktree_path.clone(),
-                    base_commit.clone(),
-                ],
-                cwd: Some(repo_root.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await?;
+        let add = run_git(
+            &process,
+            &repo_root,
+            ["worktree", "add", "--detach", &worktree_path, &base_commit],
+        )
+        .await?;
         if !add.success {
             return Err(ExtensionError::Internal(format!(
                 "failed to create git worktree at {worktree_path}: {}",
@@ -115,20 +90,12 @@ impl SubagentWorktree {
         let Ok(process) = ctx.host().process() else {
             return;
         };
-        let _ = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: vec![
-                    "worktree".into(),
-                    "remove".into(),
-                    "--force".into(),
-                    self.path.clone(),
-                ],
-                cwd: Some(self.repo_root.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await;
+        let _ = run_git(
+            &process,
+            &self.repo_root,
+            ["worktree", "remove", "--force", &self.path],
+        )
+        .await;
     }
 
     /// Inspects modifications in the worktree; automatically removes it when completely clean.
@@ -137,15 +104,7 @@ impl SubagentWorktree {
         ctx: &ToolContext,
     ) -> Result<WorktreeOutcome, ExtensionError> {
         let process = ctx.host().process()?;
-        let status_out = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: vec!["status".into(), "--porcelain".into()],
-                cwd: Some(self.path.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await?;
+        let status_out = run_git(&process, &self.path, ["status", "--porcelain"]).await?;
         if !status_out.success {
             return Err(ExtensionError::Internal(format!(
                 "git status failed in worktree {}: {}",
@@ -153,15 +112,7 @@ impl SubagentWorktree {
                 status_out.combined.trim()
             )));
         }
-        let head_out = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: vec!["rev-parse".into(), "HEAD".into()],
-                cwd: Some(self.path.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await?;
+        let head_out = run_git(&process, &self.path, ["rev-parse", "HEAD"]).await?;
         if !head_out.success {
             return Err(ExtensionError::Internal(format!(
                 "git rev-parse HEAD failed in worktree {}: {}",
@@ -173,20 +124,12 @@ impl SubagentWorktree {
         let has_new_commits = !current_head.is_empty() && current_head != self.base_commit;
         let mut status = status_out.stdout.trim().to_owned();
         if status.is_empty() && !has_new_commits {
-            let remove = process
-                .spawn(HostProcessRequest {
-                    command: "git".into(),
-                    args: vec![
-                        "worktree".into(),
-                        "remove".into(),
-                        "--force".into(),
-                        self.path.clone(),
-                    ],
-                    cwd: Some(self.repo_root.clone()),
-                    stdin: None,
-                    timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-                })
-                .await;
+            let remove = run_git(
+                &process,
+                &self.repo_root,
+                ["worktree", "remove", "--force", &self.path],
+            )
+            .await;
             let removed_clean = remove.is_ok_and(|out| out.success);
             return Ok(WorktreeOutcome {
                 path: self.path,
@@ -198,15 +141,7 @@ impl SubagentWorktree {
 
         let range = format!("{}..HEAD", self.base_commit);
         if has_new_commits {
-            let log_out = process
-                .spawn(HostProcessRequest {
-                    command: "git".into(),
-                    args: vec!["log".into(), "--oneline".into(), range.clone()],
-                    cwd: Some(self.path.clone()),
-                    stdin: None,
-                    timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-                })
-                .await;
+            let log_out = run_git(&process, &self.path, ["log", "--oneline", &range]).await;
             let commits = log_out
                 .ok()
                 .filter(|out| out.success)
@@ -227,20 +162,11 @@ impl SubagentWorktree {
             };
         }
 
-        let diff_args = if has_new_commits {
-            vec!["diff".into(), "--stat".into(), self.base_commit]
+        let diff_out = if has_new_commits {
+            run_git(&process, &self.path, ["diff", "--stat", &self.base_commit]).await
         } else {
-            vec!["diff".into(), "--stat".into()]
+            run_git(&process, &self.path, ["diff", "--stat"]).await
         };
-        let diff_out = process
-            .spawn(HostProcessRequest {
-                command: "git".into(),
-                args: diff_args,
-                cwd: Some(self.path.clone()),
-                stdin: None,
-                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
-            })
-            .await;
         let diff_stat = diff_out
             .ok()
             .filter(|out| out.success)
@@ -254,6 +180,26 @@ impl SubagentWorktree {
             diff_stat,
         })
     }
+}
+
+async fn run_git<I, S>(
+    process: &ProcessClient,
+    cwd: &str,
+    args: I,
+) -> Result<HostProcessOutput, HostError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    process
+        .spawn(HostProcessRequest {
+            command: "git".into(),
+            args: args.into_iter().map(Into::into).collect(),
+            cwd: Some(cwd.to_owned()),
+            stdin: None,
+            timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
+        })
+        .await
 }
 
 fn worktree_base_dir(ctx: &ToolContext) -> PathBuf {

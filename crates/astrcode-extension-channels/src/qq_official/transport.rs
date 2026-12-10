@@ -35,7 +35,7 @@ use crate::{
     EXTENSION_ID,
     config::QqOfficialChannelConfig,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
-    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
+    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret, sleep_or_cancel},
 };
 
 const DEDUP_TTL_SECS: u64 = 60;
@@ -261,7 +261,7 @@ pub(crate) async fn run_websocket(ctx: QqOfficialDispatchContext, shutdown: Canc
                     error = %safe_error,
                     "failed to query qq official gateway url"
                 );
-                if !wait_retry(&shutdown, retry_delay).await {
+                if !sleep_or_cancel(&shutdown, retry_delay).await {
                     break;
                 }
                 continue;
@@ -292,7 +292,7 @@ pub(crate) async fn run_websocket(ctx: QqOfficialDispatchContext, shutdown: Canc
             },
         }
 
-        if !wait_retry(&shutdown, retry_delay).await {
+        if !sleep_or_cancel(&shutdown, retry_delay).await {
             break;
         }
     }
@@ -532,12 +532,5 @@ fn dispatch_event(event_type: &str, data: &Value, ctx: &QqOfficialDispatchContex
             Arc::clone(&ctx.sink),
             envelope,
         );
-    }
-}
-
-async fn wait_retry(shutdown: &CancellationToken, delay: Duration) -> bool {
-    tokio::select! {
-        () = shutdown.cancelled() => false,
-        () = tokio::time::sleep(delay) => true,
     }
 }

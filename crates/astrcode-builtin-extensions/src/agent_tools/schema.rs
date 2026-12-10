@@ -1,5 +1,6 @@
 //! Lightweight JSON Schema parsing and validation for `agent` tool `outputSchema`.
 
+use astrcode_extension_sdk::types::utf8_prefix;
 use serde_json::Value;
 
 /// Parses an `outputSchema` argument (either a JSON Schema string or inline object) and verifies
@@ -41,23 +42,12 @@ pub(super) fn build_repair_prompt(
     schema: &Value,
 ) -> String {
     let pretty = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
-    let snippet = truncate_utf8(previous_response.trim(), MAX_REPAIR_RESPONSE_BYTES);
+    let snippet = utf8_prefix(previous_response.trim(), MAX_REPAIR_RESPONSE_BYTES);
     format!(
         "The previous subagent response did not match the required JSON Schema:\n- Error: \
          {validation_error}\n\nPrevious response:\n```\n{snippet}\n```\n\nConvert or fix the \
          response and return ONLY valid JSON matching this schema:\n```json\n{pretty}\n```"
     )
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Extracts and validates JSON from a subagent response (stripping an outer ```json fence if

@@ -24,7 +24,9 @@ use astrcode_extension_sdk::{
 };
 use serde::Deserialize;
 
-use super::shell::{BoundedOutput, PipelineSemantics, prepare_shell_command};
+use super::shell::{
+    BoundedOutput, PipelineSemantics, normalized_shell_executable, prepare_shell_command,
+};
 use crate::invalid_input;
 
 const SENTINEL_PREFIX: &str = "__ASTRCODE_SHELL_DONE_";
@@ -95,7 +97,6 @@ impl ToolHandler for ShellSessionHandler {
                     reset_session: args.reset,
                     command: &args.command,
                     cwd: args.cwd.as_deref(),
-                    intent: None,
                     timeout_secs,
                     shell: &shell,
                 },
@@ -194,7 +195,6 @@ pub(super) struct PersistentRunRequest<'a> {
     pub reset_session: bool,
     pub command: &'a str,
     pub cwd: Option<&'a str>,
-    pub intent: Option<String>,
     pub timeout_secs: Option<u64>,
     pub shell: &'a ShellInfo,
 }
@@ -361,7 +361,6 @@ impl PersistentShellPool {
         let total_dropped = dropped_bytes.saturating_add(bounded.dropped_bytes());
         let result = render_persistent_result(
             request.session_name,
-            request.intent,
             outcome,
             bounded,
             &sentinel_marker,
@@ -474,13 +473,7 @@ async fn start_persistent_process(
 fn persistent_shell_args(shell: &ShellInfo) -> Vec<String> {
     match shell.family {
         ShellFamily::Posix => {
-            let exe = shell
-                .name
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(shell.name.as_str())
-                .trim_end_matches(".exe")
-                .to_ascii_lowercase();
+            let exe = normalized_shell_executable(shell);
             if exe == "bash" || exe.starts_with("bash ") {
                 vec!["--noprofile".into(), "--norc".into()]
             } else if exe == "zsh" || exe.starts_with("zsh ") {
@@ -591,10 +584,8 @@ fn next_sentinel_token() -> String {
     format!("{}_{}_{seq}", std::process::id(), nanos)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_persistent_result(
     session_name: &str,
-    intent: Option<String>,
     outcome: PersistentOutcome,
     bounded: BoundedOutput,
     sentinel_marker: &str,
@@ -664,7 +655,7 @@ fn render_persistent_result(
         ("stdoutBytes".into(), serde_json::json!(stdout_bytes)),
         ("stderrBytes".into(), serde_json::json!(stderr_bytes)),
         ("droppedBytes".into(), serde_json::json!(dropped_bytes)),
-        ("intent".into(), serde_json::json!(intent)),
+        ("intent".into(), serde_json::Value::Null),
     ]);
 
     if is_success {

@@ -27,6 +27,16 @@ pub(crate) struct ResolvedServer {
     pub args: Vec<String>,
 }
 
+impl ResolvedServer {
+    fn from_spec(language_id: impl Into<String>, spec: &ServerSpec) -> Self {
+        Self {
+            language_id: language_id.into(),
+            command: spec.command.clone(),
+            args: spec.args.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BuiltinServer {
     language_id: &'static str,
@@ -86,11 +96,7 @@ pub(crate) fn resolve_server(
     if let Some(lang) = explicit_language.map(str::trim).filter(|s| !s.is_empty())
         && let Some(spec) = overrides.get(lang)
     {
-        return Ok(ResolvedServer {
-            language_id: lang.to_owned(),
-            command: spec.command.clone(),
-            args: spec.args.clone(),
-        });
+        return Ok(ResolvedServer::from_spec(lang, spec));
     }
     if let Some(ext_str) = ext.as_deref()
         && let Some((lang, spec)) = overrides.iter().find(|(_, spec)| {
@@ -101,11 +107,7 @@ pub(crate) fn resolve_server(
             })
         })
     {
-        return Ok(ResolvedServer {
-            language_id: lang.clone(),
-            command: spec.command.clone(),
-            args: spec.args.clone(),
-        });
+        return Ok(ResolvedServer::from_spec(lang.clone(), spec));
     }
 
     // 2. Match built-in server definitions.
@@ -132,11 +134,7 @@ pub(crate) fn resolve_server(
     };
 
     if let Some(spec) = overrides.get(builtin.language_id) {
-        return Ok(ResolvedServer {
-            language_id: builtin.language_id.to_owned(),
-            command: spec.command.clone(),
-            args: spec.args.clone(),
-        });
+        return Ok(ResolvedServer::from_spec(builtin.language_id, spec));
     }
 
     for (command, args) in builtin.candidates {

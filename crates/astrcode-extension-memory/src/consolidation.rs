@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 use astrcode_extension_sdk::{
     extension::ExtensionError,
     host::{HostLlmChatRequest, ModelClient, SessionInspectClient, llm_chat_request},
-    llm::{LlmContent, LlmMessage, LlmRole},
+    llm::LlmMessage,
     types::project_key_from_path,
     wire::session_inspect::{SessionInspectContent, SessionInspectReadModel},
 };
@@ -298,20 +298,8 @@ pub(crate) async fn consolidate_chunk(
     );
 
     let messages = vec![
-        LlmMessage {
-            role: LlmRole::System,
-            content: vec![LlmContent::Text {
-                text: prompts::EXTRACT_SYSTEM.to_owned(),
-            }],
-            name: None,
-            reasoning_content: None,
-        },
-        LlmMessage {
-            role: LlmRole::User,
-            content: vec![LlmContent::Text { text: user_prompt }],
-            name: None,
-            reasoning_content: None,
-        },
+        LlmMessage::system(prompts::EXTRACT_SYSTEM),
+        LlmMessage::user(user_prompt),
     ];
 
     let raw_output = run_helper_chat(model, messages, &config.consolidation_model, 1600).await?;
@@ -458,22 +446,8 @@ pub(crate) async fn rebuild_profile_snapshot(
                 .collect::<Vec<_>>()
                 .join("\n");
             let messages = vec![
-                LlmMessage {
-                    role: LlmRole::System,
-                    content: vec![LlmContent::Text {
-                        text: prompts::PROFILE_REBUILD_SYSTEM.to_owned(),
-                    }],
-                    name: None,
-                    reasoning_content: None,
-                },
-                LlmMessage {
-                    role: LlmRole::User,
-                    content: vec![LlmContent::Text {
-                        text: prompts::profile_rebuild_user_prompt(namespace, &list_text),
-                    }],
-                    name: None,
-                    reasoning_content: None,
-                },
+                LlmMessage::system(prompts::PROFILE_REBUILD_SYSTEM),
+                LlmMessage::user(prompts::profile_rebuild_user_prompt(namespace, &list_text)),
             ];
             match run_helper_chat(client, messages, config.effective_profile_model(), 1200).await {
                 Ok(text) if !text.trim().is_empty() => text.trim().to_owned(),
@@ -514,16 +488,7 @@ pub(crate) async fn trace_raw_messages(
         if msg.updated_seq < min_seq || msg.updated_seq > max_seq {
             continue;
         }
-        let text = msg
-            .message
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                SessionInspectContent::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = join_text_blocks(&msg.message.content);
         if text.is_empty() {
             continue;
         }
@@ -564,16 +529,7 @@ fn extract_incremental_chunk(
             "assistant" => "Assistant",
             _ => continue,
         };
-        let text = msg
-            .message
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                SessionInspectContent::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = join_text_blocks(&msg.message.content);
         let trimmed = text.trim();
         if trimmed.is_empty() || is_meta_memory_command(trimmed) {
             continue;
@@ -593,14 +549,32 @@ fn extract_incremental_chunk(
     } else {
         let half = max_chars / 2;
         let head = char_prefix(&joined, half);
-        let tail_chars: Vec<char> = joined.chars().collect();
-        let tail: String = tail_chars[tail_chars.len().saturating_sub(half)..]
-            .iter()
-            .collect();
+        let tail = char_suffix(&joined, half);
         format!("{head}\n… truncated …\n{tail}")
     };
 
     Some((final_chunk, seq_from, seq_to))
+}
+
+fn join_text_blocks(content: &[SessionInspectContent]) -> String {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            SessionInspectContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn char_suffix(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
 }
 
 fn format_existing_context(
