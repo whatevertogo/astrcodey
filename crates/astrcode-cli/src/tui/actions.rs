@@ -99,17 +99,11 @@ pub(crate) async fn handle_key_event(
                 return ActionOutcome::default();
             },
             't' => {
-                state.thinking_visibility = state.thinking_visibility.cycle();
-                state.show_toast(
-                    format!("Thinking: {}", state.thinking_visibility.label()),
-                    NoticeTone::Info,
-                );
+                cycle_thinking_visibility(state);
                 return ActionOutcome::default();
             },
             'l' => {
-                state.transcript.clear();
-                state.jump_to_latest();
-                state.show_toast("Cleared local transcript view", NoticeTone::Info);
+                clear_transcript_view(state);
                 return ActionOutcome::default();
             },
             'v' => {
@@ -178,17 +172,10 @@ pub(crate) async fn handle_key_event(
                         (state.composer.mention_selected + 1).min(matches.len().saturating_sub(1));
                     return ActionOutcome::default();
                 },
-                KeyCode::Tab => {
-                    let idx = state
-                        .composer
-                        .mention_selected
-                        .min(matches.len().saturating_sub(1));
-                    state.composer.accept_mention(&matches[idx]);
-                    return ActionOutcome::default();
-                },
-                KeyCode::Enter
-                    if !key.modifiers.contains(KeyModifiers::SHIFT)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                KeyCode::Tab | KeyCode::Enter
+                    if key.code == KeyCode::Tab
+                        || (!key.modifiers.contains(KeyModifiers::SHIFT)
+                            && !key.modifiers.contains(KeyModifiers::ALT)) =>
                 {
                     let idx = state
                         .composer
@@ -341,11 +328,8 @@ pub(crate) fn handle_paste_event(pasted: &str, state: &mut AppState) {
             ActiveModal::CommandPalette { query, selected }
             | ActiveModal::SessionPicker {
                 query, selected, ..
-            } => {
-                query.push_str(pasted.trim());
-                *selected = 0;
-            },
-            ActiveModal::ModelPicker(ModelPickerState::SelectModel {
+            }
+            | ActiveModal::ModelPicker(ModelPickerState::SelectModel {
                 query, selected, ..
             }) => {
                 query.push_str(pasted.trim());
@@ -631,26 +615,11 @@ async fn handle_modal_key(
                 query,
                 selected,
             } => {
-                let matching_count = |q: &str| {
-                    let needle = q.trim().to_ascii_lowercase();
-                    options
-                        .iter()
-                        .filter(|opt| {
-                            needle.is_empty() || opt.to_ascii_lowercase().contains(&needle)
-                        })
-                        .count()
-                };
+                let matching_count = |q: &str| filter_model_options(options, q).len();
                 match step_searchable_list(key, query, selected, matching_count) {
                     ListKeyStep::Close => close = true,
                     ListKeyStep::Confirm => {
-                        let needle = query.trim().to_ascii_lowercase();
-                        let filtered: Vec<&str> = options
-                            .iter()
-                            .filter(|opt| {
-                                needle.is_empty() || opt.to_ascii_lowercase().contains(&needle)
-                            })
-                            .map(String::as_str)
-                            .collect();
+                        let filtered = filter_model_options(options, query);
                         let chosen = filtered
                             .get((*selected).min(filtered.len().saturating_sub(1)))
                             .map(|s| (*s).to_string());
@@ -670,24 +639,9 @@ async fn handle_modal_key(
             KeyCode::Down => *selected = (*selected + 1).min(3),
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => match *selected
             {
-                0 => {
-                    state.theme = state.theme.toggle();
-                    state.show_toast(format!("Theme: {}", state.theme.label()), NoticeTone::Info);
-                },
-                1 => {
-                    state.tool_density = state.tool_density.cycle();
-                    state.show_toast(
-                        format!("Tool cards: {}", state.tool_density.label()),
-                        NoticeTone::Info,
-                    );
-                },
-                2 => {
-                    state.thinking_visibility = state.thinking_visibility.cycle();
-                    state.show_toast(
-                        format!("Thinking: {}", state.thinking_visibility.label()),
-                        NoticeTone::Info,
-                    );
-                },
+                0 => toggle_theme(state),
+                1 => cycle_tool_density(state),
+                2 => cycle_thinking_visibility(state),
                 _ => {
                     state.mouse_capture = !state.mouse_capture;
                     outcome.mouse_capture_changed = Some(state.mouse_capture);
@@ -932,32 +886,13 @@ async fn execute_slash_command(
                 selected: 0,
             }));
         },
-        SlashCommand::Theme => {
-            state.theme = state.theme.toggle();
-            state.show_toast(format!("Theme: {}", state.theme.label()), NoticeTone::Info);
-        },
-        SlashCommand::Tools => {
-            state.tool_density = state.tool_density.cycle();
-            state.show_toast(
-                format!("Tool cards: {}", state.tool_density.label()),
-                NoticeTone::Info,
-            );
-        },
-        SlashCommand::Thinking => {
-            state.thinking_visibility = state.thinking_visibility.cycle();
-            state.show_toast(
-                format!("Thinking: {}", state.thinking_visibility.label()),
-                NoticeTone::Info,
-            );
-        },
+        SlashCommand::Theme => toggle_theme(state),
+        SlashCommand::Tools => cycle_tool_density(state),
+        SlashCommand::Thinking => cycle_thinking_visibility(state),
         SlashCommand::Settings => {
             state.modal = Some(ActiveModal::Settings { selected: 0 });
         },
-        SlashCommand::Clear => {
-            state.transcript.clear();
-            state.jump_to_latest();
-            state.show_toast("Cleared local transcript view", NoticeTone::Info);
-        },
+        SlashCommand::Clear => clear_transcript_view(state),
         SlashCommand::Copy => {
             if let Some(text) = state.transcript.last_assistant_text() {
                 match clipboard::copy_text(text) {
@@ -1155,6 +1090,42 @@ fn try_paste_clipboard_image(state: &mut AppState) {
     }
 }
 
+pub(super) fn filter_model_options<'a>(options: &'a [String], query: &str) -> Vec<&'a str> {
+    let needle = query.trim().to_ascii_lowercase();
+    options
+        .iter()
+        .filter(|opt| needle.is_empty() || opt.to_ascii_lowercase().contains(&needle))
+        .map(String::as_str)
+        .collect()
+}
+
+fn toggle_theme(state: &mut AppState) {
+    state.theme = state.theme.toggle();
+    state.show_toast(format!("Theme: {}", state.theme.label()), NoticeTone::Info);
+}
+
+fn cycle_tool_density(state: &mut AppState) {
+    state.tool_density = state.tool_density.cycle();
+    state.show_toast(
+        format!("Tool cards: {}", state.tool_density.label()),
+        NoticeTone::Info,
+    );
+}
+
+fn cycle_thinking_visibility(state: &mut AppState) {
+    state.thinking_visibility = state.thinking_visibility.cycle();
+    state.show_toast(
+        format!("Thinking: {}", state.thinking_visibility.label()),
+        NoticeTone::Info,
+    );
+}
+
+fn clear_transcript_view(state: &mut AppState) {
+    state.transcript.clear();
+    state.jump_to_latest();
+    state.show_toast("Cleared local transcript view", NoticeTone::Info);
+}
+
 /// Returns the active session ID, lazily creating a new session on first interaction.
 pub(crate) async fn ensure_session(
     state: &mut AppState,
@@ -1175,5 +1146,36 @@ pub(crate) async fn ensure_session(
             state.show_error(err.to_string());
             None
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_model_options;
+
+    #[test]
+    fn filter_model_options_returns_all_for_blank_query() {
+        let options = vec![
+            "openai/gpt-5".to_string(),
+            "deepseek/deepseek-reasoner".to_string(),
+        ];
+        assert_eq!(
+            filter_model_options(&options, "   "),
+            vec!["openai/gpt-5", "deepseek/deepseek-reasoner"]
+        );
+    }
+
+    #[test]
+    fn filter_model_options_matches_case_insensitively_and_trims_query() {
+        let options = vec![
+            "Follow global default".to_string(),
+            "openai/gpt-5".to_string(),
+            "deepseek/deepseek-reasoner".to_string(),
+        ];
+        assert_eq!(
+            filter_model_options(&options, "  DEEPSEEK  "),
+            vec!["deepseek/deepseek-reasoner"]
+        );
+        assert!(filter_model_options(&options, "claude").is_empty());
     }
 }

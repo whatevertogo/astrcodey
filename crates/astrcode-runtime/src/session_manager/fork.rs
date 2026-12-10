@@ -9,7 +9,7 @@ use astrcode_core::{
     tool::SessionToolSelection,
     types::{Cursor, SessionId},
 };
-use astrcode_session::{ChildForkSeed, Session, SessionCreateParams, SessionError};
+use astrcode_session::{ChildForkSeed, Session, SessionCreateParams};
 
 use super::{SessionManager, SessionManagerError};
 
@@ -143,44 +143,22 @@ impl SessionManager {
             source_extension,
         } = input;
         let source_id = seed.source_session_id.clone();
-        let runtime = self.runtime_for(&new_sid);
-        let creation = runtime.begin_creation();
-        let publication = self
-            .event_sink
-            .defer_publication(new_sid.clone())
-            .map_err(SessionError::from)?;
-        let session = match Session::create_with_params(SessionCreateParams {
-            working_dir,
-            model_id,
-            model_override,
-            parent_session_id: None,
-            tool_selection: Some(tool_selection),
-            source_extension,
-            extra_system_prompt: None,
-            initial_system_prompt: Some(initial_system_prompt),
-            runtime,
-            runtime_services: Arc::clone(&self.runtime_services),
-        })
-        .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                if matches!(&error, SessionError::EventPublish(_)) {
-                    if let Err(compensation_error) = self.discard_failed_creation(&new_sid).await {
-                        tracing::warn!(
-                            source_session_id = %source_id,
-                            fork_session_id = %new_sid,
-                            error = %error,
-                            compensation_error = %compensation_error,
-                            "failed to fully compensate fork session creation"
-                        );
-                    }
-                } else {
-                    self.runtime_services.session_resources().cleanup(&new_sid);
+        let (session, creation, publication) = self
+            .create_session_with_guards(&new_sid, "fork session", |runtime, runtime_services| {
+                SessionCreateParams {
+                    working_dir,
+                    model_id,
+                    model_override,
+                    parent_session_id: None,
+                    tool_selection: Some(tool_selection),
+                    source_extension,
+                    extra_system_prompt: None,
+                    initial_system_prompt: Some(initial_system_prompt),
+                    runtime,
+                    runtime_services,
                 }
-                return Err(error.into());
-            },
-        };
+            })
+            .await?;
 
         if let Err(error) = session.apply_fork_seed(seed).await {
             if let Err(compensation_error) = self.discard_failed_creation(session.id()).await {

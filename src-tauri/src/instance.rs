@@ -6,7 +6,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
@@ -59,7 +58,6 @@ pub struct InstanceCoordinator {
     main_window_ready: Arc<AtomicBool>,
     pending_focus: Arc<AtomicBool>,
     listener_shutdown: Arc<AtomicBool>,
-    _listener_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl InstanceCoordinator {
@@ -119,7 +117,7 @@ impl InstanceCoordinator {
         let app_handle: Arc<Mutex<Option<AppHandle>>> = Arc::new(Mutex::new(None));
         let main_window_ready = Arc::new(AtomicBool::new(false));
 
-        let listener_thread = {
+        {
             let listener_shutdown = Arc::clone(&listener_shutdown);
             let pending_focus = Arc::clone(&pending_focus);
             let app_handle = Arc::clone(&app_handle);
@@ -134,8 +132,8 @@ impl InstanceCoordinator {
                     &pending_focus,
                     &token,
                 );
-            })
-        };
+            });
+        }
 
         Ok(Arc::new(Self {
             _lock_file: lock_file,
@@ -144,7 +142,6 @@ impl InstanceCoordinator {
             main_window_ready,
             pending_focus,
             listener_shutdown,
-            _listener_thread: Mutex::new(Some(listener_thread)),
         }))
     }
 
@@ -284,17 +281,7 @@ fn trigger_focus(
         return;
     }
 
-    let h = handle.clone();
-    if handle
-        .run_on_main_thread(move || {
-            if let Some(w) = h.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
-        })
-        .is_err()
-    {
+    if crate::tray::show_main_window(&handle).is_err() {
         pending_focus.store(true, Ordering::SeqCst);
     }
 }

@@ -349,44 +349,31 @@ impl Session {
             },
         };
 
-        if let Some(seed) = fork_seed
-            && let Err(error) = child.apply_fork_seed(seed).await
-        {
-            self.compensate_failed_child_creation(&child, &child_sid, &error, false)
-                .await;
-            return Err(error);
-        }
+        let subagent_meta = match async {
+            if let Some(seed) = fork_seed {
+                child.apply_fork_seed(seed).await?;
+            }
 
-        // 父链接是 child 进入父投影的持久可见边界；初始化失败时不能留下 Running 链接。
-        if let Err(error) = child
-            .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
-            .await
-        {
-            self.compensate_failed_child_creation(&child, &child_sid, &error, false)
-                .await;
-            return Err(error);
-        }
+            // 父链接是 child 进入父投影的持久可见边界；初始化失败时不能留下 Running 链接。
+            child
+                .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
+                .await?;
+            child.sync_durable_events().await?;
 
-        if let Err(error) = child.sync_durable_events().await {
-            self.compensate_failed_child_creation(&child, &child_sid, &error, false)
-                .await;
-            return Err(error);
-        }
-
-        let mut subagent_meta = serde_json::json!({
-            "parentSessionId": self.id().as_str(),
-            "childSessionId": child_sid.as_str(),
-            "agentName": &agent_name,
-            "task": &task,
-        });
-        if let (Some(obj), Some(tool_call_id)) = (subagent_meta.as_object_mut(), &tool_call_id) {
-            obj.insert(
-                "toolCallId".into(),
-                serde_json::Value::String(tool_call_id.as_str().to_owned()),
-            );
-        }
-        if let Err(error) = self
-            .emit_durable(
+            let mut subagent_meta = serde_json::json!({
+                "parentSessionId": self.id().as_str(),
+                "childSessionId": child_sid.as_str(),
+                "agentName": &agent_name,
+                "task": &task,
+            });
+            if let (Some(obj), Some(tool_call_id)) = (subagent_meta.as_object_mut(), &tool_call_id)
+            {
+                obj.insert(
+                    "toolCallId".into(),
+                    serde_json::Value::String(tool_call_id.as_str().to_owned()),
+                );
+            }
+            self.emit_durable(
                 None,
                 DurableEventPayload::AgentSessionSpawned {
                     child_session_id: child_sid.clone(),
@@ -396,12 +383,18 @@ impl Session {
                     tool_call_id,
                 },
             )
-            .await
-        {
-            self.compensate_failed_child_creation(&child, &child_sid, &error, false)
-                .await;
-            return Err(error);
+            .await?;
+            Ok(subagent_meta)
         }
+        .await
+        {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.compensate_failed_child_creation(&child, &child_sid, &error, false)
+                    .await;
+                return Err(error);
+            },
+        };
         if let Err(error) = self.sync_durable_events().await {
             self.compensate_failed_child_creation(&child, &child_sid, &error, true)
                 .await;

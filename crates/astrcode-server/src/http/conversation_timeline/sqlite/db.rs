@@ -473,6 +473,24 @@ impl SqliteTimelineDb {
         budget: PageBudget,
         collect: RowCollector<T>,
     ) -> Result<QueryPageResult<T>, DbOpError> {
+        fn run_query<T>(
+            conn: &Connection,
+            sql: &str,
+            params: impl rusqlite::Params,
+            budget: PageBudget,
+            collect: RowCollector<T>,
+            align_to_turn_start: bool,
+        ) -> Result<QueryPageResult<T>, SqlOpError> {
+            let mut stmt = conn.prepare_cached(sql).map_err(SqlOpError::Sqlite)?;
+            let rows = stmt.query(params).map_err(SqlOpError::Sqlite)?;
+            let (entries, dropped_items) = collect(rows, budget)?;
+            Ok(QueryPageResult::Ready {
+                entries,
+                dropped_items,
+                align_to_turn_start,
+            })
+        }
+
         self.with_reader(op_name, |conn| {
             let state = read_session_state(conn, session_id.as_str())?;
             if !state
@@ -508,58 +526,44 @@ impl SqliteTimelineDb {
                     if idx_i64 > item_count {
                         return Ok(QueryPageResult::InvalidCursor);
                     }
-                    let mut stmt = conn
-                        .prepare_cached(timeline_items_sql!(
+                    run_query(
+                        conn,
+                        timeline_items_sql!(
                             "WHERE session_id = ?1 AND event_seq = ?2
                                AND item_index >= 0 AND item_index < ?3
                              ORDER BY item_index DESC"
-                        ))
-                        .map_err(SqlOpError::Sqlite)?;
-                    let rows = stmt
-                        .query(params![session_id.as_str(), seq_i64, idx_i64])
-                        .map_err(SqlOpError::Sqlite)?;
-                    let (entries, dropped_items) = collect(rows, budget)?;
-                    Ok(QueryPageResult::Ready {
-                        entries,
-                        dropped_items,
-                        align_to_turn_start: false,
-                    })
+                        ),
+                        params![session_id.as_str(), seq_i64, idx_i64],
+                        budget,
+                        collect,
+                        false,
+                    )
                 },
                 Some(TimelinePosition::Event(before_seq)) => {
                     let seq_i64 = i64::try_from(before_seq).unwrap_or(i64::MAX);
-                    let mut stmt = conn
-                        .prepare_cached(timeline_items_sql!(
+                    run_query(
+                        conn,
+                        timeline_items_sql!(
                             "WHERE session_id = ?1 AND event_seq < ?2
                              ORDER BY event_seq DESC, item_index DESC"
-                        ))
-                        .map_err(SqlOpError::Sqlite)?;
-                    let rows = stmt
-                        .query(params![session_id.as_str(), seq_i64])
-                        .map_err(SqlOpError::Sqlite)?;
-                    let (entries, dropped_items) = collect(rows, budget)?;
-                    Ok(QueryPageResult::Ready {
-                        entries,
-                        dropped_items,
-                        align_to_turn_start: true,
-                    })
+                        ),
+                        params![session_id.as_str(), seq_i64],
+                        budget,
+                        collect,
+                        true,
+                    )
                 },
-                None => {
-                    let mut stmt = conn
-                        .prepare_cached(timeline_items_sql!(
-                            "WHERE session_id = ?1
-                             ORDER BY event_seq DESC, item_index DESC"
-                        ))
-                        .map_err(SqlOpError::Sqlite)?;
-                    let rows = stmt
-                        .query(params![session_id.as_str()])
-                        .map_err(SqlOpError::Sqlite)?;
-                    let (entries, dropped_items) = collect(rows, budget)?;
-                    Ok(QueryPageResult::Ready {
-                        entries,
-                        dropped_items,
-                        align_to_turn_start: true,
-                    })
-                },
+                None => run_query(
+                    conn,
+                    timeline_items_sql!(
+                        "WHERE session_id = ?1
+                         ORDER BY event_seq DESC, item_index DESC"
+                    ),
+                    params![session_id.as_str()],
+                    budget,
+                    collect,
+                    true,
+                ),
             }
         })
     }

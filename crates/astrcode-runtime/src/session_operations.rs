@@ -52,10 +52,67 @@ impl ServerSessionOperations {
                 delivery,
             )
             .await
-            .map_err(SessionApiError::internal)?;
+            .map_err(|error| match error {
+                TurnScheduleError::NoActiveTurn => {
+                    SessionApiError::NoActiveTurn(target_sid.to_string())
+                },
+                error => SessionApiError::internal(error),
+            })?;
 
         self.session_manager.sync_durable_events(&target_sid).await;
         Ok(delivery_outcome(outcome))
+    }
+
+    async fn read_verified_active_or_recycled(
+        session_manager: &SessionManager,
+        child_sessions: &ChildSessionCoordinator,
+        caller_sid: &SessionId,
+        target_sid: &SessionId,
+    ) -> Result<(Arc<astrcode_session_projection::SessionReadModel>, bool), SessionApiError> {
+        match session_manager.read_model(target_sid).await {
+            Ok(model) => {
+                child_sessions.verify_access(caller_sid, target_sid).await?;
+                Ok((model, false))
+            },
+            Err(error) if error.is_not_found() => {
+                child_sessions
+                    .verify_restore_access(caller_sid, target_sid)
+                    .await?;
+                let model = session_manager
+                    .read_recycled_model(target_sid)
+                    .await
+                    .map_err(map_session_storage_error)?;
+                Ok((model, true))
+            },
+            Err(error) => Err(SessionApiError::internal(error)),
+        }
+    }
+
+    async fn run_owned_task<T, F, Fut>(
+        &self,
+        name: &'static str,
+        task: F,
+    ) -> Result<T, SessionApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<TurnScheduler>, Arc<SessionManager>, Arc<ChildSessionCoordinator>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, SessionApiError>> + Send + 'static,
+    {
+        let admission = self
+            .scheduler
+            .admit_owned()
+            .map_err(SessionApiError::internal)?;
+        let fut = task(
+            Arc::clone(&self.scheduler),
+            Arc::clone(&self.session_manager),
+            Arc::clone(&self.child_sessions),
+        );
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        admission.spawn_named(name, async move {
+            let result = fut.await;
+            let _ = result_tx.send(result);
+        });
+        result_rx.await.map_err(SessionApiError::internal)?
     }
 
     async fn submit_same_session_turn(
@@ -219,24 +276,8 @@ impl SessionOperations for ServerSessionOperations {
         access: SessionAccess<'_>,
         content: String,
     ) -> Result<SessionDeliveryOutcome, SessionApiError> {
-        let (_, target_sid) = self.verified_session_ids(access).await?;
-        let outcome = self
-            .scheduler
-            .deliver_input(
-                target_sid.clone(),
-                astrcode_core::user_input::UserInput::text_only(content),
-                InputDelivery::InjectOnly,
-            )
+        self.deliver_message(access, content, InputDelivery::InjectOnly)
             .await
-            .map_err(|error| match error {
-                TurnScheduleError::NoActiveTurn => {
-                    SessionApiError::NoActiveTurn(target_sid.to_string())
-                },
-                error => SessionApiError::internal(error),
-            })?;
-
-        self.session_manager.sync_durable_events(&target_sid).await;
-        Ok(delivery_outcome(outcome))
     }
 
     async fn interrupt_and_submit(
@@ -387,11 +428,15 @@ impl SessionOperations for ServerSessionOperations {
     ) -> Result<SessionState, SessionApiError> {
         let caller_sid = SessionId::from(access.caller_session_id);
         let target_sid = SessionId::from(access.target_session_id);
-        match self.session_manager.read_model(&target_sid).await {
-            Ok(_) => {
-                self.child_sessions
-                    .verify_access(&caller_sid, &target_sid)
-                    .await?;
+        match Self::read_verified_active_or_recycled(
+            &self.session_manager,
+            &self.child_sessions,
+            &caller_sid,
+            &target_sid,
+        )
+        .await?
+        {
+            (_, false) => {
                 let view = self
                     .scheduler
                     .execution_view(&target_sid)
@@ -405,24 +450,13 @@ impl SessionOperations for ServerSessionOperations {
                     message_count: view.message_count,
                 })
             },
-            Err(error) if error.is_not_found() => {
-                self.child_sessions
-                    .verify_restore_access(&caller_sid, &target_sid)
-                    .await?;
-                let model = self
-                    .session_manager
-                    .read_recycled_model(&target_sid)
-                    .await
-                    .map_err(map_session_storage_error)?;
-                Ok(SessionState {
-                    lifecycle: SessionLifecycleState::Recycled,
-                    phase: model.execution.phase,
-                    active_turn_id: None,
-                    queued_inputs: model.execution.pending_inputs.len(),
-                    message_count: model.model_context.messages.len(),
-                })
-            },
-            Err(error) => Err(SessionApiError::internal(error)),
+            (model, true) => Ok(SessionState {
+                lifecycle: SessionLifecycleState::Recycled,
+                phase: model.execution.phase,
+                active_turn_id: None,
+                queued_inputs: model.execution.pending_inputs.len(),
+                message_count: model.model_context.messages.len(),
+            }),
         }
     }
 
@@ -449,17 +483,9 @@ impl SessionOperations for ServerSessionOperations {
     async fn restore_session(&self, access: SessionAccess<'_>) -> Result<(), SessionApiError> {
         let caller_sid = SessionId::from(access.caller_session_id);
         let target_sid = SessionId::from(access.target_session_id);
-        let admission = self
-            .scheduler
-            .admit_owned()
-            .map_err(SessionApiError::internal)?;
-        let scheduler = Arc::clone(&self.scheduler);
-        let session_manager = Arc::clone(&self.session_manager);
-        let child_sessions = Arc::clone(&self.child_sessions);
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-
-        admission.spawn_named("session_restore_owner", async move {
-            let result = async {
+        self.run_owned_task(
+            "session_restore_owner",
+            move |scheduler, session_manager, child_sessions| async move {
                 let _operation = scheduler
                     .begin_session_operation(&target_sid)
                     .await
@@ -473,12 +499,9 @@ impl SessionOperations for ServerSessionOperations {
                     .restore_session_in_transition(&transition)
                     .await
                     .map_err(map_session_storage_error)
-            }
-            .await;
-            let _ = result_tx.send(result);
-        });
-
-        result_rx.await.map_err(SessionApiError::internal)?
+            },
+        )
+        .await
     }
 
     async fn reactivate_session(
@@ -493,17 +516,9 @@ impl SessionOperations for ServerSessionOperations {
             ));
         }
 
-        let admission = self
-            .scheduler
-            .admit_owned()
-            .map_err(SessionApiError::internal)?;
-        let scheduler = Arc::clone(&self.scheduler);
-        let session_manager = Arc::clone(&self.session_manager);
-        let child_sessions = Arc::clone(&self.child_sessions);
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-
-        admission.spawn_named("session_reactivation_owner", async move {
-            let result = async {
+        self.run_owned_task(
+            "session_reactivation_owner",
+            move |scheduler, session_manager, child_sessions| async move {
                 let _parent_operation = scheduler
                     .begin_session_operation(&caller_sid)
                     .await
@@ -522,26 +537,13 @@ impl SessionOperations for ServerSessionOperations {
                     .await
                     .map_err(SessionApiError::internal)?;
 
-                let (target_model, was_recycled) =
-                    match session_manager.read_model(&target_sid).await {
-                        Ok(model) => {
-                            child_sessions
-                                .verify_access(&caller_sid, &target_sid)
-                                .await?;
-                            (model, false)
-                        },
-                        Err(error) if error.is_not_found() => {
-                            child_sessions
-                                .verify_restore_access(&caller_sid, &target_sid)
-                                .await?;
-                            let model = session_manager
-                                .read_recycled_model(&target_sid)
-                                .await
-                                .map_err(map_session_storage_error)?;
-                            (model, true)
-                        },
-                        Err(error) => return Err(SessionApiError::internal(error)),
-                    };
+                let (target_model, was_recycled) = Self::read_verified_active_or_recycled(
+                    &session_manager,
+                    &child_sessions,
+                    &caller_sid,
+                    &target_sid,
+                )
+                .await?;
                 let direct_parent = target_model
                     .identity
                     .parent
@@ -562,25 +564,17 @@ impl SessionOperations for ServerSessionOperations {
                     drop(transition);
                 }
 
-                if let Err(error) = session_manager.open(target_sid.clone()).await {
-                    let error = SessionApiError::internal(error);
-                    return Err(if was_recycled {
-                        Self::rollback_reactivation(
-                            &session_manager,
-                            &child_sessions,
-                            &caller_sid,
-                            &target_sid,
-                            error,
-                        )
+                let activation: Result<(), SessionApiError> = async {
+                    session_manager
+                        .open(target_sid.clone())
                         .await
-                    } else {
-                        error
-                    });
+                        .map_err(SessionApiError::internal)?;
+                    child_sessions
+                        .reattach_recycled_child(&caller_sid, &target_sid)
+                        .await
                 }
-                if let Err(error) = child_sessions
-                    .reattach_recycled_child(&caller_sid, &target_sid)
-                    .await
-                {
+                .await;
+                if let Err(error) = activation {
                     return Err(if was_recycled {
                         Self::rollback_reactivation(
                             &session_manager,
@@ -598,12 +592,9 @@ impl SessionOperations for ServerSessionOperations {
                 Ok(SessionReactivation {
                     reactivated: was_recycled,
                 })
-            }
-            .await;
-            let _ = result_tx.send(result);
-        });
-
-        result_rx.await.map_err(SessionApiError::internal)?
+            },
+        )
+        .await
     }
 }
 

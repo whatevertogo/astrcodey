@@ -404,6 +404,52 @@ impl Drop for TempWorkdirGuard {
     }
 }
 
+fn case_step_err(
+    session_id: String,
+    stage: &str,
+    error: impl std::fmt::Display,
+) -> (String, String, String) {
+    let message = error.to_string();
+    (session_id, format!("{stage}: {message}"), message)
+}
+
+async fn execute_case_session(
+    case: &EvalCase,
+    server_addr: &str,
+    cases_dir: &std::path::Path,
+    keep_workdir: bool,
+) -> Result<(TempWorkdirGuard, String), (String, String, String)> {
+    let work_dir = setup::setup_workspace(&case.setup, cases_dir)
+        .await
+        .map(|path| TempWorkdirGuard {
+            path,
+            keep: keep_workdir,
+            case_id: case.id.clone(),
+        })
+        .map_err(|e| case_step_err(String::new(), "setup failed", e))?;
+
+    let client = EvalClient::new(server_addr)
+        .map_err(|e| case_step_err(String::new(), "create eval client", e))?;
+
+    let session_id = client
+        .create_session(&work_dir.path.display().to_string())
+        .await
+        .map_err(|e| case_step_err(String::new(), "create_session", e))?;
+
+    for prompt in &case.prompts {
+        client
+            .submit_prompt(&session_id, prompt)
+            .await
+            .map_err(|e| case_step_err(session_id.clone(), "submit_prompt", e))?;
+        client
+            .wait_completion(&session_id, case.timeout_secs)
+            .await
+            .map_err(|e| case_step_err(session_id.clone(), "wait_completion", e))?;
+    }
+
+    Ok((work_dir, session_id))
+}
+
 async fn run_single_case(
     case: &EvalCase,
     server_addr: &str,
@@ -415,75 +461,19 @@ async fn run_single_case(
     let started = Instant::now();
     let case_id = case.id.clone();
 
-    // Setup workspace
-    let work_dir = match setup::setup_workspace(&case.setup, cases_dir).await {
-        Ok(dir) => TempWorkdirGuard {
-            path: dir,
-            keep: keep_workdir,
-            case_id: case_id.clone(),
-        },
-        Err(e) => {
-            return failed_eval_result(
-                case_id,
-                String::new(),
-                format!("setup failed: {e}"),
-                e.to_string(),
-                started.elapsed().as_millis() as u64,
-            );
-        },
-    };
-
-    let client = match EvalClient::new(server_addr) {
-        Ok(client) => client,
-        Err(error) => {
-            return failed_eval_result(
-                case_id,
-                String::new(),
-                format!("create eval client: {error}"),
-                error.to_string(),
-                started.elapsed().as_millis() as u64,
-            );
-        },
-    };
-
-    // Create session
-    let session_id = match client
-        .create_session(&work_dir.path.display().to_string())
-        .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            return failed_eval_result(
-                case_id,
-                String::new(),
-                format!("create_session: {e}"),
-                e.to_string(),
-                started.elapsed().as_millis() as u64,
-            );
-        },
-    };
-
-    // Submit prompts
-    for prompt in &case.prompts {
-        if let Err(e) = client.submit_prompt(&session_id, prompt).await {
-            return failed_eval_result(
-                case_id,
-                session_id,
-                format!("submit_prompt: {e}"),
-                e.to_string(),
-                started.elapsed().as_millis() as u64,
-            );
-        }
-        if let Err(e) = client.wait_completion(&session_id, case.timeout_secs).await {
-            return failed_eval_result(
-                case_id,
-                session_id,
-                format!("wait_completion: {e}"),
-                e.to_string(),
-                started.elapsed().as_millis() as u64,
-            );
-        }
-    }
+    let (work_dir, session_id) =
+        match execute_case_session(case, server_addr, cases_dir, keep_workdir).await {
+            Ok(pair) => pair,
+            Err((session_id, reason, error)) => {
+                return failed_eval_result(
+                    case_id,
+                    session_id,
+                    reason,
+                    error,
+                    started.elapsed().as_millis() as u64,
+                );
+            },
+        };
 
     let metrics = collect_case_metrics(&session_id, use_local_storage, storage_root).await;
 

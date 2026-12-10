@@ -24,8 +24,7 @@ const MENU_QUIT_STOP_DAEMON_ID: &str = "tray_quit_stop_daemon";
 pub struct TrayController {
     available: AtomicBool,
     quitting: AtomicBool,
-    tray_icon: Mutex<Option<TrayIcon<Wry>>>,
-    status_item: Mutex<Option<MenuItem<Wry>>>,
+    handles: Mutex<Option<(TrayIcon<Wry>, MenuItem<Wry>)>>,
 }
 
 impl TrayController {
@@ -33,8 +32,7 @@ impl TrayController {
         Self {
             available: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
-            tray_icon: Mutex::new(None),
-            status_item: Mutex::new(None),
+            handles: Mutex::new(None),
         }
     }
 
@@ -64,20 +62,13 @@ impl TrayController {
     }
 
     fn set_daemon_status(&self, status_label: &str, tooltip: &str) {
-        if let Some(item) = self
-            .status_item
+        if let Some((tray, status_item)) = self
+            .handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = item.set_text(status_label);
-        }
-        if let Some(tray) = self
-            .tray_icon
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+            let _ = status_item.set_text(status_label);
             let _ = tray.set_tooltip(Some(tooltip));
         }
     }
@@ -152,7 +143,7 @@ impl TrayController {
                     ..
                 } = event
                 {
-                    show_main_window(tray.app_handle());
+                    let _ = show_main_window(tray.app_handle());
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -172,28 +163,27 @@ impl TrayController {
         }
 
         let tray = builder.build(app)?;
-        *self.status_item.lock().unwrap_or_else(|e| e.into_inner()) = Some(status_item);
-        *self.tray_icon.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
+        *self.handles.lock().unwrap_or_else(|e| e.into_inner()) = Some((tray, status_item));
         self.available.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
 
-pub fn show_main_window(app: &AppHandle) {
+pub fn show_main_window(app: &AppHandle) -> tauri::Result<()> {
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    app.run_on_main_thread(move || {
         if let Some(window) = handle.get_webview_window("main") {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
         }
-    });
+    })
 }
 
 fn handle_menu_event(app: &AppHandle, tray: &Arc<TrayController>, menu_id: &str) {
     match menu_id {
         MENU_SHOW_ID => {
-            show_main_window(app);
+            let _ = show_main_window(app);
         },
         MENU_RECONNECT_ID => {
             let app_handle = app.clone();

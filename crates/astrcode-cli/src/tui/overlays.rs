@@ -9,6 +9,7 @@ use ratatui::{
 };
 
 use crate::tui::{
+    actions::filter_model_options,
     commands::filter_commands,
     markdown::{display_width, truncate_to_width, wrap_plain_text},
     state::{ActiveModal, AppState, ApprovalModal, ModelPickerState, ModelScope},
@@ -80,46 +81,32 @@ pub(crate) fn render_composer_popup(
         let selected = state.slash_selected.min(items.len().saturating_sub(1));
         let (start, end) = sliding_window(items.len(), selected, max_visible);
         let visible_rows = end - start;
-        let popup_height = (visible_rows + 2) as u16;
-        let popup_width = composer_area.width.min(76).min(bounds.width);
-        let popup_rect = Rect::new(
-            composer_area.x,
-            composer_area.y.saturating_sub(popup_height),
-            popup_width,
-            popup_height,
+        let inner = render_composer_popup_frame(
+            frame,
+            composer_area,
+            composer_area.width.min(76).min(bounds.width),
+            visible_rows,
+            palette.thinking(),
+            format!(" Commands ({}) · Tab complete · Enter run ", items.len()),
+            palette,
         );
 
-        frame.render_widget(Clear, popup_rect);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(palette.thinking())
-            .style(palette.modal_surface())
-            .title(Span::styled(
-                format!(" Commands ({}) · Tab complete · Enter run ", items.len()),
-                palette.accent_bold(),
-            ));
-        let inner = block.inner(popup_rect);
-        frame.render_widget(block, popup_rect);
-
         let desc_budget = (inner.width as usize).saturating_sub(24);
+        let width = inner.width as usize;
         let mut lines = Vec::with_capacity(visible_rows);
         for (offset, cmd) in items[start..end].iter().enumerate() {
-            let abs = start + offset;
-            let is_sel = abs == selected;
-            let marker = if is_sel { "▸ " } else { "  " };
+            let is_sel = start + offset == selected;
             let name_col = format!("/{:<15}", truncate_to_width(&cmd.name, 15));
             let desc = truncate_to_width(&cmd.description, desc_budget);
-            let pad = (inner.width as usize)
-                .saturating_sub(2 + display_width(&name_col) + 1 + display_width(&desc));
             if is_sel {
-                lines.push(Line::from(vec![Span::styled(
-                    format!("{marker}{name_col} {desc}{}", " ".repeat(pad)),
-                    palette.selected_row(),
-                )]));
+                lines.push(selected_row_line(
+                    &format!("{name_col} {desc}"),
+                    width,
+                    palette,
+                ));
             } else {
                 lines.push(Line::from(vec![
-                    Span::styled(marker, palette.muted()),
+                    Span::styled("  ", palette.muted()),
                     Span::styled(name_col, palette.accent()),
                     Span::styled(format!(" {desc}"), palette.secondary()),
                 ]));
@@ -141,48 +128,32 @@ pub(crate) fn render_composer_popup(
             return;
         }
         let selected = state.composer.mention_selected.min(matches.len() - 1);
-        let popup_height = (max_visible + 2) as u16;
-        let popup_width = composer_area.width.min(68).min(bounds.width);
-        let popup_rect = Rect::new(
-            composer_area.x,
-            composer_area.y.saturating_sub(popup_height),
-            popup_width,
-            popup_height,
+        let inner = render_composer_popup_frame(
+            frame,
+            composer_area,
+            composer_area.width.min(68).min(bounds.width),
+            max_visible,
+            palette.accent(),
+            format!(
+                " @files · query: {} ",
+                if mention.query.is_empty() {
+                    "*"
+                } else {
+                    &mention.query
+                }
+            ),
+            palette,
         );
 
-        frame.render_widget(Clear, popup_rect);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(palette.accent())
-            .style(palette.modal_surface())
-            .title(Span::styled(
-                format!(
-                    " @files · query: {} ",
-                    if mention.query.is_empty() {
-                        "*"
-                    } else {
-                        &mention.query
-                    }
-                ),
-                palette.accent_bold(),
-            ));
-        let inner = block.inner(popup_rect);
-        frame.render_widget(block, popup_rect);
-
+        let width = inner.width as usize;
         let lines: Vec<Line<'static>> = matches
             .iter()
             .take(max_visible)
             .enumerate()
             .map(|(i, path)| {
-                let is_sel = i == selected;
-                let clipped = truncate_to_width(path, (inner.width as usize).saturating_sub(4));
-                if is_sel {
-                    let pad = (inner.width as usize).saturating_sub(2 + display_width(&clipped));
-                    Line::from(Span::styled(
-                        format!("▸ {clipped}{}", " ".repeat(pad)),
-                        palette.selected_row(),
-                    ))
+                let clipped = truncate_to_width(path, width.saturating_sub(4));
+                if i == selected {
+                    selected_row_line(&clipped, width, palette)
                 } else {
                     Line::from(vec![
                         Span::styled("  ", palette.muted()),
@@ -192,6 +163,66 @@ pub(crate) fn render_composer_popup(
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn render_composer_popup_frame(
+    frame: &mut Frame<'_>,
+    composer_area: Rect,
+    width: u16,
+    visible_rows: usize,
+    border_style: ratatui::style::Style,
+    title: String,
+    palette: &GrokPalette,
+) -> Rect {
+    let popup_height = (visible_rows + 2) as u16;
+    let popup_rect = Rect::new(
+        composer_area.x,
+        composer_area.y.saturating_sub(popup_height),
+        width,
+        popup_height,
+    );
+    frame.render_widget(Clear, popup_rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.modal_surface())
+        .title(Span::styled(title, palette.accent_bold()));
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+    inner
+}
+
+fn selected_row_line(content: &str, width: usize, palette: &GrokPalette) -> Line<'static> {
+    let row = format!("▸ {content}");
+    let pad = width.saturating_sub(display_width(&row));
+    Line::from(Span::styled(
+        format!("{row}{}", " ".repeat(pad)),
+        palette.selected_row(),
+    ))
+}
+
+fn push_filtered_rows<'a, T>(
+    lines: &mut Vec<Line<'a>>,
+    items: &[T],
+    selected: usize,
+    max_rows: usize,
+    empty_label: &str,
+    palette: &GrokPalette,
+    render_row: impl Fn(&T, bool) -> Line<'a>,
+) {
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            empty_label.to_string(),
+            palette.muted(),
+        )));
+        return;
+    }
+    let sel = selected.min(items.len().saturating_sub(1));
+    let (start, end) = sliding_window(items.len(), sel, max_rows);
+    for (offset, item) in items[start..end].iter().enumerate() {
+        lines.push(render_row(item, start + offset == sel));
     }
 }
 
@@ -332,8 +363,7 @@ fn render_picker_modal<T>(
     );
 
     let max_rows = (inner.height as usize).saturating_sub(4).max(1);
-    let sel = spec.selected.min(items.len().saturating_sub(1));
-    let (start, end) = sliding_window(items.len(), sel, max_rows);
+    let width = inner.width as usize;
 
     let mut lines = vec![
         Line::from(vec![
@@ -350,17 +380,15 @@ fn render_picker_modal<T>(
         )),
     ];
 
-    if items.is_empty() {
-        lines.push(Line::from(Span::styled(
-            spec.empty_label.to_string(),
-            palette.muted(),
-        )));
-    } else {
-        let width = inner.width as usize;
-        for (offset, item) in items[start..end].iter().enumerate() {
-            lines.push(render_row(item, start + offset == sel, width));
-        }
-    }
+    push_filtered_rows(
+        &mut lines,
+        items,
+        spec.selected,
+        max_rows,
+        spec.empty_label,
+        palette,
+        |item, is_sel| render_row(item, is_sel, width),
+    );
 
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
@@ -401,12 +429,7 @@ fn render_command_palette(
             let cat = format!("{:<10}", cmd.category);
             let desc = truncate_to_width(&cmd.description, width.saturating_sub(30));
             if is_sel {
-                let row = format!("▸ {name} {desc} {cat}");
-                let pad = width.saturating_sub(display_width(&row));
-                Line::from(Span::styled(
-                    format!("{row}{}", " ".repeat(pad)),
-                    palette.selected_row(),
-                ))
+                selected_row_line(&format!("{name} {desc} {cat}"), width, palette)
             } else {
                 Line::from(vec![
                     Span::styled("  ", palette.muted()),
@@ -465,12 +488,11 @@ fn render_session_picker(
                     "  "
                 };
             if is_sel {
-                let row = format!("▸ {active_mark}{short}  {title}  {ts}");
-                let pad = width.saturating_sub(display_width(&row));
-                Line::from(Span::styled(
-                    format!("{row}{}", " ".repeat(pad)),
-                    palette.selected_row(),
-                ))
+                selected_row_line(
+                    &format!("{active_mark}{short}  {title}  {ts}"),
+                    width,
+                    palette,
+                )
             } else {
                 Line::from(vec![
                     Span::styled(format!("  {active_mark}"), palette.accent()),
@@ -537,15 +559,14 @@ fn render_model_picker(
                     "Persist default model across future sessions",
                 ),
             ];
+            let width = inner.width as usize;
             for (idx, (name, desc)) in scopes.iter().enumerate() {
-                let is_sel = idx == *selected;
-                if is_sel {
-                    let row = format!("▸ {name:<18} {desc}");
-                    let pad = (inner.width as usize).saturating_sub(display_width(&row));
-                    lines.push(Line::from(Span::styled(
-                        format!("{row}{}", " ".repeat(pad)),
-                        palette.selected_row(),
-                    )));
+                if idx == *selected {
+                    lines.push(selected_row_line(
+                        &format!("{name:<18} {desc}"),
+                        width,
+                        palette,
+                    ));
                 } else {
                     lines.push(Line::from(vec![
                         Span::styled(format!("  {name:<18} "), palette.primary()),
@@ -573,39 +594,25 @@ fn render_model_picker(
                     Span::styled(query.clone(), palette.primary())
                 },
             ]));
-            let needle = query.trim().to_ascii_lowercase();
-            let filtered: Vec<&String> = options
-                .iter()
-                .filter(|opt| needle.is_empty() || opt.to_ascii_lowercase().contains(&needle))
-                .collect();
+            let filtered = filter_model_options(options, query);
             let max_rows = (inner.height as usize).saturating_sub(5).max(1);
-            let sel = (*selected).min(filtered.len().saturating_sub(1));
-            let (start, end) = sliding_window(filtered.len(), sel, max_rows);
-
-            if filtered.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  No matching models",
-                    palette.muted(),
-                )));
-            } else {
-                for (offset, opt) in filtered[start..end].iter().enumerate() {
-                    let abs = start + offset;
-                    let clipped = truncate_to_width(opt, (inner.width as usize).saturating_sub(4));
-                    if abs == sel {
-                        let pad =
-                            (inner.width as usize).saturating_sub(2 + display_width(&clipped));
-                        lines.push(Line::from(Span::styled(
-                            format!("▸ {clipped}{}", " ".repeat(pad)),
-                            palette.selected_row(),
-                        )));
+            let width = inner.width as usize;
+            push_filtered_rows(
+                &mut lines,
+                &filtered,
+                *selected,
+                max_rows,
+                "  No matching models",
+                palette,
+                |opt, is_sel| {
+                    let clipped = truncate_to_width(opt, width.saturating_sub(4));
+                    if is_sel {
+                        selected_row_line(&clipped, width, palette)
                     } else {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {clipped}"),
-                            palette.primary(),
-                        )));
+                        Line::from(Span::styled(format!("  {clipped}"), palette.primary()))
                     }
-                }
-            }
+                },
+            );
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
                 "↑↓ select · Enter apply · Esc close",
@@ -651,16 +658,15 @@ fn render_settings_modal(
         ),
     ];
 
+    let width = inner.width as usize;
     let mut lines = Vec::new();
     for (idx, (label, value)) in rows.iter().enumerate() {
-        let is_sel = idx == selected;
-        if is_sel {
-            let text = format!("▸ {label:<20} {value}");
-            let pad = (inner.width as usize).saturating_sub(display_width(&text));
-            lines.push(Line::from(Span::styled(
-                format!("{text}{}", " ".repeat(pad)),
-                palette.selected_row(),
-            )));
+        if idx == selected {
+            lines.push(selected_row_line(
+                &format!("{label:<20} {value}"),
+                width,
+                palette,
+            ));
         } else {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {label:<20} "), palette.secondary()),

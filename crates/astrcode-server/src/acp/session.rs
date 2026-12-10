@@ -154,13 +154,15 @@ pub(super) async fn handle_list_sessions(
     Ok(ListSessionsResponse::new(page).next_cursor(next_cursor))
 }
 
-pub(super) async fn handle_load_session(
+async fn open_existing_session<Resp: agent_client_protocol::JsonRpcResponse>(
     server_app: &ServerApp,
-    req: LoadSessionRequest,
-    responder: Responder<LoadSessionResponse>,
+    acp_session_id: &AcpSessionId,
+    replay_history: bool,
+    responder: Responder<Resp>,
     cx: &ConnectionTo<Client>,
+    build_response: impl FnOnce(Option<SessionModeState>, Option<Vec<SessionConfigOption>>) -> Resp,
 ) -> agent_client_protocol::Result<()> {
-    let session_id = SessionId::from(req.session_id.to_string());
+    let session_id = SessionId::from(acp_session_id.to_string());
     let read_model = match server_app
         .session_commands()
         .resume_session(&session_id)
@@ -170,10 +172,12 @@ pub(super) async fn handle_load_session(
         Err(error) => return responder.respond_with_error(handler_error_to_acp(error)),
     };
 
-    for notification in
-        events::replay_read_model_notifications(req.session_id.0.as_ref(), &read_model)
-    {
-        send_session_notification(cx, notification);
+    if replay_history {
+        for notification in
+            events::replay_read_model_notifications(acp_session_id.0.as_ref(), &read_model)
+        {
+            send_session_notification(cx, notification);
+        }
     }
 
     let controls = SessionControls::load(
@@ -182,12 +186,31 @@ pub(super) async fn handle_load_session(
         read_model.identity.model_override.as_ref(),
     )
     .await;
-    let response = LoadSessionResponse::new()
-        .modes(controls.modes.clone())
-        .config_options(controls.config_options.clone());
+    let response = build_response(controls.modes.clone(), controls.config_options.clone());
     responder.respond(response)?;
-    controls.emit_available_commands(cx, req.session_id.0.as_ref());
+    controls.emit_available_commands(cx, acp_session_id.0.as_ref());
     Ok(())
+}
+
+pub(super) async fn handle_load_session(
+    server_app: &ServerApp,
+    req: LoadSessionRequest,
+    responder: Responder<LoadSessionResponse>,
+    cx: &ConnectionTo<Client>,
+) -> agent_client_protocol::Result<()> {
+    open_existing_session(
+        server_app,
+        &req.session_id,
+        true,
+        responder,
+        cx,
+        |modes, config_options| {
+            LoadSessionResponse::new()
+                .modes(modes)
+                .config_options(config_options)
+        },
+    )
+    .await
 }
 
 pub(super) async fn handle_resume_session(
@@ -196,28 +219,19 @@ pub(super) async fn handle_resume_session(
     responder: Responder<ResumeSessionResponse>,
     cx: &ConnectionTo<Client>,
 ) -> agent_client_protocol::Result<()> {
-    let session_id = SessionId::from(req.session_id.to_string());
-    let read_model = match server_app
-        .session_commands()
-        .resume_session(&session_id)
-        .await
-    {
-        Ok(model) => model,
-        Err(error) => return responder.respond_with_error(handler_error_to_acp(error)),
-    };
-
-    let controls = SessionControls::load(
+    open_existing_session(
         server_app,
-        &read_model.identity.working_dir,
-        read_model.identity.model_override.as_ref(),
+        &req.session_id,
+        false,
+        responder,
+        cx,
+        |modes, config_options| {
+            ResumeSessionResponse::new()
+                .modes(modes)
+                .config_options(config_options)
+        },
     )
-    .await;
-    let response = ResumeSessionResponse::new()
-        .modes(controls.modes.clone())
-        .config_options(controls.config_options.clone());
-    responder.respond(response)?;
-    controls.emit_available_commands(cx, req.session_id.0.as_ref());
-    Ok(())
+    .await
 }
 
 pub(super) async fn handle_close_session(

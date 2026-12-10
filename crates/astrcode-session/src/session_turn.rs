@@ -163,6 +163,32 @@ impl Session {
         )
     }
 
+    async fn prepare_turn_runner_or_settle(
+        &self,
+        runtime_view: &TurnExtensionView,
+        runtime_generation: RuntimeGenerationView,
+        turn_id: &TurnId,
+        cancellation_token: CancellationToken,
+        session_store_dir: Option<PathBuf>,
+    ) -> Result<TurnLoop, TurnError> {
+        match self
+            .prepare_turn_runner(
+                runtime_view,
+                runtime_generation,
+                turn_id,
+                cancellation_token,
+                session_store_dir,
+            )
+            .await
+        {
+            Ok(agent) => Ok(agent),
+            Err(error) => {
+                self.settle_failed_turn_setup(turn_id, &error).await;
+                Err(error)
+            },
+        }
+    }
+
     async fn run_and_finalize_turn(
         session: Session,
         mut agent: TurnLoop,
@@ -265,22 +291,15 @@ impl Session {
         };
         self.emit_turn_start_events(&text, &attachments, &turn_id, accepted_seq)
             .await?;
-        let agent = match self
-            .prepare_turn_runner(
+        let agent = self
+            .prepare_turn_runner_or_settle(
                 &runtime_view,
                 runtime_generation,
                 &turn_id,
-                cancellation_token.clone(),
+                cancellation_token,
                 session_store_dir,
             )
-            .await
-        {
-            Ok(agent) => agent,
-            Err(error) => {
-                self.settle_failed_turn_setup(&turn_id, &error).await;
-                return Err(error);
-            },
-        };
+            .await?;
         setup_cancellation.disarm();
         Ok(self.spawn_prepared_turn(agent, text, turn_id))
     }
@@ -303,22 +322,15 @@ impl Session {
         let session_store_dir = self.session_store_dir().await?;
         let (runtime_generation, runtime_view) =
             self.runtime_services.pin_turn_generation().await?;
-        let agent = match self
-            .prepare_turn_runner(
+        let agent = self
+            .prepare_turn_runner_or_settle(
                 &runtime_view,
                 runtime_generation,
                 &turn_id,
                 cancellation_token,
                 session_store_dir,
             )
-            .await
-        {
-            Ok(agent) => agent,
-            Err(error) => {
-                self.settle_failed_turn_setup(&turn_id, &error).await;
-                return Err(error);
-            },
-        };
+            .await?;
         setup_cancellation.disarm();
         self.emit_live(Some(&turn_id), LiveEventPayload::AgentRunStarted);
         Ok(self.spawn_prepared_turn(agent, text, turn_id))

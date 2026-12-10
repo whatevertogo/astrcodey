@@ -19,7 +19,6 @@ use std::{
 };
 
 use astrcode_core::types::SessionId;
-use astrcode_protocol::http::ConversationBlockDto;
 use astrcode_storage::{SessionStore, StorageError};
 use parking_lot::Mutex;
 
@@ -29,7 +28,7 @@ use self::db::{ConfirmedSessionHead, DbOpError, QueryPageResult, SqliteTimelineD
 use super::{
     ConversationTimelineError, ConversationTimelinePage, ConversationTimelineRawPage,
     ConversationTimelineReader, EVENT_CHUNK, EventLogConversationTimeline, PageBudget,
-    TimelineBlockJson, TimelineCursor, TimelineEntry, hydrate_attachments_to_dtos,
+    TimelineBlock, TimelineCursor, TimelineEntry, finalize_timeline_page,
 };
 
 /// 基于 SQLite WAL 的物化 [`ConversationTimelineReader`] 实现。
@@ -119,24 +118,21 @@ impl SqliteConversationTimeline {
         })
     }
 
-    async fn try_query_current<T, P, Q, F, Fut>(
+    async fn try_query_current<T, Q>(
         &self,
         session_id: &SessionId,
         head: ConfirmedSessionHead,
         query: Q,
-        finalize: F,
-    ) -> Result<PageHit<P>, ConversationTimelineError>
+    ) -> Result<PageHit<ConversationTimelinePage<T>>, ConversationTimelineError>
     where
-        T: Send + 'static,
+        T: TimelineBlock + Send + 'static,
         Q: FnOnce(
                 &SqliteTimelineDb,
                 &SessionId,
                 &ConfirmedSessionHead,
-            ) -> Result<QueryPageResult<T>, DbOpError>
+            ) -> Result<QueryPageResult<TimelineEntry<T>>, DbOpError>
             + Send
             + 'static,
-        F: FnOnce(Vec<T>, bool, bool) -> Fut,
-        Fut: std::future::Future<Output = P>,
     {
         let db = Arc::clone(&self.db);
         let sid = session_id.clone();
@@ -148,7 +144,15 @@ impl SqliteConversationTimeline {
                 dropped_items,
                 align_to_turn_start,
             })) => Ok(PageHit::Ready(
-                finalize(entries, dropped_items, align_to_turn_start).await,
+                finalize_timeline_page(
+                    session_id,
+                    self.events.as_ref(),
+                    entries,
+                    dropped_items,
+                    align_to_turn_start,
+                    None,
+                )
+                .await,
             )),
             Ok(Ok(QueryPageResult::NeedsResync)) => Ok(PageHit::NeedsSync),
             Ok(Ok(QueryPageResult::InvalidCursor)) => Err(ConversationTimelineError::InvalidCursor),
@@ -309,25 +313,9 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
         self.load_or_sync(
             session_id,
             |head| {
-                self.try_query_current(
-                    session_id,
-                    head,
-                    move |db, sid, head| db.query_page_if_current(sid, head, before_pos, budget),
-                    |entries, dropped_items, align_to_turn_start| {
-                        finalize_page(
-                            session_id,
-                            self.events.as_ref(),
-                            entries,
-                            dropped_items,
-                            align_to_turn_start,
-                            |block| matches!(block, ConversationBlockDto::User { .. }),
-                            |block| match block {
-                                ConversationBlockDto::User { attachments, .. } => Some(attachments),
-                                _ => None,
-                            },
-                        )
-                    },
-                )
+                self.try_query_current(session_id, head, move |db, sid, head| {
+                    db.query_page_if_current(sid, head, before_pos, budget)
+                })
             },
             || self.fallback.page_before(session_id, before, budget),
         )
@@ -344,30 +332,9 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
         self.load_or_sync(
             session_id,
             |head| {
-                self.try_query_current(
-                    session_id,
-                    head,
-                    move |db, sid, head| {
-                        db.query_raw_page_if_current(sid, head, before_pos, budget)
-                    },
-                    |entries, dropped_items, align_to_turn_start| {
-                        finalize_page(
-                            session_id,
-                            self.events.as_ref(),
-                            entries,
-                            dropped_items,
-                            align_to_turn_start,
-                            is_user_block_json,
-                            |block| match block {
-                                TimelineBlockJson::Parsed(ConversationBlockDto::User {
-                                    attachments,
-                                    ..
-                                }) => Some(attachments),
-                                _ => None,
-                            },
-                        )
-                    },
-                )
+                self.try_query_current(session_id, head, move |db, sid, head| {
+                    db.query_raw_page_if_current(sid, head, before_pos, budget)
+                })
             },
             || self.fallback.page_before_raw(session_id, before, budget),
         )
@@ -382,65 +349,5 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
             db.delete_session(&sid);
         })
         .await;
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct BlockKindOnly<'a> {
-    kind: &'a str,
-}
-
-fn is_user_block_json(block: &TimelineBlockJson) -> bool {
-    match block {
-        TimelineBlockJson::Parsed(dto) => matches!(dto, ConversationBlockDto::User { .. }),
-        TimelineBlockJson::Raw(raw) => {
-            serde_json::from_str::<BlockKindOnly<'_>>(raw.get()).is_ok_and(|tag| tag.kind == "user")
-        },
-    }
-}
-
-async fn finalize_page<T>(
-    session_id: &SessionId,
-    store: &dyn astrcode_storage::SessionBlobStore,
-    mut entries: Vec<TimelineEntry<T>>,
-    dropped_items: bool,
-    align_to_turn_start: bool,
-    is_user: impl Fn(&T) -> bool,
-    mut user_attachments_mut: impl FnMut(
-        &mut T,
-    ) -> Option<
-        &mut Vec<astrcode_protocol::http::PromptAttachmentDto>,
-    >,
-) -> ConversationTimelinePage<T> {
-    let turn_start = if align_to_turn_start {
-        entries
-            .iter()
-            .position(|entry| is_user(&entry.block))
-            .filter(|index| *index > 0)
-    } else {
-        None
-    };
-    if let Some(turn_start) = turn_start {
-        entries.drain(..turn_start);
-    }
-    let has_older = dropped_items || turn_start.is_some();
-    let older_cursor = has_older
-        .then(|| {
-            entries
-                .first()
-                .map(|entry| TimelineCursor::from_position(entry.position))
-        })
-        .flatten();
-    for entry in &mut entries {
-        if let Some(raw) = entry.raw_attachments.take()
-            && let Some(attachments) = user_attachments_mut(&mut entry.block)
-        {
-            *attachments = hydrate_attachments_to_dtos(session_id, store, &raw).await;
-        }
-    }
-    ConversationTimelinePage {
-        items: entries.into_iter().map(|entry| entry.block).collect(),
-        older_cursor,
-        has_older,
     }
 }

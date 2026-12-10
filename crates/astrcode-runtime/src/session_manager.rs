@@ -16,8 +16,8 @@ use astrcode_core::{
 use astrcode_extension_sdk::extension::LifecycleEvent;
 use astrcode_extensions::runner::{CustomEventSession, ExtensionRunner};
 use astrcode_session::{
-    Session, SessionCreationFailed, SessionError, SessionEventObserver, SessionEventSink,
-    SessionRuntimeServices, SessionRuntimeState, emit_lifecycle_for_read_model,
+    Session, SessionCreateParams, SessionCreationFailed, SessionError, SessionEventObserver,
+    SessionEventSink, SessionRuntimeServices, SessionRuntimeState, emit_lifecycle_for_read_model,
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use astrcode_storage::{SessionCatalog, SessionQuery, SessionStore, StorageError};
@@ -226,6 +226,53 @@ impl SessionManager {
         })?
     }
 
+    pub(crate) async fn create_session_with_guards(
+        &self,
+        session_id: &SessionId,
+        label: &'static str,
+        build_params: impl FnOnce(
+            Arc<SessionRuntimeState>,
+            Arc<SessionRuntimeServices>,
+        ) -> SessionCreateParams,
+    ) -> Result<
+        (
+            Session,
+            astrcode_session::SessionCreationGuard,
+            astrcode_session::SessionEventPublicationGuard,
+        ),
+        SessionManagerError,
+    > {
+        let runtime = self.runtime_for(session_id);
+        let creation = runtime.begin_creation();
+        let publication = self
+            .event_sink
+            .defer_publication(session_id.clone())
+            .map_err(SessionError::from)?;
+        let params = build_params(runtime, Arc::clone(&self.runtime_services));
+        let session = match Session::create_with_params(params).await {
+            Ok(session) => session,
+            Err(error) => {
+                if matches!(&error, SessionError::EventPublish(_)) {
+                    if let Err(compensation_error) = self.discard_failed_creation(session_id).await
+                    {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %error,
+                            compensation_error = %compensation_error,
+                            "failed to fully compensate {label} creation"
+                        );
+                    }
+                } else {
+                    self.runtime_services
+                        .session_resources()
+                        .cleanup(session_id);
+                }
+                return Err(error.into());
+            },
+        };
+        Ok((session, creation, publication))
+    }
+
     pub(super) async fn finalize_session_creation(
         &self,
         session: Session,
@@ -234,22 +281,15 @@ impl SessionManager {
         label: &'static str,
     ) -> Result<Session, SessionManagerError> {
         let sid = session.id().clone();
-        if let Err(error) = session
-            .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
-            .await
-        {
-            if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
-                tracing::warn!(
-                    session_id = %sid,
-                    error = %error,
-                    compensation_error = %compensation_error,
-                    "failed to fully compensate {label} creation"
-                );
-            }
-            return Err(error.into());
+        let finalized: Result<(), SessionManagerError> = async {
+            session
+                .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
+                .await?;
+            self.sync_durable_events_required(&sid).await?;
+            Ok(())
         }
-
-        if let Err(error) = self.sync_durable_events_required(&sid).await {
+        .await;
+        if let Err(error) = finalized {
             if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
                 tracing::warn!(
                     session_id = %sid,
@@ -340,32 +380,18 @@ impl SessionManager {
     pub async fn open(&self, session_id: SessionId) -> Result<Session, SessionManagerError> {
         let runtime = self.runtime_for(&session_id);
         runtime.wait_for_creation().await?;
-        let result = async {
-            loop {
-                match self.transitions.begin(&session_id) {
-                    TransitionStart::Waiting(pending) => {
-                        pending.wait().await;
-                    },
-                    TransitionStart::Started(pending) => {
-                        let opening = SessionTransitionGuard::new(
-                            Arc::clone(&self.transitions),
-                            session_id.clone(),
-                            pending,
-                        );
-                        let session =
-                            Session::open(Arc::clone(&runtime), Arc::clone(&self.runtime_services))
-                                .await?;
-                        self.event_sink
-                            .activate(&session_id)
-                            .map_err(SessionError::from)?;
-                        session
-                            .ensure_lifecycle_initialized(LifecycleEvent::SessionResume)
-                            .await?;
-                        opening.complete();
-                        return Ok(session);
-                    },
-                }
-            }
+        let result: Result<Session, SessionManagerError> = async {
+            let opening = self.begin_session_transition(&session_id).await;
+            let session =
+                Session::open(Arc::clone(&runtime), Arc::clone(&self.runtime_services)).await?;
+            self.event_sink
+                .activate(&session_id)
+                .map_err(SessionError::from)?;
+            session
+                .ensure_lifecycle_initialized(LifecycleEvent::SessionResume)
+                .await?;
+            opening.complete();
+            Ok(session)
         }
         .await;
         if result.is_err() {

@@ -202,34 +202,20 @@ impl ConversationTimelineReader for EventLogConversationTimeline {
             self.join_tool_settlements_after(session_id, after_seq, &mut entries, budget.max_items)
                 .await?;
         }
-        let (mut items, first_retained_position, dropped_items) = bounded_suffix(entries, budget);
-        let turn_start = items
-            .iter()
-            .position(|entry| matches!(entry.block, ConversationBlockDto::User { .. }))
-            .filter(|index| *index > 0);
-        let first_retained_position = if let Some(turn_start) = turn_start {
-            let position = items[turn_start].position;
-            items.drain(..turn_start);
-            Some(position)
-        } else {
-            first_retained_position
-        };
-        let has_older = dropped_items || turn_start.is_some() || has_unscanned_events;
-        let cursor_position = if dropped_items || turn_start.is_some() {
-            first_retained_position
-        } else {
-            earliest_scanned_seq.map(TimelinePosition::Event)
-        };
-
-        hydrate_timeline_entries(session_id, self.events.as_ref(), &mut items).await;
-        Ok(ConversationTimelinePage {
-            items: items.into_iter().map(|entry| entry.block).collect(),
-            older_cursor: has_older
-                .then_some(cursor_position)
-                .flatten()
-                .map(TimelineCursor::from_position),
-            has_older,
-        })
+        let (items, _, dropped_items) = bounded_suffix(entries, budget);
+        let fallback_older_position = has_unscanned_events
+            .then_some(earliest_scanned_seq)
+            .flatten()
+            .map(TimelinePosition::Event);
+        Ok(finalize_timeline_page(
+            session_id,
+            self.events.as_ref(),
+            items,
+            dropped_items,
+            true,
+            fallback_older_position,
+        )
+        .await)
     }
 }
 
@@ -278,16 +264,16 @@ impl EventLogConversationTimeline {
             .collect::<Result<Vec<_>, _>>()?;
         self.join_tool_settlements_after(session_id, event_seq, &mut entries, budget.max_items)
             .await?;
-        let (mut items, first_position, dropped_items) = bounded_suffix(entries, budget);
-        hydrate_timeline_entries(session_id, self.events.as_ref(), &mut items).await;
-        Ok(ConversationTimelinePage {
-            items: items.into_iter().map(|entry| entry.block).collect(),
-            older_cursor: dropped_items
-                .then_some(first_position)
-                .flatten()
-                .map(TimelineCursor::from_position),
-            has_older: dropped_items,
-        })
+        let (items, _, dropped_items) = bounded_suffix(entries, budget);
+        Ok(finalize_timeline_page(
+            session_id,
+            self.events.as_ref(),
+            items,
+            dropped_items,
+            false,
+            None,
+        )
+        .await)
     }
 
     async fn join_tool_settlements_after(
@@ -506,17 +492,93 @@ fn fork_user_attachments_by_id(
     map
 }
 
-async fn hydrate_timeline_entries(
+trait TimelineBlock {
+    fn is_user(&self) -> bool;
+    fn user_attachments_mut(
+        &mut self,
+    ) -> Option<&mut Vec<astrcode_protocol::http::PromptAttachmentDto>>;
+}
+
+impl TimelineBlock for ConversationBlockDto {
+    fn is_user(&self) -> bool {
+        matches!(self, Self::User { .. })
+    }
+
+    fn user_attachments_mut(
+        &mut self,
+    ) -> Option<&mut Vec<astrcode_protocol::http::PromptAttachmentDto>> {
+        match self {
+            Self::User { attachments, .. } => Some(attachments),
+            _ => None,
+        }
+    }
+}
+
+impl TimelineBlock for TimelineBlockJson {
+    fn is_user(&self) -> bool {
+        match self {
+            Self::Parsed(dto) => dto.is_user(),
+            Self::Raw(raw) => {
+                #[derive(serde::Deserialize)]
+                struct BlockKindOnly<'a> {
+                    kind: &'a str,
+                }
+                serde_json::from_str::<BlockKindOnly<'_>>(raw.get())
+                    .is_ok_and(|tag| tag.kind == "user")
+            },
+        }
+    }
+
+    fn user_attachments_mut(
+        &mut self,
+    ) -> Option<&mut Vec<astrcode_protocol::http::PromptAttachmentDto>> {
+        match self {
+            Self::Parsed(dto) => dto.user_attachments_mut(),
+            Self::Raw(_) => None,
+        }
+    }
+}
+
+async fn finalize_timeline_page<T: TimelineBlock>(
     session_id: &SessionId,
     store: &dyn astrcode_storage::SessionBlobStore,
-    entries: &mut [TimelineEntry],
-) {
-    for entry in entries {
+    mut entries: Vec<TimelineEntry<T>>,
+    dropped_items: bool,
+    align_to_turn_start: bool,
+    fallback_older_position: Option<TimelinePosition>,
+) -> ConversationTimelinePage<T> {
+    let turn_start = align_to_turn_start
+        .then(|| {
+            entries
+                .iter()
+                .position(|entry| entry.block.is_user())
+                .filter(|index| *index > 0)
+        })
+        .flatten();
+    if let Some(turn_start) = turn_start {
+        entries.drain(..turn_start);
+    }
+    let trimmed = dropped_items || turn_start.is_some();
+    let has_older = trimmed || fallback_older_position.is_some();
+    let cursor_position = if trimmed {
+        entries.first().map(|entry| entry.position)
+    } else {
+        fallback_older_position
+    };
+    for entry in &mut entries {
         if let Some(raw) = entry.raw_attachments.take()
-            && let ConversationBlockDto::User { attachments, .. } = &mut entry.block
+            && let Some(attachments) = entry.block.user_attachments_mut()
         {
             *attachments = hydrate_attachments_to_dtos(session_id, store, &raw).await;
         }
+    }
+    ConversationTimelinePage {
+        items: entries.into_iter().map(|entry| entry.block).collect(),
+        older_cursor: has_older
+            .then_some(cursor_position)
+            .flatten()
+            .map(TimelineCursor::from_position),
+        has_older,
     }
 }
 

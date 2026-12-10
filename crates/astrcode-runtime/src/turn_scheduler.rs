@@ -37,7 +37,7 @@ use std::{future::Future, sync::Arc};
 use astrcode_core::{event::Phase, types::*, user_input::UserInput};
 use astrcode_session::{SessionError, TurnFinalization, TurnHandle};
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -191,13 +191,6 @@ pub enum TurnCompletion {
     Dropped,
 }
 
-#[derive(Debug, Clone)]
-pub struct TurnCompletionEvent {
-    pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub completion: TurnCompletion,
-}
-
 /// 对外 execution 查询视图（durable session snapshot + 热路径 registry + 队列深度）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionExecutionView {
@@ -224,12 +217,10 @@ pub struct TurnScheduler {
     delivery_gates: Arc<SessionDeliveryGates>,
     owned_tasks: Arc<OwnedTaskSet>,
     background_shutdown: CancellationToken,
-    completion_events: broadcast::Sender<TurnCompletionEvent>,
 }
 
 impl TurnScheduler {
     pub fn new(session_manager: Arc<SessionManager>) -> Arc<Self> {
-        let (completion_events, _) = broadcast::channel(256);
         let child_sessions = Arc::new(ChildSessionCoordinator::new(Arc::clone(&session_manager)));
         let scheduler = Arc::new(Self {
             owned_tasks: Arc::clone(session_manager.owned_tasks()),
@@ -239,7 +230,6 @@ impl TurnScheduler {
             queue_drains: Arc::new(QueueDrainTracker::default()),
             delivery_gates: Arc::new(SessionDeliveryGates::default()),
             background_shutdown: CancellationToken::new(),
-            completion_events,
         });
         child_sessions.spawn_completion_watcher(Arc::clone(&scheduler));
         scheduler
@@ -358,10 +348,6 @@ impl TurnScheduler {
     #[cfg(any(test, feature = "testing"))]
     pub fn registry(&self) -> &Arc<TurnRegistry> {
         &self.registry
-    }
-
-    pub fn subscribe_completions(&self) -> broadcast::Receiver<TurnCompletionEvent> {
-        self.completion_events.subscribe()
     }
 
     pub(crate) async fn sync_durable_events_required(
@@ -810,13 +796,8 @@ impl TurnScheduler {
                 let _ = tx.send(output);
             }
             if let Some(tx) = watch.completion_tx.take() {
-                let _ = tx.send(completion.clone());
+                let _ = tx.send(completion);
             }
-            let _ = self.completion_events.send(TurnCompletionEvent {
-                session_id: session_id.clone(),
-                turn_id: turn_id.clone(),
-                completion,
-            });
 
             let Some(OwnedExecution {
                 turn_id: next_turn_id,

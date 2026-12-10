@@ -259,25 +259,15 @@ impl ToolCalls {
             let (decision, resolution_detail) = tokio::select! {
                 biased;
                 _ = self.cancellation_token().cancelled() => {
-                    let detail = "turn aborted while awaiting approval";
-                    let _ = publisher
-                        .durable(DurableEventPayload::ToolApprovalResolved {
-                            call_id: call.call_id.clone().into(),
-                            decision: ApprovalDecision::DenyOnce,
-                            detail: Some(detail.into()),
-                        })
+                    let _ = self
+                        .emit_approval_resolved(
+                            publisher,
+                            call,
+                            ApprovalDecision::DenyOnce,
+                            Some("turn aborted while awaiting approval"),
+                            true,
+                        )
                         .await;
-                    crate::turn_context::emit_lifecycle_best_effort(
-                        self.extension_runner.as_ref(),
-                        astrcode_core::hooks::LifecycleEvent::ToolApprovalResolved,
-                        self.turn.shared.cleanup_lifecycle_ctx_with_metadata(serde_json::json!({
-                            "callId": call.call_id,
-                            "toolName": call.name,
-                            "decision": ApprovalDecision::DenyOnce,
-                            "detail": detail,
-                        })),
-                    )
-                    .await;
                     return Err(TurnError::Aborted);
                 }
                 result = tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx) => {
@@ -294,26 +284,14 @@ impl ToolCalls {
                     }
                 }
             };
-            publisher
-                .durable(DurableEventPayload::ToolApprovalResolved {
-                    call_id: call.call_id.clone().into(),
-                    decision,
-                    detail: resolution_detail.clone(),
-                })
-                .await?;
-            crate::turn_context::emit_lifecycle_best_effort(
-                self.extension_runner.as_ref(),
-                astrcode_core::hooks::LifecycleEvent::ToolApprovalResolved,
-                self.turn
-                    .shared
-                    .lifecycle_ctx_with_metadata(serde_json::json!({
-                        "callId": call.call_id,
-                        "toolName": call.name,
-                        "decision": decision,
-                        "detail": resolution_detail,
-                    })),
+            self.emit_approval_resolved(
+                publisher,
+                call,
+                decision,
+                resolution_detail.as_deref(),
+                false,
             )
-            .await;
+            .await?;
             if matches!(
                 decision,
                 ApprovalDecision::AllowAlways | ApprovalDecision::DenyAlways
@@ -335,6 +313,46 @@ impl ToolCalls {
             }
         }
         Ok(self.execute_single_tool(call.to_executable(), tools).await)
+    }
+
+    async fn emit_approval_resolved(
+        &self,
+        publisher: &TurnEvents,
+        call: &PreparedToolInvocation,
+        decision: ApprovalDecision,
+        detail: Option<&str>,
+        cleanup: bool,
+    ) -> Result<(), TurnError> {
+        let durable = publisher
+            .durable(DurableEventPayload::ToolApprovalResolved {
+                call_id: call.call_id.clone().into(),
+                decision,
+                detail: detail.map(str::to_owned),
+            })
+            .await;
+        if !cleanup {
+            durable?;
+        }
+        let metadata = serde_json::json!({
+            "callId": call.call_id,
+            "toolName": call.name,
+            "decision": decision,
+            "detail": detail,
+        });
+        let lifecycle_ctx = if cleanup {
+            self.turn
+                .shared
+                .cleanup_lifecycle_ctx_with_metadata(metadata)
+        } else {
+            self.turn.shared.lifecycle_ctx_with_metadata(metadata)
+        };
+        crate::turn_context::emit_lifecycle_best_effort(
+            self.extension_runner.as_ref(),
+            astrcode_core::hooks::LifecycleEvent::ToolApprovalResolved,
+            lifecycle_ctx,
+        )
+        .await;
+        Ok(())
     }
 
     async fn flush_and_commit_parallel_batch(

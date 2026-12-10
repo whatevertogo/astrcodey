@@ -115,9 +115,9 @@ pub(crate) async fn run_case(
     let solver_name = container_name(&config.container_prefix, instance_id);
     let relay_name = format!("{solver_name}-relay");
     let network_name = format!("{solver_name}-internal");
-    ensure_container_does_not_exist(&solver_name).await?;
-    ensure_container_does_not_exist(&relay_name).await?;
-    ensure_network_does_not_exist(&network_name).await?;
+    ensure_docker_resource_absent("container", &solver_name).await?;
+    ensure_docker_resource_absent("container", &relay_name).await?;
+    ensure_docker_resource_absent("network", &network_name).await?;
 
     let image = official_image_name(&config.image_namespace, instance_id);
     pull_image(&image).await?;
@@ -245,12 +245,12 @@ async fn run_streaming_harness(
         "resolved": resolved,
         "report_path": report_path,
     });
-    std::fs::write(
-        harness_dir.join("status.json"),
-        serde_json::to_vec_pretty(&status)
-            .map_err(|error| EvalError::Other(format!("serialize harness status: {error}")))?,
-    )
-    .map_err(|error| EvalError::Setup(format!("write harness status: {error}")))?;
+    write_pretty_json(
+        &harness_dir.join("status.json"),
+        &status,
+        "harness status",
+        |error| EvalError::Setup(format!("write harness status: {error}")),
+    )?;
     Ok(resolved)
 }
 
@@ -511,12 +511,12 @@ async fn sanitize_repository_for_session(
         "unreachable_object_count": 0,
         "history_commit_count": 1,
     });
-    std::fs::write(
-        case_audit_dir.join("repository-isolation.json"),
-        serde_json::to_vec_pretty(&audit)
-            .map_err(|error| EvalError::Other(format!("serialize repository audit: {error}")))?,
+    write_pretty_json(
+        &case_audit_dir.join("repository-isolation.json"),
+        &audit,
+        "repository audit",
+        EvalError::Io,
     )
-    .map_err(EvalError::Io)
 }
 
 async fn verify_base_is_ancestor(container_name: &str, base_commit: &str) -> Result<(), EvalError> {
@@ -807,6 +807,23 @@ async fn abort_git_child<T>(
     other_task.abort();
 }
 
+async fn finish_after_stream_capture(
+    first: Result<Result<Vec<u8>, EvalError>, tokio::task::JoinError>,
+    other_task: tokio::task::JoinHandle<Result<Vec<u8>, EvalError>>,
+    child: &mut tokio::process::Child,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), EvalError> {
+    let first = match join_capture(first) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            abort_git_child(child, &other_task).await;
+            return Err(error);
+        },
+    };
+    let status = child.wait().await.map_err(docker_io_error)?;
+    let other = join_capture(other_task.await)?;
+    Ok((status, first, other))
+}
+
 async fn git_capture_output(container_name: &str, args: &[&str]) -> Result<Vec<u8>, EvalError> {
     let mut command = Command::new("docker");
     command.args([
@@ -839,27 +856,11 @@ async fn git_capture_output(container_name: &str, args: &[&str]) -> Result<Vec<u
 
     let (status, stdout, stderr) = tokio::select! {
         stdout = &mut stdout_task => {
-            let stdout = match join_capture(stdout) {
-                Ok(stdout) => stdout,
-                Err(error) => {
-                    abort_git_child(&mut child, &stderr_task).await;
-                    return Err(error);
-                },
-            };
-            let status = child.wait().await.map_err(docker_io_error)?;
-            let stderr = join_capture(stderr_task.await)?;
-            (status, stdout, stderr)
+            finish_after_stream_capture(stdout, stderr_task, &mut child).await?
         },
         stderr = &mut stderr_task => {
-            let stderr = match join_capture(stderr) {
-                Ok(stderr) => stderr,
-                Err(error) => {
-                    abort_git_child(&mut child, &stdout_task).await;
-                    return Err(error);
-                },
-            };
-            let status = child.wait().await.map_err(docker_io_error)?;
-            let stdout = join_capture(stdout_task.await)?;
+            let (status, stderr, stdout) =
+                finish_after_stream_capture(stderr, stdout_task, &mut child).await?;
             (status, stdout, stderr)
         },
         status = child.wait() => {
@@ -967,22 +968,11 @@ async fn remove_instance_image(image: &str) {
     }
 }
 
-async fn ensure_container_does_not_exist(name: &str) -> Result<(), EvalError> {
-    let output = docker_output(["container", "inspect", name]).await?;
+async fn ensure_docker_resource_absent(kind: &str, name: &str) -> Result<(), EvalError> {
+    let output = docker_output([kind, "inspect", name]).await?;
     if output.status.success() {
         Err(EvalError::Setup(format!(
-            "container {name} already exists; use a fresh run ID"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-async fn ensure_network_does_not_exist(name: &str) -> Result<(), EvalError> {
-    let output = docker_output(["network", "inspect", name]).await?;
-    if output.status.success() {
-        Err(EvalError::Setup(format!(
-            "network {name} already exists; use a fresh run ID"
+            "{kind} {name} already exists; use a fresh run ID"
         )))
     } else {
         Ok(())
@@ -1191,14 +1181,14 @@ async fn write_case_metadata(
         "provider_gateway_image_id": provider_gateway_image_id,
         "control_relay_image": config.control_relay_image,
         "control_relay_image_identity": relay_image_identity,
-        "started_at_unix_ms": SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|error| EvalError::Other(format!("system time: {error}")))?
-            .as_millis(),
+        "started_at_unix_ms": unix_now_ms()?,
     });
-    let bytes = serde_json::to_vec_pretty(&metadata)
-        .map_err(|error| EvalError::Other(format!("serialize case metadata: {error}")))?;
-    std::fs::write(audit_dir.join("metadata.json"), bytes).map_err(EvalError::Io)
+    write_pretty_json(
+        &audit_dir.join("metadata.json"),
+        &metadata,
+        "case metadata",
+        EvalError::Io,
+    )
 }
 
 async fn image_identity(image: &str) -> Result<String, EvalError> {
@@ -1224,25 +1214,36 @@ fn finish_case_metadata(audit_dir: &Path, result: &Result<InstanceOutcome, EvalE
             .ok_or_else(|| EvalError::Other("case metadata is not an object".to_string()))?;
         object.insert(
             "finished_at_unix_ms".to_string(),
-            serde_json::json!(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_err(|error| EvalError::Other(format!("system time: {error}")))?
-                    .as_millis()
-            ),
+            serde_json::json!(unix_now_ms()?),
         );
         object.insert(
             "solve_status".to_string(),
             serde_json::Value::String(if result.is_ok() { "ok" } else { "error" }.to_string()),
         );
-        let bytes = serde_json::to_vec_pretty(&metadata)
-            .map_err(|error| EvalError::Other(format!("serialize case metadata: {error}")))?;
-        std::fs::write(&path, bytes)?;
+        write_pretty_json(&path, &metadata, "case metadata", EvalError::Io)?;
         Ok(())
     })();
     if let Err(error) = update {
         tracing::warn!(%error, path = %path.display(), "failed to finalize case metadata");
     }
+}
+
+fn write_pretty_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+    label: &str,
+    map_write_err: impl FnOnce(std::io::Error) -> EvalError,
+) -> Result<(), EvalError> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| EvalError::Other(format!("serialize {label}: {error}")))?;
+    std::fs::write(path, bytes).map_err(map_write_err)
+}
+
+fn unix_now_ms() -> Result<u128, EvalError> {
+    Ok(SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|error| EvalError::Other(format!("system time: {error}")))?
+        .as_millis())
 }
 
 fn sha256_file(path: &Path) -> Result<String, EvalError> {

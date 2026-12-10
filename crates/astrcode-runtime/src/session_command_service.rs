@@ -162,31 +162,45 @@ impl SessionCommandService {
         }
     }
 
-    pub async fn submit_input(
+    async fn submit_with_policy(
         &self,
         session_id: SessionId,
         input: UserInput,
-    ) -> Result<PromptSubmission, HandlerError> {
+        transport: CommandTransport,
+        delivery: InputDelivery,
+    ) -> Result<CommandInvocation, HandlerError> {
         let input = prepare_input(input).await?;
         let operation = self
             .scheduler()
             .begin_session_operation(&session_id)
             .await?;
         if let Some(dispatch) = self
-            .try_dispatch_slash_command(&operation, &input.text, CommandTransport::NonInteractive)
+            .try_dispatch_slash_command(&operation, &input.text, transport)
             .await?
         {
-            return self
-                .finish_command_dispatch(operation, dispatch)
-                .await
-                .map(CommandInvocation::into_prompt_submission);
+            return self.finish_command_dispatch(operation, dispatch).await;
         }
 
-        self.scheduler()
-            .deliver_input_in_operation(operation, input, InputDelivery::QueueIfRunningElseStart)
-            .await
-            .map(|outcome| delivery_to_invocation(outcome).into_prompt_submission())
-            .map_err(HandlerError::from)
+        let outcome = self
+            .scheduler()
+            .deliver_input_in_operation(operation, input, delivery)
+            .await?;
+        Ok(delivery_to_invocation(outcome))
+    }
+
+    pub async fn submit_input(
+        &self,
+        session_id: SessionId,
+        input: UserInput,
+    ) -> Result<PromptSubmission, HandlerError> {
+        self.submit_with_policy(
+            session_id,
+            input,
+            CommandTransport::NonInteractive,
+            InputDelivery::QueueIfRunningElseStart,
+        )
+        .await
+        .map(CommandInvocation::into_prompt_submission)
     }
 
     /// Interactive transport input submission (e.g. TUI): admits interactive-only
@@ -196,23 +210,13 @@ impl SessionCommandService {
         session_id: SessionId,
         input: UserInput,
     ) -> Result<CommandInvocation, HandlerError> {
-        let input = prepare_input(input).await?;
-        let operation = self
-            .scheduler()
-            .begin_session_operation(&session_id)
-            .await?;
-        if let Some(dispatch) = self
-            .try_dispatch_slash_command(&operation, &input.text, CommandTransport::Interactive)
-            .await?
-        {
-            return self.finish_command_dispatch(operation, dispatch).await;
-        }
-
-        let outcome = self
-            .scheduler()
-            .deliver_input_in_operation(operation, input, InputDelivery::InjectIfRunningElseStart)
-            .await?;
-        Ok(delivery_to_invocation(outcome))
+        self.submit_with_policy(
+            session_id,
+            input,
+            CommandTransport::Interactive,
+            InputDelivery::InjectIfRunningElseStart,
+        )
+        .await
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, HandlerError> {
@@ -407,20 +411,6 @@ impl SessionCommandService {
                 })
                 .collect(),
         }
-    }
-
-    pub async fn deliver_plain_input(
-        &self,
-        session_id: SessionId,
-        input: UserInput,
-        delivery: InputDelivery,
-    ) -> Result<PromptSubmission, HandlerError> {
-        let input = prepare_input(input).await?;
-        self.scheduler()
-            .deliver_input(session_id, input, delivery)
-            .await
-            .map(|outcome| delivery_to_invocation(outcome).into_prompt_submission())
-            .map_err(HandlerError::from)
     }
 
     pub async fn configure_tools(

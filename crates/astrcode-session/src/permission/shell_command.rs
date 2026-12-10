@@ -193,31 +193,24 @@ fn is_safe_readonly_command(cmd: &SimpleCommand) -> bool {
     match program {
         "tail" => !cmd.args.iter().any(|arg| {
             let s = arg.value.as_str();
-            matches!(s, "--follow")
-                || s.starts_with("--follow=")
-                || short_flag_contains(s, &['f', 'F'])
+            matches_any_long_flag(s, &["--follow"]) || short_flag_contains(s, &['f', 'F'])
         }),
         "sort" => !cmd.args.iter().any(|arg| {
             let s = arg.value.as_str();
-            matches!(s, "--output") || s.starts_with("--output=") || short_flag_contains(s, &['o'])
+            matches_any_long_flag(s, &["--output"]) || short_flag_contains(s, &['o'])
         }),
         "grep" | "egrep" | "fgrep" => !cmd.args.iter().any(|arg| {
             let s = arg.value.as_str();
-            matches!(s, "--file") || s.starts_with("--file=") || short_flag_contains(s, &['f'])
+            matches_any_long_flag(s, &["--file"]) || short_flag_contains(s, &['f'])
         }),
         "rg" => !cmd.args.iter().any(|arg| {
             let s = arg.value.as_str();
-            matches!(s, "--pre" | "--pre-glob" | "--file")
-                || s.starts_with("--pre=")
-                || s.starts_with("--pre-glob=")
-                || s.starts_with("--file=")
+            matches_any_long_flag(s, &["--pre", "--pre-glob", "--file"])
                 || short_flag_contains(s, &['f'])
         }),
         "fd" => !cmd.args.iter().any(|arg| {
             let s = arg.value.as_str();
-            matches!(s, "--exec" | "--exec-batch")
-                || s.starts_with("--exec=")
-                || s.starts_with("--exec-batch=")
+            matches_any_long_flag(s, &["--exec", "--exec-batch"])
                 || short_flag_contains(s, &['x', 'X'])
         }),
         "find" => !cmd.args.iter().any(|arg| {
@@ -239,6 +232,15 @@ fn is_safe_readonly_command(cmd: &SimpleCommand) -> bool {
     }
 }
 
+fn matches_any_long_flag(arg: &str, flags: &[&str]) -> bool {
+    flags.iter().any(|flag| {
+        arg == *flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
 /// 判断短选项（`-...` 但非 `--...`）是否包含指定危险字母（涵盖粘连参数如 `-ofile` / `-qf` /
 /// `-f.env`）。
 fn short_flag_contains(arg: &str, letters: &[char]) -> bool {
@@ -255,15 +257,17 @@ fn is_safe_readonly_git(args: &[ShellToken]) -> bool {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].value.as_str();
-        if matches!(
-            arg,
-            "-c" | "--config" | "--config-env" | "--exec-path" | "--git-dir" | "--work-tree"
-        ) || arg.starts_with("--config=")
-            || arg.starts_with("--config-env=")
-            || arg.starts_with("--exec-path=")
-            || arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("-c")
+        if arg.starts_with("-c")
+            || matches_any_long_flag(
+                arg,
+                &[
+                    "--config",
+                    "--config-env",
+                    "--exec-path",
+                    "--git-dir",
+                    "--work-tree",
+                ],
+            )
         {
             return false;
         }
@@ -288,8 +292,8 @@ fn is_safe_readonly_git(args: &[ShellToken]) -> bool {
     match subcommand {
         "diff" | "log" | "show" => !rest.iter().any(|arg| {
             let s = arg.value.as_str();
-            matches!(s, "--output" | "--ext-diff")
-                || s.starts_with("--output=")
+            s == "--ext-diff"
+                || matches_any_long_flag(s, &["--output"])
                 || short_flag_contains(s, &['o'])
         }),
         "status" | "rev-parse" | "ls-files" | "ls-tree" | "describe" | "blame" | "shortlog"
@@ -433,11 +437,7 @@ fn parse_shell_commands(
         Double,
     }
 
-    let mut segments: Vec<Vec<ShellToken>> = Vec::new();
-    let mut current_tokens: Vec<ShellToken> = Vec::new();
-    let mut current_word = String::new();
-    let mut in_word = false;
-    let mut word_quoted = false;
+    let mut tokenizer = ShellTokenizer::default();
     let mut quote: Option<Quote> = None;
     let mut chars = trimmed.chars().peekable();
 
@@ -453,8 +453,7 @@ fn parse_shell_commands(
                     {
                         return None;
                     }
-                    current_word.push(ch);
-                    in_word = true;
+                    tokenizer.push_char(ch);
                 }
             },
             Some(Quote::Double) => match ch {
@@ -464,83 +463,44 @@ fn parse_shell_commands(
                     if !allow_variable_expansion || matches!(chars.peek(), Some('(' | '{')) {
                         return None;
                     }
-                    current_word.push(ch);
-                    in_word = true;
+                    tokenizer.push_char(ch);
                 },
-                _ => {
-                    current_word.push(ch);
-                    in_word = true;
-                },
+                _ => tokenizer.push_char(ch),
             },
             None => match ch {
                 '\'' => {
                     quote = Some(Quote::Single);
-                    in_word = true;
-                    word_quoted = true;
+                    tokenizer.begin_quoted_word();
                 },
                 '"' => {
                     quote = Some(Quote::Double);
-                    in_word = true;
-                    word_quoted = true;
+                    tokenizer.begin_quoted_word();
                 },
                 '\\' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '%' | '!' | '^' => return None,
-                '@' if !in_word => return None,
+                '@' if !tokenizer.in_word => return None,
                 '$' => {
                     if !allow_variable_expansion || matches!(chars.peek(), Some('(' | '{')) {
                         return None;
                     }
-                    current_word.push(ch);
-                    in_word = true;
+                    tokenizer.push_char(ch);
                 },
                 '|' => {
                     if chars.peek() == Some(&'|') {
                         chars.next();
                     }
-                    finish_segment(
-                        &mut segments,
-                        &mut current_tokens,
-                        &mut current_word,
-                        &mut in_word,
-                        &mut word_quoted,
-                    )?;
+                    tokenizer.finish_segment()?;
                 },
                 '&' => {
                     if chars.peek() == Some(&'&') {
                         chars.next();
-                        finish_segment(
-                            &mut segments,
-                            &mut current_tokens,
-                            &mut current_word,
-                            &mut in_word,
-                            &mut word_quoted,
-                        )?;
+                        tokenizer.finish_segment()?;
                     } else {
                         return None;
                     }
                 },
-                ';' => {
-                    finish_segment(
-                        &mut segments,
-                        &mut current_tokens,
-                        &mut current_word,
-                        &mut in_word,
-                        &mut word_quoted,
-                    )?;
-                },
-                c if c.is_ascii_whitespace() => {
-                    if in_word {
-                        current_tokens.push(ShellToken {
-                            value: std::mem::take(&mut current_word),
-                            quoted: word_quoted,
-                        });
-                        in_word = false;
-                        word_quoted = false;
-                    }
-                },
-                _ => {
-                    current_word.push(ch);
-                    in_word = true;
-                },
+                ';' => tokenizer.finish_segment()?,
+                c if c.is_ascii_whitespace() => tokenizer.finish_word(),
+                _ => tokenizer.push_char(ch),
             },
         }
     }
@@ -548,16 +508,10 @@ fn parse_shell_commands(
     if quote.is_some() {
         return None;
     }
-    finish_segment(
-        &mut segments,
-        &mut current_tokens,
-        &mut current_word,
-        &mut in_word,
-        &mut word_quoted,
-    )?;
+    tokenizer.finish_segment()?;
 
-    let mut commands = Vec::with_capacity(segments.len());
-    for tokens in segments {
+    let mut commands = Vec::with_capacity(tokenizer.segments.len());
+    for tokens in tokenizer.segments {
         let first = tokens.first()?;
         if is_env_assignment(&first.value) {
             return None;
@@ -571,26 +525,45 @@ fn parse_shell_commands(
     Some(commands)
 }
 
-fn finish_segment(
-    segments: &mut Vec<Vec<ShellToken>>,
-    current_tokens: &mut Vec<ShellToken>,
-    current_word: &mut String,
-    in_word: &mut bool,
-    word_quoted: &mut bool,
-) -> Option<()> {
-    if *in_word {
-        current_tokens.push(ShellToken {
-            value: std::mem::take(current_word),
-            quoted: *word_quoted,
-        });
-        *in_word = false;
-        *word_quoted = false;
+#[derive(Default)]
+struct ShellTokenizer {
+    segments: Vec<Vec<ShellToken>>,
+    current_tokens: Vec<ShellToken>,
+    current_word: String,
+    in_word: bool,
+    word_quoted: bool,
+}
+
+impl ShellTokenizer {
+    fn push_char(&mut self, ch: char) {
+        self.current_word.push(ch);
+        self.in_word = true;
     }
-    if current_tokens.is_empty() {
-        return None;
+
+    fn begin_quoted_word(&mut self) {
+        self.in_word = true;
+        self.word_quoted = true;
     }
-    segments.push(std::mem::take(current_tokens));
-    Some(())
+
+    fn finish_word(&mut self) {
+        if self.in_word {
+            self.current_tokens.push(ShellToken {
+                value: std::mem::take(&mut self.current_word),
+                quoted: self.word_quoted,
+            });
+            self.in_word = false;
+            self.word_quoted = false;
+        }
+    }
+
+    fn finish_segment(&mut self) -> Option<()> {
+        self.finish_word();
+        if self.current_tokens.is_empty() {
+            return None;
+        }
+        self.segments.push(std::mem::take(&mut self.current_tokens));
+        Some(())
+    }
 }
 
 fn is_env_assignment(token: &str) -> bool {

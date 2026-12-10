@@ -362,6 +362,61 @@ fn build_turn_events(
     events
 }
 
+struct SyntheticSessionSeed<'a> {
+    session_id: &'a SessionId,
+    working_dir: &'a str,
+    parent: Option<SessionId>,
+    turns: usize,
+    tools_per_turn: usize,
+    tool_payload: &'a str,
+    first_turn_tag: Option<&'a str>,
+    sync: bool,
+}
+
+async fn seed_synthetic_session(
+    repo: &FileSystemSessionRepository,
+    seed: SyntheticSessionSeed<'_>,
+) -> Result<(), EvalError> {
+    repo.create_session(session_started_event(
+        seed.session_id,
+        seed.working_dir,
+        seed.parent,
+    ))
+    .await
+    .map_err(|e| storage_err("create synthetic session", e))?;
+
+    let mut buffer = Vec::with_capacity(CORPUS_SEED_BATCH_EVENTS);
+    for turn_idx in 0..seed.turns {
+        let tag = (turn_idx == 0).then_some(seed.first_turn_tag).flatten();
+        let turn_events = build_turn_events(
+            seed.session_id,
+            turn_idx,
+            seed.tools_per_turn,
+            seed.tool_payload,
+            tag,
+        );
+        if buffer.len() + turn_events.len() > CORPUS_SEED_BATCH_EVENTS && !buffer.is_empty() {
+            append_events_chunked(repo, std::mem::take(&mut buffer), CORPUS_SEED_BATCH_EVENTS)
+                .await?;
+        }
+        if turn_events.len() >= CORPUS_SEED_BATCH_EVENTS {
+            append_events_chunked(repo, turn_events, CORPUS_SEED_BATCH_EVENTS).await?;
+        } else {
+            buffer.extend(turn_events);
+        }
+    }
+    if !buffer.is_empty() {
+        append_events_chunked(repo, buffer, CORPUS_SEED_BATCH_EVENTS).await?;
+    }
+
+    if seed.sync {
+        repo.sync_durable_events(seed.session_id)
+            .await
+            .map_err(|e| storage_err("sync synthetic session", e))?;
+    }
+    Ok(())
+}
+
 async fn append_events_chunked(
     repo: &FileSystemSessionRepository,
     events: Vec<DurableEvent>,
@@ -456,25 +511,20 @@ pub(crate) async fn run_session_open(recorder: &mut BenchRecorder) -> Result<(),
         let repo = FileSystemSessionRepository::with_storage_root(storage_root.clone());
         let tool_payload = synthetic_text_payload(2_048, "open-heavy");
 
-        repo.create_session(session_started_event(&heavy_sid, "/bench/open", None))
-            .await
-            .map_err(|e| storage_err("create heavy session", e))?;
-        let mut heavy_events = Vec::with_capacity(HEAVY_TURNS * 8);
-        for turn_index in 0..HEAVY_TURNS {
-            heavy_events.extend(build_turn_events(
-                &heavy_sid,
-                turn_index,
-                1,
-                &tool_payload,
-                None,
-            ));
-        }
-        repo.append_events(heavy_events)
-            .await
-            .map_err(|e| storage_err("append heavy session events", e))?;
-        repo.sync_durable_events(&heavy_sid)
-            .await
-            .map_err(|e| storage_err("sync heavy session", e))?;
+        seed_synthetic_session(
+            &repo,
+            SyntheticSessionSeed {
+                session_id: &heavy_sid,
+                working_dir: "/bench/open",
+                parent: None,
+                turns: HEAVY_TURNS,
+                tools_per_turn: 1,
+                tool_payload: &tool_payload,
+                first_turn_tag: None,
+                sync: true,
+            },
+        )
+        .await?;
 
         repo.create_session(session_started_event(&retry_sid, "/bench/open", None))
             .await
@@ -754,10 +804,6 @@ pub(crate) async fn seed_session_corpus(
         let shape = effective_corpus_shape(rank, session_count, scale);
         let sid = SessionId::new(format!("bench-corpus-{rank:04}"));
         let project = format!("/bench/corpus-project-{}", rank % CORPUS_PROJECT_COUNT);
-        repo.create_session(session_started_event(&sid, &project, None))
-            .await
-            .map_err(|e| storage_err("create corpus session", e))?;
-
         let has_needle = rank % 10 == 0;
         if has_needle {
             expected_needle_matches += 1;
@@ -769,23 +815,20 @@ pub(crate) async fn seed_session_corpus(
         let payload_bytes = (shape.logical_bytes / total_tool_calls).clamp(128, 8_192);
         let payload = synthetic_text_payload(payload_bytes, "corpus");
 
-        let mut buffer = Vec::with_capacity(CORPUS_SEED_BATCH_EVENTS);
-        for turn_idx in 0..turns {
-            let tag = (has_needle && turn_idx == 0).then_some(CORPUS_NEEDLE);
-            let turn_events = build_turn_events(&sid, turn_idx, tools_per_turn, &payload, tag);
-            if buffer.len() + turn_events.len() > CORPUS_SEED_BATCH_EVENTS && !buffer.is_empty() {
-                append_events_chunked(&repo, std::mem::take(&mut buffer), CORPUS_SEED_BATCH_EVENTS)
-                    .await?;
-            }
-            if turn_events.len() >= CORPUS_SEED_BATCH_EVENTS {
-                append_events_chunked(&repo, turn_events, CORPUS_SEED_BATCH_EVENTS).await?;
-            } else {
-                buffer.extend(turn_events);
-            }
-        }
-        if !buffer.is_empty() {
-            append_events_chunked(&repo, buffer, CORPUS_SEED_BATCH_EVENTS).await?;
-        }
+        seed_synthetic_session(
+            &repo,
+            SyntheticSessionSeed {
+                session_id: &sid,
+                working_dir: &project,
+                parent: None,
+                turns,
+                tools_per_turn,
+                tool_payload: &payload,
+                first_turn_tag: has_needle.then_some(CORPUS_NEEDLE),
+                sync: false,
+            },
+        )
+        .await?;
         session_ids.push(sid);
     }
     drop(repo);
@@ -1366,29 +1409,20 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
         let repo =
             FileSystemSessionRepository::with_storage_root(live_seed_dir.path().to_path_buf());
         let tool_payload = synthetic_text_payload(TOOL_RESULT_CHARS, "live-hist-tool");
-        repo.create_session(session_started_event(&live_sid, &live_working_dir, None))
-            .await
-            .map_err(|e| storage_err("create live-cont seed session", e))?;
-        let mut events = Vec::with_capacity(CORPUS_SEED_BATCH_EVENTS + 32);
-        for turn_index in 0..HISTORY_TURNS {
-            events.extend(build_turn_events(
-                &live_sid,
-                turn_index,
-                TOOLS_PER_HISTORICAL_TURN,
-                &tool_payload,
-                None,
-            ));
-            if events.len() >= CORPUS_SEED_BATCH_EVENTS {
-                append_events_chunked(&repo, std::mem::take(&mut events), CORPUS_SEED_BATCH_EVENTS)
-                    .await?;
-            }
-        }
-        if !events.is_empty() {
-            append_events_chunked(&repo, events, CORPUS_SEED_BATCH_EVENTS).await?;
-        }
-        repo.sync_durable_events(&live_sid)
-            .await
-            .map_err(|e| storage_err("sync live-cont seed session", e))?;
+        seed_synthetic_session(
+            &repo,
+            SyntheticSessionSeed {
+                session_id: &live_sid,
+                working_dir: &live_working_dir,
+                parent: None,
+                turns: HISTORY_TURNS,
+                tools_per_turn: TOOLS_PER_HISTORICAL_TURN,
+                tool_payload: &tool_payload,
+                first_turn_tag: None,
+                sync: true,
+            },
+        )
+        .await?;
     }
     let mut live_attempt_dirs = Vec::with_capacity(LIVE_ATTEMPTS);
     for _ in 0..LIVE_ATTEMPTS {
@@ -1525,28 +1559,36 @@ pub(crate) async fn run_agent_continuation(recorder: &mut BenchRecorder) -> Resu
     {
         let repo = FileSystemSessionRepository::with_storage_root(child_root.clone());
         let payload = synthetic_text_payload(512, "child");
-        repo.create_session(session_started_event(&parent_sid, "/bench/agent", None))
-            .await
-            .map_err(|e| storage_err("create parent session", e))?;
-        repo.append_events(build_turn_events(&parent_sid, 0, 1, &payload, None))
-            .await
-            .map_err(|e| storage_err("append parent events", e))?;
+        seed_synthetic_session(
+            &repo,
+            SyntheticSessionSeed {
+                session_id: &parent_sid,
+                working_dir: "/bench/agent",
+                parent: None,
+                turns: 1,
+                tools_per_turn: 1,
+                tool_payload: &payload,
+                first_turn_tag: None,
+                sync: false,
+            },
+        )
+        .await?;
         for child_idx in 0..CHILDREN {
             let child_sid = SessionId::new(format!("bench-agent-child-{child_idx:02}"));
-            repo.create_session(session_started_event(
-                &child_sid,
-                "/bench/agent",
-                Some(parent_sid.clone()),
-            ))
-            .await
-            .map_err(|e| storage_err("create child session", e))?;
-            let mut events = Vec::with_capacity(CHILD_HISTORY_TURNS * 8);
-            for turn_idx in 0..CHILD_HISTORY_TURNS {
-                events.extend(build_turn_events(&child_sid, turn_idx, 1, &payload, None));
-            }
-            repo.append_events(events)
-                .await
-                .map_err(|e| storage_err("append child events", e))?;
+            seed_synthetic_session(
+                &repo,
+                SyntheticSessionSeed {
+                    session_id: &child_sid,
+                    working_dir: "/bench/agent",
+                    parent: Some(parent_sid.clone()),
+                    turns: CHILD_HISTORY_TURNS,
+                    tools_per_turn: 1,
+                    tool_payload: &payload,
+                    first_turn_tag: None,
+                    sync: false,
+                },
+            )
+            .await?;
         }
         repo.list_all_session_summaries()
             .await
@@ -1633,10 +1675,10 @@ async fn measure_artifact_spill(
     payload: &str,
     attempts: usize,
 ) -> Result<(TimingSample, String), EvalError> {
+    let count = attempts.max(1);
     let mut last_artifact_id = String::new();
-    let mut wall_samples = Vec::with_capacity(attempts);
-    let mut cpu_samples = Vec::with_capacity(attempts);
-    for attempt in 0..attempts {
+    let mut samples = TimingAccumulator::with_capacity(count);
+    for attempt in 0..count {
         let cpu_before = process_cpu_ms();
         let started = Instant::now();
         let written = repo
@@ -1671,18 +1713,10 @@ async fn measure_artifact_spill(
                 )));
             }
         }
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-        let cpu_after = process_cpu_ms();
-        wall_samples.push(elapsed_ms);
-        if let (Some(before), Some(after)) = (cpu_before, cpu_after) {
-            cpu_samples.push((after - before).max(0.0));
-        }
+        samples.record(started, cpu_before);
         last_artifact_id = written.artifact_id;
     }
-    Ok((
-        build_timing_sample(&wall_samples, &cpu_samples, 0.30),
-        last_artifact_id,
-    ))
+    Ok((samples.finish(0.30), last_artifact_id))
 }
 
 pub(crate) async fn run_terminal_io(recorder: &mut BenchRecorder) -> Result<(), EvalError> {

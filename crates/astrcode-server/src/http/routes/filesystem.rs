@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use astrcode_core::config::defaults::user_home_dir;
+use astrcode_core::config::defaults::{strip_windows_verbatim_prefix, user_home_dir};
 use astrcode_protocol::http::{
     CreateDirectoryRequest, CreateDirectoryResponseDto, DirectoryEntryDto, DirectoryRootDto,
     ListDirectoriesResponseDto,
@@ -38,37 +38,11 @@ pub(in crate::http) async fn list_directories(
         .map(resolve_input_path)
         .unwrap_or_else(default_browse_dir);
 
-    let meta = match tokio::fs::metadata(&requested).await {
-        Ok(meta) => meta,
-        Err(error) => {
-            return bad_request_response(
-                "invalid_directory",
-                format!(
-                    "directory `{}` does not exist or cannot be accessed: {error}",
-                    display_path(&requested)
-                ),
-            );
-        },
-    };
-    if !meta.is_dir() {
-        return bad_request_response(
-            "invalid_directory",
-            format!("path `{}` is not a directory", display_path(&requested)),
-        );
-    }
-
-    let canonical = match tokio::fs::canonicalize(&requested).await {
-        Ok(path) => path,
-        Err(error) => {
-            return bad_request_response(
-                "invalid_directory",
-                format!(
-                    "failed to resolve directory `{}`: {error}",
-                    display_path(&requested)
-                ),
-            );
-        },
-    };
+    let canonical =
+        match resolve_existing_directory(&requested, "invalid_directory", "directory").await {
+            Ok(path) => path,
+            Err(response) => return *response,
+        };
 
     let current_path = display_path(&canonical);
     let parent_path = Path::new(&current_path)
@@ -139,39 +113,15 @@ pub(in crate::http) async fn create_directory(
     };
 
     let parent_input = resolve_input_path(raw_parent);
-    let parent_meta = match tokio::fs::metadata(&parent_input).await {
-        Ok(meta) => meta,
-        Err(error) => {
-            return bad_request_response(
-                "invalid_parent_directory",
-                format!(
-                    "parent directory `{}` cannot be accessed: {error}",
-                    display_path(&parent_input)
-                ),
-            );
-        },
-    };
-    if !parent_meta.is_dir() {
-        return bad_request_response(
-            "invalid_parent_directory",
-            format!(
-                "parent path `{}` is not a directory",
-                display_path(&parent_input)
-            ),
-        );
-    }
-
-    let canonical_parent = match tokio::fs::canonicalize(&parent_input).await {
+    let canonical_parent = match resolve_existing_directory(
+        &parent_input,
+        "invalid_parent_directory",
+        "parent directory",
+    )
+    .await
+    {
         Ok(path) => path,
-        Err(error) => {
-            return bad_request_response(
-                "invalid_parent_directory",
-                format!(
-                    "failed to resolve parent directory `{}`: {error}",
-                    display_path(&parent_input)
-                ),
-            );
-        },
+        Err(response) => return *response,
     };
 
     let target = canonical_parent.join(name);
@@ -202,6 +152,37 @@ pub(in crate::http) async fn create_directory(
     .into_response()
 }
 
+async fn resolve_existing_directory(
+    path: &Path,
+    error_code: &'static str,
+    label: &str,
+) -> Result<PathBuf, Box<Response>> {
+    let meta = tokio::fs::metadata(path).await.map_err(|error| {
+        Box::new(bad_request_response(
+            error_code,
+            format!(
+                "{label} `{}` does not exist or cannot be accessed: {error}",
+                display_path(path)
+            ),
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(Box::new(bad_request_response(
+            error_code,
+            format!("{label} `{}` is not a directory", display_path(path)),
+        )));
+    }
+    tokio::fs::canonicalize(path).await.map_err(|error| {
+        Box::new(bad_request_response(
+            error_code,
+            format!(
+                "failed to resolve {label} `{}`: {error}",
+                display_path(path)
+            ),
+        ))
+    })
+}
+
 fn default_browse_dir() -> PathBuf {
     std::env::current_dir()
         .ok()
@@ -224,14 +205,7 @@ fn resolve_input_path(raw: &str) -> PathBuf {
 }
 
 fn display_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{unc_rest}");
-    }
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        return stripped.to_owned();
-    }
-    raw.into_owned()
+    strip_windows_verbatim_prefix(&path.to_string_lossy())
 }
 
 fn validate_directory_name(raw: &str) -> Result<&str, &'static str> {

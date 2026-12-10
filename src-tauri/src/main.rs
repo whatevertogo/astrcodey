@@ -131,21 +131,14 @@ fn run() -> anyhow::Result<()> {
         .run(move |app_handle, event| match event {
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
-                tray::show_main_window(app_handle);
+                let _ = tray::show_main_window(app_handle);
             },
-            tauri::RunEvent::ExitRequested { api, .. } => {
-                if tray_run.is_available() && !tray_run.is_quitting() {
-                    api.prevent_exit();
-                } else {
-                    coord_run.shutdown();
-                    if let Some(state) =
-                        app_handle.try_state::<Arc<commands::DaemonConnectionState>>()
-                    {
-                        state.release_lease();
-                    }
-                }
+            tauri::RunEvent::ExitRequested { api, .. }
+                if tray_run.is_available() && !tray_run.is_quitting() =>
+            {
+                api.prevent_exit();
             },
-            tauri::RunEvent::Exit => {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 coord_run.shutdown();
                 if let Some(state) = app_handle.try_state::<Arc<commands::DaemonConnectionState>>()
                 {
