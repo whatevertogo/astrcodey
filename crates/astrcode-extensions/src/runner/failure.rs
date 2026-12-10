@@ -56,12 +56,7 @@ impl ExtensionRunner {
             {
                 return;
             }
-            let plan = DependencyPlan::analyze(
-                &current
-                    .iter()
-                    .map(|h| h.manifest.service_declaration())
-                    .collect::<Vec<_>>(),
-            );
+            let plan = DependencyPlan::for_hosted(&current);
             let affected = plan.affected([id.to_owned()]);
             let mut gates = Vec::new();
             let mut declarations = Vec::new();
@@ -125,12 +120,7 @@ impl ExtensionRunner {
             });
             removed
         };
-        let retirement_plan = DependencyPlan::analyze(
-            &removed
-                .iter()
-                .map(|h| h.manifest.service_declaration())
-                .collect::<Vec<_>>(),
-        );
+        let retirement_plan = DependencyPlan::for_hosted(&removed);
         let mut removed = removed;
         removed.sort_by_key(|h| {
             std::cmp::Reverse(
@@ -144,12 +134,7 @@ impl ExtensionRunner {
             let Some(guard) = guards.remove(hosted.manifest.id()) else {
                 continue;
             };
-            let dependent_gates = retirement_plan
-                .affected([hosted.manifest.id().to_owned()])
-                .into_iter()
-                .filter(|id| id != hosted.manifest.id())
-                .filter_map(|id| gate_map.get(&id).cloned())
-                .collect();
+            let dependent_gates = retirement_plan.dependent_gates(hosted.manifest.id(), &gate_map);
             self.retirements.retire_after(
                 hosted,
                 StopReason::Disabled,

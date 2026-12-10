@@ -286,17 +286,24 @@ struct ScanResult {
     offsets: SparseOffsetIndex,
 }
 
+fn file_event_reader(
+    file: &mut File,
+    max_bytes: Option<u64>,
+) -> Result<BufReader<std::io::Take<&File>>, StorageError> {
+    file.seek(SeekFrom::Start(0)).map_err(StorageError::Io)?;
+    Ok(BufReader::with_capacity(
+        READ_BUFFER_BYTES,
+        (&*file).take(max_bytes.unwrap_or(u64::MAX)),
+    ))
+}
+
 fn scan_events_from_file(
     file: &mut File,
     path: &Path,
     max_bytes: Option<u64>,
     visit: impl FnMut(StoredEvent) -> Result<bool, StorageError>,
 ) -> Result<ScanResult, StorageError> {
-    file.seek(SeekFrom::Start(0)).map_err(StorageError::Io)?;
-    let reader = BufReader::with_capacity(
-        READ_BUFFER_BYTES,
-        (&*file).take(max_bytes.unwrap_or(u64::MAX)),
-    );
+    let reader = file_event_reader(file, max_bytes)?;
     scan_events_from_reader(reader, path, visit)
 }
 
@@ -345,15 +352,7 @@ fn scan_events_from_reader<R: BufRead>(
         validator.observe(&event, line_number, path)?;
         offsets.record(event.seq, record_start);
         if !visit(event)? {
-            let next_seq = validator.next_seq;
-            let session_id = validator.finish(path)?;
-            return Ok(ScanResult {
-                session_id,
-                next_seq,
-                committed_end,
-                saw_incomplete_tail,
-                offsets,
-            });
+            break;
         }
     }
     let next_seq = validator.next_seq;
@@ -396,14 +395,8 @@ fn replay_events_from_file(
     if max_events == Some(0) {
         return Ok(Vec::new());
     }
-    let mut events = Vec::new();
-    scan_events_from_file(file, path, max_bytes, |event| {
-        if after_seq.is_none_or(|seq| event.seq > seq) {
-            events.push(event);
-        }
-        Ok(!max_events.is_some_and(|limit| events.len() >= limit))
-    })?;
-    Ok(events)
+    let reader = file_event_reader(file, max_bytes)?;
+    replay_events_from_reader(reader, path, after_seq, max_events)
 }
 
 fn replay_events_at_path(
@@ -415,10 +408,25 @@ fn replay_events_at_path(
     if max_events == Some(0) {
         return Ok(Vec::new());
     }
-    let mut file = File::open(path).map_err(|e| {
-        StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(path, e)))
-    })?;
+    let mut file = open_file_read(path)?;
     replay_events_from_file(&mut file, path, max_bytes, after_seq, max_events)
+}
+
+fn replay_zstd_fallback(
+    path: &Path,
+    after_seq: Option<u64>,
+    max_events: Option<usize>,
+) -> Result<Vec<StoredEvent>, StorageError> {
+    let zst_path = crate::zstd_file::with_zstd_extension(path);
+    let reader = crate::zstd_file::open_zstd_reader(&zst_path, MAX_DECOMPRESSED_RECYCLED_LOG_BYTES)
+        .map_err(|io_err| {
+            if io_err.kind() == ErrorKind::InvalidData {
+                corrupt_log(&zst_path, 1, io_err.to_string())
+            } else {
+                map_open_error(&zst_path, io_err)
+            }
+        })?;
+    replay_events_from_reader(reader, &zst_path, after_seq, max_events)
 }
 
 enum IndexedScanStep {
@@ -435,12 +443,7 @@ fn scan_indexed_lines_from_anchor<T>(
     mut acc: T,
     mut visit: impl FnMut(&mut T, &str, u64, bool) -> Result<IndexedScanStep, StorageError>,
 ) -> Result<Option<T>, StorageError> {
-    let mut file = File::open(path).map_err(|error| {
-        StorageError::Io(std::io::Error::new(
-            error.kind(),
-            enhance_open_error(path, error),
-        ))
-    })?;
+    let mut file = open_file_read(path)?;
     let file_len = file.metadata().map_err(StorageError::Io)?.len();
     let scan_end = valid_end_offset.min(file_len);
     if anchor_offset >= scan_end {
@@ -794,12 +797,7 @@ fn find_event_end(
 }
 
 fn open_reverse_scan(path: &Path, max_bytes: Option<u64>) -> Result<(File, u64), StorageError> {
-    let mut file = File::open(path).map_err(|error| {
-        StorageError::Io(std::io::Error::new(
-            error.kind(),
-            enhance_open_error(path, error),
-        ))
-    })?;
+    let mut file = open_file_read(path)?;
     let file_len = file.metadata()?.len();
     let scan_limit = max_bytes.map_or(file_len, |limit| limit.min(file_len));
     let end = previous_line_end(&mut file, 0, scan_limit)?.unwrap_or(0);
@@ -1182,12 +1180,7 @@ impl WriterState {
             .read(true)
             .write(true)
             .open(&self.path)
-            .map_err(|error| {
-                StorageError::Io(std::io::Error::new(
-                    error.kind(),
-                    enhance_open_error(&self.path, error),
-                ))
-            })?;
+            .map_err(|error| map_open_error(&self.path, error))?;
         let actual_len = file.metadata().map_err(StorageError::Io)?.len();
         if actual_len != self.committed_len {
             return Err(StorageError::CorruptLog(format!(
@@ -1485,7 +1478,7 @@ fn create_at_path(
             if e.kind() == ErrorKind::AlreadyExists {
                 StorageError::AlreadyExists(session_id.clone())
             } else {
-                StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(&path, e)))
+                map_open_error(&path, e)
             }
         })?;
     if let Err(e) = writer.write_all(&encoded) {
@@ -1538,12 +1531,7 @@ fn open_and_sync_existing_log(path: &Path) -> Result<(File, u64), StorageError> 
         .read(true)
         .write(true)
         .open(path)
-        .map_err(|error| {
-            StorageError::Io(std::io::Error::new(
-                error.kind(),
-                enhance_open_error(path, error),
-            ))
-        })?;
+        .map_err(|error| map_open_error(path, error))?;
     let confirmed_len = file.metadata().map_err(StorageError::Io)?.len();
     file.sync_all().map_err(|error| {
         StorageError::Io(std::io::Error::new(
@@ -1677,22 +1665,7 @@ impl EventLog {
         match replay_events_at_path(path, None, None, None) {
             Ok(events) => Ok(events),
             Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                let zst_path = crate::zstd_file::with_zstd_extension(path);
-                let reader = crate::zstd_file::open_zstd_reader(
-                    &zst_path,
-                    MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
-                )
-                .map_err(|io_err| {
-                    if io_err.kind() == ErrorKind::InvalidData {
-                        corrupt_log(&zst_path, 1, io_err.to_string())
-                    } else {
-                        StorageError::Io(std::io::Error::new(
-                            io_err.kind(),
-                            enhance_open_error(&zst_path, io_err),
-                        ))
-                    }
-                })?;
-                replay_events_from_reader(reader, &zst_path, None, None)
+                replay_zstd_fallback(path, None, None)
             },
             Err(error) => Err(error),
         }
@@ -1713,22 +1686,7 @@ impl EventLog {
                     max_events,
                 ),
                 Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                    let zst_path = crate::zstd_file::with_zstd_extension(&path);
-                    let reader = crate::zstd_file::open_zstd_reader(
-                        &zst_path,
-                        MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
-                    )
-                    .map_err(|io_err| {
-                        if io_err.kind() == ErrorKind::InvalidData {
-                            corrupt_log(&zst_path, 1, io_err.to_string())
-                        } else {
-                            StorageError::Io(std::io::Error::new(
-                                io_err.kind(),
-                                enhance_open_error(&zst_path, io_err),
-                            ))
-                        }
-                    })?;
-                    replay_events_from_reader(reader, &zst_path, after_seq, max_events)
+                    replay_zstd_fallback(&path, after_seq, max_events)
                 },
                 Err(error) => Err(error),
             }
@@ -1791,13 +1749,7 @@ impl EventLog {
         &self,
         watermark: PublishedWatermark,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let reader_guard = self.enter_reader()?;
-        let path = self.shared.path.clone();
-        spawn_blocking_storage("event log", move || {
-            let _reader_guard = reader_guard;
-            replay_events_at_path(&path, Some(watermark.committed_len), None, None)
-        })
-        .await
+        self.replay_from_start_range_at(watermark, None).await
     }
 
     /// 从头重放给定已发布水印内最多 `max_events` 条事件。
@@ -1806,14 +1758,23 @@ impl EventLog {
         watermark: PublishedWatermark,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.replay_from_start_range_at(watermark, Some(max_events))
+            .await
+    }
+
+    async fn replay_from_start_range_at(
+        &self,
+        watermark: PublishedWatermark,
+        max_events: Option<usize>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
         let reader_guard = self.enter_reader()?;
-        if max_events == 0 {
+        if max_events == Some(0) {
             return Ok(Vec::new());
         }
         let path = self.shared.path.clone();
         spawn_blocking_storage("event log", move || {
             let _reader_guard = reader_guard;
-            replay_events_at_path(&path, Some(watermark.committed_len), None, Some(max_events))
+            replay_events_at_path(&path, Some(watermark.committed_len), None, max_events)
         })
         .await
     }
@@ -2032,6 +1993,17 @@ fn record_offsets(offsets: &RwLock<SparseOffsetIndex>, pending_offsets: &[(u64, 
     for &(seq, offset) in pending_offsets {
         index.record(seq, offset);
     }
+}
+
+fn map_open_error(path: &Path, error: std::io::Error) -> StorageError {
+    StorageError::Io(std::io::Error::new(
+        error.kind(),
+        enhance_open_error(path, error),
+    ))
+}
+
+fn open_file_read(path: &Path) -> Result<File, StorageError> {
+    File::open(path).map_err(|error| map_open_error(path, error))
 }
 
 fn enhance_open_error(path: &Path, e: std::io::Error) -> String {

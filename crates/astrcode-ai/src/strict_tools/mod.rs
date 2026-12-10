@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use astrcode_core::{llm::LlmError, tool::ToolDefinition};
 use compile::{compile_openai_tool_schema, prepare_anthropic_tools, prepare_anthropic_tools_split};
-use validate::validate_strict_tools;
+use validate::validate_openai_tool;
 
 #[derive(Debug, Clone, Copy)]
 pub enum StrictToolProvider {
@@ -38,18 +38,17 @@ pub fn prepare_strict_tools<'a>(
         return Ok(Cow::Borrowed(tools));
     }
 
-    let mut owned = tools.to_vec();
-    match provider {
+    let owned = match provider {
         StrictToolProvider::OpenAi => {
+            let mut owned = tools.to_vec();
             for tool in owned.iter_mut().filter(|tool| tool.strict) {
                 compile_openai_tool_schema(&mut tool.parameters);
+                validate_openai_tool(tool)?;
             }
-            validate_strict_tools(&owned, true, StrictToolProvider::OpenAi)?;
+            owned
         },
-        StrictToolProvider::Anthropic => {
-            prepare_anthropic_tools(&mut owned)?;
-        },
-    }
+        StrictToolProvider::Anthropic => prepare_anthropic_tools(tools)?,
+    };
     Ok(Cow::Owned(owned))
 }
 
@@ -71,9 +70,7 @@ pub(crate) fn prepare_anthropic_strict_tools_split<'a>(
         return Ok((prepared, Cow::Borrowed(deferred_tools)));
     }
 
-    let mut owned_tools = tools.to_vec();
-    let mut owned_deferred = deferred_tools.to_vec();
-    prepare_anthropic_tools_split(&mut owned_tools, &mut owned_deferred)?;
+    let (owned_tools, owned_deferred) = prepare_anthropic_tools_split(tools, deferred_tools)?;
     Ok((Cow::Owned(owned_tools), Cow::Owned(owned_deferred)))
 }
 

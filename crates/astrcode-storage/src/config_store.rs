@@ -39,16 +39,7 @@ impl FileConfigStore {
     }
 
     pub async fn save_last_known_good(&self, config: &Config) -> Result<(), ConfigStoreError> {
-        let path = self.last_known_good_path();
-        let data = serialize_config_value(config, &path)?;
-        run_blocking_io(move || {
-            Ok(write_file_atomic_bytes_with_mode(
-                &path,
-                data.as_bytes(),
-                CONFIG_FILE_UNIX_MODE,
-            )?)
-        })
-        .await
+        write_config_value(self.last_known_good_path(), config).await
     }
 
     pub async fn load_last_known_good(&self) -> Result<Option<Config>, ConfigStoreError> {
@@ -100,6 +91,21 @@ fn serialize_config_value<T: Serialize>(
     })
 }
 
+async fn write_config_value<T: Serialize>(
+    path: PathBuf,
+    value: &T,
+) -> Result<(), ConfigStoreError> {
+    let data = serialize_config_value(value, &path)?;
+    run_blocking_io(move || {
+        Ok(write_file_atomic_bytes_with_mode(
+            &path,
+            data.as_bytes(),
+            CONFIG_FILE_UNIX_MODE,
+        )?)
+    })
+    .await
+}
+
 #[async_trait::async_trait]
 impl ConfigStore for FileConfigStore {
     async fn load(&self) -> Result<Config, ConfigStoreError> {
@@ -117,16 +123,7 @@ impl ConfigStore for FileConfigStore {
     }
 
     async fn save(&self, config: &Config) -> Result<(), ConfigStoreError> {
-        let path = self.path.clone();
-        let data = serialize_config_value(config, &path)?;
-        run_blocking_io(move || {
-            Ok(write_file_atomic_bytes_with_mode(
-                &path,
-                data.as_bytes(),
-                CONFIG_FILE_UNIX_MODE,
-            )?)
-        })
-        .await
+        write_config_value(self.path.clone(), config).await
     }
 
     fn path(&self) -> PathBuf {
@@ -155,17 +152,10 @@ impl ConfigStore for FileConfigStore {
         working_dir: &str,
         overlay: &ConfigOverlay,
     ) -> Result<(), ConfigStoreError> {
-        let overlay_dir = PathBuf::from(working_dir).join(".astrcode");
-        let overlay_path = overlay_dir.join("config.toml");
-        let data = serialize_config_value(overlay, &overlay_path)?;
-        run_blocking_io(move || {
-            Ok(write_file_atomic_bytes_with_mode(
-                &overlay_path,
-                data.as_bytes(),
-                CONFIG_FILE_UNIX_MODE,
-            )?)
-        })
-        .await
+        let overlay_path = PathBuf::from(working_dir)
+            .join(".astrcode")
+            .join("config.toml");
+        write_config_value(overlay_path, overlay).await
     }
 }
 

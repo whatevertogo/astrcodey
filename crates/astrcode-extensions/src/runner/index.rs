@@ -152,101 +152,49 @@ pub(super) fn build_handler_index<'a>(
             );
         }
         publication_leases.push(hosted.publication_lease.acquire());
-        for registration in registrations.tool_input_transforms() {
-            tool_input_transform.push((
-                registration.priority,
+        macro_rules! push_hooks {
+            ($dst:expr, $src:expr, |$r:pat_param| $prio:expr => $($field:expr),+ $(,)?) => {
+                $dst.extend($src.iter().map(|$r| ($prio, (extension_id.clone(), $($field),+))));
+            };
+        }
+        push_hooks!(tool_input_transform, registrations.tool_input_transforms(), |r| r.priority => r.target.clone(), Arc::clone(&r.handler));
+        push_hooks!(pre_tool_use, registrations.pre_tool_use(), |r| r.priority => r.target.clone(), Arc::clone(&r.handler));
+        push_hooks!(post_tool_use, registrations.post_tool_use(), |r| r.priority => r.mode, r.target.clone(), Arc::clone(&r.handler));
+        push_hooks!(before_provider_request, registrations.before_provider_request(), |(m, p, h)| *p => *m, Arc::clone(h));
+        push_simple_hooks(
+            &mut after_provider_response,
+            &extension_id,
+            registrations.after_provider_response(),
+        );
+        push_simple_hooks(
+            &mut provider_contributions,
+            &extension_id,
+            registrations.provider_contributions(),
+        );
+        push_hooks!(provider_request_error, registrations.provider_request_error(), |r| r.priority => r.options, Arc::clone(&r.handler));
+        push_simple_hooks(
+            &mut prompt_build,
+            &extension_id,
+            registrations.prompt_build(),
+        );
+        push_simple_hooks(&mut pre_compact, &extension_id, registrations.pre_compact());
+        push_simple_hooks(
+            &mut post_compact,
+            &extension_id,
+            registrations.post_compact(),
+        );
+        push_hooks!(continue_after_stop, registrations.continue_after_stop(), |r| r.priority => r.options, Arc::clone(&r.handler));
+        push_hooks!(user_message_envelope, registrations.user_message_envelope(), |r| r.priority => Arc::clone(&r.handler));
+        lifecycle.extend(registrations.lifecycle().iter().map(
+            |(event, mode, priority, handler)| {
                 (
-                    extension_id.clone(),
-                    registration.target.clone(),
-                    Arc::clone(&registration.handler),
-                ),
-            ));
-        }
-        for registration in registrations.pre_tool_use() {
-            pre_tool_use.push((
-                registration.priority,
-                (
-                    extension_id.clone(),
-                    registration.target.clone(),
-                    Arc::clone(&registration.handler),
-                ),
-            ));
-        }
-        for registration in registrations.post_tool_use() {
-            post_tool_use.push((
-                registration.priority,
-                (
-                    extension_id.clone(),
-                    registration.mode,
-                    registration.target.clone(),
-                    Arc::clone(&registration.handler),
-                ),
-            ));
-        }
-        for (mode, priority, handler) in registrations.before_provider_request() {
-            before_provider_request.push((
-                *priority,
-                (extension_id.clone(), *mode, Arc::clone(handler)),
-            ));
-        }
-        for (priority, handler) in registrations.after_provider_response() {
-            after_provider_response.push((*priority, (extension_id.clone(), Arc::clone(handler))));
-        }
-        for (priority, handler) in registrations.provider_contributions() {
-            provider_contributions.push((*priority, (extension_id.clone(), Arc::clone(handler))));
-        }
-        for registration in registrations.provider_request_error() {
-            provider_request_error.push((
-                registration.priority,
-                (
-                    extension_id.clone(),
-                    registration.options,
-                    Arc::clone(&registration.handler),
-                ),
-            ));
-        }
-        for (priority, handler) in registrations.prompt_build() {
-            prompt_build.push((*priority, (extension_id.clone(), Arc::clone(handler))));
-        }
-        for (priority, handler) in registrations.pre_compact() {
-            pre_compact.push((*priority, (extension_id.clone(), Arc::clone(handler))));
-        }
-        for (priority, handler) in registrations.post_compact() {
-            post_compact.push((*priority, (extension_id.clone(), Arc::clone(handler))));
-        }
-        for registration in registrations.continue_after_stop() {
-            continue_after_stop.push((
-                registration.priority,
-                (
-                    extension_id.clone(),
-                    registration.options,
-                    Arc::clone(&registration.handler),
-                ),
-            ));
-        }
-        for registration in registrations.user_message_envelope() {
-            user_message_envelope.push((
-                registration.priority,
-                (extension_id.clone(), Arc::clone(&registration.handler)),
-            ));
-        }
-        for (event, mode, priority, handler) in registrations.lifecycle() {
-            lifecycle.push((
-                event.clone(),
-                *priority,
-                (extension_id.clone(), *mode, Arc::clone(handler)),
-            ));
-        }
-        for registration in registrations.custom_event_subscriptions() {
-            custom_event.push((
-                registration.priority(),
-                (
-                    extension_id.clone(),
-                    registration.subscription().clone(),
-                    Arc::clone(registration.handler()),
-                ),
-            ));
-        }
+                    event.clone(),
+                    *priority,
+                    (extension_id.clone(), *mode, Arc::clone(handler)),
+                )
+            },
+        ));
+        push_hooks!(custom_event, registrations.custom_event_subscriptions(), |r| r.priority() => r.subscription().clone(), Arc::clone(r.handler()));
         for registration in registrations.tools() {
             let definition = registration.definition();
             let prompt_metadata = (registration.prompt() != &ToolPromptMetadata::default())
@@ -316,6 +264,18 @@ pub(super) fn build_handler_index<'a>(
         tool_catalog_cache: ToolCatalogCache::default(),
         _publication_leases: publication_leases,
     }
+}
+
+fn push_simple_hooks<H: ?Sized>(
+    target: &mut Vec<Prioritized<SimpleExtensionHandler<H>>>,
+    extension_id: &str,
+    hooks: &[(i32, Arc<H>)],
+) {
+    target.extend(
+        hooks
+            .iter()
+            .map(|(priority, handler)| (*priority, (extension_id.to_owned(), Arc::clone(handler)))),
+    );
 }
 
 fn handlers_by_priority<T>(mut handlers: Vec<Prioritized<T>>) -> Vec<T> {

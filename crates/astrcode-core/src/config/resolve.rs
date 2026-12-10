@@ -583,19 +583,20 @@ fn merge_extension_configs(
 
 /// 递归合并 JSON object；类型不一致时以覆盖层为准。
 fn merge_json_values(base: &mut serde_json::Value, overlay: serde_json::Value) {
-    let (Some(base_map), Some(overlay_map)) = (base.as_object_mut(), overlay.as_object()) else {
-        *base = overlay;
-        return;
-    };
-    for (key, overlay_field) in overlay_map {
-        match base_map.get_mut(key) {
-            Some(base_field) if base_field.is_object() && overlay_field.is_object() => {
-                merge_json_values(base_field, overlay_field.clone());
-            },
-            Some(_) | None => {
-                base_map.insert(key.clone(), overlay_field.clone());
-            },
-        }
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (key, overlay_field) in overlay_map {
+                match base_map.get_mut(&key) {
+                    Some(base_field) if base_field.is_object() && overlay_field.is_object() => {
+                        merge_json_values(base_field, overlay_field);
+                    },
+                    Some(_) | None => {
+                        base_map.insert(key, overlay_field);
+                    },
+                }
+            }
+        },
+        (base, overlay) => *base = overlay,
     }
 }
 

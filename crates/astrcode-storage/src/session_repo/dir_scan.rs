@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -39,7 +40,7 @@ fn source_extension_dir_component(source_extension: &str) -> Result<String, Stor
         if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
             encoded.push(byte as char);
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            let _ = write!(&mut encoded, "%{byte:02X}");
         }
     }
     Ok(encoded)
@@ -55,6 +56,35 @@ impl FileSystemSessionRepository {
             .join(id.as_str())
     }
 
+    async fn find_indexed_session_dir(
+        &self,
+        id: &SessionId,
+        recycled: bool,
+        task_name: &'static str,
+        fallback: fn(&Path, &SessionId) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let projects_base = self.projects_base.clone();
+        let index = std::sync::Arc::clone(&self.index);
+        let id = id.clone();
+        match tokio::task::spawn_blocking(move || {
+            if let Some(hint) = index.lookup_dir(&id, recycled)
+                && hint.starts_with(&projects_base)
+                && hint.is_dir()
+            {
+                return Some(hint);
+            }
+            fallback(&projects_base, &id)
+        })
+        .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "{task_name} blocking task failed");
+                None
+            },
+        }
+    }
+
     /// 在所有项目目录中查找指定会话的目录。
     ///
     /// 优先查内存缓存，再查 SQLite 路径提示并二次校验磁盘目录，最后回退到磁盘扫描。
@@ -62,27 +92,8 @@ impl FileSystemSessionRepository {
         if let Some(meta) = self.sessions.read().get(id).cloned() {
             return Some(meta.dir.clone());
         }
-
-        let projects_base = self.projects_base.clone();
-        let index = std::sync::Arc::clone(&self.index);
-        let id = id.clone();
-        match tokio::task::spawn_blocking(move || {
-            if let Some(hint) = index.lookup_dir(&id, false)
-                && hint.starts_with(&projects_base)
-                && hint.is_dir()
-            {
-                return Some(hint);
-            }
-            find_session_dir_blocking(&projects_base, &id)
-        })
-        .await
-        {
-            Ok(found) => found,
-            Err(error) => {
-                tracing::warn!(%error, "session dir scan blocking task failed");
-                None
-            },
-        }
+        self.find_indexed_session_dir(id, false, "session dir scan", find_session_dir_blocking)
+            .await
     }
 
     pub(super) async fn existing_session_dir(
@@ -122,26 +133,43 @@ impl FileSystemSessionRepository {
 
     /// 在所有项目的 subagents/.recycled/{extension}/ 目录中搜索指定 session。
     pub(super) async fn find_recycled_session_dir(&self, id: &SessionId) -> Option<PathBuf> {
+        self.find_indexed_session_dir(
+            id,
+            true,
+            "recycled session dir scan",
+            find_recycled_session_dir_blocking,
+        )
+        .await
+    }
+
+    async fn list_session_locations(
+        &self,
+        root_only: bool,
+    ) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
+        let locations: BTreeMap<SessionId, PathBuf> = self
+            .sessions
+            .read()
+            .iter()
+            .filter(|(_, meta)| !root_only || !is_subagent_dir(&meta.dir))
+            .map(|(id, meta)| (id.clone(), meta.dir.clone()))
+            .collect();
         let projects_base = self.projects_base.clone();
-        let index = std::sync::Arc::clone(&self.index);
-        let id = id.clone();
-        match tokio::task::spawn_blocking(move || {
-            if let Some(hint) = index.lookup_dir(&id, true)
-                && hint.starts_with(&projects_base)
-                && hint.is_dir()
-            {
-                return Some(hint);
+        let task_name = if root_only {
+            "root session scan"
+        } else {
+            "all session scan"
+        };
+        spawn_blocking_storage(task_name, move || {
+            if root_only {
+                Ok(collect_root_session_locations_blocking(
+                    &projects_base,
+                    locations,
+                ))
+            } else {
+                list_all_session_locations_blocking(&projects_base, locations)
             }
-            find_recycled_session_dir_blocking(&projects_base, &id)
         })
         .await
-        {
-            Ok(found) => found,
-            Err(error) => {
-                tracing::warn!(%error, "recycled session dir scan blocking task failed");
-                None
-            },
-        }
     }
 
     /// 列出根会话的 id → 目录映射,合并内存缓存与磁盘扫描,不打开任何文件。
@@ -151,38 +179,14 @@ impl FileSystemSessionRepository {
     pub(super) async fn list_root_session_locations(
         &self,
     ) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
-        let locations: BTreeMap<SessionId, PathBuf> = self
-            .sessions
-            .read()
-            .iter()
-            .filter(|(_, meta)| !is_subagent_dir(&meta.dir))
-            .map(|(id, meta)| (id.clone(), meta.dir.clone()))
-            .collect();
-        let projects_base = self.projects_base.clone();
-        spawn_blocking_storage("root session scan", move || {
-            Ok(collect_root_session_locations_blocking(
-                &projects_base,
-                locations,
-            ))
-        })
-        .await
+        self.list_session_locations(true).await
     }
 
     /// Scans active root and nested subagent session directories without opening logs.
     pub(super) async fn list_all_session_locations(
         &self,
     ) -> Result<BTreeMap<SessionId, PathBuf>, StorageError> {
-        let locations: BTreeMap<SessionId, PathBuf> = self
-            .sessions
-            .read()
-            .iter()
-            .map(|(id, meta)| (id.clone(), meta.dir.clone()))
-            .collect();
-        let projects_base = self.projects_base.clone();
-        spawn_blocking_storage("all session scan", move || {
-            list_all_session_locations_blocking(&projects_base, locations)
-        })
-        .await
+        self.list_session_locations(false).await
     }
 }
 

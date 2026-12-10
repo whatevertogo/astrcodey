@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ExtensionInstanceId,
-    process::{resolve_cwd, spawn_supervised, validated_timeout},
+    process::{resolve_cwd, spawn_supervised, take_pipe, validated_timeout},
 };
 use crate::process_supervision::SupervisedChild;
 
@@ -274,6 +274,10 @@ impl ProcessEntry {
         self.requested_termination.lock().get_or_insert(termination);
     }
 
+    fn is_owned_by(&self, session_id: &str, extension_instance_id: ExtensionInstanceId) -> bool {
+        self.session_id == session_id && self.extension_instance_id == extension_instance_id
+    }
+
     fn is_call_owned(&self) -> bool {
         matches!(*self.lifetime_owner.lock(), ProcessLifetimeOwner::Call(_))
     }
@@ -374,21 +378,9 @@ impl ProcessHandleStore {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = spawn_supervised(command)?;
-        let stdin = child.take_stdin().ok_or_else(|| {
-            ErrorPayload::new(WireErrorCode::ProcessFailed, "child stdin pipe unavailable")
-        })?;
-        let stdout = child.take_stdout().ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::ProcessFailed,
-                "child stdout pipe unavailable",
-            )
-        })?;
-        let stderr = child.take_stderr().ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::ProcessFailed,
-                "child stderr pipe unavailable",
-            )
-        })?;
+        let stdin = take_pipe(child.take_stdin(), "stdin")?;
+        let stdout = take_pipe(child.take_stdout(), "stdout")?;
+        let stderr = take_pipe(child.take_stderr(), "stderr")?;
         let stdin = Arc::new(AsyncMutex::new(Some(stdin)));
         let cancel = CancellationToken::new();
         let id = format!("process-{}", uuid::Uuid::new_v4());
@@ -437,14 +429,7 @@ impl ProcessHandleStore {
         }
         let entry = self.owned_entry(&request.id, session_id, extension_instance_id)?;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            if entry.is_call_owned() {
-                self.remove_entry_if_same(&request.id, &entry);
-                entry.cancel(ProcessTermination::Cancelled);
-            }
-            return Err(ErrorPayload::new(
-                WireErrorCode::Cancelled,
-                "process read cancelled",
-            ));
+            return Err(self.cancel_read(&request.id, &entry));
         }
         if wait_ms > 0 {
             let notified = entry.output_changed.notified();
@@ -453,23 +438,15 @@ impl ProcessHandleStore {
             if !entry.has_unread_output_or_stopped() {
                 let wait = tokio::time::sleep(Duration::from_millis(wait_ms));
                 tokio::pin!(wait);
-                if let Some(cancellation) = cancellation {
-                    tokio::select! {
-                        () = cancellation.cancelled() => {
-                            if entry.is_call_owned() {
-                                self.remove_entry_if_same(&request.id, &entry);
-                                entry.cancel(ProcessTermination::Cancelled);
-                            }
-                            return Err(ErrorPayload::new(WireErrorCode::Cancelled, "process read cancelled"));
-                        },
-                        () = &mut notified => {},
-                        () = &mut wait => {},
-                    }
-                } else {
-                    tokio::select! {
-                        () = &mut notified => {},
-                        () = &mut wait => {},
-                    }
+                tokio::select! {
+                    () = async {
+                        match cancellation {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => return Err(self.cancel_read(&request.id, &entry)),
+                    () = &mut notified => {},
+                    () = &mut wait => {},
                 }
             }
         }
@@ -478,6 +455,14 @@ impl ProcessHandleStore {
             self.remove_entry_if_same(&request.id, &entry);
         }
         Ok(output)
+    }
+
+    fn cancel_read(&self, id: &str, entry: &Arc<ProcessEntry>) -> ErrorPayload {
+        if entry.is_call_owned() {
+            self.remove_entry_if_same(id, entry);
+            entry.cancel(ProcessTermination::Cancelled);
+        }
+        ErrorPayload::new(WireErrorCode::Cancelled, "process read cancelled")
     }
 
     pub(super) async fn input(
@@ -553,10 +538,7 @@ impl ProcessHandleStore {
             .entries
             .lock()
             .values()
-            .filter(|entry| {
-                entry.session_id == session_id
-                    && entry.extension_instance_id == extension_instance_id
-            })
+            .filter(|entry| entry.is_owned_by(session_id, extension_instance_id))
             .map(|entry| entry.status())
             .collect::<Vec<_>>();
         processes.sort_by(|left, right| left.id.cmp(&right.id));
@@ -590,10 +572,7 @@ impl ProcessHandleStore {
         self.entries
             .lock()
             .get(id)
-            .filter(|entry| {
-                entry.session_id == session_id
-                    && entry.extension_instance_id == extension_instance_id
-            })
+            .filter(|entry| entry.is_owned_by(session_id, extension_instance_id))
             .cloned()
             .ok_or_else(|| unknown_process(id))
     }
@@ -605,9 +584,9 @@ impl ProcessHandleStore {
         extension_instance_id: ExtensionInstanceId,
     ) -> Result<Arc<ProcessEntry>, ErrorPayload> {
         let mut entries = self.entries.lock();
-        let owned = entries.get(id).is_some_and(|entry| {
-            entry.session_id == session_id && entry.extension_instance_id == extension_instance_id
-        });
+        let owned = entries
+            .get(id)
+            .is_some_and(|entry| entry.is_owned_by(session_id, extension_instance_id));
         if !owned {
             return Err(unknown_process(id));
         }
@@ -692,29 +671,13 @@ async fn run_pipe_process(
     };
     let (status, termination) = match first {
         FirstCompletion::Child(status) => {
-            let termination = tokio::select! {
-                () = &mut readers => ProcessTermination::Exited,
+            tokio::select! {
+                () = &mut readers => (status, ProcessTermination::Exited),
                 termination = requested_termination(Arc::clone(&entry), cancellation, deadline) => {
-                    let status = child
-                        .terminate(TERMINATION_GRACE)
-                        .await
-                        .ok()
-                        .and_then(|status| status.code())
-                        .or(status);
-                    if tokio::time::timeout(TERMINATION_GRACE, &mut readers)
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            "timed out draining process pipe readers after termination"
-                        );
-                    }
-                    stdin.lock().await.take();
-                    entry.finish(status, termination);
-                    return;
+                    let terminated = terminate_and_drain(&mut child, &mut readers).await;
+                    (terminated.or(status), termination)
                 },
-            };
-            (status, termination)
+            }
         },
         FirstCompletion::Readers => {
             tokio::select! {
@@ -728,23 +691,31 @@ async fn run_pipe_process(
                 ),
             }
         },
-        FirstCompletion::Terminate(termination) => {
-            let status = child
-                .terminate(TERMINATION_GRACE)
-                .await
-                .ok()
-                .and_then(|status| status.code());
-            if tokio::time::timeout(TERMINATION_GRACE, &mut readers)
-                .await
-                .is_err()
-            {
-                tracing::warn!("timed out draining process pipe readers after termination");
-            }
-            (status, termination)
-        },
+        FirstCompletion::Terminate(termination) => (
+            terminate_and_drain(&mut child, &mut readers).await,
+            termination,
+        ),
     };
     stdin.lock().await.take();
     entry.finish(status, termination);
+}
+
+async fn terminate_and_drain(
+    child: &mut SupervisedChild,
+    readers: impl std::future::Future<Output = ()>,
+) -> Option<i32> {
+    let status = child
+        .terminate(TERMINATION_GRACE)
+        .await
+        .ok()
+        .and_then(|status| status.code());
+    if tokio::time::timeout(TERMINATION_GRACE, readers)
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out draining process pipe readers after termination");
+    }
+    status
 }
 
 async fn requested_termination(
@@ -818,14 +789,10 @@ fn remove_matching(
     entries: &Mutex<HashMap<String, Arc<ProcessEntry>>>,
     predicate: impl Fn(&ProcessEntry) -> bool,
 ) -> Vec<Arc<ProcessEntry>> {
-    let mut entries = entries.lock();
-    let ids = entries
-        .iter()
-        .filter(|(_, entry)| predicate(entry))
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
-    ids.into_iter()
-        .filter_map(|id| entries.remove(&id))
+    entries
+        .lock()
+        .extract_if(|_, entry| predicate(entry))
+        .map(|(_, entry)| entry)
         .collect()
 }
 

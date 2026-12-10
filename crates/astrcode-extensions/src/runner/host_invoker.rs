@@ -182,24 +182,14 @@ impl ExtensionCallContextInput {
     ) -> Self {
         Self {
             session_id: Some(runtime.session_id().clone()),
-            tool_call_id: None,
             working_dir: Some(runtime.working_dir().to_path_buf()),
             session_store_dir: runtime
                 .session_store_dir()
                 .map(std::path::Path::to_path_buf),
             event_tx: runtime.event_tx().cloned(),
-            event_causation: None,
-            resource_lease: None,
-            file_observation_store: None,
-            tool_result_reader: None,
             llm_provider: runtime.llm_provider().cloned(),
             model_id: (!runtime.model().model.is_empty()).then(|| runtime.model().model.clone()),
-            generation_gate: ExtensionGenerationGate::default(),
-            public_http_dispatcher: None,
-            service_dispatcher: None,
-            service_chain: Vec::new(),
-            cancellation,
-            external_transport: false,
+            ..Self::unscoped(cancellation)
         }
     }
 }
@@ -527,19 +517,7 @@ mod tests {
                     tool_call_id: Some("call-1".into()),
                     working_dir: Some(PathBuf::from("/workspace")),
                     session_store_dir: Some(session_store_dir.clone()),
-                    event_tx: None,
-                    event_causation: None,
-                    resource_lease: None,
-                    file_observation_store: None,
-                    tool_result_reader: None,
-                    llm_provider: None,
-                    model_id: None,
-                    generation_gate: ExtensionGenerationGate::default(),
-                    public_http_dispatcher: None,
-                    service_dispatcher: None,
-                    service_chain: Vec::new(),
-                    cancellation: cancellation.clone(),
-                    external_transport: false,
+                    ..ExtensionCallContextInput::unscoped(cancellation.clone())
                 },
             );
 

@@ -283,10 +283,6 @@ fn collect_messages_search_text<'a>(
                     owned.as_str()
                 },
             };
-            let trimmed = piece.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
             let separator = if wrote_in_message {
                 Some(' ')
             } else if !buffer.is_empty() {
@@ -294,46 +290,39 @@ fn collect_messages_search_text<'a>(
             } else {
                 None
             };
-            let separator_cost = usize::from(separator.is_some());
-            let allowed = MAX_SEARCH_TEXT_BYTES
-                .saturating_sub(buffer.len())
-                .saturating_sub(separator_cost);
-            if allowed == 0 {
-                break;
+            if push_search_snippet_with_sep(buffer, piece, separator) {
+                wrote_in_message = true;
             }
-            let snippet = utf8_prefix(trimmed, allowed);
-            if snippet.is_empty() {
-                continue;
-            }
-            if let Some(sep) = separator {
-                buffer.push(sep);
-            }
-            buffer.push_str(snippet);
-            wrote_in_message = true;
         }
     }
 }
 
-fn push_search_snippet(buffer: &mut String, piece: &str) {
+fn push_search_snippet_with_sep(buffer: &mut String, piece: &str, separator: Option<char>) -> bool {
     let trimmed = piece.trim();
     if trimmed.is_empty() || buffer.len() >= MAX_SEARCH_TEXT_BYTES {
-        return;
+        return false;
     }
-    let separator_cost = usize::from(!buffer.is_empty());
+    let separator_cost = usize::from(separator.is_some());
     let allowed = MAX_SEARCH_TEXT_BYTES
         .saturating_sub(buffer.len())
         .saturating_sub(separator_cost);
     if allowed == 0 {
-        return;
+        return false;
     }
     let snippet = utf8_prefix(trimmed, allowed);
     if snippet.is_empty() {
-        return;
+        return false;
     }
-    if separator_cost > 0 {
-        buffer.push('\n');
+    if let Some(sep) = separator {
+        buffer.push(sep);
     }
     buffer.push_str(snippet);
+    true
+}
+
+fn push_search_snippet(buffer: &mut String, piece: &str) {
+    let separator = (!buffer.is_empty()).then_some('\n');
+    let _ = push_search_snippet_with_sep(buffer, piece, separator);
 }
 
 /// 稳态 SQLite 冷查询结果：命中索引直接返回，库重建/损坏后触发一次全量磁盘对账，
@@ -456,21 +445,25 @@ impl SessionIndex {
         &self,
         root_only: bool,
     ) -> HashMap<SessionId, IndexedSessionEntry> {
-        self.with_conn("load active session index", |conn| {
-            let sql = if root_only {
-                "SELECT session_id, created_at, updated_at, working_dir, model_id,
-                        model_override_profile, model_override_id, parent_session_id,
-                        phase, latest_cursor, first_user_message, source_extension,
-                        session_dir, settled, log_stamp
-                 FROM sessions
-                 WHERE is_recycled = 0 AND event_format_version = ?1 AND is_root = 1"
-            } else {
+        macro_rules! active_entries_select {
+            () => {
                 "SELECT session_id, created_at, updated_at, working_dir, model_id,
                         model_override_profile, model_override_id, parent_session_id,
                         phase, latest_cursor, first_user_message, source_extension,
                         session_dir, settled, log_stamp
                  FROM sessions
                  WHERE is_recycled = 0 AND event_format_version = ?1"
+            };
+        }
+        const ACTIVE_ENTRIES_SELECT: &str = active_entries_select!();
+        const ACTIVE_ROOT_ENTRIES_SELECT: &str =
+            concat!(active_entries_select!(), " AND is_root = 1");
+
+        self.with_conn("load active session index", |conn| {
+            let sql = if root_only {
+                ACTIVE_ROOT_ENTRIES_SELECT
+            } else {
+                ACTIVE_ENTRIES_SELECT
             };
             let mut stmt = conn.prepare_cached(sql)?;
             let mut rows = stmt.query(params![i64::from(EVENT_FORMAT_VERSION)])?;

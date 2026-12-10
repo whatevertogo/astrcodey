@@ -294,12 +294,42 @@ impl S5rV3Session {
         Ok(())
     }
 
-    pub(crate) async fn ping(&self) -> Result<(), ExtensionError> {
-        let handle = self
-            .handle
+    fn active_handle(&self) -> Result<PeerHandle, ExtensionError> {
+        self.handle
             .read()
             .clone()
-            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))?;
+            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))
+    }
+
+    async fn invoke_config_hook<Req, Resp>(
+        &self,
+        capability: &str,
+        request: Req,
+        request_label: &str,
+        response_label: &str,
+    ) -> Result<Resp, ExtensionError>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let handle = self.active_handle()?;
+        let input = serde_json::to_value(request).map_err(|error| {
+            ExtensionError::Internal(format!("serialize {request_label}: {error}"))
+        })?;
+        let output = run_with_cancellation(
+            handle.invoke(capability, input),
+            None,
+            None,
+            Some(CONFIG_HOOK_TIMEOUT),
+        )
+        .await
+        .map_err(map_config_hook_error)?;
+        serde_json::from_value(output)
+            .map_err(|error| ExtensionError::Internal(format!("parse {response_label}: {error}")))
+    }
+
+    pub(crate) async fn ping(&self) -> Result<(), ExtensionError> {
+        let handle = self.active_handle()?;
         let output = handle
             .invoke(CAP_RUNTIME_PING, Value::Null)
             .await
@@ -318,29 +348,17 @@ impl S5rV3Session {
         raw: &Value,
         enabled: bool,
     ) -> Result<Value, ExtensionError> {
-        let handle = self
-            .handle
-            .read()
-            .clone()
-            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))?;
-        let input = serde_json::to_value(ConfigViewRequest {
-            raw: raw.clone(),
-            enabled,
-        })
-        .map_err(|error| {
-            ExtensionError::Internal(format!("serialize config view request: {error}"))
-        })?;
-        let output = run_with_cancellation(
-            handle.invoke(CAP_CONFIG_VIEW, input),
-            None,
-            None,
-            Some(CONFIG_HOOK_TIMEOUT),
-        )
-        .await
-        .map_err(map_config_hook_error)?;
-        let response: ConfigViewResponse = serde_json::from_value(output).map_err(|error| {
-            ExtensionError::Internal(format!("parse ConfigViewResponse: {error}"))
-        })?;
+        let response: ConfigViewResponse = self
+            .invoke_config_hook(
+                CAP_CONFIG_VIEW,
+                ConfigViewRequest {
+                    raw: raw.clone(),
+                    enabled,
+                },
+                "config view request",
+                "ConfigViewResponse",
+            )
+            .await?;
         Ok(response.view)
     }
 
@@ -350,35 +368,40 @@ impl S5rV3Session {
         patch: &Value,
         currently_enabled: bool,
     ) -> Result<ExtensionConfigUpdate, ExtensionError> {
-        let handle = self
-            .handle
-            .read()
-            .clone()
-            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))?;
-        let input = serde_json::to_value(ConfigUpdateRequest {
-            current: current.clone(),
-            patch: patch.clone(),
-            currently_enabled,
-        })
-        .map_err(|error| {
-            ExtensionError::Internal(format!("serialize config update request: {error}"))
-        })?;
-        let output = run_with_cancellation(
-            handle.invoke(CAP_CONFIG_UPDATE, input),
-            None,
-            None,
-            Some(CONFIG_HOOK_TIMEOUT),
-        )
-        .await
-        .map_err(map_config_hook_error)?;
-        let response: ConfigUpdateResponse = serde_json::from_value(output).map_err(|error| {
-            ExtensionError::Internal(format!("parse ConfigUpdateResponse: {error}"))
-        })?;
+        let response: ConfigUpdateResponse = self
+            .invoke_config_hook(
+                CAP_CONFIG_UPDATE,
+                ConfigUpdateRequest {
+                    current: current.clone(),
+                    patch: patch.clone(),
+                    currently_enabled,
+                },
+                "config update request",
+                "ConfigUpdateResponse",
+            )
+            .await?;
         *current = response.updated;
         Ok(ExtensionConfigUpdate {
             enabled: response.enabled,
             warning: response.warning,
         })
+    }
+
+    pub(crate) async fn invoke_sequential(
+        &self,
+        handler_id: &HandlerId,
+        event: Value,
+        invoke_context: &InvokeContext,
+        timeout: Duration,
+    ) -> Result<HandlerResult, ExtensionError> {
+        self.invoke_handler(
+            handler_id,
+            event,
+            invoke_context,
+            ExecutionMode::Sequential,
+            Some(timeout),
+        )
+        .await
     }
 
     pub(crate) async fn invoke_handler(
@@ -394,11 +417,7 @@ impl S5rV3Session {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| self.draining_error())?;
-        let handle = self
-            .handle
-            .read()
-            .clone()
-            .ok_or_else(|| ExtensionError::Internal("S5R 3.0 session is not active".into()))?;
+        let handle = self.active_handle()?;
         let request_id = handle.allocate_request_id();
         let _context = InvokeContextGuard::insert(
             request_id.clone(),

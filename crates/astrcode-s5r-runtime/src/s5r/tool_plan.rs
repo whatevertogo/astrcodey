@@ -128,57 +128,43 @@ impl From<ResourceAccessDto> for ResourceAccess {
     }
 }
 
-impl From<FileOperation> for FileOperationDto {
-    fn from(operation: FileOperation) -> Self {
-        match operation {
-            FileOperation::Read => Self::Read,
-            FileOperation::Search => Self::Search,
-            FileOperation::Write => Self::Write,
-            FileOperation::ReadWrite => Self::ReadWrite,
+macro_rules! bijective_enum_from {
+    ($left:ty, $right:ty, { $($variant:ident),+ $(,)? }) => {
+        impl From<$left> for $right {
+            fn from(value: $left) -> Self {
+                match value {
+                    $(<$left>::$variant => Self::$variant,)+
+                }
+            }
         }
-    }
+
+        impl From<$right> for $left {
+            fn from(value: $right) -> Self {
+                match value {
+                    $(<$right>::$variant => Self::$variant,)+
+                }
+            }
+        }
+    };
 }
 
-impl From<FileOperationDto> for FileOperation {
-    fn from(operation: FileOperationDto) -> Self {
-        match operation {
-            FileOperationDto::Read => Self::Read,
-            FileOperationDto::Search => Self::Search,
-            FileOperationDto::Write => Self::Write,
-            FileOperationDto::ReadWrite => Self::ReadWrite,
-        }
-    }
-}
+bijective_enum_from!(FileOperation, FileOperationDto, {
+    Read,
+    Search,
+    Write,
+    ReadWrite,
+});
 
-impl From<HostResource> for HostResourceDto {
-    fn from(resource: HostResource) -> Self {
-        match resource {
-            HostResource::Process => Self::Process,
-            HostResource::ToolResultArtifact => Self::ToolResultArtifact,
-            HostResource::Session => Self::Session,
-            HostResource::Model => Self::Model,
-            HostResource::Network => Self::Network,
-            HostResource::Event => Self::Event,
-            HostResource::ExtensionHttp => Self::ExtensionHttp,
-            HostResource::ExtensionService => Self::ExtensionService,
-        }
-    }
-}
-
-impl From<HostResourceDto> for HostResource {
-    fn from(resource: HostResourceDto) -> Self {
-        match resource {
-            HostResourceDto::Process => Self::Process,
-            HostResourceDto::ToolResultArtifact => Self::ToolResultArtifact,
-            HostResourceDto::Session => Self::Session,
-            HostResourceDto::Model => Self::Model,
-            HostResourceDto::Network => Self::Network,
-            HostResourceDto::Event => Self::Event,
-            HostResourceDto::ExtensionHttp => Self::ExtensionHttp,
-            HostResourceDto::ExtensionService => Self::ExtensionService,
-        }
-    }
-}
+bijective_enum_from!(HostResource, HostResourceDto, {
+    Process,
+    ToolResultArtifact,
+    Session,
+    Model,
+    Network,
+    Event,
+    ExtensionHttp,
+    ExtensionService,
+});
 
 #[cfg(test)]
 mod tests {

@@ -70,17 +70,10 @@ impl LlmGroup {
             LlmChat => operations::LlmChat => |request| async move {
                 let (provider, model_label, request) =
                     self.prepare_chat_request(request, ctx_provider, ctx_model_id)?;
-                super::run_until_deadline(
+                run_chat_until_deadline(
                     run_host_llm_chat(&*provider, &model_label, request),
-                    Instant::now() + HOST_INVOKE_TIMEOUT,
+                    &model_label,
                     cancel_token,
-                    || {
-                        ErrorPayload::new(
-                            WireErrorCode::Timeout,
-                            format!("{model_label}.chat timed out"),
-                        )
-                    },
-                    || ErrorPayload::new(WireErrorCode::Cancelled, "invoke cancelled"),
                 )
                 .await
             },
@@ -100,22 +93,15 @@ impl LlmGroup {
         }
         let (provider, model_label, request) =
             self.prepare_chat(input, ctx_provider, ctx_model_id)?;
-        let receiver = super::run_until_deadline(
+        let receiver = run_chat_until_deadline(
             async {
                 provider
                     .generate_request(request)
                     .await
                     .map_err(llm_error_payload)
             },
-            Instant::now() + HOST_INVOKE_TIMEOUT,
+            &model_label,
             cancel_token,
-            || {
-                ErrorPayload::new(
-                    WireErrorCode::Timeout,
-                    format!("{model_label}.chat timed out"),
-                )
-            },
-            || ErrorPayload::new(WireErrorCode::Cancelled, "invoke cancelled"),
         )
         .await?;
         let model = model_label;
@@ -200,7 +186,7 @@ impl LlmGroup {
                         LlmEvent::Done { finish_reason } => (
                             ModelStreamEvent::Completed {
                                 output: serde_json::json!({
-                                    "content": content.clone(),
+                                    "content": std::mem::take(&mut content),
                                     "model": model,
                                     "finish_reason": finish_reason,
                                 }),
@@ -275,33 +261,32 @@ impl LlmGroup {
             .filter(|v| !v.is_empty());
 
         let (provider, model_label) = match (profile_name, model_id) {
-            (Some(profile), Some(model)) => {
-                let resolver = self
-                    .model_resolver
-                    .as_ref()
-                    .ok_or_else(|| backend_unavailable("model resolver not configured"))?;
-                let (provider, selection) = resolver
-                    .resolve(profile, model)
-                    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
-                (provider, selection.model)
-            },
             (Some(_), None) => {
                 return Err(ErrorPayload::new(
                     WireErrorCode::InvalidInput,
                     "profileName requires modelId",
                 ));
             },
-            (None, Some(preference)) => {
+            (profile, Some(model_or_preference)) => {
                 let resolver = self
                     .model_resolver
                     .as_ref()
                     .ok_or_else(|| backend_unavailable("model resolver not configured"))?;
-                let override_ref = resolver
-                    .resolve_preference(preference)
-                    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
-                let (provider, selection) = resolver
-                    .resolve(&override_ref.profile_name, &override_ref.model_id)
-                    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))?;
+                let invalid_input =
+                    |message: String| ErrorPayload::new(WireErrorCode::InvalidInput, message);
+                let (provider, selection) = match profile {
+                    Some(profile) => resolver
+                        .resolve(profile, model_or_preference)
+                        .map_err(invalid_input)?,
+                    None => {
+                        let override_ref = resolver
+                            .resolve_preference(model_or_preference)
+                            .map_err(invalid_input)?;
+                        resolver
+                            .resolve(&override_ref.profile_name, &override_ref.model_id)
+                            .map_err(invalid_input)?
+                    },
+                };
                 (provider, selection.model)
             },
             (None, None) => {
@@ -337,6 +322,26 @@ impl LlmGroup {
     pub(super) fn is_available(&self, ctx_provider: Option<&Arc<dyn LlmProvider>>) -> bool {
         ctx_provider.is_some() || self.default_llm.is_some() || self.model_resolver.is_some()
     }
+}
+
+async fn run_chat_until_deadline<T>(
+    operation: impl std::future::Future<Output = Result<T, ErrorPayload>>,
+    model_label: &str,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<T, ErrorPayload> {
+    super::run_until_deadline(
+        operation,
+        Instant::now() + HOST_INVOKE_TIMEOUT,
+        cancel_token,
+        || {
+            ErrorPayload::new(
+                WireErrorCode::Timeout,
+                format!("{model_label}.chat timed out"),
+            )
+        },
+        || ErrorPayload::new(WireErrorCode::Cancelled, "invoke cancelled"),
+    )
+    .await
 }
 
 async fn run_host_llm_chat(

@@ -84,6 +84,43 @@ impl InMemoryEventStore {
         self.sync_count.load(Ordering::Acquire)
     }
 
+    fn record_sync(&self) -> Result<(), StorageError> {
+        self.sync_count.fetch_add(1, Ordering::AcqRel);
+        if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected durable sync failure",
+            )));
+        }
+        Ok(())
+    }
+
+    fn append_events_inner(
+        &self,
+        events: Vec<DurableEvent>,
+        sync: bool,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.observe_journal("append");
+        if sync {
+            self.observe_journal("sync");
+        }
+        let session_id = events
+            .first()
+            .map(|event| event.session_id.clone())
+            .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))?;
+        let mut map = self.sessions.lock();
+        let session = map
+            .get_mut(&session_id)
+            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
+        let prepared = PreparedProjectionBatch::prepare(&session.projection, events)
+            .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
+        if sync {
+            self.record_sync()?;
+        }
+        let stored_events = prepared.apply_to_model(&mut session.projection);
+        session.events.extend(stored_events.iter().cloned());
+        Ok(stored_events)
+    }
+
     async fn edit_consumer_state<T, F>(
         &self,
         session_id: &SessionId,
@@ -315,47 +352,14 @@ impl SessionEventJournal for InMemoryEventStore {
         &self,
         events: Vec<DurableEvent>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.observe_journal("append");
-        let session_id = events
-            .first()
-            .map(|event| event.session_id.clone())
-            .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))?;
-        let mut map = self.sessions.lock();
-        let session = map
-            .get_mut(&session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let prepared = PreparedProjectionBatch::prepare(&session.projection, events)
-            .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
-        let stored_events = prepared.apply_to_model(&mut session.projection);
-        session.events.extend(stored_events.iter().cloned());
-        Ok(stored_events)
+        self.append_events_inner(events, false)
     }
 
     async fn append_events_and_sync(
         &self,
         events: Vec<DurableEvent>,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        self.observe_journal("append");
-        self.observe_journal("sync");
-        let session_id = events
-            .first()
-            .map(|event| event.session_id.clone())
-            .ok_or_else(|| StorageError::InvalidEvent("event batch cannot be empty".into()))?;
-        let mut map = self.sessions.lock();
-        let session = map
-            .get_mut(&session_id)
-            .ok_or_else(|| StorageError::NotFound(session_id.clone()))?;
-        let prepared = PreparedProjectionBatch::prepare(&session.projection, events)
-            .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
-        self.sync_count.fetch_add(1, Ordering::AcqRel);
-        if self.fail_next_sync.swap(false, Ordering::AcqRel) {
-            return Err(StorageError::Io(std::io::Error::other(
-                "injected durable sync failure",
-            )));
-        }
-        let stored_events = prepared.apply_to_model(&mut session.projection);
-        session.events.extend(stored_events.iter().cloned());
-        Ok(stored_events)
+        self.append_events_inner(events, true)
     }
 
     async fn sync_durable_events(&self, session_id: &SessionId) -> Result<(), StorageError> {
@@ -363,13 +367,7 @@ impl SessionEventJournal for InMemoryEventStore {
         if !self.sessions.lock().contains_key(session_id) {
             return Err(StorageError::NotFound(session_id.clone()));
         }
-        self.sync_count.fetch_add(1, Ordering::AcqRel);
-        if self.fail_next_sync.swap(false, Ordering::AcqRel) {
-            return Err(StorageError::Io(std::io::Error::other(
-                "injected durable sync failure",
-            )));
-        }
-        Ok(())
+        self.record_sync()
     }
 }
 

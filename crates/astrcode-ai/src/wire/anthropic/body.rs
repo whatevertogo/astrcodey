@@ -302,27 +302,17 @@ fn build_request_without_thinking<'a>(
         HashSet::new()
     };
     let mut converted = convert_messages(messages, config.cache_policy, &deferred_names);
-    let mut converted_tools = if use_defer_loading {
+    let mut converted_tools = (!tools.is_empty() || !deferred_tools.is_empty()).then(|| {
         let mut all = Vec::with_capacity(tools.len() + deferred_tools.len());
         append_converted_tools(&mut all, tools, config.supports_strict_tool_use, false);
         append_converted_tools(
             &mut all,
             deferred_tools,
             config.supports_strict_tool_use,
-            true,
+            use_defer_loading,
         );
-        Some(all)
-    } else if !tools.is_empty() {
-        Some(convert_tools(tools, config.supports_strict_tool_use, false))
-    } else if !deferred_tools.is_empty() {
-        Some(convert_tools(
-            deferred_tools,
-            config.supports_strict_tool_use,
-            false,
-        ))
-    } else {
-        None
-    };
+        all
+    });
     let cache_control = cache_control_value(config.prompt_cache_retention);
     apply_cache_breakpoints(
         converted_tools.as_deref_mut(),
@@ -455,7 +445,16 @@ fn push_user_block<'a>(
     api_messages: &mut Vec<AnthropicMessage<'a>>,
     block: AnthropicContentBlock<'a>,
 ) {
-    push_user_blocks(api_messages, vec![block]);
+    if let Some(last) = api_messages.last_mut()
+        && last.role == "user"
+    {
+        last.content.push(block);
+        return;
+    }
+    api_messages.push(AnthropicMessage {
+        role: "user",
+        content: vec![block],
+    });
 }
 
 fn last_block_coord(api_messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {
@@ -665,16 +664,6 @@ fn append_converted_tools<'a>(
         defer_loading: defer_loading.then_some(true),
         cache_control: None,
     }));
-}
-
-fn convert_tools<'a>(
-    tools: &'a [ToolDefinition],
-    supports_strict_tool_use: bool,
-    defer_loading: bool,
-) -> Vec<AnthropicTool<'a>> {
-    let mut out = Vec::with_capacity(tools.len());
-    append_converted_tools(&mut out, tools, supports_strict_tool_use, defer_loading);
-    out
 }
 
 fn cache_control_value(retention: Option<PromptCacheRetention>) -> CacheControl {
@@ -1036,18 +1025,16 @@ mod tests {
             (true, false, None),
             (false, true, None),
         ] {
-            let serialized = serde_json::to_value(convert_tools(
-                &[ToolDefinition {
-                    name: "lookup".into(),
-                    description: String::new(),
-                    parameters: serde_json::json!({"type": "object"}),
-                    strict,
-                    origin: ToolOrigin::Bundled,
-                }],
-                supported,
-                false,
-            ))
-            .unwrap();
+            let mut converted = Vec::new();
+            let defs = [ToolDefinition {
+                name: "lookup".into(),
+                description: String::new(),
+                parameters: serde_json::json!({"type": "object"}),
+                strict,
+                origin: ToolOrigin::Bundled,
+            }];
+            append_converted_tools(&mut converted, &defs, supported, false);
+            let serialized = serde_json::to_value(converted).unwrap();
 
             assert_eq!(
                 serialized

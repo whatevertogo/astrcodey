@@ -98,15 +98,7 @@ pub(crate) struct SupervisedChild {
 impl SupervisedChild {
     #[cfg(all(test, unix))]
     pub(crate) fn id(&self) -> Option<u32> {
-        #[cfg(windows)]
-        {
-            self.inner.id()
-        }
-
-        #[cfg(not(windows))]
-        {
-            self.inner.id()
-        }
+        self.inner.id()
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {

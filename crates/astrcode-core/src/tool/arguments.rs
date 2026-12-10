@@ -17,14 +17,7 @@ use serde_json::Value;
 /// strings and stripping trailing commas). Unclosed strings, containers, or truncated
 /// literals are rejected so cut-off payloads never execute side-effectful tools.
 pub fn parse_executable_tool_arguments(arguments: &str) -> serde_json::Result<Value> {
-    let original_error = match serde_json::from_str::<Value>(arguments) {
-        Ok(value) => return Ok(value),
-        Err(error) => error,
-    };
-    let Some(repaired) = repair_tool_arguments(arguments.trim(), false) else {
-        return Err(original_error);
-    };
-    serde_json::from_str::<Value>(&repaired).map_err(|_| original_error)
+    parse_tool_arguments_with_mode(arguments, false)
 }
 
 /// Parse tool-call arguments and repair common provider mistakes.
@@ -39,11 +32,18 @@ pub fn parse_executable_tool_arguments(arguments: &str) -> serde_json::Result<Va
 /// If the repaired candidate is still invalid, the original parse error is
 /// returned so the caller can reject the call and preserve the provider output.
 pub fn parse_tool_arguments(arguments: &str) -> serde_json::Result<Value> {
+    parse_tool_arguments_with_mode(arguments, true)
+}
+
+fn parse_tool_arguments_with_mode(
+    arguments: &str,
+    allow_truncation_close: bool,
+) -> serde_json::Result<Value> {
     let original_error = match serde_json::from_str::<Value>(arguments) {
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
-    let Some(repaired) = repair_tool_arguments(arguments.trim(), true) else {
+    let Some(repaired) = repair_tool_arguments(arguments.trim(), allow_truncation_close) else {
         return Err(original_error);
     };
     serde_json::from_str::<Value>(&repaired).map_err(|_| original_error)

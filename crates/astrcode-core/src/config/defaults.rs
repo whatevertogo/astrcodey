@@ -8,7 +8,7 @@
 
 pub use astrcode_infra::paths::{
     astrcode_dir, daemon_runtime_dir, daemon_runtime_dir_for, daemon_scope_id, extension_data_dir,
-    user_home_dir,
+    strip_windows_verbatim_prefix, user_home_dir,
 };
 
 

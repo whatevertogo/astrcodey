@@ -235,18 +235,8 @@ impl ProcessRunner {
 
         let mut child = spawn_supervised(process)?;
         let mut child_stdin = child.take_stdin();
-        let mut stdout = child.take_stdout().ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::ProcessFailed,
-                "child stdout pipe unavailable",
-            )
-        })?;
-        let mut stderr = child.take_stderr().ok_or_else(|| {
-            ErrorPayload::new(
-                WireErrorCode::ProcessFailed,
-                "child stderr pipe unavailable",
-            )
-        })?;
+        let mut stdout = take_pipe(child.take_stdout(), "stdout")?;
+        let mut stderr = take_pipe(child.take_stderr(), "stderr")?;
 
         let write_stdin = async move {
             if let (Some(content), Some(mut pipe)) = (stdin, child_stdin.take()) {
@@ -468,6 +458,15 @@ pub(super) fn spawn_supervised(
     SupervisedCommand::new(command)
         .spawn()
         .map_err(|error| ErrorPayload::new(WireErrorCode::SpawnFailed, error.to_string()))
+}
+
+pub(super) fn take_pipe<T>(pipe: Option<T>, stream: &str) -> Result<T, ErrorPayload> {
+    pipe.ok_or_else(|| {
+        ErrorPayload::new(
+            WireErrorCode::ProcessFailed,
+            format!("child {stream} pipe unavailable"),
+        )
+    })
 }
 
 fn is_secret_env_name(name: &str) -> bool {

@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fmt,
-    path::PathBuf,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -101,19 +100,22 @@ pub struct ShadowedSlashCommand {
 }
 
 impl ExtensionView {
-    fn extension_command_context(
+    fn prepare_resolved_command(
         &self,
-        index: &Arc<HandlerIndex>,
-        extension_id: &str,
-        command_name: &str,
+        resolved: &ResolvedSlashCommand,
         argument: &str,
         runtime: &RuntimeHookCallContext,
     ) -> Result<(CommandContext, CancellationToken), ExtensionError> {
-        let cancellation = runtime.cancellation().child_token();
+        let active_index = resolved.index.upgrade().ok_or_else(|| {
+            ExtensionError::NotFound(format!(
+                "command {} generation is no longer available",
+                resolved.command.name
+            ))
+        })?;
         let call = self.make_registered_extension_call_context_from_index(
-            index,
-            extension_id,
-            ExtensionCallContextInput::from_hook(runtime, cancellation.clone()),
+            &active_index,
+            &resolved.extension_id,
+            ExtensionCallContextInput::from_hook(runtime, runtime.cancellation().child_token()),
         )?;
         let cancellation = call.cancellation().clone();
         Ok((
@@ -123,7 +125,7 @@ impl ExtensionView {
                 runtime.turn_id().map(str::to_owned),
                 runtime.working_dir().to_path_buf(),
                 runtime.model().clone(),
-                command_name,
+                &resolved.command.name,
                 argument,
             ),
             cancellation,
@@ -138,32 +140,16 @@ impl ExtensionView {
         let index = &self.index;
         let mut cmds = index.static_commands.clone();
         for (extension_id, discovery) in &index.command_discoveries {
-            let cancellation = CancellationToken::new();
-            let call = self.make_registered_extension_call_context(
-                extension_id,
-                ExtensionCallContextInput {
-                    working_dir: Some(PathBuf::from(working_dir)),
-                    ..ExtensionCallContextInput::unscoped(cancellation.clone())
-                },
-            );
-            let discovered = match call {
-                Ok(call) => {
-                    let cancellation = call.cancellation().clone();
-                    let ctx = command_discovery_context(
-                        call,
-                        PathBuf::from(working_dir),
-                        self.generation(),
-                    );
-                    self.run_recorded_hook(
-                        extension_id,
-                        "command_discovery",
-                        cancellation,
-                        discovery.discover(ctx),
-                    )
-                    .await
-                },
-                Err(error) => Err(error),
-            };
+            let discovered = self
+                .run_workspace_discovery(
+                    extension_id,
+                    "command_discovery",
+                    working_dir,
+                    |call, working_dir, generation| {
+                        discovery.discover(command_discovery_context(call, working_dir, generation))
+                    },
+                )
+                .await;
             match discovered {
                 Ok(discovered) => {
                     for command in discovered.into_commands() {
@@ -247,28 +233,14 @@ impl ExtensionView {
         arguments: &str,
         runtime: &RuntimeHookCallContext,
     ) -> Result<ExtensionCommandResult, ExtensionError> {
-        let active_index = resolved.index.upgrade().ok_or_else(|| {
-            ExtensionError::NotFound(format!(
-                "command {} generation is no longer available",
-                resolved.command.name
-            ))
-        })?;
-        let (ctx, cancellation) = self.extension_command_context(
-            &active_index,
+        let (ctx, cancellation) = self.prepare_resolved_command(resolved, arguments, runtime)?;
+        self.run_recorded_hook(
             &resolved.extension_id,
-            &resolved.command.name,
-            arguments,
-            runtime,
-        )?;
-        let result = self
-            .run_recorded_hook(
-                &resolved.extension_id,
-                "command",
-                cancellation,
-                resolved.handler.execute(ctx),
-            )
-            .await?;
-        Ok(result)
+            "command",
+            cancellation,
+            resolved.handler.execute(ctx),
+        )
+        .await
     }
 
     /// Complete arguments for an already-resolved slash command without re-reading the registry.
@@ -279,19 +251,7 @@ impl ExtensionView {
         cursor: usize,
         runtime: &RuntimeHookCallContext,
     ) -> Result<CommandCompletions, ExtensionError> {
-        let active_index = resolved.index.upgrade().ok_or_else(|| {
-            ExtensionError::NotFound(format!(
-                "command {} generation is no longer available",
-                resolved.command.name
-            ))
-        })?;
-        let (ctx, cancellation) = self.extension_command_context(
-            &active_index,
-            &resolved.extension_id,
-            &resolved.command.name,
-            argument,
-            runtime,
-        )?;
+        let (ctx, cancellation) = self.prepare_resolved_command(resolved, argument, runtime)?;
         let ctx = command_completion_context(ctx, cursor);
         self.run_recorded_hook(
             &resolved.extension_id,

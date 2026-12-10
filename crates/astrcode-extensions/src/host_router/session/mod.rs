@@ -7,7 +7,7 @@ mod root;
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::SessionModelTarget,
+    config::{ModelSelection, SessionModelTarget},
     event::Phase,
     llm::TranscriptMessageOrigin,
     tool::{
@@ -17,7 +17,7 @@ use astrcode_core::{
 };
 use astrcode_extension_sdk::{
     host::{
-        HostConfigureSessionModelRequest, HostOperation,
+        HostConfigureSessionModelOutput, HostConfigureSessionModelRequest, HostOperation,
         internal::{HostOperationGroup, operations},
     },
     wire::{
@@ -270,6 +270,17 @@ fn map_configure_model_target(
         request.model_preference.as_deref(),
     )
     .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))
+}
+
+fn configure_model_output(
+    (selection, is_override): (ModelSelection, bool),
+) -> HostConfigureSessionModelOutput {
+    HostConfigureSessionModelOutput {
+        profile_name: selection.profile_name,
+        model_id: selection.model,
+        provider_kind: selection.provider_kind,
+        is_override,
+    }
 }
 
 fn map_tool_selection(

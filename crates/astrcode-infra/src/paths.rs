@@ -139,7 +139,8 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn strip_windows_verbatim_prefix(raw: &str) -> String {
+/// Strips Windows verbatim path prefixes (`\\?\UNC\` → `\\`, `\\?\` → stripped).
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {

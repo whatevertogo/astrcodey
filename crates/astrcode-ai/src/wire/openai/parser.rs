@@ -37,13 +37,12 @@ impl PartialToolCall {
         fallback: impl FnOnce() -> String,
         tx: &mpsc::UnboundedSender<LlmEvent>,
         saw_tool_call: &mut bool,
-    ) -> Option<String> {
+    ) -> Option<&str> {
         if self.started {
-            return Some(self.resolved_call_id(fallback));
+            return self.emitted_call_id.as_deref();
         }
         let name = self.name.clone()?;
         let call_id = self.resolved_call_id(fallback);
-        self.emitted_call_id = Some(call_id.clone());
         self.started = true;
         *saw_tool_call = true;
         send_event(
@@ -64,7 +63,7 @@ impl PartialToolCall {
                 },
             );
         }
-        Some(call_id)
+        Some(self.emitted_call_id.insert(call_id).as_str())
     }
 
     fn push_arguments(
@@ -346,6 +345,7 @@ impl StandardAccumulator {
                         && let Some(arguments) = item_arguments
                         && !arguments.is_empty()
                     {
+                        let call_id = call_id.to_string();
                         partial.arguments_delta_seen = true;
                         send_event(
                             tx,
@@ -400,6 +400,7 @@ impl StandardAccumulator {
                     }
                     let call_id = partial
                         .try_start(|| item_id.to_string(), tx, saw_tool_call)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| partial.resolved_call_id(|| item_id.to_string()));
                     if !partial.arguments_delta_seen
                         && let Some(arguments) =

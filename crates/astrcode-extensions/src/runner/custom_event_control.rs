@@ -66,7 +66,6 @@ impl ExtensionRunner {
     ) -> Result<Vec<CustomEventConsumerStatus>, CustomEventConsumerControlError> {
         let view = self.extension_view().await;
         let events = session.event_store.replay_events(session_id).await?;
-        let stream_head = events.last().map(|event| event.seq);
         let mut statuses = Vec::with_capacity(view.index.custom_event.len());
         for (extension_id, subscription, _) in &view.index.custom_event {
             let consumer_id = custom_event_consumer_id(extension_id, subscription);
@@ -77,9 +76,9 @@ impl ExtensionRunner {
             statuses.push(self.custom_event_consumer_status(
                 session_id,
                 extension_id,
+                &consumer_id,
                 subscription,
                 state,
-                stream_head,
                 &events,
             ));
         }
@@ -143,7 +142,6 @@ impl ExtensionRunner {
         }
 
         let events = session.event_store.replay_events(session_id).await?;
-        let stream_head = events.last().map(|event| event.seq);
         let state = session
             .event_store
             .event_consumer_state(session_id, &consumer_id)
@@ -151,9 +149,9 @@ impl ExtensionRunner {
         Ok(self.custom_event_consumer_status(
             session_id,
             extension_id,
+            &consumer_id,
             &subscription,
             state,
-            stream_head,
             &events,
         ))
     }
@@ -162,15 +160,15 @@ impl ExtensionRunner {
         &self,
         session_id: &SessionId,
         extension_id: &str,
+        consumer_id: &str,
         subscription: &CustomEventSubscription,
         state: EventConsumerState,
-        stream_head: Option<u64>,
         events: &[astrcode_core::event::StoredEvent],
     ) -> CustomEventConsumerStatus {
-        let consumer_id = custom_event_consumer_id(extension_id, subscription);
+        let stream_head = events.last().map(|event| event.seq);
         let metrics = self
             .custom_events
-            .consumer_metrics_snapshot(session_id, &consumer_id);
+            .consumer_metrics_snapshot(session_id, consumer_id);
         let pending_events = u64::try_from(
             events
                 .iter()
@@ -216,10 +214,7 @@ impl ExtensionRunner {
                 target.session_id,
             )
             .ok_or_else(|| {
-                CustomEventConsumerControlError::ConsumerUnavailable(custom_event_consumer_id(
-                    target.extension_id,
-                    target.subscription,
-                ))
+                CustomEventConsumerControlError::ConsumerUnavailable(target.consumer_id.to_owned())
             })?;
         if crate::runner::custom_event_delivery::CustomEventBroker::signal_durable(
             &lane,
@@ -229,7 +224,7 @@ impl ExtensionRunner {
             Ok(())
         } else {
             Err(CustomEventConsumerControlError::ConsumerUnavailable(
-                custom_event_consumer_id(target.extension_id, target.subscription),
+                target.consumer_id.to_owned(),
             ))
         }
     }

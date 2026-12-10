@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use astrcode_core::{
@@ -107,33 +107,28 @@ fn existing_blob_digest_matches(path: &Path, expected_blob_id: &str) -> bool {
     actual_id == expected_blob_id
 }
 
+fn canonicalize_blob_path(path: &Path, blob_id: &str) -> Result<PathBuf, StorageError> {
+    match fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("session blob `{blob_id}` not found"),
+            )))
+        },
+        Err(error) => Err(StorageError::Io(error)),
+    }
+}
+
 /// Read and verify one content-addressed blob from `<canonical_session_dir>/blobs/<blob_id>`.
 pub(crate) fn read_session_blob_file(
     canonical_session_dir: &Path,
     blob_id: &str,
 ) -> Result<Vec<u8>, StorageError> {
     validate_blob_id(blob_id).map_err(|message| StorageError::InvalidId(message.into()))?;
-    let blobs_dir = match fs::canonicalize(canonical_session_dir.join(SESSION_BLOBS_DIR)) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(StorageError::Io(std::io::Error::new(
-                ErrorKind::NotFound,
-                format!("session blob `{blob_id}` not found"),
-            )));
-        },
-        Err(error) => return Err(StorageError::Io(error)),
-    };
-    let path = blobs_dir.join(blob_id);
-    let canonical_path = match fs::canonicalize(&path) {
-        Ok(path) => path,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(StorageError::Io(std::io::Error::new(
-                ErrorKind::NotFound,
-                format!("session blob `{blob_id}` not found"),
-            )));
-        },
-        Err(error) => return Err(StorageError::Io(error)),
-    };
+    let blobs_dir =
+        canonicalize_blob_path(&canonical_session_dir.join(SESSION_BLOBS_DIR), blob_id)?;
+    let canonical_path = canonicalize_blob_path(&blobs_dir.join(blob_id), blob_id)?;
     if !blobs_dir.starts_with(canonical_session_dir) || !canonical_path.starts_with(&blobs_dir) {
         return Err(StorageError::InvalidId(
             "session blob resolves outside this session blobs directory".into(),

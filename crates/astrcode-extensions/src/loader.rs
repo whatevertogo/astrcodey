@@ -22,7 +22,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     host_router::HostRouter,
-    runner::{ExtensionRunner, PreparedExtensionGeneration, SourceGenerationEntry},
+    runner::{
+        ExtensionRunner, PreparedExtensionGeneration, RegisteredSourceExtension,
+        SourceGenerationEntry,
+    },
 };
 
 type CandidateLoadFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn Extension>, String>> + Send>>;
@@ -227,11 +230,11 @@ pub async fn prepare_extension_generation(
         } = candidate;
         // The affected closure includes every new or changed source and its Required consumers.
         if !affected.contains(&extension_id) {
-            entries.push(SourceGenerationEntry::Retain {
+            entries.push(SourceGenerationEntry::Retain(RegisteredSourceExtension {
                 id: extension_id,
                 key: source_key,
                 fingerprint,
-            });
+            }));
             continue;
         }
         let started = Instant::now();

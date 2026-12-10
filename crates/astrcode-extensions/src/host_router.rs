@@ -739,31 +739,24 @@ fn enforce_static_resource_lease(
     if ctx.resource_lease.is_none() {
         return Ok(());
     }
-    let accesses = match operation.spec().group {
+    let resource = match operation.spec().group {
         // Workspace and ToolResultRead evaluate their lease right after single-pass request
         // deserialization so `InvalidInput` precedes `PermissionDenied` without double parsing.
-        HostOperationGroup::Workspace => return Ok(()),
+        HostOperationGroup::Workspace | HostOperationGroup::Storage => return Ok(()),
         HostOperationGroup::ToolResult if operation == HostOperation::ToolResultRead => {
             return Ok(());
         },
-        HostOperationGroup::ToolResult => {
-            vec![ResourceAccess::host(HostResource::ToolResultArtifact)]
-        },
-        HostOperationGroup::Process => vec![ResourceAccess::host(HostResource::Process)],
-        HostOperationGroup::Service => vec![ResourceAccess::host(HostResource::ExtensionService)],
-        HostOperationGroup::Llm => vec![ResourceAccess::host(HostResource::Model)],
-        HostOperationGroup::Session => vec![ResourceAccess::host(HostResource::Session)],
-        HostOperationGroup::Network => vec![ResourceAccess::host(HostResource::Network)],
-        HostOperationGroup::ExtensionHttp => {
-            vec![ResourceAccess::host(HostResource::ExtensionHttp)]
-        },
-        HostOperationGroup::Context if operation == HostOperation::EventEmit => {
-            vec![ResourceAccess::host(HostResource::Event)]
-        },
-        HostOperationGroup::Context => vec![ResourceAccess::host(HostResource::Session)],
-        HostOperationGroup::Storage => Vec::new(),
+        HostOperationGroup::ToolResult => HostResource::ToolResultArtifact,
+        HostOperationGroup::Process => HostResource::Process,
+        HostOperationGroup::Service => HostResource::ExtensionService,
+        HostOperationGroup::Llm => HostResource::Model,
+        HostOperationGroup::Session => HostResource::Session,
+        HostOperationGroup::Network => HostResource::Network,
+        HostOperationGroup::ExtensionHttp => HostResource::ExtensionHttp,
+        HostOperationGroup::Context if operation == HostOperation::EventEmit => HostResource::Event,
+        HostOperationGroup::Context => HostResource::Session,
     };
-    enforce_resource_lease(operation, ctx, &accesses)
+    enforce_resource_lease(operation, ctx, &[ResourceAccess::host(resource)])
 }
 
 /// Group handlers are only reachable through the spec-driven group dispatch; a mismatch means the

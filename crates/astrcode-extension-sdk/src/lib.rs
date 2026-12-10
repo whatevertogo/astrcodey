@@ -105,30 +105,6 @@ pub mod config {
         }
     }
 
-    /// Insert each `(key, value)` whose value is `Some`, leaving `None` entries untouched.
-    pub fn apply_optional_values(
-        map: &mut Map<String, Value>,
-        fields: impl IntoIterator<Item = (&'static str, Option<Value>)>,
-    ) {
-        for (key, value) in fields {
-            if let Some(value) = value {
-                map.insert(key.to_owned(), value);
-            }
-        }
-    }
-
-    /// Insert a serialized optional value when present; leave the key untouched when `None`.
-    pub fn apply_value_field<T: Serialize>(
-        map: &mut Map<String, Value>,
-        key: &str,
-        value: Option<T>,
-    ) -> Result<(), serde_json::Error> {
-        if let Some(value) = value {
-            map.insert(key.to_owned(), serde_json::to_value(value)?);
-        }
-        Ok(())
-    }
-
     /// Insert a trimmed string when present; leave the key untouched when `None`.
     pub fn apply_trimmed_string_field(
         map: &mut Map<String, Value>,
@@ -259,9 +235,9 @@ pub mod config {
 
         use super::{
             apply_optional_string_field, apply_secret_field, apply_secret_pair,
-            apply_string_list_field, apply_trimmed_string_field, apply_value_field,
-            merge_serializable_patch, mutate_object_section, non_empty_trimmed,
-            redact_secret_in_object, redact_secret_preview, resolve_secret_value, take_object_map,
+            apply_string_list_field, apply_trimmed_string_field, merge_serializable_patch,
+            mutate_object_section, non_empty_trimmed, redact_secret_in_object,
+            redact_secret_preview, resolve_secret_value, take_object_map,
         };
 
         #[test]
@@ -279,7 +255,6 @@ pub mod config {
                     Some("  MY_ENV  "),
                 );
                 apply_trimmed_string_field(sec, "host", Some(" 127.0.0.1 "));
-                apply_value_field(sec, "port", Some(8080u16)).unwrap();
                 apply_string_list_field(
                     sec,
                     "items",
@@ -290,7 +265,6 @@ pub mod config {
             assert_eq!(root["section"]["apiKey"], "sk-123456789");
             assert_eq!(root["section"]["apiKeyEnv"], "MY_ENV");
             assert_eq!(root["section"]["host"], "127.0.0.1");
-            assert_eq!(root["section"]["port"], 8080);
             assert_eq!(root["section"]["items"], json!(["a", "b"]));
 
             let mut view_section = root["section"].as_object().cloned().unwrap();

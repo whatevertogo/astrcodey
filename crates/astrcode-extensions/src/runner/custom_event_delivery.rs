@@ -466,22 +466,10 @@ impl CustomEventConsumer {
             &self.extension_id,
             ExtensionCallContextInput {
                 session_id: Some(event.session_id.clone()),
-                tool_call_id: None,
-                working_dir: None,
                 session_store_dir,
                 event_tx: Some(session.event_sender(event.turn_id.clone())),
                 event_causation: Some((event.id.clone(), custom_event.cascade_depth)),
-                resource_lease: None,
-                file_observation_store: None,
-                tool_result_reader: None,
-                llm_provider: None,
-                model_id: None,
-                generation_gate: crate::host_router::ExtensionGenerationGate::default(),
-                public_http_dispatcher: None,
-                service_dispatcher: None,
-                service_chain: Vec::new(),
-                cancellation: self.cancellation.clone(),
-                external_transport: false,
+                ..ExtensionCallContextInput::unscoped(self.cancellation.clone())
             },
         ) {
             Ok(call) => call,
@@ -720,8 +708,14 @@ impl CustomEventBroker {
             return Some(lane);
         }
 
-        let consumer =
-            Arc::new(self.consumer(view, extension_id, subscription, handler, session_id)?);
+        let consumer = Arc::new(self.consumer(
+            view,
+            extension_id,
+            consumer_id,
+            subscription,
+            handler,
+            session_id,
+        )?);
         let (sender, receiver) = mpsc::unbounded_channel();
         let stopped = tokio_util::sync::CancellationToken::new();
         let lane = Arc::new(CustomEventLane {
@@ -743,6 +737,7 @@ impl CustomEventBroker {
         &self,
         view: &Arc<ExtensionView>,
         extension_id: &str,
+        consumer_id: String,
         subscription: &CustomEventSubscription,
         handler: &Arc<dyn CustomEventHandler>,
         session_id: &SessionId,
@@ -751,16 +746,16 @@ impl CustomEventBroker {
             tracing::warn!(extension_id, "custom event consumer has no task owner");
             return None;
         };
-        let consumer_id = custom_event_consumer_id(extension_id, subscription);
+        let metrics = self.consumer_metrics(session_id, &consumer_id);
         Some(CustomEventConsumer {
             view: Arc::clone(view),
             permits: Arc::clone(&self.permits),
             extension_id: extension_id.to_owned(),
-            consumer_id: consumer_id.clone(),
+            consumer_id,
             subscription: subscription.clone(),
             cancellation: generation.tasks.cancellation().child_token(),
             handler: Arc::clone(handler),
-            metrics: self.consumer_metrics(session_id, &consumer_id),
+            metrics,
             session_id: session_id.clone(),
         })
     }

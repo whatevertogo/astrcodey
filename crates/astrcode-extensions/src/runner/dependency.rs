@@ -132,8 +132,28 @@ impl DependencyPlan {
             dependents,
         }
     }
+    pub(super) fn for_hosted(hosted: &[super::HostedExtension]) -> Self {
+        let declarations = hosted
+            .iter()
+            .map(|entry| entry.manifest.service_declaration())
+            .collect::<Vec<_>>();
+        Self::analyze(&declarations)
+    }
+
     pub(super) fn affected(&self, roots: impl IntoIterator<Item = String>) -> BTreeSet<String> {
         reachable(&self.dependents, roots)
+    }
+
+    pub(super) fn dependent_gates<G: Clone>(
+        &self,
+        extension_id: &str,
+        gates: &BTreeMap<String, G>,
+    ) -> Vec<G> {
+        self.affected([extension_id.to_owned()])
+            .into_iter()
+            .filter(|id| id != extension_id)
+            .filter_map(|id| gates.get(&id).cloned())
+            .collect()
     }
 }
 fn reachable(

@@ -334,10 +334,14 @@ impl HostedExtension {
 
     fn is_retained_in(
         &self,
-        retained: &std::collections::HashSet<(String, String, String)>,
+        retained: &std::collections::HashSet<RegisteredSourceExtension>,
     ) -> bool {
         self.is_retained_by(|id, key, fingerprint| {
-            retained.contains(&(id.to_owned(), key.to_owned(), fingerprint.to_owned()))
+            retained.contains(&RegisteredSourceExtension {
+                id: id.to_owned(),
+                key: key.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            })
         })
     }
 }
@@ -351,6 +355,7 @@ enum ExtensionOrigin {
     },
 }
 
+#[derive(Clone, Eq, PartialEq, Hash)]
 pub(crate) struct RegisteredSourceExtension {
     pub(crate) id: String,
     pub(crate) key: String,
@@ -358,11 +363,7 @@ pub(crate) struct RegisteredSourceExtension {
 }
 
 pub(crate) enum SourceGenerationEntry {
-    Retain {
-        id: String,
-        key: String,
-        fingerprint: String,
-    },
+    Retain(RegisteredSourceExtension),
     Start {
         extension: Arc<dyn Extension>,
         key: String,
@@ -377,11 +378,7 @@ struct PreparedSourceExtension {
 }
 
 enum PreparedSourceEntry {
-    Retain {
-        id: String,
-        key: String,
-        fingerprint: String,
-    },
+    Retain(RegisteredSourceExtension),
     Start(Box<PreparedSourceExtension>),
 }
 
@@ -394,18 +391,14 @@ struct ResolvedSourceExtension {
 }
 
 enum ResolvedSourceEntry {
-    Retain {
-        id: String,
-        key: String,
-        fingerprint: String,
-    },
+    Retain(RegisteredSourceExtension),
     Start(Box<ResolvedSourceExtension>),
 }
 
 impl ResolvedSourceEntry {
     fn id(&self) -> &str {
         match self {
-            Self::Retain { id, .. } => id,
+            Self::Retain(source) => &source.id,
             Self::Start(candidate) => candidate.manifest.id(),
         }
     }
@@ -447,11 +440,7 @@ impl PreparedExtensionGeneration {
             .entries
             .iter()
             .filter_map(|entry| match entry {
-                PreparedSourceEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                } => Some((id.clone(), key.clone(), fingerprint.clone())),
+                PreparedSourceEntry::Retain(source) => Some(source.clone()),
                 PreparedSourceEntry::Start(_) => None,
             })
             .collect::<std::collections::HashSet<_>>();
@@ -470,14 +459,14 @@ impl PreparedExtensionGeneration {
         let desired_ids = entries
             .iter()
             .map(|entry| match entry {
-                PreparedSourceEntry::Retain { id, .. } => id.clone(),
+                PreparedSourceEntry::Retain(source) => source.id.clone(),
                 PreparedSourceEntry::Start(prepared) => prepared.hosted.manifest.id().to_owned(),
             })
             .collect::<std::collections::HashSet<_>>();
 
         for entry in entries {
             match entry {
-                PreparedSourceEntry::Retain { .. } => {},
+                PreparedSourceEntry::Retain(_) => {},
                 PreparedSourceEntry::Start(prepared) => {
                     let PreparedSourceExtension {
                         hosted,
@@ -525,12 +514,7 @@ impl PreparedExtensionGeneration {
         drop(lifecycle);
         drop(publication);
 
-        let old_plan = dependency::DependencyPlan::analyze(
-            &previous
-                .iter()
-                .map(|h| h.manifest.service_declaration())
-                .collect::<Vec<_>>(),
-        );
+        let old_plan = dependency::DependencyPlan::for_hosted(&previous);
         let old_gates = previous
             .iter()
             .map(|h| (h.manifest.id().to_owned(), h.operation_gate.clone()))
@@ -541,12 +525,7 @@ impl PreparedExtensionGeneration {
             } else {
                 StopReason::Disabled
             };
-            let dependent_gates = old_plan
-                .affected([hosted.manifest.id().to_owned()])
-                .into_iter()
-                .filter(|id| id != hosted.manifest.id())
-                .filter_map(|id| old_gates.get(&id).cloned())
-                .collect();
+            let dependent_gates = old_plan.dependent_gates(hosted.manifest.id(), &old_gates);
             runner.retirements.retire_replaced(
                 hosted,
                 reason,
@@ -565,7 +544,7 @@ impl PreparedExtensionGeneration {
             .entries
             .drain(..)
             .filter_map(|entry| match entry {
-                PreparedSourceEntry::Retain { .. } => None,
+                PreparedSourceEntry::Retain(_) => None,
                 PreparedSourceEntry::Start(prepared) => Some(*prepared),
             })
             .collect();
@@ -678,52 +657,7 @@ impl ExtensionRunner {
             return Ok(RegistrationPublication::Skipped);
         }
 
-        // register() 只收集声明；start() 才进入运行态。
-        self.record_stage_running(&id, DiagnosticStage::Register);
-        let register_started = std::time::Instant::now();
-        let mut reg = Registrar::new();
-        ext.register(&mut reg);
-        let (manifest, registrations) = match reg.finish(manifest) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                let error = ExtensionError::from(error);
-                self.record_stage_result(
-                    &id,
-                    DiagnosticStage::Register,
-                    Some(register_started.elapsed()),
-                    StageOutcome::Failed(error.to_string()),
-                );
-                return Err(error);
-            },
-        };
-        let conflict = {
-            let extensions = self.registry.extensions.read().await;
-            let existing_manifests = extensions
-                .iter()
-                .map(|hosted| &hosted.manifest)
-                .collect::<Vec<_>>();
-            validate_registration_conflicts(&id, &registrations, &existing_manifests)
-        };
-        if let Err(error) = conflict {
-            self.record_stage_result(
-                &id,
-                DiagnosticStage::Register,
-                Some(register_started.elapsed()),
-                StageOutcome::Failed(error.to_string()),
-            );
-            return Err(error);
-        }
-        self.record_stage_result(
-            &id,
-            DiagnosticStage::Register,
-            Some(register_started.elapsed()),
-            StageOutcome::Succeeded,
-        );
-
-        let resolved_manifest = ResolvedExtensionManifest {
-            author: manifest,
-            registrations,
-        };
+        let resolved_manifest = self.run_register_stage(&*ext, manifest, true).await?;
         let PreparedSourceExtension {
             hosted,
             operation_guard,
@@ -922,12 +856,7 @@ impl ExtensionRunner {
         let source = self.coordination.source_reconcile.lock().await;
         let ids = {
             let current = self.registry.extensions.read().await;
-            let plan = dependency::DependencyPlan::analyze(
-                &current
-                    .iter()
-                    .map(|h| h.manifest.service_declaration())
-                    .collect::<Vec<_>>(),
-            );
+            let plan = dependency::DependencyPlan::for_hosted(&current);
             let mut ids = plan.order.into_iter().rev().collect::<Vec<_>>();
             for hosted in current.iter() {
                 if !ids.iter().any(|id| id == hosted.manifest.id()) {
@@ -1023,11 +952,63 @@ impl ExtensionRunner {
         roots: Vec<String>,
     ) -> std::collections::BTreeSet<String> {
         let current = self.registry.extensions.read().await;
-        let declarations = current
-            .iter()
-            .map(|h| h.manifest.service_declaration())
-            .collect::<Vec<_>>();
-        dependency::DependencyPlan::analyze(&declarations).affected(roots)
+        dependency::DependencyPlan::for_hosted(&current).affected(roots)
+    }
+
+    async fn run_register_stage(
+        &self,
+        extension: &dyn Extension,
+        manifest: ExtensionManifest,
+        check_existing_conflicts: bool,
+    ) -> Result<ResolvedExtensionManifest, ExtensionError> {
+        let id = manifest.id().to_owned();
+        // register() 只收集声明；start() 才进入运行态。
+        self.record_stage_running(&id, DiagnosticStage::Register);
+        let started = std::time::Instant::now();
+        let mut registrar = Registrar::new();
+        extension.register(&mut registrar);
+        let (author, registrations) = match registrar.finish(manifest) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let error = ExtensionError::from(error);
+                self.record_stage_result(
+                    &id,
+                    DiagnosticStage::Register,
+                    Some(started.elapsed()),
+                    StageOutcome::Failed(error.to_string()),
+                );
+                return Err(error);
+            },
+        };
+        if check_existing_conflicts {
+            let conflict = {
+                let extensions = self.registry.extensions.read().await;
+                let existing_manifests = extensions
+                    .iter()
+                    .map(|hosted| &hosted.manifest)
+                    .collect::<Vec<_>>();
+                validate_registration_conflicts(&id, &registrations, &existing_manifests)
+            };
+            if let Err(error) = conflict {
+                self.record_stage_result(
+                    &id,
+                    DiagnosticStage::Register,
+                    Some(started.elapsed()),
+                    StageOutcome::Failed(error.to_string()),
+                );
+                return Err(error);
+            }
+        }
+        self.record_stage_result(
+            &id,
+            DiagnosticStage::Register,
+            Some(started.elapsed()),
+            StageOutcome::Succeeded,
+        );
+        Ok(ResolvedExtensionManifest {
+            author,
+            registrations,
+        })
     }
 
     pub(crate) async fn prepare_source_generation(
@@ -1042,53 +1023,36 @@ impl ExtensionRunner {
             ));
         }
 
-        let current_sources = self.registered_source_extensions().await;
-        let desired_sources = entries
+        let current_source_set = self
+            .registered_source_extensions()
+            .await
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        for entry in &entries {
+            if let SourceGenerationEntry::Retain(source) = entry
+                && !current_source_set.contains(source)
+            {
+                return Err(ExtensionError::Internal(format!(
+                    "retained extension {} is not part of the active source generation",
+                    source.id
+                )));
+            }
+        }
+        let desired_source_set = entries
             .iter()
             .map(|entry| match entry {
-                SourceGenerationEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                } => (id.clone(), key.clone(), fingerprint.clone()),
+                SourceGenerationEntry::Retain(source) => source.clone(),
                 SourceGenerationEntry::Start {
                     extension,
                     key,
                     fingerprint,
                     ..
-                } => (
-                    extension.manifest().id().to_owned(),
-                    key.clone(),
-                    fingerprint.clone(),
-                ),
+                } => RegisteredSourceExtension {
+                    id: extension.manifest().id().to_owned(),
+                    key: key.clone(),
+                    fingerprint: fingerprint.clone(),
+                },
             })
-            .collect::<Vec<_>>();
-        let current_source_set = current_sources
-            .iter()
-            .map(|current| {
-                (
-                    current.id.clone(),
-                    current.key.clone(),
-                    current.fingerprint.clone(),
-                )
-            })
-            .collect::<std::collections::HashSet<_>>();
-        for entry in &entries {
-            if let SourceGenerationEntry::Retain {
-                id,
-                key,
-                fingerprint,
-            } = entry
-                && !current_source_set.contains(&(id.clone(), key.clone(), fingerprint.clone()))
-            {
-                return Err(ExtensionError::Internal(format!(
-                    "retained extension {id} is not part of the active source generation"
-                )));
-            }
-        }
-        let desired_source_set = desired_sources
-            .iter()
-            .cloned()
             .collect::<std::collections::HashSet<_>>();
         let changed = entries
             .iter()
@@ -1100,53 +1064,22 @@ impl ExtensionRunner {
         let mut resolved = Vec::with_capacity(entries.len());
         for entry in entries {
             match entry {
-                SourceGenerationEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                } => resolved.push(ResolvedSourceEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                }),
+                SourceGenerationEntry::Retain(source) => {
+                    resolved.push(ResolvedSourceEntry::Retain(source));
+                },
                 SourceGenerationEntry::Start {
                     extension,
                     key,
                     fingerprint,
                     config,
                 } => {
-                    let manifest = extension.manifest();
-                    let extension_id = manifest.id().to_owned();
-                    self.record_stage_running(&extension_id, DiagnosticStage::Register);
-                    let started = std::time::Instant::now();
-                    let mut registrar = Registrar::new();
-                    extension.register(&mut registrar);
-                    let (manifest, registrations) = match registrar.finish(manifest) {
-                        Ok(registration) => registration,
-                        Err(error) => {
-                            let error = ExtensionError::from(error);
-                            self.record_stage_result(
-                                &extension_id,
-                                DiagnosticStage::Register,
-                                Some(started.elapsed()),
-                                StageOutcome::Failed(error.to_string()),
-                            );
-                            return Err(error);
-                        },
-                    };
-                    self.record_stage_result(
-                        &extension_id,
-                        DiagnosticStage::Register,
-                        Some(started.elapsed()),
-                        StageOutcome::Succeeded,
-                    );
+                    let manifest = self
+                        .run_register_stage(&*extension, extension.manifest(), false)
+                        .await?;
                     resolved.push(ResolvedSourceEntry::Start(Box::new(
                         ResolvedSourceExtension {
                             extension,
-                            manifest: ResolvedExtensionManifest {
-                                author: manifest,
-                                registrations,
-                            },
+                            manifest,
                             key,
                             fingerprint,
                             config,
@@ -1165,13 +1098,10 @@ impl ExtensionRunner {
                         resolved.iter().any(|entry| {
                             matches!(
                                 entry,
-                                ResolvedSourceEntry::Retain {
-                                    id,
-                                    key: retained_key,
-                                    fingerprint: retained_fingerprint,
-                                } if hosted_id == id
-                                    && key == retained_key
-                                    && fingerprint == retained_fingerprint
+                                ResolvedSourceEntry::Retain(source)
+                                    if hosted_id == source.id
+                                        && key == source.key
+                                        && fingerprint == source.fingerprint
                             )
                         })
                     })
@@ -1179,7 +1109,7 @@ impl ExtensionRunner {
                 .map(|hosted| &hosted.manifest)
                 .collect::<Vec<_>>();
             for candidate in resolved.iter().filter_map(|entry| match entry {
-                ResolvedSourceEntry::Retain { .. } => None,
+                ResolvedSourceEntry::Retain(_) => None,
                 ResolvedSourceEntry::Start(candidate) => Some(candidate.as_ref()),
             }) {
                 validate_registration_conflicts(
@@ -1192,7 +1122,7 @@ impl ExtensionRunner {
         }
 
         for candidate in resolved.iter().filter_map(|entry| match entry {
-            ResolvedSourceEntry::Retain { .. } => None,
+            ResolvedSourceEntry::Retain(_) => None,
             ResolvedSourceEntry::Start(candidate) => Some(candidate.as_ref()),
         }) {
             let config = extension_config(candidate.manifest.id(), candidate.config.clone());
@@ -1205,12 +1135,15 @@ impl ExtensionRunner {
                 .iter()
                 .map(|entry| match entry {
                     ResolvedSourceEntry::Start(candidate) => Ok(&candidate.manifest),
-                    ResolvedSourceEntry::Retain { id, .. } => current
+                    ResolvedSourceEntry::Retain(source) => current
                         .iter()
-                        .find(|hosted| hosted.manifest.id() == id)
+                        .find(|hosted| hosted.manifest.id() == source.id)
                         .map(|hosted| &hosted.manifest)
                         .ok_or_else(|| {
-                            ExtensionError::Internal(format!("retained extension {id} disappeared"))
+                            ExtensionError::Internal(format!(
+                                "retained extension {} disappeared",
+                                source.id
+                            ))
                         }),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1243,11 +1176,7 @@ impl ExtensionRunner {
         let retained = resolved
             .iter()
             .filter_map(|entry| match entry {
-                ResolvedSourceEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                } => Some((id.clone(), key.clone(), fingerprint.clone())),
+                ResolvedSourceEntry::Retain(source) => Some(source.clone()),
                 ResolvedSourceEntry::Start(_) => None,
             })
             .collect::<std::collections::HashSet<_>>();
@@ -1271,15 +1200,7 @@ impl ExtensionRunner {
         };
         for entry in resolved {
             let prepared = match entry {
-                ResolvedSourceEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                } => PreparedSourceEntry::Retain {
-                    id,
-                    key,
-                    fingerprint,
-                },
+                ResolvedSourceEntry::Retain(source) => PreparedSourceEntry::Retain(source),
                 ResolvedSourceEntry::Start(candidate) => match self
                     .start_source_candidate(*candidate, startup_working_dir)
                     .await
@@ -1304,7 +1225,7 @@ impl ExtensionRunner {
                 .iter()
                 .filter_map(|entry| match entry {
                     PreparedSourceEntry::Start(prepared) => Some(&prepared.hosted),
-                    PreparedSourceEntry::Retain { .. } => None,
+                    PreparedSourceEntry::Retain(_) => None,
                 });
             let generation = self.registry.publication.lock().generation.wrapping_add(1);
             prepared_generation.index =
@@ -1659,67 +1580,32 @@ impl ExtensionView {
         }
     }
 
-    /// 按 [`HookMode`] 分发单个 handler 调用。
-    ///
-    /// Blocking 记录诊断并返回 `Ok(Some(result))`;Advisory 记录诊断但仅告警吞错;
-    /// NonBlocking 派生扩展任务即发即弃。后两者返回 `Ok(None)`。
-    /// `names` 是 `(诊断记录的 hook 名, 派生任务与告警文案的 task 名)`——provider
-    /// 钩子两者不同(诊断按事件区分,任务沿用 "provider")。
-    async fn dispatch_hook_by_mode<H, F, Fut, R>(
+    pub(super) async fn run_workspace_discovery<T, Fut>(
         &self,
         extension_id: &str,
-        names: (&'static str, &'static str),
-        mode: HookMode,
-        handler: &Arc<H>,
-        invoke: F,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> Result<Option<R>, ExtensionError>
+        hook_name: &'static str,
+        working_dir: &str,
+        discover: impl FnOnce(ExtensionCallContext, std::path::PathBuf, u64) -> Fut,
+    ) -> Result<T, ExtensionError>
     where
-        H: ?Sized + Send + Sync + 'static,
-        F: FnOnce(Arc<H>) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<R, ExtensionError>> + Send + 'static,
-        R: Send + 'static,
+        Fut: std::future::Future<Output = Result<T, ExtensionError>>,
     {
-        let (hook_name, task_name) = names;
-        match mode {
-            HookMode::Blocking => self
-                .run_recorded_hook(
-                    extension_id,
-                    hook_name,
-                    cancellation,
-                    invoke(Arc::clone(handler)),
-                )
-                .await
-                .map(Some),
-            HookMode::Advisory => {
-                if let Err(e) = self
-                    .run_recorded_hook(
-                        extension_id,
-                        hook_name,
-                        cancellation,
-                        invoke(Arc::clone(handler)),
-                    )
-                    .await
-                {
-                    tracing::warn!(error = %e, "advisory {} handler failed", task_name);
-                }
-                Ok(None)
+        let working_dir = std::path::PathBuf::from(working_dir);
+        let call = self.make_registered_extension_call_context(
+            extension_id,
+            ExtensionCallContextInput {
+                working_dir: Some(working_dir.clone()),
+                ..ExtensionCallContextInput::unscoped(tokio_util::sync::CancellationToken::new())
             },
-            HookMode::NonBlocking => {
-                let view = self.clone();
-                let extension_id_owned = extension_id.to_owned();
-                let future = invoke(Arc::clone(handler));
-                self.spawn_extension_task(extension_id, task_name, async move {
-                    if let Err(e) = view
-                        .run_recorded_hook(&extension_id_owned, hook_name, cancellation, future)
-                        .await
-                    {
-                        tracing::warn!(error = %e, "non-blocking {} handler failed", task_name);
-                    }
-                });
-                Ok(None)
-            },
-        }
+        )?;
+        let cancellation = call.cancellation().clone();
+        self.run_recorded_hook(
+            extension_id,
+            hook_name,
+            cancellation,
+            discover(call, working_dir, self.generation()),
+        )
+        .await
     }
 
     fn make_hook_call_context(
@@ -1770,6 +1656,12 @@ impl ExtensionView {
             .await
     }
 
+    /// 按 [`HookMode`] 分发单个 handler 调用。
+    ///
+    /// Blocking 记录诊断并返回 `Ok(Some(result))`;Advisory 记录诊断但仅告警吞错;
+    /// NonBlocking 派生扩展任务即发即弃。后两者返回 `Ok(None)`。
+    /// `names` 是 `(诊断记录的 hook 名, 派生任务与告警文案的 task 名)`——provider
+    /// 钩子两者不同(诊断按事件区分,任务沿用 "provider")。
     async fn invoke_by_mode<H, F, Fut, R>(
         &self,
         extension_id: &str,
@@ -1786,15 +1678,47 @@ impl ExtensionView {
         R: Send + 'static,
     {
         let (call, cancellation) = self.make_hook_call_context(extension_id, call_ctx)?;
-        self.dispatch_hook_by_mode(
-            extension_id,
-            names,
-            mode,
-            handler,
-            invoke(call),
-            cancellation,
-        )
-        .await
+        let invoke = invoke(call);
+        let (hook_name, task_name) = names;
+        match mode {
+            HookMode::Blocking => self
+                .run_recorded_hook(
+                    extension_id,
+                    hook_name,
+                    cancellation,
+                    invoke(Arc::clone(handler)),
+                )
+                .await
+                .map(Some),
+            HookMode::Advisory => {
+                if let Err(e) = self
+                    .run_recorded_hook(
+                        extension_id,
+                        hook_name,
+                        cancellation,
+                        invoke(Arc::clone(handler)),
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "advisory {} handler failed", task_name);
+                }
+                Ok(None)
+            },
+            HookMode::NonBlocking => {
+                let view = self.clone();
+                let extension_id_owned = extension_id.to_owned();
+                let future = invoke(Arc::clone(handler));
+                self.spawn_extension_task(extension_id, task_name, async move {
+                    if let Err(e) = view
+                        .run_recorded_hook(&extension_id_owned, hook_name, cancellation, future)
+                        .await
+                    {
+                        tracing::warn!(error = %e, "non-blocking {} handler failed", task_name);
+                    }
+                });
+                Ok(None)
+            },
+        }
     }
 
     async fn run_before_provider_request_chain(

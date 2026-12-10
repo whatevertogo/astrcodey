@@ -1064,7 +1064,7 @@ pub struct ToolHostServices {
 /// 按职责拆分为子结构，工具只依赖自己需要的那一组。`Default::default()`
 /// 产生全部为 `None` 的空集；生产环境由 agent loop 在构建
 /// [`ToolExecutionContext`] 时按需填充。
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolCapabilities {
     pub models: ToolModelAccess,
     pub paths: ToolSessionPaths,
@@ -1225,18 +1225,6 @@ impl std::fmt::Debug for ToolExecutionContext {
             .field("capabilities", &self.capabilities)
             .field("resource_lease", &self.resource_lease)
             .field("cancelled", &self.cancellation.is_cancelled())
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for ToolCapabilities {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolCapabilities")
-            .field("models", &self.models)
-            .field("paths", &self.paths)
-            .field("session", &self.session)
-            .field("files", &self.files)
-            .field("host", &self.host)
             .finish()
     }
 }

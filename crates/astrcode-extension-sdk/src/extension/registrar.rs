@@ -17,9 +17,9 @@ use super::{
     WorkbenchViewSurface,
     registration_validation::{
         canonical_registration_name, canonicalize_command_name,
-        extension_http_route_patterns_conflict, has_duplicate_registration_name,
-        lifecycle_event_allows_blocking, normalize_custom_event_subscription,
-        validate_custom_event_subscription, validate_extension_http_route,
+        extension_http_route_patterns_conflict, lifecycle_event_allows_blocking,
+        normalize_custom_event_subscription, validate_custom_event_subscription,
+        validate_extension_http_route,
     },
     validate_workbench_asset, validate_workbench_view,
 };
@@ -628,13 +628,12 @@ impl ExtensionRegistrations {
                     "tool name cannot be empty",
                 ));
             }
-            if has_duplicate_registration_name(tool_names.iter().copied(), name) {
+            if !tool_names.insert(name) {
                 return Err(invalid_registration(
                     extension_id,
                     format!("duplicate tool `{name}`"),
                 ));
             }
-            tool_names.insert(name);
         }
         let mut command_names = HashSet::new();
         for (command, handler) in &mut self.commands {
@@ -652,13 +651,12 @@ impl ExtensionRegistrations {
                 ));
             }
             let name = command.name.as_str();
-            if has_duplicate_registration_name(command_names.iter().copied(), name) {
+            if !command_names.insert(name) {
                 return Err(invalid_registration(
                     extension_id,
                     format!("duplicate command `{name}`"),
                 ));
             }
-            command_names.insert(name);
         }
         for binding in &self.keybindings {
             if binding.key.trim().is_empty() {
@@ -683,15 +681,12 @@ impl ExtensionRegistrations {
         let mut event_types = HashSet::new();
         for event in &self.custom_event_declarations {
             let event_type = event.event_type.as_str();
-            if event_type.is_empty()
-                || has_duplicate_registration_name(event_types.iter().copied(), event_type)
-            {
+            if event_type.is_empty() || !event_types.insert(event_type) {
                 return Err(invalid_registration(
                     extension_id,
                     format!("invalid or duplicate custom event `{event_type}`"),
                 ));
             }
-            event_types.insert(event_type);
             if event.schema_version == 0 {
                 return Err(invalid_registration(
                     extension_id,
@@ -715,7 +710,7 @@ impl ExtensionRegistrations {
                 return Err(invalid_registration(extension_id, reason));
             }
             let subscription_id = registration.subscription.id.as_str();
-            if has_duplicate_registration_name(subscription_ids.iter().copied(), subscription_id) {
+            if !subscription_ids.insert(subscription_id) {
                 return Err(invalid_registration(
                     extension_id,
                     format!(
@@ -723,7 +718,6 @@ impl ExtensionRegistrations {
                     ),
                 ));
             }
-            subscription_ids.insert(subscription_id);
         }
 
         for (index, registration) in self.http_routes.iter().enumerate() {
@@ -752,7 +746,7 @@ impl ExtensionRegistrations {
             view.normalize();
             validate_workbench_view(view)
                 .map_err(|reason| invalid_registration(extension_id, reason))?;
-            if has_duplicate_registration_name(workbench_ids.iter().copied(), view.id.as_str()) {
+            if !workbench_ids.insert(view.id.as_str()) {
                 return Err(invalid_registration(
                     extension_id,
                     format!("duplicate workbench view id `{}`", view.id),
@@ -767,7 +761,6 @@ impl ExtensionRegistrations {
                     ExtensionCapability::AuthenticatedHttp,
                 )?;
             }
-            workbench_ids.insert(view.id.as_str());
         }
 
         let mut asset_paths = HashSet::new();
@@ -775,13 +768,12 @@ impl ExtensionRegistrations {
             asset.normalize();
             validate_workbench_asset(asset)
                 .map_err(|reason| invalid_registration(extension_id, reason))?;
-            if has_duplicate_registration_name(asset_paths.iter().copied(), asset.path.as_str()) {
+            if !asset_paths.insert(asset.path.as_str()) {
                 return Err(invalid_registration(
                     extension_id,
                     format!("duplicate workbench asset path `{}`", asset.path),
                 ));
             }
-            asset_paths.insert(asset.path.as_str());
         }
 
         Ok(())

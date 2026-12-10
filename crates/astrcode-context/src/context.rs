@@ -230,6 +230,28 @@ impl ContextSnapshot {
         provider_visible_shared_messages(request)
     }
 
+    fn estimate_with_anchor<'a>(
+        &self,
+        model_context_window: usize,
+        trailing_for_anchor: impl FnOnce(&ContextTokenAnchor) -> Option<&'a [Arc<LlmMessage>]>,
+        full_estimate: impl FnOnce() -> usize,
+    ) -> usize {
+        let Some(anchor) = &self.input_token_anchor else {
+            return full_estimate();
+        };
+        if anchor.model_context_window != model_context_window {
+            return full_estimate();
+        }
+        let Some(trailing_messages) = trailing_for_anchor(anchor) else {
+            return full_estimate();
+        };
+        anchor
+            .context_tokens
+            .saturating_add(estimate_provider_message_tokens(
+                trailing_messages.iter().map(Arc::as_ref),
+            ))
+    }
+
     /// 估算由本 snapshot 直接组装的请求的输入 token，不物化请求 Vec。
     ///
     /// 与 [`Self::estimate_input_tokens`] 的锚点快路径等价：请求由 snapshot
@@ -241,29 +263,19 @@ impl ContextSnapshot {
         tools_tokens: usize,
         model_context_window: usize,
     ) -> usize {
-        let full_estimate = || {
-            estimate_provider_message_tokens(
-                self.system_messages
-                    .iter()
-                    .chain(self.messages.iter())
-                    .map(Arc::as_ref),
-            )
-            .saturating_add(tools_tokens)
-        };
-        let Some(anchor) = &self.input_token_anchor else {
-            return full_estimate();
-        };
-        if anchor.model_context_window != model_context_window {
-            return full_estimate();
-        }
-        let Some(trailing_messages) = self.messages.get(anchor.covered_message_count..) else {
-            return full_estimate();
-        };
-        anchor
-            .context_tokens
-            .saturating_add(estimate_provider_message_tokens(
-                trailing_messages.iter().map(|message| message.as_ref()),
-            ))
+        self.estimate_with_anchor(
+            model_context_window,
+            |anchor| self.messages.get(anchor.covered_message_count..),
+            || {
+                estimate_provider_message_tokens(
+                    self.system_messages
+                        .iter()
+                        .chain(self.messages.iter())
+                        .map(Arc::as_ref),
+                )
+                .saturating_add(tools_tokens)
+            },
+        )
     }
 
     /// 估算最终 provider 请求输入。优先复用最近 provider usage，仅估算新增尾部消息。
@@ -273,40 +285,27 @@ impl ContextSnapshot {
         tools_tokens: usize,
         model_context_window: usize,
     ) -> usize {
-        let full_estimate = || {
-            estimate_provider_message_tokens(
-                request_messages.iter().map(|message| message.as_ref()),
-            )
-            .saturating_add(tools_tokens)
-        };
-        let Some(anchor) = &self.input_token_anchor else {
-            return full_estimate();
-        };
-        if anchor.model_context_window != model_context_window {
-            return full_estimate();
-        }
-        let system_len = self.system_messages.len();
-        let Some(covered_messages) = self.messages.get(..anchor.covered_message_count) else {
-            return full_estimate();
-        };
-        let prefix_len = system_len.saturating_add(covered_messages.len());
-        let Some(request_prefix) = request_messages.get(..prefix_len) else {
-            return full_estimate();
-        };
-        // `LlmMessage` 仅实现 `PartialEq`（不含 `Eq`），std 的 `Arc::eq` 不会走指针快路径；
-        // 显式用 `Arc::ptr_eq` 短路避免每次都深比较整段历史 JSON。
-        if !shared_messages_eq(&request_prefix[..system_len], &self.system_messages)
-            || !shared_messages_eq(&request_prefix[system_len..], covered_messages)
-        {
-            return full_estimate();
-        }
-        let trailing_messages = &request_messages[prefix_len..];
-
-        anchor
-            .context_tokens
-            .saturating_add(estimate_provider_message_tokens(
-                trailing_messages.iter().map(|message| message.as_ref()),
-            ))
+        self.estimate_with_anchor(
+            model_context_window,
+            |anchor| {
+                let system_len = self.system_messages.len();
+                let covered_messages = self.messages.get(..anchor.covered_message_count)?;
+                let prefix_len = system_len.saturating_add(covered_messages.len());
+                let request_prefix = request_messages.get(..prefix_len)?;
+                // `LlmMessage` 仅实现 `PartialEq`（不含 `Eq`），std 的 `Arc::eq` 不会走指针快路径；
+                // 显式用 `Arc::ptr_eq` 短路避免每次都深比较整段历史 JSON。
+                if !shared_messages_eq(&request_prefix[..system_len], &self.system_messages)
+                    || !shared_messages_eq(&request_prefix[system_len..], covered_messages)
+                {
+                    return None;
+                }
+                Some(&request_messages[prefix_len..])
+            },
+            || {
+                estimate_provider_message_tokens(request_messages.iter().map(Arc::as_ref))
+                    .saturating_add(tools_tokens)
+            },
+        )
     }
 }
 

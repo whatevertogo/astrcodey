@@ -123,36 +123,26 @@ impl ExtensionHost {
         self.inner
             .scope
             .preflight_context(HostContextRequirement::Session, "session_state")?;
-        let available = [
-            HostOperation::SessionStateRead,
-            HostOperation::SessionStateWrite,
-        ]
-        .into_iter()
-        .any(|operation| self.inner.scope.is_operation_available(operation));
-        if !available {
-            return Err(HostError::new(
-                WireErrorCode::BackendUnavailable,
-                "session_state host domain is unavailable",
-            ));
-        }
+        self.inner.scope.preflight_any_operation(
+            &[
+                HostOperation::SessionStateRead,
+                HostOperation::SessionStateWrite,
+            ],
+            "session_state",
+        )?;
         Ok(SessionStateClient::new(self.clone()))
     }
 
     pub fn storage(&self) -> Result<StorageClient, HostError> {
-        let available = [
-            HostOperation::StorageGet,
-            HostOperation::StorageSet,
-            HostOperation::StorageDelete,
-            HostOperation::StorageList,
-        ]
-        .into_iter()
-        .any(|operation| self.inner.scope.is_operation_available(operation));
-        if !available {
-            return Err(HostError::new(
-                WireErrorCode::BackendUnavailable,
-                "storage host domain is unavailable",
-            ));
-        }
+        self.inner.scope.preflight_any_operation(
+            &[
+                HostOperation::StorageGet,
+                HostOperation::StorageSet,
+                HostOperation::StorageDelete,
+                HostOperation::StorageList,
+            ],
+            "storage",
+        )?;
         Ok(StorageClient::new(self.clone()))
     }
 
@@ -402,17 +392,33 @@ pub mod internal {
             self.available[operation as usize]
         }
 
+        pub(super) fn preflight_any_operation(
+            &self,
+            operations: &[HostOperation],
+            target: &str,
+        ) -> Result<(), HostError> {
+            if operations
+                .iter()
+                .any(|operation| self.is_operation_available(*operation))
+            {
+                Ok(())
+            } else {
+                Err(HostError::new(
+                    WireErrorCode::BackendUnavailable,
+                    format!("{target} host domain is unavailable"),
+                ))
+            }
+        }
+
         pub(super) fn preflight_any_capability(
             &self,
             capabilities: &[ExtensionCapability],
             target: &str,
         ) -> Result<(), HostError> {
-            let granted = capabilities
+            if !capabilities
                 .iter()
-                .copied()
-                .filter(|capability| self.granted.contains(capability))
-                .collect::<Vec<_>>();
-            if granted.is_empty() {
+                .any(|capability| self.is_granted(*capability))
+            {
                 let required = capabilities
                     .iter()
                     .map(|capability| capability.as_str())
@@ -424,9 +430,9 @@ pub mod internal {
                 ));
             }
             let available = HOST_OPERATION_SPECS.iter().any(|spec| {
-                spec.required
-                    .is_some_and(|required| granted.contains(&required))
-                    && self.available[spec.operation as usize]
+                spec.required.is_some_and(|required| {
+                    capabilities.contains(&required) && self.is_granted(required)
+                }) && self.available[spec.operation as usize]
             });
             if available {
                 Ok(())

@@ -46,48 +46,48 @@ fn is_required_only_root_union(union: &Value) -> bool {
     })
 }
 
-pub(super) fn prepare_anthropic_tools(tools: &mut [ToolDefinition]) -> Result<(), LlmError> {
-    prepare_anthropic_tools_split(tools, &mut [])
+pub(super) fn prepare_anthropic_tools(
+    tools: &[ToolDefinition],
+) -> Result<Vec<ToolDefinition>, LlmError> {
+    let (prepared, _) = prepare_anthropic_tools_split(tools, &[])?;
+    Ok(prepared)
 }
 
 pub(super) fn prepare_anthropic_tools_split(
-    tools: &mut [ToolDefinition],
-    deferred_tools: &mut [ToolDefinition],
-) -> Result<(), LlmError> {
+    tools: &[ToolDefinition],
+    deferred_tools: &[ToolDefinition],
+) -> Result<(Vec<ToolDefinition>, Vec<ToolDefinition>), LlmError> {
     let mut candidates = tools
         .iter()
         .enumerate()
         .filter(|(_, tool)| tool.strict)
-        .map(|(index, tool)| (false, index, tool))
+        .map(|(index, tool)| (false, index, tool_origin_priority(tool.origin)))
         .chain(
             deferred_tools
                 .iter()
                 .enumerate()
                 .filter(|(_, tool)| tool.strict)
-                .map(|(index, tool)| (true, index, tool)),
+                .map(|(index, tool)| (true, index, tool_origin_priority(tool.origin))),
         )
-        .map(|(is_deferred, index, tool)| {
-            let mut candidate = tool.clone();
-            compile_anthropic_schema(
-                &mut candidate.parameters,
-                candidate.origin == ToolOrigin::Bundled,
-            );
-            (is_deferred, index, candidate)
-        })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|(is_deferred, index, tool)| {
-        (*is_deferred, tool_origin_priority(tool.origin), *index)
-    });
+    candidates.sort_by_key(|&(is_deferred, index, priority)| (is_deferred, priority, index));
 
+    let mut out_tools: Vec<Option<ToolDefinition>> = vec![None; tools.len()];
+    let mut out_deferred: Vec<Option<ToolDefinition>> = vec![None; deferred_tools.len()];
     let mut accepted_count = 0usize;
     let mut accepted_stats = AnthropicSchemaStats::default();
     let mut downgraded = Vec::new();
-    for (is_deferred, index, mut candidate) in candidates {
-        let target_slot = if is_deferred {
-            &mut deferred_tools[index]
+    for (is_deferred, index, _) in candidates {
+        let (source, target_slot) = if is_deferred {
+            (&deferred_tools[index], &mut out_deferred[index])
         } else {
-            &mut tools[index]
+            (&tools[index], &mut out_tools[index])
         };
+        let mut candidate = source.clone();
+        compile_anthropic_schema(
+            &mut candidate.parameters,
+            candidate.origin == ToolOrigin::Bundled,
+        );
         let mut candidate_stats = collect_anthropic_schema_stats_single(&candidate)?;
         if accepted_count < ANTHROPIC_MAX_STRICT_TOOLS {
             let combined_optional = accepted_stats
@@ -98,6 +98,7 @@ pub(super) fn prepare_anthropic_tools_split(
                 .saturating_add(candidate_stats.union_parameters);
             let optional_overflow =
                 combined_optional.saturating_sub(ANTHROPIC_MAX_OPTIONAL_PARAMETERS);
+            let mut revalidated_ok = true;
             if optional_overflow > 0 {
                 let promoted_unions =
                     promote_optional_parameters(&mut candidate.parameters, optional_overflow, true);
@@ -109,33 +110,35 @@ pub(super) fn prepare_anthropic_tools_split(
                     false,
                 );
                 if promoted_unions > 0 || promoted_others > 0 {
-                    let Ok(revalidated) = collect_anthropic_schema_stats_single(&candidate) else {
-                        target_slot.strict = false;
-                        downgraded.push(target_slot.name.clone());
-                        continue;
-                    };
-                    candidate_stats = revalidated;
+                    match collect_anthropic_schema_stats_single(&candidate) {
+                        Ok(revalidated) => candidate_stats = revalidated,
+                        Err(_) => revalidated_ok = false,
+                    }
                 }
             }
 
-            let next_optional = accepted_stats
-                .optional_parameters
-                .saturating_add(candidate_stats.optional_parameters);
-            let next_union = accepted_stats
-                .union_parameters
-                .saturating_add(candidate_stats.union_parameters);
-            if next_optional <= ANTHROPIC_MAX_OPTIONAL_PARAMETERS
-                && next_union <= ANTHROPIC_MAX_UNION_PARAMETERS
-            {
-                *target_slot = candidate;
-                accepted_count += 1;
-                accepted_stats.optional_parameters = next_optional;
-                accepted_stats.union_parameters = next_union;
-                continue;
+            if revalidated_ok {
+                let next_optional = accepted_stats
+                    .optional_parameters
+                    .saturating_add(candidate_stats.optional_parameters);
+                let next_union = accepted_stats
+                    .union_parameters
+                    .saturating_add(candidate_stats.union_parameters);
+                if next_optional <= ANTHROPIC_MAX_OPTIONAL_PARAMETERS
+                    && next_union <= ANTHROPIC_MAX_UNION_PARAMETERS
+                {
+                    *target_slot = Some(candidate);
+                    accepted_count += 1;
+                    accepted_stats.optional_parameters = next_optional;
+                    accepted_stats.union_parameters = next_union;
+                    continue;
+                }
             }
         }
-        target_slot.strict = false;
-        downgraded.push(target_slot.name.clone());
+        let mut fallback = source.clone();
+        fallback.strict = false;
+        *target_slot = Some(fallback);
+        downgraded.push(source.name.clone());
     }
 
     if !downgraded.is_empty() {
@@ -145,7 +148,17 @@ pub(super) fn prepare_anthropic_tools_split(
              provider-side strict mode"
         );
     }
-    Ok(())
+    let prepared_tools = out_tools
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| slot.unwrap_or_else(|| tools[index].clone()))
+        .collect();
+    let prepared_deferred = out_deferred
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| slot.unwrap_or_else(|| deferred_tools[index].clone()))
+        .collect();
+    Ok((prepared_tools, prepared_deferred))
 }
 
 fn promote_optional_parameters(
@@ -249,7 +262,7 @@ fn compile_openai_schema(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else {
         return;
     };
-    // `required` 类型损坏时保留原值，由 validate_strict_tools 以类型化错误拒绝。
+    // `required` 类型损坏时保留原值，由 validate_openai_tool 以类型化错误拒绝。
     if object
         .get("required")
         .is_some_and(|value| !value.is_array())

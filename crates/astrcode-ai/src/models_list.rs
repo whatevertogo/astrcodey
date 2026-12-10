@@ -3,7 +3,10 @@
 //! 复⽤ [`crate::common`] 的连接、鉴权头构建和 HTTP 状态码分类逻辑，
 //! 为配置工作台拉取 OpenAI 兼容与 Anthropic 上游可用模型列表。
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    time::Duration,
+};
 
 use astrcode_core::{
     config::ProviderWireFormat,
@@ -141,20 +144,18 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
         return Vec::new();
     };
 
-    let mut deduped = BTreeMap::<String, RemoteModelInfo>::new();
+    let mut deduped = BTreeMap::<&str, RemoteModelInfo>::new();
     for item in items {
         if let Some(id_only) = item.as_str() {
             let trimmed = id_only.trim();
             if !trimmed.is_empty() {
-                deduped
-                    .entry(trimmed.to_string())
-                    .or_insert_with(|| RemoteModelInfo {
-                        id: trimmed.to_string(),
-                        display_name: None,
-                        owned_by: None,
-                        context_limit: None,
-                        max_tokens: None,
-                    });
+                deduped.entry(trimmed).or_insert_with(|| RemoteModelInfo {
+                    id: trimmed.to_string(),
+                    display_name: None,
+                    owned_by: None,
+                    context_limit: None,
+                    max_tokens: None,
+                });
             }
             continue;
         }
@@ -177,6 +178,10 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
             continue;
         }
 
+        let Entry::Vacant(slot) = deduped.entry(normalized_id) else {
+            continue;
+        };
+
         let display_name = obj
             .get("display_name")
             .or_else(|| obj.get("displayName"))
@@ -195,15 +200,13 @@ fn parse_models_payload(value: &serde_json::Value) -> Vec<RemoteModelInfo> {
         let context_limit = extract_context_limit(obj);
         let max_tokens = extract_max_output_tokens(obj);
 
-        deduped
-            .entry(normalized_id.to_string())
-            .or_insert_with(|| RemoteModelInfo {
-                id: normalized_id.to_string(),
-                display_name,
-                owned_by,
-                context_limit,
-                max_tokens,
-            });
+        slot.insert(RemoteModelInfo {
+            id: normalized_id.to_string(),
+            display_name,
+            owned_by,
+            context_limit,
+            max_tokens,
+        });
     }
 
     deduped.into_values().collect()

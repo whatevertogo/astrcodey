@@ -42,16 +42,10 @@ impl ExtensionPublicationLease {
     }
 
     async fn wait_until_unpublished(&self, timeout: std::time::Duration) -> Result<(), usize> {
-        let wait = async {
-            loop {
-                let released = self.released.notified();
-                if self.published_indexes.load(Ordering::Acquire) == 0 {
-                    return;
-                }
-                released.await;
-            }
-        };
-        if tokio::time::timeout(timeout, wait).await.is_ok() {
+        if tokio::time::timeout(timeout, self.wait_until_fully_unpublished())
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
         let published_indexes = self.published_indexes.load(Ordering::Acquire);

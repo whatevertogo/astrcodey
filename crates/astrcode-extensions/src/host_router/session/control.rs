@@ -23,9 +23,9 @@ use astrcode_extension_sdk::{
 };
 
 use super::{
-    create_session_output, map_configure_model_target, map_tool_selection, phase_output,
-    reject_wait_for_result_on_peer_thread, required_session_ops, required_session_ops_arc,
-    session_state_output, submit_turn_output,
+    configure_model_output, create_session_output, map_configure_model_target, map_tool_selection,
+    phase_output, reject_wait_for_result_on_peer_thread, required_session_ops,
+    required_session_ops_arc, session_state_output, submit_turn_output,
 };
 use crate::host_router::{InvokeContext, acknowledgement, wire_payload};
 
@@ -88,12 +88,7 @@ pub(super) async fn configure_session_model(
             ops.configure_session_model(access.as_access(), target)
                 .await
         },
-        |(selection, is_override)| HostConfigureSessionModelOutput {
-            profile_name: selection.profile_name,
-            model_id: selection.model,
-            provider_kind: selection.provider_kind,
-            is_override,
-        },
+        configure_model_output,
     )
     .await
 }

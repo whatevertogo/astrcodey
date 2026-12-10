@@ -40,8 +40,15 @@ pub(super) fn canonicalize_workspace_path(
         .map_err(map_workspace_path_error)
 }
 
-/// 校验绝对路径的组件：只拒绝父目录穿越；RootDir/Prefix 是绝对路径的固有组件，放行。
-pub(super) fn validate_absolute_path_components(absolute: &Path) -> Result<(), ErrorPayload> {
+/// 校验绝对路径：拒绝 NUL 字节与父目录穿越；RootDir/Prefix 是绝对路径的固有组件，放行。
+pub(super) fn validate_absolute_path(path: &str) -> Result<&Path, ErrorPayload> {
+    if path.contains('\0') {
+        return Err(ErrorPayload::new(
+            WireErrorCode::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    let absolute = Path::new(path);
     for component in absolute.components() {
         if matches!(component, Component::ParentDir) {
             return Err(ErrorPayload::new(
@@ -50,7 +57,7 @@ pub(super) fn validate_absolute_path_components(absolute: &Path) -> Result<(), E
             ));
         }
     }
-    Ok(())
+    Ok(absolute)
 }
 
 /// 解析宿主文件工具的路径：绝对路径由作者显式命名，按文件系统原样解析（无工作区约束）；
@@ -59,16 +66,10 @@ pub(super) fn canonicalize_host_path(
     root: impl AsRef<Path>,
     path: &str,
 ) -> Result<PathBuf, ErrorPayload> {
-    if path.contains('\0') {
-        return Err(ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            "path contains NUL",
-        ));
-    }
-    let absolute = Path::new(path);
-    if absolute.is_absolute() {
-        validate_absolute_path_components(absolute)?;
-        return absolute.canonicalize().map_err(io_error);
+    if Path::new(path).is_absolute() {
+        return validate_absolute_path(path)?
+            .canonicalize()
+            .map_err(io_error);
     }
     canonicalize_workspace_path(root, path)
 }

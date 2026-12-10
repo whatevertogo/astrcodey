@@ -10,7 +10,10 @@
 
 use std::{borrow::Borrow, future::Future};
 
-use astrcode_core::llm::{LlmContent, LlmError, LlmMessage, LlmRole};
+use astrcode_core::{
+    llm::{LlmContent, LlmError, LlmMessage, LlmRole},
+    types::inline_preview,
+};
 
 use crate::ContextSettings;
 
@@ -537,7 +540,10 @@ fn summarize_prefix(messages: &[LlmMessage]) -> String {
     {
         let text = visible_message_text(first_user);
         if !text.trim().is_empty() {
-            lines.push(format!("   - {}", summary_line(&text)));
+            lines.push(format!(
+                "   - {}",
+                inline_preview(&text, MAX_SUMMARY_LINE_CHARS)
+            ));
         }
     }
 
@@ -547,7 +553,7 @@ fn summarize_prefix(messages: &[LlmMessage]) -> String {
         if text.trim().is_empty() {
             continue;
         }
-        let text = summary_line(&text);
+        let text = inline_preview(&text, MAX_SUMMARY_LINE_CHARS);
         if message.role == LlmRole::User {
             lines.push(format!("   - {text}"));
         } else {
@@ -567,15 +573,6 @@ fn summarize_prefix(messages: &[LlmMessage]) -> String {
     ]);
 
     lines.join("\n")
-}
-
-fn summary_line(text: &str) -> String {
-    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((byte_index, _)) = line.char_indices().nth(MAX_SUMMARY_LINE_CHARS) {
-        line.truncate(byte_index);
-        line.push('…');
-    }
-    line
 }
 
 #[cfg(test)]

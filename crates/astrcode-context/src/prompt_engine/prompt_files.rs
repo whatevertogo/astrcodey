@@ -86,8 +86,7 @@ pub fn discover_nested_rule_files(
     }
 
     let mut current = canonical_root.clone();
-    let mut seen_paths = HashSet::new();
-    let mut seen_contents = HashSet::new();
+    let mut deduper = RuleFileDeduper::default();
     let mut discovered = Vec::new();
 
     for component in rel_dir.components() {
@@ -95,18 +94,10 @@ pub fn discover_nested_rule_files(
         let Some(candidate) = find_rule_file_in_dir(&current) else {
             continue;
         };
-        let canonical_file = fs::canonicalize(&candidate).unwrap_or(candidate);
-        if !seen_paths.insert(canonical_file.clone()) {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&canonical_file) else {
+        let Some((canonical_file, raw)) = deduper.read_unique(&candidate) else {
             continue;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || !seen_contents.insert(trimmed.to_owned()) {
-            continue;
-        }
-        let content = utf8_prefix(trimmed, MAX_NESTED_RULE_FILE_BYTES).to_owned();
+        let content = utf8_prefix(raw.trim(), MAX_NESTED_RULE_FILE_BYTES).to_owned();
         let display_path = canonical_file
             .strip_prefix(&canonical_root)
             .unwrap_or(&canonical_file)
@@ -119,6 +110,27 @@ pub fn discover_nested_rule_files(
         });
     }
     discovered
+}
+
+#[derive(Default)]
+struct RuleFileDeduper {
+    seen_paths: HashSet<PathBuf>,
+    seen_contents: HashSet<String>,
+}
+
+impl RuleFileDeduper {
+    fn read_unique(&mut self, candidate: &Path) -> Option<(PathBuf, String)> {
+        let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        if !self.seen_paths.insert(canonical.clone()) {
+            return None;
+        }
+        let raw = fs::read_to_string(&canonical).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !self.seen_contents.insert(trimmed.to_owned()) {
+            return None;
+        }
+        Some((canonical, raw))
+    }
 }
 
 fn find_rule_file_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -163,23 +175,14 @@ fn load_project_rules(working_dir: &Path) -> (Option<String>, Vec<PathBuf>) {
         return (None, Vec::new());
     }
 
-    let mut seen_paths = HashSet::new();
-    let mut seen_contents = HashSet::new();
+    let mut deduper = RuleFileDeduper::default();
     let mut loaded_paths = Vec::new();
     let mut sections = Vec::new();
 
     for path in files {
-        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen_paths.insert(canonical.clone()) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&canonical) else {
+        let Some((canonical, text)) = deduper.read_unique(&path) else {
             continue;
         };
-        let trimmed = text.trim();
-        if trimmed.is_empty() || !seen_contents.insert(trimmed.to_owned()) {
-            continue;
-        }
         loaded_paths.push(canonical);
         sections.push((path, text));
     }

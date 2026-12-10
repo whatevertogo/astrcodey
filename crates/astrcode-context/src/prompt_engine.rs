@@ -15,7 +15,7 @@
 //! 采集最新 prompt 并冻结，避免对话中途重写 token 0 击穿 KV cache；fork 继承的 prompt
 //! 则始终保持创建时文本不变。
 
-use std::{borrow::Cow, collections::HashMap, path::PathBuf};
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _, path::PathBuf};
 
 use astrcode_core::tool::{ToolDefinition, ToolPromptMetadata};
 
@@ -259,7 +259,7 @@ fn section_body<'a>(
                 .map(str::trim)
                 .filter(|date| !date.is_empty())
             {
-                body.push_str(&format!("\nDate: {date}"));
+                let _ = write!(&mut body, "\nDate: {date}");
             }
             if input.gh_cli_available {
                 body.push_str("\nGitHub CLI (gh): available");
@@ -272,12 +272,12 @@ fn section_body<'a>(
                     .filter(|branch| !branch.is_empty())
                 {
                     let status = if git.is_dirty { "dirty" } else { "clean" };
-                    body.push_str(&format!("\nGit branch: {branch} ({status})"));
+                    let _ = write!(&mut body, "\nGit branch: {branch} ({status})");
                 }
                 if !git.recent_commits.is_empty() {
                     body.push_str("\nRecent commits:");
                     for commit in &git.recent_commits {
-                        body.push_str(&format!("\n- {commit}"));
+                        let _ = write!(&mut body, "\n- {commit}");
                     }
                 }
             }

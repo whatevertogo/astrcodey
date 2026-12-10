@@ -5,11 +5,8 @@ use std::collections::{HashMap, HashSet};
 use astrcode_core::{llm::LlmError, tool::ToolDefinition, types::serialized_json_char_len};
 use serde_json::{Map, Value};
 
-use super::{
-    StrictToolProvider,
-    traverse::{
-        PathPart, SchemaPath, is_object_schema_object, is_union_schema, visit_child_schemas,
-    },
+use super::traverse::{
+    PathPart, SchemaPath, is_object_schema_object, is_union_schema, visit_child_schemas,
 };
 
 const OPENAI_MAX_OBJECT_PROPERTIES: usize = 5_000;
@@ -22,28 +19,7 @@ pub(super) const ANTHROPIC_MAX_STRICT_TOOLS: usize = 20;
 pub(super) const ANTHROPIC_MAX_OPTIONAL_PARAMETERS: usize = 24;
 pub(super) const ANTHROPIC_MAX_UNION_PARAMETERS: usize = 16;
 
-pub(super) fn validate_strict_tools(
-    tools: &[ToolDefinition],
-    supports_strict_tool_use: bool,
-    provider: StrictToolProvider,
-) -> Result<(), LlmError> {
-    if !supports_strict_tool_use {
-        return Ok(());
-    }
-
-    let strict_tools: Vec<_> = tools.iter().filter(|tool| tool.strict).collect();
-    match provider {
-        StrictToolProvider::OpenAi => {
-            for tool in strict_tools {
-                validate_openai_tool(tool)?;
-            }
-        },
-        StrictToolProvider::Anthropic => validate_anthropic_tools(&strict_tools)?,
-    }
-    Ok(())
-}
-
-fn validate_openai_tool(tool: &ToolDefinition) -> Result<(), LlmError> {
+pub(super) fn validate_openai_tool(tool: &ToolDefinition) -> Result<(), LlmError> {
     if !is_tool_parameters_object(&tool.parameters) {
         return Err(schema_error_at(
             tool,
@@ -223,7 +199,7 @@ fn validate_openai_schema<'a>(
             &[PathPart::Key("const")],
         )?;
     }
-    validate_node_local_ref(tool, root, object, path, "OpenAI")?;
+    let _ = validate_node_local_ref(tool, root, object, path, "OpenAI")?;
 
     visit_child_schemas(object, path, |child, child_path| {
         validate_openai_schema(tool, root, child, child_path, object_depth, stats)
@@ -263,54 +239,6 @@ fn schema_literal_chars(value: &Value) -> usize {
 pub(super) struct AnthropicSchemaStats {
     pub(super) optional_parameters: usize,
     pub(super) union_parameters: usize,
-}
-
-fn validate_anthropic_tools(strict_tools: &[&ToolDefinition]) -> Result<(), LlmError> {
-    if strict_tools.len() > ANTHROPIC_MAX_STRICT_TOOLS {
-        let tool = strict_tools[ANTHROPIC_MAX_STRICT_TOOLS];
-        return Err(schema_error_at(
-            tool,
-            "$",
-            &format!(
-                "Anthropic allows at most {ANTHROPIC_MAX_STRICT_TOOLS} strict tools per request"
-            ),
-        ));
-    }
-
-    let mut stats = AnthropicSchemaStats::default();
-    for tool in strict_tools {
-        let single = collect_anthropic_schema_stats_single(tool)?;
-        stats.optional_parameters = stats
-            .optional_parameters
-            .saturating_add(single.optional_parameters);
-        stats.union_parameters = stats
-            .union_parameters
-            .saturating_add(single.union_parameters);
-    }
-    let Some(tool) = strict_tools.last() else {
-        return Ok(());
-    };
-    if stats.optional_parameters > ANTHROPIC_MAX_OPTIONAL_PARAMETERS {
-        return Err(schema_error_at(
-            tool,
-            "$",
-            &format!(
-                "Anthropic allows at most {ANTHROPIC_MAX_OPTIONAL_PARAMETERS} optional parameters \
-                 across strict tools"
-            ),
-        ));
-    }
-    if stats.union_parameters > ANTHROPIC_MAX_UNION_PARAMETERS {
-        return Err(schema_error_at(
-            tool,
-            "$",
-            &format!(
-                "Anthropic allows at most {ANTHROPIC_MAX_UNION_PARAMETERS} union parameters \
-                 across strict tools"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 const ANTHROPIC_FORBIDDEN_KEYWORDS: &[&str] = &[
@@ -353,14 +281,18 @@ pub(super) fn collect_anthropic_schema_stats_single(
         ));
     }
     let mut path = SchemaPath::new("$");
+    let mut has_ref = false;
     validate_anthropic_schema(
         tool,
         &tool.parameters,
         &tool.parameters,
         &mut path,
         &mut stats,
+        &mut has_ref,
     )?;
-    detect_recursive_refs(tool, &tool.parameters)?;
+    if has_ref {
+        detect_recursive_refs(tool, &tool.parameters)?;
+    }
     Ok(stats)
 }
 
@@ -370,6 +302,7 @@ fn validate_anthropic_schema<'a>(
     schema: &'a Value,
     path: &mut SchemaPath<'a>,
     stats: &mut AnthropicSchemaStats,
+    has_ref: &mut bool,
 ) -> Result<(), LlmError> {
     let Some(object) = schema.as_object() else {
         return Err(schema_error(
@@ -443,10 +376,12 @@ fn validate_anthropic_schema<'a>(
             "Anthropic strict tool schemas do not support `allOf` combined with `$ref`",
         ));
     }
-    validate_node_local_ref(tool, root, object, path, "Anthropic")?;
+    if validate_node_local_ref(tool, root, object, path, "Anthropic")? {
+        *has_ref = true;
+    }
 
     visit_child_schemas(object, path, |child, child_path| {
-        validate_anthropic_schema(tool, root, child, child_path, stats)
+        validate_anthropic_schema(tool, root, child, child_path, stats, has_ref)
     })
 }
 
@@ -654,9 +589,9 @@ fn validate_node_local_ref(
     object: &Map<String, Value>,
     path: &SchemaPath<'_>,
     provider_name: &str,
-) -> Result<(), LlmError> {
+) -> Result<bool, LlmError> {
     let Some(reference) = object.get("$ref") else {
-        return Ok(());
+        return Ok(false);
     };
     let reference = reference.as_str().ok_or_else(|| {
         schema_error(
@@ -693,7 +628,7 @@ fn validate_node_local_ref(
             &format!("{provider_name} strict `$ref` targets must be schema objects"),
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn detect_recursive_refs(tool: &ToolDefinition, root: &Value) -> Result<(), LlmError> {
@@ -842,7 +777,10 @@ fn schema_error_at(tool: &ToolDefinition, path: &str, message: &str) -> LlmError
 mod tests {
     use serde_json::json;
 
-    use super::{super::tool, *};
+    use super::{
+        super::{StrictToolProvider, prepare_strict_tools, tool},
+        *,
+    };
 
     #[test]
     fn validates_diverse_provider_schema_rules() {
@@ -1115,7 +1053,12 @@ mod tests {
         ];
 
         for (provider, tool, expected_error) in cases {
-            let result = validate_strict_tools(&[tool], true, provider);
+            let result = match provider {
+                StrictToolProvider::OpenAi => validate_openai_tool(&tool),
+                StrictToolProvider::Anthropic => {
+                    collect_anthropic_schema_stats_single(&tool).map(|_| ())
+                },
+            };
             match expected_error {
                 Some(fragment) => assert!(
                     result
@@ -1212,7 +1155,7 @@ mod tests {
 
         for (tool, expected) in cases {
             assert!(
-                validate_strict_tools(&[tool], true, StrictToolProvider::OpenAi)
+                validate_openai_tool(&tool)
                     .expect_err("OpenAI complexity limit should be rejected")
                     .to_string()
                     .contains(expected)
@@ -1222,86 +1165,63 @@ mod tests {
 
     #[test]
     fn enforces_anthropic_request_aggregate_limits() {
-        let cases = [
-            (
-                (0..21)
-                    .map(|index| {
-                        tool(
-                            &format!("tool{index}"),
-                            json!({
-                                "type": "object",
-                                "additionalProperties": false,
-                                "properties": {}
-                            }),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                "at most 20 strict tools",
-            ),
-            (
-                vec![tool(
-                    "optional",
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": (0..25)
-                            .map(|index| (format!("p{index}"), json!({"type": "string"})))
-                            .collect::<Map<String, Value>>()
-                    }),
-                )],
-                "at most 24 optional parameters",
-            ),
-            (
-                vec![tool(
-                    "unions",
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": (0..17)
-                            .map(|index| (
-                                format!("p{index}"),
-                                json!({"type": ["string", "null"]})
-                            ))
-                            .collect::<Map<String, Value>>()
-                    }),
-                )],
-                "at most 16 union parameters",
-            ),
-            (
-                vec![tool(
-                    "referencedUnions",
-                    json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": (0..17)
-                            .map(|index| (
-                                format!("p{index}"),
-                                json!({"$ref": "#/$defs/maybeString"})
-                            ))
-                            .collect::<Map<String, Value>>(),
-                        "$defs": {
-                            "maybeString": {"type": ["string", "null"]}
-                        }
-                    }),
-                )],
-                "at most 16 union parameters",
-            ),
-        ];
+        let optional = tool(
+            "optional",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": (0..25)
+                    .map(|index| (format!("p{index}"), json!({"type": "string"})))
+                    .collect::<Map<String, Value>>()
+            }),
+        );
+        let optional_stats = collect_anthropic_schema_stats_single(&optional)
+            .expect("optional tool schema should be valid");
+        assert_eq!(optional_stats.optional_parameters, 25);
+        assert_eq!(optional_stats.union_parameters, 0);
 
-        for (tools, expected) in cases {
-            assert!(
-                validate_strict_tools(&tools, true, StrictToolProvider::Anthropic)
-                    .expect_err("aggregate limit should be rejected")
-                    .to_string()
-                    .contains(expected)
-            );
-        }
+        let unions = tool(
+            "unions",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": (0..17)
+                    .map(|index| (
+                        format!("p{index}"),
+                        json!({"type": ["string", "null"]})
+                    ))
+                    .collect::<Map<String, Value>>()
+            }),
+        );
+        let union_stats = collect_anthropic_schema_stats_single(&unions)
+            .expect("union tool schema should be valid");
+        assert_eq!(union_stats.union_parameters, 17);
+
+        let referenced_unions = tool(
+            "referencedUnions",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": (0..17)
+                    .map(|index| (
+                        format!("p{index}"),
+                        json!({"$ref": "#/$defs/maybeString"})
+                    ))
+                    .collect::<Map<String, Value>>(),
+                "$defs": {
+                    "maybeString": {"type": ["string", "null"]}
+                }
+            }),
+        );
+        let ref_union_stats = collect_anthropic_schema_stats_single(&referenced_unions)
+            .expect("referenced union tool schema should be valid");
+        assert_eq!(ref_union_stats.union_parameters, 17);
     }
 
     #[test]
     fn skips_validation_when_profile_capability_is_disabled() {
         let invalid = tool("legacy", json!({"type": "string"}));
-        validate_strict_tools(&[invalid], false, StrictToolProvider::OpenAi)
+        prepare_strict_tools(&[invalid], false, StrictToolProvider::OpenAi)
             .expect("disabled capability should preserve legacy behavior");
     }
 

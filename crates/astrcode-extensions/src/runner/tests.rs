@@ -71,7 +71,7 @@ use tokio::sync::{Notify, mpsc};
 
 use super::{
     CustomEventConsumerAction, CustomEventSession, ExtensionHttpDispatchResult, ExtensionRunner,
-    ExtensionRuntimeState, SourceGenerationEntry,
+    ExtensionRuntimeState, RegisteredSourceExtension, SourceGenerationEntry,
 };
 use crate::host_router::{HostBackends, HostRouter, build_host_router_with_public_http_dispatcher};
 
@@ -3162,11 +3162,11 @@ async fn extension_http_uses_the_callers_pinned_generation_while_external_http_u
         .prepare_source_generation(
             source_transaction,
             vec![
-                SourceGenerationEntry::Retain {
+                SourceGenerationEntry::Retain(RegisteredSourceExtension {
                     id: "generation-http-caller".into(),
                     key: "generation-http-caller".into(),
                     fingerprint: "caller-v1".into(),
-                },
+                }),
                 SourceGenerationEntry::Start {
                     extension: Arc::new(GenerationHttpTarget { label: "v2" }),
                     key: "generation-http-target".into(),

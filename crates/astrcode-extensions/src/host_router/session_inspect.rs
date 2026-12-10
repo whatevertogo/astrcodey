@@ -11,6 +11,7 @@ use astrcode_extension_sdk::{
     session::tool_selection_to_dto,
     wire::{
         ErrorPayload, WireErrorCode,
+        host::HostLlmMessage,
         session_inspect::{
             SessionInspectAgentSession, SessionInspectAgentStatusDto, SessionInspectCompaction,
             SessionInspectListItem, SessionInspectListOutput, SessionInspectPendingApproval,
@@ -52,13 +53,6 @@ pub(super) async fn snapshot(
         reader.session_read_model(&session_id),
     )
     .await?;
-    let mut pending_tool_call_ids = model
-        .execution
-        .pending_tool_calls
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    pending_tool_call_ids.sort();
     Ok(SessionInspectSnapshotOutput {
         snapshot: SessionInspectSnapshot {
             session_id: model.identity.session_id.to_string(),
@@ -73,7 +67,7 @@ pub(super) async fn snapshot(
                 .map(|parent| parent.session_id.to_string()),
             source_extension: model.identity.source_extension.clone(),
             message_count: model.model_context.messages.len(),
-            pending_tool_call_ids,
+            pending_tool_call_ids: sorted_pending_tool_call_ids(&model),
             agent_session_count: model.agent_sessions.len(),
         },
     })
@@ -104,6 +98,12 @@ pub(super) async fn provider_messages(
         reader.session_read_model(&session_id),
     )
     .await?;
+    Ok(SessionInspectProviderMessagesOutput {
+        messages: provider_visible_wire_messages(&model),
+    })
+}
+
+pub(super) fn provider_visible_wire_messages(model: &SessionReadModel) -> Vec<HostLlmMessage> {
     let messages = astrcode_core::llm::provider_visible_messages(
         model
             .model_context
@@ -112,9 +112,18 @@ pub(super) async fn provider_messages(
             .map(|message| (*message.message).clone())
             .collect(),
     );
-    Ok(SessionInspectProviderMessagesOutput {
-        messages: llm_messages_to_wire(messages),
-    })
+    llm_messages_to_wire(messages)
+}
+
+fn sorted_pending_tool_call_ids(model: &SessionReadModel) -> Vec<String> {
+    let mut pending_tool_call_ids = model
+        .execution
+        .pending_tool_calls
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    pending_tool_call_ids.sort();
+    pending_tool_call_ids
 }
 
 async fn storage_call<T, F>(operation: &str, future: F) -> Result<T, ErrorPayload>
@@ -143,13 +152,6 @@ fn list_item(summary: SessionSummary) -> SessionInspectListItem {
 }
 
 pub(super) fn read_model_dto(model: &SessionReadModel) -> SessionInspectReadModel {
-    let mut pending_tool_call_ids = model
-        .execution
-        .pending_tool_calls
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    pending_tool_call_ids.sort();
     let identity = &model.identity;
     let stats = &model.stats;
     let prompt = &model.system_prompt;
@@ -168,7 +170,7 @@ pub(super) fn read_model_dto(model: &SessionReadModel) -> SessionInspectReadMode
         system_prompt: Some(prompt.text.clone()),
         extra_system_prompt: prompt.extra.clone(),
         system_prompt_fingerprint: Some(prompt.fingerprint.clone()),
-        pending_tool_call_ids,
+        pending_tool_call_ids: sorted_pending_tool_call_ids(model),
         pending_tool_approvals: execution
             .pending_tool_approvals
             .iter()

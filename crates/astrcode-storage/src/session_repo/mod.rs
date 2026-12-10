@@ -84,37 +84,65 @@ const DEFAULT_MAX_HOT_SESSIONS: usize = 64;
 /// 空闲热会话的默认驱逐 TTL；在打开/创建新会话时惰性触发，不启额外后台线程。
 const DEFAULT_HOT_SESSION_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
+#[derive(Default)]
+struct CatalogScopeSync {
+    synced_gen: Option<u64>,
+    unsupported_log_count: u32,
+    corrupt_log_count: u32,
+}
+
+impl CatalogScopeSync {
+    fn diagnostics(&self) -> Option<(u64, u32, u32)> {
+        self.synced_gen.map(|generation| {
+            (
+                generation,
+                self.unsupported_log_count,
+                self.corrupt_log_count,
+            )
+        })
+    }
+
+    fn record_synced(
+        &mut self,
+        generation: u64,
+        unsupported_log_count: u32,
+        corrupt_log_count: u32,
+    ) {
+        self.synced_gen = Some(generation);
+        self.unsupported_log_count = unsupported_log_count;
+        self.corrupt_log_count = corrupt_log_count;
+    }
+
+    fn invalidate_if_diagnostics_present(&mut self) {
+        if self.unsupported_log_count > 0 || self.corrupt_log_count > 0 {
+            self.synced_gen = None;
+        }
+    }
+}
+
 /// `query_session_catalog()` 的全量磁盘对账快照，按 root/all 视图分别缓存对应的 SQLite 索引代数与
 /// 坏日志/旧格式诊断计数；稳态查询无需重复扫描目录或打开冷 `.jsonl` 读 `LogStamp`。
 #[derive(Default)]
 pub(super) struct CatalogSyncState {
-    pub(super) root_synced_gen: Option<u64>,
-    pub(super) root_unsupported_log_count: u32,
-    pub(super) root_corrupt_log_count: u32,
-    pub(super) all_synced_gen: Option<u64>,
-    pub(super) all_unsupported_log_count: u32,
-    pub(super) all_corrupt_log_count: u32,
+    root: CatalogScopeSync,
+    all: CatalogScopeSync,
 }
 
 impl CatalogSyncState {
-    pub(super) fn synced_diagnostics(&self, root_only: bool) -> Option<(u64, u32, u32)> {
+    fn scope(&self, root_only: bool) -> &CatalogScopeSync {
+        if root_only { &self.root } else { &self.all }
+    }
+
+    fn scope_mut(&mut self, root_only: bool) -> &mut CatalogScopeSync {
         if root_only {
-            self.root_synced_gen.map(|generation| {
-                (
-                    generation,
-                    self.root_unsupported_log_count,
-                    self.root_corrupt_log_count,
-                )
-            })
+            &mut self.root
         } else {
-            self.all_synced_gen.map(|generation| {
-                (
-                    generation,
-                    self.all_unsupported_log_count,
-                    self.all_corrupt_log_count,
-                )
-            })
+            &mut self.all
         }
+    }
+
+    pub(super) fn synced_diagnostics(&self, root_only: bool) -> Option<(u64, u32, u32)> {
+        self.scope(root_only).diagnostics()
     }
 
     pub(super) fn record_synced(
@@ -124,24 +152,21 @@ impl CatalogSyncState {
         unsupported_log_count: u32,
         corrupt_log_count: u32,
     ) {
-        if root_only {
-            self.root_synced_gen = Some(generation);
-            self.root_unsupported_log_count = unsupported_log_count;
-            self.root_corrupt_log_count = corrupt_log_count;
-        } else {
-            self.all_synced_gen = Some(generation);
-            self.all_unsupported_log_count = unsupported_log_count;
-            self.all_corrupt_log_count = corrupt_log_count;
-        }
+        self.scope_mut(root_only).record_synced(
+            generation,
+            unsupported_log_count,
+            corrupt_log_count,
+        );
     }
 
     pub(super) fn invalidate_if_diagnostics_present(&mut self) {
-        if self.root_unsupported_log_count > 0 || self.root_corrupt_log_count > 0 {
-            self.root_synced_gen = None;
-        }
-        if self.all_unsupported_log_count > 0 || self.all_corrupt_log_count > 0 {
-            self.all_synced_gen = None;
-        }
+        self.root.invalidate_if_diagnostics_present();
+        self.all.invalidate_if_diagnostics_present();
+    }
+
+    pub(super) fn invalidate_all(&mut self) {
+        self.root.synced_gen = None;
+        self.all.synced_gen = None;
     }
 }
 

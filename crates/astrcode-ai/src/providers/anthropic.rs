@@ -41,19 +41,11 @@ fn resolve_deferred_tools_support(base_url: &str, model_id: &str) -> AnthropicDe
 }
 
 fn is_claude_4_5_or_newer(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    if !lower.contains("claude") {
+    let mut parts = model_id.split(['-', '.', '_', '/', ':']);
+    if !parts.any(|part| part.eq_ignore_ascii_case("claude")) {
         return false;
     }
-    let parts: Vec<&str> = lower.split(['-', '.', '_', '/', ':']).collect();
-    let Some(claude_idx) = parts.iter().position(|part| *part == "claude") else {
-        return false;
-    };
-    let Some((offset, major)) = parts[claude_idx + 1..]
-        .iter()
-        .enumerate()
-        .find_map(|(i, part)| part.parse::<u32>().ok().map(|n| (i, n)))
-    else {
+    let Some(major) = parts.find_map(|part| part.parse::<u32>().ok()) else {
         return false;
     };
     if major > 4 {
@@ -64,7 +56,7 @@ fn is_claude_4_5_or_newer(model_id: &str) -> bool {
     }
     // 跳过 8 位日期后缀（如 `claude-sonnet-4-20250514`），只把两位以内数字视作次版本号。
     let minor = parts
-        .get(claude_idx + 1 + offset + 1)
+        .next()
         .and_then(|part| part.parse::<u32>().ok())
         .filter(|n| *n < 100)
         .unwrap_or(0);
@@ -81,6 +73,7 @@ pub(crate) struct AnthropicProvider {
     model_id: String,
     model_limits_val: ModelLimits,
     client: reqwest::Client,
+    deferred_tools_support: AnthropicDeferredToolsSupport,
 }
 
 impl AnthropicProvider {
@@ -91,6 +84,7 @@ impl AnthropicProvider {
         context_limit: usize,
     ) -> Result<Self, LlmError> {
         let client = build_client(&config)?;
+        let deferred_tools_support = resolve_deferred_tools_support(&config.base_url, &model_id);
         Ok(Self {
             config,
             model_id,
@@ -99,6 +93,7 @@ impl AnthropicProvider {
                 max_output_tokens: max_tokens as usize,
             },
             client,
+            deferred_tools_support,
         })
     }
 
@@ -126,10 +121,6 @@ impl AnthropicProvider {
             thinking: &self.config.thinking,
             thinking_capability: self.config.effective_thinking_capability(),
         }
-    }
-
-    fn deferred_tools_support(&self) -> AnthropicDeferredToolsSupport {
-        resolve_deferred_tools_support(&self.config.base_url, &self.model_id)
     }
 
     fn build_request_body(
@@ -214,7 +205,7 @@ impl LlmProvider for AnthropicProvider {
         let endpoint = self.endpoint();
         let client = self.client.clone();
         let mut snapshot = ConnectionSnapshot::from_config(&self.config);
-        if self.deferred_tools_support() == AnthropicDeferredToolsSupport::AnthropicBeta
+        if self.deferred_tools_support == AnthropicDeferredToolsSupport::AnthropicBeta
             && !tools.is_empty()
             && !deferred_tools.is_empty()
         {
@@ -292,7 +283,7 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn supports_native_deferred_tools(&self) -> bool {
-        self.deferred_tools_support() != AnthropicDeferredToolsSupport::Unsupported
+        self.deferred_tools_support != AnthropicDeferredToolsSupport::Unsupported
     }
 
     fn model_limits(&self) -> ModelLimits {

@@ -82,29 +82,20 @@ impl ExtensionView {
         }
         for entry in &index.tool_discoveries {
             let ext_id = entry.generation.extension_id.as_ref();
-            let cancellation = tokio_util::sync::CancellationToken::new();
-            let call = self.make_registered_extension_call_context(
-                ext_id,
-                ExtensionCallContextInput {
-                    working_dir: Some(PathBuf::from(working_dir)),
-                    ..ExtensionCallContextInput::unscoped(cancellation.clone())
-                },
-            );
-            let discovered = match call {
-                Ok(call) => {
-                    let cancellation = call.cancellation().clone();
-                    let ctx =
-                        tool_discovery_context(call, PathBuf::from(working_dir), self.generation());
-                    self.run_recorded_hook(
-                        ext_id,
-                        "tool_discovery",
-                        cancellation,
-                        entry.handler.discover(ctx),
-                    )
-                    .await
-                },
-                Err(error) => Err(error),
-            };
+            let discovered = self
+                .run_workspace_discovery(
+                    ext_id,
+                    "tool_discovery",
+                    working_dir,
+                    |call, working_dir, generation| {
+                        entry.handler.discover(tool_discovery_context(
+                            call,
+                            working_dir,
+                            generation,
+                        ))
+                    },
+                )
+                .await;
             match discovered {
                 Ok(discovered) => {
                     for discovered_tool in discovered.into_tools() {

@@ -59,6 +59,23 @@ struct PendingStream {
     _permit: OwnedSemaphorePermit,
 }
 
+impl PendingStream {
+    fn fail_and_cancel(
+        &mut self,
+        stream_id: String,
+        failure: ErrorPayload,
+        reason: &'static str,
+        control_tx: &mpsc::UnboundedSender<ControlCommand>,
+    ) {
+        set_stream_failure(&self.failure, failure);
+        self.cancel_requested = true;
+        let _ = control_tx.send(ControlCommand::Cancel {
+            id: stream_id,
+            reason,
+        });
+    }
+}
+
 #[derive(Default)]
 struct CancelledRequests {
     ids: HashSet<String>,
@@ -89,18 +106,20 @@ impl CancelledRequests {
     }
 }
 
+enum InvokeTarget {
+    Unary {
+        response: oneshot::Sender<UnaryResult>,
+    },
+    Stream {
+        output: mpsc::Sender<ModelStreamEvent>,
+        failure: Arc<Mutex<Option<ErrorPayload>>>,
+    },
+}
+
 enum DriverCommand {
     Invoke {
         message: InvokeMsg,
-        response: oneshot::Sender<UnaryResult>,
-        written: oneshot::Sender<Result<(), ErrorPayload>>,
-        caller_cancellation: CancellationToken,
-        permit: OwnedSemaphorePermit,
-    },
-    InvokeStream {
-        message: InvokeMsg,
-        output: mpsc::Sender<ModelStreamEvent>,
-        failure: Arc<Mutex<Option<ErrorPayload>>>,
+        target: InvokeTarget,
         written: oneshot::Sender<Result<(), ErrorPayload>>,
         caller_cancellation: CancellationToken,
         permit: OwnedSemaphorePermit,
@@ -174,6 +193,7 @@ impl WritePump {
 }
 
 /// Cloneable request surface for a running [`PeerDriver`].
+#[derive(Clone)]
 pub struct PeerHandle {
     state: Arc<Ready>,
     /// Host operation catalog received during the handshake; only populated on the
@@ -184,20 +204,6 @@ pub struct PeerHandle {
     next_request_id: Arc<AtomicU64>,
     outbound_permits: Arc<Semaphore>,
     parent_invoke_id: Option<Arc<str>>,
-}
-
-impl Clone for PeerHandle {
-    fn clone(&self) -> Self {
-        Self {
-            state: Arc::clone(&self.state),
-            host_operations: Arc::clone(&self.host_operations),
-            command_tx: self.command_tx.clone(),
-            control_tx: self.control_tx.clone(),
-            next_request_id: Arc::clone(&self.next_request_id),
-            outbound_permits: Arc::clone(&self.outbound_permits),
-            parent_invoke_id: self.parent_invoke_id.clone(),
-        }
-    }
 }
 
 impl PeerHandle {
@@ -249,35 +255,36 @@ impl PeerHandle {
             .await
     }
 
-    async fn invoke_with_id_and_parent(
+    async fn dispatch_invoke(
         &self,
         id: String,
         operation: String,
         input: Value,
-    ) -> Result<Value, InvokeError> {
+        target: InvokeTarget,
+    ) -> Result<CancelOnDrop, InvokeError> {
+        let stream = matches!(target, InvokeTarget::Stream { .. });
         let parent_invoke_id = self.parent_invoke_id.as_deref();
-        self.validate_outbound(&id, &operation, parent_invoke_id, false)?;
+        self.validate_outbound(&id, &operation, parent_invoke_id, stream)?;
         let permit = self
             .acquire_outbound_permit(parent_invoke_id.is_some())
             .await?;
         let caller_cancellation = CancellationToken::new();
-        let mut cancel = CancelOnDrop::new(
+        let cancel = CancelOnDrop::new(
             id.clone(),
             self.control_tx.clone(),
             caller_cancellation.clone(),
         );
-        let (response_tx, response_rx) = oneshot::channel();
         let (written_tx, written_rx) = oneshot::channel();
         self.command_tx
             .send(DriverCommand::Invoke {
                 message: InvokeMsg {
-                    id: id.clone(),
+                    id,
                     operation,
                     input,
-                    stream: false,
+                    stream,
                     parent_invoke_id: parent_invoke_id.map(str::to_owned),
                 },
-                response: response_tx,
+                target,
                 written: written_tx,
                 caller_cancellation,
                 permit,
@@ -288,6 +295,26 @@ impl PeerHandle {
             .await
             .map_err(|_| InvokeError::DriverUnavailable)?
             .map_err(InvokeError::Local)?;
+        Ok(cancel)
+    }
+
+    async fn invoke_with_id_and_parent(
+        &self,
+        id: String,
+        operation: String,
+        input: Value,
+    ) -> Result<Value, InvokeError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        let mut cancel = self
+            .dispatch_invoke(
+                id,
+                operation,
+                input,
+                InvokeTarget::Unary {
+                    response: response_tx,
+                },
+            )
+            .await?;
 
         let result = response_rx.await.map_err(|_| InvokeError::PeerClosed)?;
         cancel.disarm();
@@ -300,41 +327,19 @@ impl PeerHandle {
         input: Value,
     ) -> Result<PeerStream, InvokeError> {
         let id = self.allocate_request_id();
-        let parent_invoke_id = self.parent_invoke_id.as_deref();
-        self.validate_outbound(&id, &operation, parent_invoke_id, true)?;
-        let permit = self
-            .acquire_outbound_permit(parent_invoke_id.is_some())
-            .await?;
-        let caller_cancellation = CancellationToken::new();
-        let mut cancel = CancelOnDrop::new(
-            id.clone(),
-            self.control_tx.clone(),
-            caller_cancellation.clone(),
-        );
         let (output_tx, output_rx) = mpsc::channel(STREAM_BUFFER_CAPACITY);
         let failure = Arc::new(Mutex::new(None));
-        let (written_tx, written_rx) = oneshot::channel();
-        self.command_tx
-            .send(DriverCommand::InvokeStream {
-                message: InvokeMsg {
-                    id: id.clone(),
-                    operation,
-                    input,
-                    stream: true,
-                    parent_invoke_id: parent_invoke_id.map(str::to_owned),
+        let mut cancel = self
+            .dispatch_invoke(
+                id.clone(),
+                operation,
+                input,
+                InvokeTarget::Stream {
+                    output: output_tx,
+                    failure: Arc::clone(&failure),
                 },
-                output: output_tx,
-                failure: Arc::clone(&failure),
-                written: written_tx,
-                caller_cancellation,
-                permit,
-            })
-            .await
-            .map_err(|_| InvokeError::DriverUnavailable)?;
-        written_rx
-            .await
-            .map_err(|_| InvokeError::DriverUnavailable)?
-            .map_err(InvokeError::Local)?;
+            )
+            .await?;
         cancel.disarm();
         Ok(PeerStream {
             id,
@@ -663,29 +668,30 @@ where
         inbound: &HashMap<String, InvocationCancellation>,
         tasks: &mut JoinSet<Result<TaskCompletion, PeerError>>,
     ) -> Result<(), PeerError> {
-        match command {
-            DriverCommand::Invoke {
-                message,
-                response,
-                written,
-                caller_cancellation,
-                permit,
-            } => {
-                if caller_cancellation.is_cancelled() {
-                    return Ok(());
-                }
-                if let Err(error) = validate_parent(&message, inbound) {
-                    let _ = written.send(Err(error));
-                    return Ok(());
-                }
-                if pending.contains_key(&message.id) {
-                    let _ = written.send(Err(ErrorPayload::new(
-                        WireErrorCode::DuplicateRequestId,
-                        "duplicate outbound request id",
-                    )));
-                    return Ok(());
-                }
-                let id = message.id.clone();
+        let DriverCommand::Invoke {
+            message,
+            target,
+            written,
+            caller_cancellation,
+            permit,
+        } = command;
+        if caller_cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if let Err(error) = validate_parent(&message, inbound) {
+            let _ = written.send(Err(error));
+            return Ok(());
+        }
+        if pending.contains_key(&message.id) {
+            let _ = written.send(Err(ErrorPayload::new(
+                WireErrorCode::DuplicateRequestId,
+                "duplicate outbound request id",
+            )));
+            return Ok(());
+        }
+        let id = message.id.clone();
+        match target {
+            InvokeTarget::Unary { response } => {
                 pending.insert(
                     id.clone(),
                     PendingRequest::Unary {
@@ -693,31 +699,8 @@ where
                         _permit: permit,
                     },
                 );
-                self.start_invoke_write(id, message, written, pending);
             },
-            DriverCommand::InvokeStream {
-                message,
-                output,
-                failure,
-                written,
-                caller_cancellation,
-                permit,
-            } => {
-                if caller_cancellation.is_cancelled() {
-                    return Ok(());
-                }
-                if let Err(error) = validate_parent(&message, inbound) {
-                    let _ = written.send(Err(error));
-                    return Ok(());
-                }
-                if pending.contains_key(&message.id) {
-                    let _ = written.send(Err(ErrorPayload::new(
-                        WireErrorCode::DuplicateRequestId,
-                        "duplicate outbound request id",
-                    )));
-                    return Ok(());
-                }
-                let id = message.id.clone();
+            InvokeTarget::Stream { output, failure } => {
                 let (forward_tx, forward_rx) = mpsc::channel(STREAM_FORWARD_BUFFER_CAPACITY);
                 pending.insert(
                     id.clone(),
@@ -735,9 +718,9 @@ where
                     forward_stream(stream_id, forward_rx, output, failure, control_tx).await;
                     Ok(TaskCompletion::StreamForward)
                 });
-                self.start_invoke_write(id, message, written, pending);
             },
         }
+        self.start_invoke_write(id, message, written, pending);
         Ok(())
     }
 
@@ -989,29 +972,23 @@ fn route_result(
             result.id()
         )));
     };
-    let response = match result {
+    let response: UnaryResult = match result {
         ResultMsg::Success { output, .. } => Ok(output),
         ResultMsg::Failure { error, .. } => {
             if error.code_enum().is_none() {
                 tracing::warn!(code = %error.code, "peer returned an unknown S5R wire error code");
             }
-            Err(PeerError::Remote(error))
+            Err(error)
         },
     };
     match request {
         PendingRequest::Unary {
             response: sender, ..
-        } => match response {
-            Ok(output) => {
-                let _ = sender.send(Ok(output));
-            },
-            Err(PeerError::Remote(error)) => {
-                let _ = sender.send(Err(error));
-            },
-            Err(error) => return Err(error),
+        } => {
+            let _ = sender.send(response);
         },
         PendingRequest::Stream(stream) => match response {
-            Err(PeerError::Remote(error)) => {
+            Err(error) => {
                 set_stream_failure(&stream.failure, error);
             },
             Ok(_) => {
@@ -1023,7 +1000,6 @@ fn route_result(
                     ),
                 );
             },
-            Err(error) => return Err(error),
         },
     }
     Ok(())
@@ -1060,30 +1036,28 @@ fn route_stream(
         _ => request.started,
     };
     if !valid {
-        let failure = ErrorPayload::new(
-            WireErrorCode::InvalidResponse,
-            "stream event ordering is invalid",
+        request.fail_and_cancel(
+            stream.id,
+            ErrorPayload::new(
+                WireErrorCode::InvalidResponse,
+                "stream event ordering is invalid",
+            ),
+            "invalid_stream_order",
+            control_tx,
         );
-        set_stream_failure(&request.failure, failure);
-        request.cancel_requested = true;
-        let _ = control_tx.send(ControlCommand::Cancel {
-            id: stream.id.clone(),
-            reason: "invalid_stream_order",
-        });
         return Ok(());
     }
     let terminal = stream.event.is_terminal();
     if let Err(error) = request.events.try_send(stream.event) {
-        let failure = ErrorPayload::new(
-            WireErrorCode::PeerOverloaded,
-            format!("stream forwarding queue is full: {error}"),
+        request.fail_and_cancel(
+            stream.id,
+            ErrorPayload::new(
+                WireErrorCode::PeerOverloaded,
+                format!("stream forwarding queue is full: {error}"),
+            ),
+            "stream_forward_queue_full",
+            control_tx,
         );
-        set_stream_failure(&request.failure, failure);
-        request.cancel_requested = true;
-        let _ = control_tx.send(ControlCommand::Cancel {
-            id: stream.id.clone(),
-            reason: "stream_forward_queue_full",
-        });
         return Ok(());
     }
     if terminal {

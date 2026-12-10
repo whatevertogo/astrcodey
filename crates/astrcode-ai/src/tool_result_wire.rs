@@ -62,19 +62,8 @@ pub(crate) fn anthropic_tool_result_content<'a>(
     tool_references: &[&'a str],
 ) -> AnthropicToolResultContent<'a> {
     let parsed_image = ReadToolInlinePayload::parse_image_borrowed(content);
-    if tool_references.is_empty() {
-        return match parsed_image {
-            Some((base64, media_type)) => {
-                AnthropicToolResultContent::Blocks(vec![AnthropicToolResultBlock::Image {
-                    source: AnthropicImageSource {
-                        kind: "base64",
-                        data: base64,
-                        media_type,
-                    },
-                }])
-            },
-            None => AnthropicToolResultContent::Text(content),
-        };
+    if tool_references.is_empty() && parsed_image.is_none() {
+        return AnthropicToolResultContent::Text(content);
     }
 
     let mut blocks = Vec::with_capacity(tool_references.len() + 1);

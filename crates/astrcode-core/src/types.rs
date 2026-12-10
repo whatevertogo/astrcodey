@@ -7,7 +7,10 @@
 //! - ID 生成函数 [`new_session_id`]、[`new_event_id`] 等
 //! - 项目标识符派生函数 [`project_key_from_path`]
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 pub use astrcode_infra::encode_lower_hex;
 use serde::{Deserialize, Serialize};
@@ -149,13 +152,7 @@ fn canonical_project_path(path: &Path) -> PathBuf {
 }
 
 fn display_project_path(path: &str) -> String {
-    if let Some(path) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{path}");
-    }
-    if let Some(path) = path.strip_prefix(r"\\?\") {
-        return path.to_string();
-    }
-    path.to_string()
+    crate::config::defaults::strip_windows_verbatim_prefix(path)
 }
 
 fn human_project_key(path: &str) -> String {
@@ -273,7 +270,7 @@ pub fn serialized_json_char_len(value: &serde_json::Value) -> usize {
 fn push_percent_encoded(output: &mut String, ch: char) {
     let mut buffer = [0_u8; 4];
     for byte in ch.encode_utf8(&mut buffer).as_bytes() {
-        output.push_str(&format!("%{byte:02X}"));
+        let _ = write!(output, "%{byte:02X}");
     }
 }
 

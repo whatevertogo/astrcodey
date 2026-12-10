@@ -1,6 +1,10 @@
 //! Repository 门面实现:[`SessionStore`](consumer 状态、checkpoint、生命周期、compact 快照)。
 
-use std::{io::Write as _, path::Path, sync::Arc};
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use astrcode_core::{hostpaths::sync_directory, time::format_rfc3339, types::SessionId};
 use jiff::Timestamp;
@@ -69,6 +73,17 @@ impl FileSystemSessionRepository {
         for meta in evicted {
             meta.close_for_removal().await;
         }
+    }
+
+    async fn remove_session_dir_and_index(&self, dir: PathBuf) -> Result<(), StorageError> {
+        tokio::fs::remove_dir_all(&dir).await?;
+        let index = Arc::clone(&self.index);
+        let _ = spawn_blocking_storage("session index remove", move || {
+            index.remove_under_dir(&dir);
+            Ok(())
+        })
+        .await;
+        Ok(())
     }
 }
 
@@ -159,13 +174,7 @@ impl SessionStore for FileSystemSessionRepository {
 
         if let Some(dir) = self.find_session_dir(session_id).await {
             self.evict_cached_sessions_under(&dir).await;
-            tokio::fs::remove_dir_all(&dir).await?;
-            let index = Arc::clone(&self.index);
-            let _ = spawn_blocking_storage("session index remove", move || {
-                index.remove_under_dir(&dir);
-                Ok(())
-            })
-            .await;
+            self.remove_session_dir_and_index(dir).await?;
         } else {
             let removed = self.sessions.write().remove(session_id);
             self.cold_summaries.write().remove(session_id);
@@ -237,13 +246,7 @@ impl SessionStore for FileSystemSessionRepository {
         }
 
         // 非子 session 或非标准目录结构，回退到删除
-        tokio::fs::remove_dir_all(&dir).await?;
-        let index = Arc::clone(&self.index);
-        let _ = spawn_blocking_storage("session index remove", move || {
-            index.remove_under_dir(&dir);
-            Ok(())
-        })
-        .await;
+        self.remove_session_dir_and_index(dir).await?;
         self.catalog_sync
             .write()
             .invalidate_if_diagnostics_present();
@@ -303,9 +306,7 @@ impl SessionStore for FileSystemSessionRepository {
         .await
         .unwrap_or(0);
         if updated == 0 {
-            let mut sync = self.catalog_sync.write();
-            sync.root_synced_gen = None;
-            sync.all_synced_gen = None;
+            self.catalog_sync.write().invalidate_all();
         }
 
         Ok(())

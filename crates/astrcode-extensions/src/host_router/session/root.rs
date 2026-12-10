@@ -2,7 +2,7 @@ use std::{future::Future, sync::Arc};
 
 use astrcode_core::tool::{
     CreateRootSessionRequest as CoreCreateRootSessionRequest, ForkSessionRequest,
-    SessionAccessPair, SessionOperations, SubmitTurnRequest,
+    SessionAccessPair, SessionApiError, SessionOperations, SubmitTurnRequest,
 };
 use astrcode_extension_sdk::{
     host::{
@@ -21,28 +21,30 @@ use astrcode_extension_sdk::{
 use astrcode_storage::SessionReader;
 
 use super::{
-    SessionGroup, create_session_output, map_configure_model_target, map_tool_selection,
-    reject_wait_for_result_on_peer_thread, required_session_ops, required_session_ops_arc,
-    session_state_output, storage_read_error, submit_turn_output,
+    SessionGroup, configure_model_output, create_session_output, map_configure_model_target,
+    map_tool_selection, reject_wait_for_result_on_peer_thread, required_session_ops,
+    required_session_ops_arc, session_state_output, storage_read_error, submit_turn_output,
 };
 use crate::host_router::{InvokeContext, acknowledgement, wire_payload};
 
 impl SessionGroup {
-    async fn owned_root_call<Output, Fut>(
+    async fn owned_root_call<T, Output, Fut>(
         &self,
         target_session_id: &str,
         ctx: &InvokeContext,
         call: impl FnOnce(Arc<dyn SessionOperations>, SessionAccessPair) -> Fut,
+        map_output: impl FnOnce(T) -> Output,
     ) -> Result<Output, ErrorPayload>
     where
-        Fut: Future<Output = Result<Output, ErrorPayload>>,
+        Fut: Future<Output = Result<T, SessionApiError>>,
     {
         let reader = self.session_reader()?;
         let ops = required_session_ops_arc(ctx)?;
         let extension_id = ctx.require_extension_id()?;
         authorize_owned_root(&reader, target_session_id, extension_id).await?;
         let access = SessionAccessPair::same(target_session_id);
-        call(ops, access).await
+        let result = call(ops, access).await.map_err(wire_payload)?;
+        Ok(map_output(result))
     }
 
     pub(super) async fn submit_root_turn(
@@ -54,12 +56,16 @@ impl SessionGroup {
         let target_session_id = wire_request.target_session_id;
         let user_prompt = wire_request.user_prompt;
         let wait_for_result = wire_request.wait_for_result;
-        self.owned_root_call(&target_session_id, ctx, move |ops, access| async move {
-            let request = SubmitTurnRequest::for_session(access.target_session_id, user_prompt)
-                .wait_for_result(wait_for_result);
-            let result = ops.submit_turn(request).await.map_err(wire_payload)?;
-            Ok(submit_turn_output(result))
-        })
+        self.owned_root_call(
+            &target_session_id,
+            ctx,
+            move |ops, access| async move {
+                let request = SubmitTurnRequest::for_session(access.target_session_id, user_prompt)
+                    .wait_for_result(wait_for_result);
+                ops.submit_turn(request).await
+            },
+            submit_turn_output,
+        )
         .await
     }
 
@@ -68,13 +74,12 @@ impl SessionGroup {
         request: HostSessionTargetRequest,
         ctx: &InvokeContext,
     ) -> Result<HostSessionStateOutput, ErrorPayload> {
-        self.owned_root_call(&request.target_session_id, ctx, |ops, access| async move {
-            let state = ops
-                .session_state(access.as_access())
-                .await
-                .map_err(wire_payload)?;
-            Ok(session_state_output(state))
-        })
+        self.owned_root_call(
+            &request.target_session_id,
+            ctx,
+            |ops, access| async move { ops.session_state(access.as_access()).await },
+            session_state_output,
+        )
         .await
     }
 
@@ -83,12 +88,12 @@ impl SessionGroup {
         request: HostSessionTargetRequest,
         ctx: &InvokeContext,
     ) -> Result<Acknowledgement, ErrorPayload> {
-        self.owned_root_call(&request.target_session_id, ctx, |ops, access| async move {
-            ops.recycle_session(access.as_access())
-                .await
-                .map_err(wire_payload)?;
-            Ok(acknowledgement())
-        })
+        self.owned_root_call(
+            &request.target_session_id,
+            ctx,
+            |ops, access| async move { ops.recycle_session(access.as_access()).await },
+            |()| acknowledgement(),
+        )
         .await
     }
 
@@ -140,17 +145,10 @@ impl SessionGroup {
             &request.target_session_id,
             ctx,
             move |ops, access| async move {
-                let (selection, is_override) = ops
-                    .configure_session_model(access.as_access(), target)
+                ops.configure_session_model(access.as_access(), target)
                     .await
-                    .map_err(wire_payload)?;
-                Ok(HostConfigureSessionModelOutput {
-                    profile_name: selection.profile_name,
-                    model_id: selection.model,
-                    provider_kind: selection.provider_kind,
-                    is_override,
-                })
             },
+            configure_model_output,
         )
         .await
     }

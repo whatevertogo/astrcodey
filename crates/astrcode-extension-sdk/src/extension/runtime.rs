@@ -239,6 +239,39 @@ impl ExtensionTasks {
         });
     }
 
+    fn admit_task<R>(
+        &self,
+        name: String,
+        kind: ExtensionTaskKind,
+        spawn_task: impl FnOnce(ExtensionTaskCompletion) -> (AbortHandle, R),
+    ) -> Option<R> {
+        let mut state = self.lock_state();
+        if matches!(
+            *self.lifecycle.borrow(),
+            ExtensionTaskLifecycle::Shutdown { .. }
+        ) {
+            return None;
+        }
+
+        let task_id = state.next_task_id;
+        state.next_task_id = state.next_task_id.wrapping_add(1);
+        let completion = ExtensionTaskCompletion {
+            task_id,
+            state: Arc::clone(&self.state),
+            completed: Arc::clone(&self.completed),
+        };
+        let (abort_handle, result) = spawn_task(completion);
+        state.tasks.insert(
+            task_id,
+            ExtensionTask {
+                name,
+                kind,
+                abort_handle,
+            },
+        );
+        Some(result)
+    }
+
     /// Register a background task managed by the extension lifecycle.
     ///
     /// The host may suspend tasks during extension startup until the registration is visible to
@@ -249,66 +282,46 @@ impl ExtensionTasks {
         F: Future<Output = ()> + Send + 'static,
     {
         let name = name.into();
-        let mut state = self.lock_state();
-        if matches!(
-            *self.lifecycle.borrow(),
-            ExtensionTaskLifecycle::Shutdown { .. }
-        ) {
+        let task_name = name.clone();
+        let admitted = self.admit_task(name, ExtensionTaskKind::Background, |completion| {
+            let mut lifecycle = self.lifecycle.subscribe();
+            let extension_id = Arc::clone(&self.extension_id);
+            let handle = tokio::spawn(async move {
+                let _completion = completion;
+                let run = async move {
+                    loop {
+                        let current_lifecycle = *lifecycle.borrow_and_update();
+                        match current_lifecycle {
+                            ExtensionTaskLifecycle::Active
+                            | ExtensionTaskLifecycle::Shutdown { was_active: true } => {
+                                future.await;
+                                return;
+                            },
+                            ExtensionTaskLifecycle::Shutdown { was_active: false } => return,
+                            ExtensionTaskLifecycle::Suspended => {
+                                if lifecycle.changed().await.is_err() {
+                                    return;
+                                }
+                            },
+                        }
+                    }
+                };
+                if AssertUnwindSafe(run).catch_unwind().await.is_err() {
+                    tracing::error!(
+                        extension_id = %extension_id,
+                        task = %task_name,
+                        "extension task panicked"
+                    );
+                }
+            });
+            (handle.abort_handle(), ())
+        });
+        if admitted.is_none() {
             tracing::debug!(
                 extension_id = %self.extension_id,
                 "skip spawning extension task after shutdown"
             );
-            return;
         }
-
-        let task_id = state.next_task_id;
-        state.next_task_id = state.next_task_id.wrapping_add(1);
-        let mut lifecycle = self.lifecycle.subscribe();
-        let extension_id = Arc::clone(&self.extension_id);
-        let task_name = name.clone();
-        let task_state = Arc::clone(&self.state);
-        let completed = Arc::clone(&self.completed);
-        let completion = ExtensionTaskCompletion {
-            task_id,
-            state: task_state,
-            completed,
-        };
-        let handle = tokio::spawn(async move {
-            let _completion = completion;
-            let run = async move {
-                loop {
-                    let current_lifecycle = *lifecycle.borrow_and_update();
-                    match current_lifecycle {
-                        ExtensionTaskLifecycle::Active
-                        | ExtensionTaskLifecycle::Shutdown { was_active: true } => {
-                            future.await;
-                            return;
-                        },
-                        ExtensionTaskLifecycle::Shutdown { was_active: false } => return,
-                        ExtensionTaskLifecycle::Suspended => {
-                            if lifecycle.changed().await.is_err() {
-                                return;
-                            }
-                        },
-                    }
-                }
-            };
-            if AssertUnwindSafe(run).catch_unwind().await.is_err() {
-                tracing::error!(
-                    extension_id = %extension_id,
-                    task = %task_name,
-                    "extension task panicked"
-                );
-            }
-        });
-        state.tasks.insert(
-            task_id,
-            ExtensionTask {
-                name,
-                kind: ExtensionTaskKind::Background,
-                abort_handle: handle.abort_handle(),
-            },
-        );
     }
 
     /// Run an uncancellable persistent critical section and wait for its result.
@@ -327,57 +340,36 @@ impl ExtensionTasks {
     {
         let name = name.into();
         let extension_id = self.extension_id.to_string();
-        let result_rx = {
-            let mut state = self.lock_state();
-            if matches!(
-                *self.lifecycle.borrow(),
-                ExtensionTaskLifecycle::Shutdown { .. }
-            ) {
-                return Err(ExtensionTaskError::ShuttingDown {
-                    extension_id,
-                    task: name,
+        let Some(result_rx) =
+            self.admit_task(name.clone(), ExtensionTaskKind::MustFinish, |completion| {
+                let (result_tx, result_rx) = oneshot::channel();
+                let panic_extension_id = extension_id.clone();
+                let panic_task_name = name.clone();
+                let handle = tokio::spawn(async move {
+                    let result = match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(value) => Ok(value),
+                        Err(_) => {
+                            tracing::error!(
+                                extension_id = %panic_extension_id,
+                                task = %panic_task_name,
+                                "extension must-finish task panicked"
+                            );
+                            Err(ExtensionTaskError::Panicked {
+                                extension_id: panic_extension_id,
+                                task: panic_task_name,
+                            })
+                        },
+                    };
+                    drop(completion);
+                    let _ = result_tx.send(result);
                 });
-            }
-
-            let task_id = state.next_task_id;
-            state.next_task_id = state.next_task_id.wrapping_add(1);
-            let task_state = Arc::clone(&self.state);
-            let completed = Arc::clone(&self.completed);
-            let completion = ExtensionTaskCompletion {
-                task_id,
-                state: task_state,
-                completed,
-            };
-            let (result_tx, result_rx) = oneshot::channel();
-            let panic_extension_id = extension_id.clone();
-            let panic_task_name = name.clone();
-            let handle = tokio::spawn(async move {
-                let result = match AssertUnwindSafe(future).catch_unwind().await {
-                    Ok(value) => Ok(value),
-                    Err(_) => {
-                        tracing::error!(
-                            extension_id = %panic_extension_id,
-                            task = %panic_task_name,
-                            "extension must-finish task panicked"
-                        );
-                        Err(ExtensionTaskError::Panicked {
-                            extension_id: panic_extension_id,
-                            task: panic_task_name,
-                        })
-                    },
-                };
-                drop(completion);
-                let _ = result_tx.send(result);
+                (handle.abort_handle(), result_rx)
+            })
+        else {
+            return Err(ExtensionTaskError::ShuttingDown {
+                extension_id,
+                task: name,
             });
-            state.tasks.insert(
-                task_id,
-                ExtensionTask {
-                    name: name.clone(),
-                    kind: ExtensionTaskKind::MustFinish,
-                    abort_handle: handle.abort_handle(),
-                },
-            );
-            result_rx
         };
 
         result_rx

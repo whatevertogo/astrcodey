@@ -834,15 +834,19 @@ impl ProviderInputTokenCount {
 }
 
 impl LlmTokenUsage {
+    // Persisted usage predating `input_accounting` only populated cache-creation tokens for
+    // component-style providers.
+    fn uses_component_input_accounting(&self) -> bool {
+        matches!(
+            self.input_accounting,
+            Some(LlmInputTokenAccounting::Components)
+        ) || (self.input_accounting.is_none() && self.cache_creation_input_tokens.is_some())
+    }
+
     /// Returns total input tokens across both inclusive and component accounting styles.
     pub fn total_input_tokens(&self) -> u64 {
         let base = self.input_tokens.unwrap_or_default();
-        let component_accounting = matches!(
-            self.input_accounting,
-            Some(LlmInputTokenAccounting::Components)
-        ) || (self.input_accounting.is_none()
-            && self.cache_creation_input_tokens.is_some());
-        if component_accounting {
+        if self.uses_component_input_accounting() {
             base.saturating_add(self.cached_input_tokens.unwrap_or_default())
                 .saturating_add(self.cache_creation_input_tokens.unwrap_or_default())
         } else {
@@ -853,14 +857,7 @@ impl LlmTokenUsage {
     /// Returns billable non-cache-read input plus generated output.
     pub fn non_cached_tokens(&self) -> Option<u64> {
         let cached = self.cached_input_tokens.unwrap_or_default();
-        let component_accounting = matches!(
-            self.input_accounting,
-            Some(LlmInputTokenAccounting::Components)
-        ) || (self.input_accounting.is_none()
-            && self.cache_creation_input_tokens.is_some());
-        // Persisted usage predating `input_accounting` only populated cache-creation tokens for
-        // component-style providers.
-        if component_accounting {
+        if self.uses_component_input_accounting() {
             let input = self
                 .input_tokens
                 .unwrap_or_default()

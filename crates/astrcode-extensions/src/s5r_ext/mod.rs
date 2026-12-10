@@ -7,7 +7,7 @@
 //! in-process [`Extension`] contracts bundled extensions implement.
 //!
 //! See `astrcode-s5r-runtime::s5r` for the shared protocol types and
-//! `docs/architecture/s5r-3-implementation.md` for the protocol decisions.
+//! `docs/s5r-protocol.md` for the wire protocol specification.
 
 mod session_support;
 mod v3_session;
@@ -357,13 +357,7 @@ impl ExtensionHttpHandler for S5rHttpHandler {
         })?;
         let response = self
             .session
-            .invoke_handler(
-                &self.handler_id,
-                event,
-                &invoke_ctx,
-                ExecutionMode::Sequential,
-                Some(DEFAULT_INVOKE_TIMEOUT),
-            )
+            .invoke_sequential(&self.handler_id, event, &invoke_ctx, DEFAULT_INVOKE_TIMEOUT)
             .await?;
         parse_http_response(&response)
     }
@@ -396,12 +390,11 @@ async fn invoke_hook(
 ) -> Result<HandlerResult, ExtensionError> {
     let handler = handler_id(extension_id, HandlerKind::Hook, hook_name)?;
     session
-        .invoke_handler(
+        .invoke_sequential(
             &handler,
             json!({ "on": hook_name, "input": input }),
             invoke_context,
-            ExecutionMode::Sequential,
-            Some(DEFAULT_INVOKE_TIMEOUT),
+            DEFAULT_INVOKE_TIMEOUT,
         )
         .await
 }
@@ -501,13 +494,38 @@ macro_rules! s5r_hook_impl {
         $r:ident |
         $parse:expr
     ) => {
+        s5r_hook_impl!(
+            $trait,
+            $method,
+            $ctx,
+            $output,
+            |_this, $c| $input,
+            |_this, $r| $parse
+        );
+    };
+    (
+        $trait:ident,
+        $method:ident,
+        $ctx:ty,
+        $output:ty, |
+        $self_in:ident,
+        $c:ident |
+        $input:expr, |
+        $self_out:ident,
+        $r:ident |
+        $parse:expr
+    ) => {
         #[async_trait::async_trait]
         impl $trait for S5rHookHandler {
             async fn $method(&self, $c: $ctx) -> Result<$output, ExtensionError> {
                 let invoke_ctx = require_transport_invoke_ctx($c.call())?;
-                let input = serialize_hook_input($input)?;
+                let input = {
+                    let $self_in = self;
+                    serialize_hook_input($input)?
+                };
                 let $r =
                     &invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
+                let $self_out = self;
                 $parse
             }
         }
@@ -606,64 +624,68 @@ struct S5rCommandHandler {
     command: SlashCommand,
 }
 
+impl S5rCommandHandler {
+    async fn invoke_command<T: DeserializeOwned>(
+        &self,
+        call: &ExtensionCallContext,
+        command_name: &str,
+        event_name: &str,
+        input: Value,
+        label: &str,
+    ) -> Result<T, ExtensionError> {
+        let invoke_ctx = require_transport_invoke_ctx(call)?;
+        let event = json!({
+            "on": event_name,
+            "name": command_name,
+            "input": input,
+        });
+        let handler = handler_id(&self.extension_id, HandlerKind::Command, command_name)?;
+        let response = self
+            .session
+            .invoke_sequential(&handler, event, &invoke_ctx, DEFAULT_INVOKE_TIMEOUT)
+            .await?;
+        parse_ok_data(&response, event_name, label)
+    }
+}
+
 #[async_trait::async_trait]
 impl CommandHandler for S5rCommandHandler {
     async fn execute(&self, ctx: CommandContext) -> Result<ExtensionCommandResult, ExtensionError> {
-        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let event = json!({
-            "on": "command",
-            "name": ctx.command_name(),
-            "input": {
+        self.invoke_command(
+            ctx.call(),
+            ctx.command_name(),
+            "command",
+            json!({
                 "command_name": ctx.command_name(),
                 "argument": ctx.argument(),
                 "working_dir": ctx.working_dir().display().to_string(),
                 "session_id": ctx.session_id().to_string(),
                 "model": ctx.model(),
-            }
-        });
-        let hid = handler_id(&self.extension_id, HandlerKind::Command, ctx.command_name())?;
-        let resp = self
-            .session
-            .invoke_handler(
-                &hid,
-                event,
-                &invoke_ctx,
-                ExecutionMode::Sequential,
-                Some(DEFAULT_INVOKE_TIMEOUT),
-            )
-            .await?;
-        parse_ok_data(&resp, "command", "command result")
+            }),
+            "command result",
+        )
+        .await
     }
 
     async fn complete(
         &self,
         ctx: CommandCompletionContext,
     ) -> Result<CommandCompletions, ExtensionError> {
-        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let event = json!({
-            "on": "command_complete",
-            "name": ctx.command_name(),
-            "input": {
+        self.invoke_command(
+            ctx.call(),
+            ctx.command_name(),
+            "command_complete",
+            json!({
                 "command_name": ctx.command_name(),
                 "argument": ctx.argument(),
                 "cursor": ctx.cursor(),
                 "working_dir": ctx.working_dir().display().to_string(),
                 "session_id": ctx.session_id().to_string(),
                 "model": ctx.model(),
-            }
-        });
-        let handler_id = handler_id(&self.extension_id, HandlerKind::Command, ctx.command_name())?;
-        let response = self
-            .session
-            .invoke_handler(
-                &handler_id,
-                event,
-                &invoke_ctx,
-                ExecutionMode::Sequential,
-                Some(DEFAULT_INVOKE_TIMEOUT),
-            )
-            .await?;
-        parse_ok_data(&response, "command_complete", "command completions")
+            }),
+            "command completions",
+        )
+        .await
     }
 
     fn supports_argument_completions(&self) -> bool {
@@ -722,6 +744,12 @@ s5r_hook_impl!(
     }
 );
 
+fn clone_shared_messages(
+    messages: &[Arc<astrcode_extension_sdk::llm::LlmMessage>],
+) -> Vec<astrcode_extension_sdk::llm::LlmMessage> {
+    messages.iter().map(|message| (**message).clone()).collect()
+}
+
 fn build_provider_hook_input(
     ctx: &ProviderContext,
     include_rewrite_fields: bool,
@@ -732,11 +760,7 @@ fn build_provider_hook_input(
         session_id: ctx.session_id().to_string(),
         working_dir: ctx.working_dir().display().to_string(),
         model: ctx.model().clone(),
-        messages: ctx
-            .shared_messages()
-            .iter()
-            .map(|m| (**m).clone())
-            .collect(),
+        messages: clone_shared_messages(ctx.shared_messages()),
         tools: if include_rewrite_fields {
             ctx.tools().to_vec()
         } else {
@@ -768,29 +792,26 @@ fn build_provider_hook_input(
     }
 }
 
-#[async_trait::async_trait]
-impl BeforeProviderRequestHandler for S5rHookHandler {
-    async fn handle(&self, ctx: ProviderContext) -> Result<ProviderRequestEffect, ExtensionError> {
-        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let supports_rewrite = self.session.supports_provider_rewrite();
-        let input = serialize_hook_input(build_provider_hook_input(&ctx, supports_rewrite, false))?;
-        let response =
-            invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
-        parse_before_provider_request_effect(&response, supports_rewrite)
-    }
-}
+s5r_hook_impl!(
+    BeforeProviderRequestHandler,
+    handle,
+    ProviderContext,
+    ProviderRequestEffect,
+    |this, ctx| build_provider_hook_input(&ctx, this.session.supports_provider_rewrite(), false),
+    |this, resp| parse_before_provider_request_effect(
+        resp,
+        this.session.supports_provider_rewrite()
+    )
+);
 
-#[async_trait::async_trait]
-impl AfterProviderResponseHandler for S5rHookHandler {
-    async fn handle(&self, ctx: ProviderContext) -> Result<(), ExtensionError> {
-        let invoke_ctx = require_transport_invoke_ctx(ctx.call())?;
-        let supports_rewrite = self.session.supports_provider_rewrite();
-        let input = serialize_hook_input(build_provider_hook_input(&ctx, false, supports_rewrite))?;
-        let response =
-            invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
-        decode_after_provider_response_result(&response)
-    }
-}
+s5r_hook_impl!(
+    AfterProviderResponseHandler,
+    handle,
+    ProviderContext,
+    (),
+    |this, ctx| build_provider_hook_input(&ctx, false, this.session.supports_provider_rewrite()),
+    |_this, resp| decode_after_provider_response_result(resp)
+);
 
 s5r_hook_impl!(
     ProviderRequestErrorHandler,
@@ -804,11 +825,7 @@ s5r_hook_impl!(
         model: ctx.model().clone(),
         attempt: ctx.attempt(),
         error: ctx.error().clone(),
-        messages: ctx
-            .shared_messages()
-            .iter()
-            .map(|m| (**m).clone())
-            .collect(),
+        messages: clone_shared_messages(ctx.shared_messages()),
         tools: ctx.tools().to_vec(),
         candidate_models: ctx
             .candidate_models()
@@ -830,11 +847,7 @@ impl ProviderContributionHandler for S5rHookHandler {
             session_id: ctx.session_id().to_string(),
             working_dir: ctx.working_dir().display().to_string(),
             model: ctx.model().clone(),
-            messages: ctx
-                .shared_messages()
-                .iter()
-                .map(|m| (**m).clone())
-                .collect(),
+            messages: clone_shared_messages(ctx.shared_messages()),
         })?;
         let response =
             invoke_hook(&self.session, &self.ext_id, &self.on, &invoke_ctx, input).await?;
@@ -978,7 +991,7 @@ impl CustomEventHandler for S5rCustomEventHandler {
         let handler = handler_id(&self.ext_id, HandlerKind::Event, &self.subscription_id)?;
         let result = self
             .session
-            .invoke_handler(
+            .invoke_sequential(
                 &handler,
                 json!({
                     "input": {
@@ -996,8 +1009,7 @@ impl CustomEventHandler for S5rCustomEventHandler {
                     }
                 }),
                 &invoke_ctx,
-                ExecutionMode::Sequential,
-                Some(DEFAULT_INVOKE_TIMEOUT),
+                DEFAULT_INVOKE_TIMEOUT,
             )
             .await?;
         CustomEventDisposition::try_from(&result)
@@ -1041,13 +1053,7 @@ impl astrcode_extension_sdk::extension::ServiceHandler for S5rServiceHandler {
         .map_err(|e| HostError::new(WireErrorCode::SerializationFailed, e.to_string()))?;
         let result = self
             .session
-            .invoke_handler(
-                &id,
-                event,
-                &invoke_context,
-                ExecutionMode::Sequential,
-                Some(DEFAULT_INVOKE_TIMEOUT),
-            )
+            .invoke_sequential(&id, event, &invoke_context, DEFAULT_INVOKE_TIMEOUT)
             .await
             .map_err(|e| match e {
                 ExtensionError::Host(error) => error,

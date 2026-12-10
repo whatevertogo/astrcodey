@@ -322,36 +322,10 @@ pub struct LifecycleHookInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct BlockEffectData {
-    reason: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct AskEffectData {
     prompt: String,
     #[serde(default)]
     rule_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ReplaceToolInputData {
-    tool_input: Value,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ModifyToolOutcomeData {
-    content: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextEffectData {
-    text: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ProviderMessagesData {
-    messages: Vec<LlmMessage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -362,28 +336,22 @@ struct OverrideModelData {
     model_id: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplaceToolsData {
-    tools: Vec<ToolDefinition>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OverrideMaxOutputTokensData {
-    max_output_tokens: usize,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompositeEffectsData {
-    effects: Vec<HandlerResult>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetryWithEffectData {
-    effect: HandlerResult,
+macro_rules! decode_single_field {
+    ($result:expr, $label:expr, $field:ident : $ty:ty) => {{
+        #[derive(Deserialize)]
+        struct SingleFieldPayload {
+            $field: $ty,
+        }
+        decode_effect_data::<SingleFieldPayload>($result, $label).map(|payload| payload.$field)
+    }};
+    (strict, $result:expr, $label:expr, $field:ident : $ty:ty) => {{
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SingleFieldPayload {
+            $field: $ty,
+        }
+        decode_effect_data::<SingleFieldPayload>($result, $label).map(|payload| payload.$field)
+    }};
 }
 
 fn unexpected_effect(handler: &str, effect: HandlerEffect) -> ExtensionError {
@@ -397,7 +365,7 @@ fn block_effect(reason: String) -> HandlerResult {
 }
 
 fn decode_block(result: &HandlerResult) -> Result<String, ExtensionError> {
-    Ok(decode_effect_data::<BlockEffectData>(result, "block payload")?.reason)
+    decode_single_field!(result, "block payload", reason: String)
 }
 
 fn encode_effect_data<T: Serialize>(
@@ -499,11 +467,11 @@ impl TryFrom<&HandlerResult> for ToolInputTransformResult {
         match result.effect {
             HandlerEffect::Ok => Ok(Self::Unchanged),
             HandlerEffect::ReplaceToolInput => Ok(Self::Replace {
-                tool_input: decode_effect_data::<ReplaceToolInputData>(
+                tool_input: decode_single_field!(
                     result,
                     "replace_tool_input payload",
-                )?
-                .tool_input,
+                    tool_input: Value
+                )?,
             }),
             effect => Err(unexpected_effect("tool_input_transform", effect)),
         }
@@ -534,11 +502,7 @@ impl TryFrom<&HandlerResult> for PostToolUseResult {
                 reason: decode_block(result)?,
             }),
             HandlerEffect::ToolOutcome => Ok(Self::ModifyResult {
-                content: decode_effect_data::<ModifyToolOutcomeData>(
-                    result,
-                    "tool_outcome payload",
-                )?
-                .content,
+                content: decode_single_field!(result, "tool_outcome payload", content: String)?,
             }),
             effect => Err(unexpected_effect("post_tool_use", effect)),
         }
@@ -581,10 +545,10 @@ impl TryFrom<&HandlerResult> for UserMessageEnvelopeResult {
         match result.effect {
             HandlerEffect::Ok => Ok(Self::Allow),
             HandlerEffect::ReplaceText => Ok(Self::ReplaceText {
-                text: decode_effect_data::<TextEffectData>(result, "replace_text payload")?.text,
+                text: decode_single_field!(strict, result, "replace_text payload", text: String)?,
             }),
             HandlerEffect::AppendText => Ok(Self::AppendText {
-                text: decode_effect_data::<TextEffectData>(result, "append_text payload")?.text,
+                text: decode_single_field!(strict, result, "append_text payload", text: String)?,
             }),
             HandlerEffect::Block => Ok(Self::Block {
                 reason: decode_block(result)?,
@@ -649,10 +613,10 @@ impl TryFrom<&HandlerResult> for ProviderRequestEffect {
                 reason: decode_block(result)?,
             }),
             HandlerEffect::ReplaceMessages => Ok(Self::ReplaceMessages {
-                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
+                messages: decode_single_field!(result, "messages", messages: Vec<LlmMessage>)?,
             }),
             HandlerEffect::AppendMessages => Ok(Self::AppendMessages {
-                messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
+                messages: decode_single_field!(result, "messages", messages: Vec<LlmMessage>)?,
             }),
             HandlerEffect::OverrideModel => {
                 let data: OverrideModelData = decode_effect_data(result, "override_model payload")?;
@@ -662,20 +626,29 @@ impl TryFrom<&HandlerResult> for ProviderRequestEffect {
                 })
             },
             HandlerEffect::ReplaceTools => Ok(Self::ReplaceTools {
-                tools: decode_effect_data::<ReplaceToolsData>(result, "replace_tools payload")?
-                    .tools,
+                tools: decode_single_field!(
+                    strict,
+                    result,
+                    "replace_tools payload",
+                    tools: Vec<ToolDefinition>
+                )?,
             }),
             HandlerEffect::OverrideMaxOutputTokens => Ok(Self::OverrideMaxOutputTokens {
-                max_output_tokens: decode_effect_data::<OverrideMaxOutputTokensData>(
+                max_output_tokens: decode_single_field!(
+                    strict,
                     result,
                     "override_max_output_tokens payload",
-                )?
-                .max_output_tokens,
+                    max_output_tokens: usize
+                )?,
             }),
             HandlerEffect::Composite => {
-                let data: CompositeEffectsData = decode_effect_data(result, "composite payload")?;
-                let effects = data
-                    .effects
+                let raw_effects = decode_single_field!(
+                    strict,
+                    result,
+                    "composite payload",
+                    effects: Vec<HandlerResult>
+                )?;
+                let effects = raw_effects
                     .iter()
                     .map(ProviderRequestEffect::try_from)
                     .collect::<Result<Vec<_>, _>>()?;
@@ -714,10 +687,14 @@ impl TryFrom<&HandlerResult> for ProviderRequestErrorEffect {
                 Ok(Self::Retry)
             },
             HandlerEffect::RetryWithEffect => {
-                let data: RetryWithEffectData =
-                    decode_effect_data(result, "retry_with_effect payload")?;
+                let effect = decode_single_field!(
+                    strict,
+                    result,
+                    "retry_with_effect payload",
+                    effect: HandlerResult
+                )?;
                 Ok(Self::RetryWithEffect(ProviderRequestEffect::try_from(
-                    &data.effect,
+                    &effect,
                 )?))
             },
             effect => Err(unexpected_effect("provider_request_error", effect)),

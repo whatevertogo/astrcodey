@@ -44,18 +44,6 @@ pub fn canonicalize_command_name(name: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-/// Duplicate registration check: the candidate name exactly equals any registered name
-/// (case-sensitive).
-///
-/// Both `registered` and `candidate` must first be normalized via
-/// [`canonical_registration_name`].
-pub fn has_duplicate_registration_name<'a>(
-    registered: impl IntoIterator<Item = &'a str>,
-    candidate: &str,
-) -> bool {
-    registered.into_iter().any(|name| name == candidate)
-}
-
 pub(crate) fn lifecycle_event_allows_blocking(event: &LifecycleEvent) -> bool {
     matches!(
         event,
@@ -226,17 +214,6 @@ mod tests {
         let mut name = "  review  ".to_owned();
         canonical_registration_name(&mut name);
         assert_eq!(name, "review");
-    }
-
-    #[test]
-    fn duplicate_detection_is_exact_and_case_sensitive() {
-        assert!(has_duplicate_registration_name(
-            ["review", "inspect"],
-            "review"
-        ));
-        assert!(!has_duplicate_registration_name(["review"], "Review"));
-        assert!(!has_duplicate_registration_name(["review"], "revi"));
-        assert!(!has_duplicate_registration_name([], "review"));
     }
 
     #[test]

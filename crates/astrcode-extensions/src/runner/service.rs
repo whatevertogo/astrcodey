@@ -183,7 +183,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::runner::{ExtensionRunner, SourceGenerationEntry};
+    use crate::runner::{ExtensionRunner, RegisteredSourceExtension, SourceGenerationEntry};
     struct Probe {
         failure: tokio::sync::watch::Sender<Option<String>>,
         id: &'static str,
@@ -364,11 +364,11 @@ mod tests {
                 runner.begin_source_transaction().await,
                 vec![
                     source("base", None, "new"),
-                    SourceGenerationEntry::Retain {
+                    SourceGenerationEntry::Retain(RegisteredSourceExtension {
                         id: "optional".into(),
                         key: "optional".into(),
                         fingerprint: "same".into(),
-                    },
+                    }),
                 ],
                 None,
             )

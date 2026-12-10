@@ -13,8 +13,7 @@ use astrcode_extension_sdk::{
     host::{
         HostOperation, HostSessionProviderMessagesOutput, HostSessionSummariesOutput,
         HostSessionSummary, HostSessionTokenUsage, HostSessionTokenUsageOutput,
-        HostSessionTranscript, HostSessionTranscriptMessage,
-        internal::{llm_message_to_wire, llm_messages_to_wire},
+        HostSessionTranscript, HostSessionTranscriptMessage, internal::llm_message_to_wire,
     },
     wire::{
         ErrorPayload, WireErrorCode,
@@ -26,7 +25,7 @@ use astrcode_extension_sdk::{
     },
 };
 use astrcode_session_projection::session_lineage::{ParentChainWalkError, collect_parent_chain};
-use astrcode_storage::{SessionReader, StorageError};
+use astrcode_storage::StorageError;
 
 use super::{SessionGroup, message_origin_dto, storage_read_error};
 use crate::host_router::{InvokeContext, backend_unavailable, session_inspect, wire_payload};
@@ -161,16 +160,31 @@ impl SessionGroup {
         Ok(HostSessionSummariesOutput { sessions })
     }
 
+    async fn authorized_history_model(
+        &self,
+        operation: HostOperation,
+        request: HostSessionTargetRequest,
+        ctx: &InvokeContext,
+    ) -> Result<Arc<astrcode_session_projection::SessionReadModel>, ErrorPayload> {
+        let access = history_access_from_target(operation, request, ctx)?;
+        let reader = self.session_reader()?;
+        authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
+        let session_id = SessionId::new(&access.target_session_id);
+        reader
+            .session_read_model_active_or_recycled(&session_id)
+            .await
+            .map_err(storage_read_error)
+    }
+
     pub(super) async fn history_transcript(
         &self,
         operation: HostOperation,
         request: HostSessionTargetRequest,
         ctx: &InvokeContext,
     ) -> Result<HostSessionTranscript, ErrorPayload> {
-        let access = history_access_from_target(operation, request, ctx)?;
-        let reader = self.session_reader()?;
-        authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
-        let model = history_read_model(&reader, &access.target_session_id).await?;
+        let model = self
+            .authorized_history_model(operation, request, ctx)
+            .await?;
         let messages = model
             .model_context
             .messages
@@ -193,21 +207,12 @@ impl SessionGroup {
         request: HostSessionTargetRequest,
         ctx: &InvokeContext,
     ) -> Result<HostSessionProviderMessagesOutput, ErrorPayload> {
-        let access = history_access_from_target(operation, request, ctx)?;
-        let reader = self.session_reader()?;
-        authorize_history_target(ctx.session_ops.as_deref(), &access).await?;
-        let model = history_read_model(&reader, &access.target_session_id).await?;
-        let messages = astrcode_core::llm::provider_visible_messages(
-            model
-                .model_context
-                .messages
-                .iter()
-                .map(|message| (*message.message).clone())
-                .collect(),
-        );
+        let model = self
+            .authorized_history_model(operation, request, ctx)
+            .await?;
         Ok(HostSessionProviderMessagesOutput {
             session_id: model.identity.session_id.to_string(),
-            messages: llm_messages_to_wire(messages),
+            messages: session_inspect::provider_visible_wire_messages(&model),
         })
     }
 
@@ -348,17 +353,6 @@ async fn history_target_is_visible(
         Err(SessionApiError::PermissionDenied(_) | SessionApiError::NotFound(_)) => Ok(false),
         Err(error) => Err(wire_payload(error)),
     }
-}
-
-async fn history_read_model(
-    reader: &Arc<dyn SessionReader>,
-    target_session_id: &str,
-) -> Result<Arc<astrcode_session_projection::SessionReadModel>, ErrorPayload> {
-    let session_id = SessionId::new(target_session_id);
-    reader
-        .session_read_model_active_or_recycled(&session_id)
-        .await
-        .map_err(storage_read_error)
 }
 
 fn extension_visible_message(message: &astrcode_core::llm::LlmMessage) -> bool {
