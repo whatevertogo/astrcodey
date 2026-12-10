@@ -5,7 +5,7 @@ import {
   subscribeTheme,
   type ThemePreference,
 } from '../../lib/theme'
-import { cn } from '../../lib/utils'
+import { cn, errorMessage } from '../../lib/utils'
 import * as api from '../../services/api'
 import type { ConfigView, ProviderSpecView } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
@@ -24,11 +24,20 @@ import {
   SETTINGS_NAV_ITEMS,
 } from './settingsSupport'
 
-interface SettingsPageProps {
+export interface SettingsPageProps {
   isSidebarOpen: boolean
   onToggleSidebar: () => void
   onOpenPlugins: () => void
 }
+
+export type RunSettingsOperation = <T = void>(
+  nextOperation: PendingOperation,
+  task: () => Promise<T>,
+  options?: {
+    onError?: (error: unknown) => SettingsFeedback | null
+    rethrow?: boolean
+  }
+) => Promise<T | undefined>
 
 export default function SettingsPage({
   isSidebarOpen,
@@ -93,23 +102,26 @@ export default function SettingsPage({
     applyConfig(await api.getConfig())
   }, [applyConfig])
 
-  const runOperation = useCallback(
-    async (
+  const runOperation: RunSettingsOperation = useCallback(
+    async <T,>(
       nextOperation: PendingOperation,
-      task: () => Promise<void>,
-      errorFeedback?: (error: unknown) => SettingsFeedback
-    ) => {
+      task: () => Promise<T>,
+      options?: {
+        onError?: (error: unknown) => SettingsFeedback | null
+        rethrow?: boolean
+      }
+    ): Promise<T | undefined> => {
       setOperation(nextOperation)
       setFeedback(null)
       try {
-        await task()
+        return await task()
       } catch (error) {
-        setFeedback(
-          errorFeedback?.(error) ?? {
-            kind: 'error',
-            message: String(error),
-          }
-        )
+        if (options?.rethrow) throw error
+        const nextFeedback = options?.onError
+          ? options.onError(error)
+          : { kind: 'error' as const, message: errorMessage(error) }
+        if (nextFeedback) setFeedback(nextFeedback)
+        return undefined
       } finally {
         setOperation(null)
       }
@@ -117,9 +129,9 @@ export default function SettingsPage({
     []
   )
 
-  const handleSavePermissions = useCallback(() => {
+  const handleSavePermissions = useCallback(async () => {
     if (!configView) return
-    return runOperation({ kind: 'save-permissions' }, async () => {
+    await runOperation({ kind: 'save-permissions' }, async () => {
       await api.updateActiveSelection(
         configView.activeProfile,
         configView.activeModel,
@@ -132,16 +144,14 @@ export default function SettingsPage({
     })
   }, [applyConfig, bumpModelRefreshKey, configView, runOperation, yoloEnabled])
 
-  const handleReload = useCallback(
-    () =>
-      runOperation({ kind: 'reload' }, async () => {
-        await api.reloadConfig()
-        await refreshConfig()
-        bumpModelRefreshKey()
-        setFeedback({ kind: 'success', message: '已从磁盘重载' })
-      }),
-    [bumpModelRefreshKey, refreshConfig, runOperation]
-  )
+  const handleReload = useCallback(async () => {
+    await runOperation({ kind: 'reload' }, async () => {
+      await api.reloadConfig()
+      await refreshConfig()
+      bumpModelRefreshKey()
+      setFeedback({ kind: 'success', message: '已从磁盘重载' })
+    })
+  }, [bumpModelRefreshKey, refreshConfig, runOperation])
 
   const handleThemeChange = useCallback((preference: ThemePreference) => {
     setThemePreference(preference)
@@ -166,7 +176,7 @@ export default function SettingsPage({
         configView={configView}
         providers={providerCatalog}
         operation={operation}
-        onSetOperation={setOperation}
+        onRunOperation={runOperation}
         onSetFeedback={setFeedback}
         onRefreshConfig={refreshConfig}
         onReload={handleReload}

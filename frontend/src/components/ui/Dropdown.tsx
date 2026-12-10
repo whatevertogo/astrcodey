@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
+import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
 import { cn } from '../../lib/utils'
 
 interface DropdownProps {
@@ -22,16 +23,7 @@ export function Dropdown({
 }: DropdownProps) {
   const menuRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (!open) return
-    const handler = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose()
-      }
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [open, onClose])
+  useDismissOnOutsideClick(menuRef, open, onClose, { closeOnEscape: false })
 
   return (
     <div ref={menuRef} className="relative shrink-0">

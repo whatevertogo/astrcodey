@@ -4,6 +4,63 @@ import { toolCodePreviewBleed } from '../../../lib/styles'
 import { DiffCodeLines } from '../DiffCodeLines'
 import { defaultToolResultText, previewText, type ToolCall } from './helpers'
 
+function TruncationToggle({
+  truncated,
+  expanded,
+  omittedCharacters,
+  onToggle,
+}: {
+  truncated: boolean
+  expanded: boolean
+  omittedCharacters: number
+  onToggle: () => void
+}) {
+  if (!truncated) return null
+  return (
+    <button
+      type="button"
+      className="mt-2 text-[12px] font-medium text-text-muted transition-colors hover:text-text-primary"
+      onClick={onToggle}
+    >
+      {expanded
+        ? '收起完整输出'
+        : `显示完整输出 · 另有 ${omittedCharacters.toLocaleString()} 字符`}
+    </button>
+  )
+}
+
+export function GuardedDetails({
+  className,
+  open,
+  forceOpen,
+  onOpenChange,
+  children,
+}: {
+  className?: string
+  open: boolean
+  forceOpen: boolean
+  onOpenChange: (open: boolean) => void
+  children: ReactNode
+}) {
+  return (
+    <details
+      className={className}
+      open={open}
+      onToggle={(event) => {
+        if (forceOpen) {
+          if (!event.currentTarget.open) {
+            event.currentTarget.open = true
+          }
+          return
+        }
+        onOpenChange(event.currentTarget.open)
+      }}
+    >
+      {children}
+    </details>
+  )
+}
+
 export function MetaRow({
   label,
   value,
@@ -53,17 +110,12 @@ export function CodePreview({
       >
         {children}
       </pre>
-      {preview.truncated ? (
-        <button
-          type="button"
-          className="mt-2 text-[12px] font-medium text-text-muted transition-colors hover:text-text-primary"
-          onClick={() => setExpanded((current) => !current)}
-        >
-          {expanded
-            ? '收起完整输出'
-            : `显示完整输出 · 另有 ${preview.omittedCharacters.toLocaleString()} 字符`}
-        </button>
-      ) : null}
+      <TruncationToggle
+        truncated={preview.truncated}
+        expanded={expanded}
+        omittedCharacters={preview.omittedCharacters}
+        onToggle={() => setExpanded((current) => !current)}
+      />
     </div>
   )
 }
@@ -119,17 +171,12 @@ export function ReadContentPreview({ text }: { text: string }) {
           )
         })}
       </div>
-      {preview.truncated ? (
-        <button
-          type="button"
-          className="mt-2 text-[12px] font-medium text-text-muted transition-colors hover:text-text-primary"
-          onClick={() => setExpanded((current) => !current)}
-        >
-          {expanded
-            ? '收起完整输出'
-            : `显示完整输出 · 另有 ${preview.omittedCharacters.toLocaleString()} 字符`}
-        </button>
-      ) : null}
+      <TruncationToggle
+        truncated={preview.truncated}
+        expanded={expanded}
+        omittedCharacters={preview.omittedCharacters}
+        onToggle={() => setExpanded((current) => !current)}
+      />
     </div>
   )
 }

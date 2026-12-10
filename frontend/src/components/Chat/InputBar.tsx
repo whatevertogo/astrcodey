@@ -43,6 +43,128 @@ interface InputBarProps {
   presentation?: 'docked' | 'hero'
 }
 
+interface LineTokenTrigger {
+  triggerStart: number
+  triggerEnd: number
+  query: string
+}
+
+interface ArgTrigger {
+  commandName: string
+  argumentStart: number
+  cursorPos: number
+  argument: string
+}
+
+function resizeTextarea(textarea: HTMLTextAreaElement): void {
+  textarea.style.height = 'auto'
+  textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
+}
+
+function findLineTokenTrigger(
+  currentValue: string,
+  cursorPos: number,
+  prefix: '@' | '/',
+  precedingWhitespace: 'any' | 'space' = 'any'
+): LineTokenTrigger | null {
+  const lineStart = Math.max(
+    0,
+    currentValue.lastIndexOf('\n', cursorPos - 1) + 1
+  )
+  const segment = currentValue.slice(lineStart, cursorPos)
+  const idx = segment.lastIndexOf(prefix)
+  if (idx === -1) return null
+  if (idx > 0) {
+    const before = segment[idx - 1]
+    const validBoundary =
+      precedingWhitespace === 'space' ? before === ' ' : /\s/.test(before)
+    if (!validBoundary) return null
+  }
+  const after = segment.slice(idx + 1)
+  if (/\s/.test(after)) return null
+  return {
+    triggerStart: lineStart + idx,
+    triggerEnd: cursorPos,
+    query: after,
+  }
+}
+
+function fetchMentionCompletions(sessionId: string, trigger: LineTokenTrigger) {
+  return api.searchWorkspaceFiles(sessionId, trigger.query, 20)
+}
+
+function fetchArgCompletions(sessionId: string, trigger: ArgTrigger) {
+  return api.completeExtensionCommand(
+    sessionId,
+    trigger.commandName,
+    trigger.argument,
+    trigger.cursorPos - trigger.argumentStart
+  )
+}
+
+function useDebouncedCompletion<TTrigger, TItem>(options: {
+  sessionId: string | null
+  delayMs: number
+  fetchItems: (
+    sessionId: string,
+    trigger: TTrigger
+  ) => Promise<{ items: TItem[]; truncated: boolean }>
+}) {
+  const { sessionId, delayMs, fetchItems } = options
+  const [trigger, setTrigger] = useState<TTrigger | null>(null)
+  const [items, setItems] = useState<TItem[]>([])
+  const [truncated, setTruncated] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const seqRef = useRef(0)
+
+  const [prevSessionId, setPrevSessionId] = useState(sessionId)
+  if (prevSessionId !== sessionId) {
+    setPrevSessionId(sessionId)
+    setTrigger(null)
+    setItems([])
+    setTruncated(false)
+    setLoading(false)
+  }
+
+  useEffect(() => {
+    seqRef.current += 1
+  }, [sessionId])
+
+  const close = useCallback(() => {
+    seqRef.current += 1
+    setTrigger(null)
+    setItems([])
+    setTruncated(false)
+    setLoading(false)
+  }, [])
+
+  // 防抖拉取补全候选；序号守卫丢弃过期响应。
+  useEffect(() => {
+    if (!trigger || !sessionId) return
+    const seq = ++seqRef.current
+    const timer = window.setTimeout(() => {
+      setLoading(true)
+      fetchItems(sessionId, trigger)
+        .then((response) => {
+          if (seqRef.current !== seq) return
+          setItems(response.items)
+          setTruncated(response.truncated)
+        })
+        .catch(() => {
+          if (seqRef.current !== seq) return
+          setItems([])
+          setTruncated(false)
+        })
+        .finally(() => {
+          if (seqRef.current === seq) setLoading(false)
+        })
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [delayMs, fetchItems, sessionId, trigger])
+
+  return { trigger, setTrigger, items, truncated, loading, close }
+}
+
 export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const submitPrompt = useAppStore((s) => s.submitPrompt)
   const abortCurrentTurn = useAppStore((s) => s.abortCurrentTurn)
@@ -101,27 +223,31 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   const slashTriggerStartRef = useRef(0)
   const slashTriggerEndRef = useRef(0)
 
-  // ── argument completion state ──
-  const [argTrigger, setArgTrigger] = useState<{
-    commandName: string
-    argumentStart: number
-    cursorPos: number
-  } | null>(null)
-  const [argItems, setArgItems] = useState<CommandCompletionItem[]>([])
-  const [argTruncated, setArgTruncated] = useState(false)
-  const [argLoading, setArgLoading] = useState(false)
-  const argSeqRef = useRef(0)
-
-  // ── @ file mention completion state ──
-  const [mentionTrigger, setMentionTrigger] = useState<{
-    triggerStart: number
-    triggerEnd: number
-    query: string
-  } | null>(null)
-  const [mentionItems, setMentionItems] = useState<WorkspaceSearchItemDto[]>([])
-  const [mentionTruncated, setMentionTruncated] = useState(false)
-  const [mentionLoading, setMentionLoading] = useState(false)
-  const mentionSeqRef = useRef(0)
+  // ── argument & @ file mention completion state ──
+  const {
+    trigger: argTrigger,
+    setTrigger: setArgTrigger,
+    items: argItems,
+    truncated: argTruncated,
+    loading: argLoading,
+    close: closeArgTrigger,
+  } = useDebouncedCompletion<ArgTrigger, CommandCompletionItem>({
+    sessionId: activeSessionId,
+    delayMs: 250,
+    fetchItems: fetchArgCompletions,
+  })
+  const {
+    trigger: mentionTrigger,
+    setTrigger: setMentionTrigger,
+    items: mentionItems,
+    truncated: mentionTruncated,
+    loading: mentionLoading,
+    close: closeMentionTrigger,
+  } = useDebouncedCompletion<LineTokenTrigger, WorkspaceSearchItemDto>({
+    sessionId: activeSessionId,
+    delayMs: 140,
+    fetchItems: fetchMentionCompletions,
+  })
 
   const [prevSessionId, setPrevSessionId] = useState(activeSessionId)
   if (prevSessionId !== activeSessionId) {
@@ -132,14 +258,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     setSlashTriggerVisible(false)
     setSlashQuery('')
     setSlashLoading(false)
-    setArgTrigger(null)
-    setArgItems([])
-    setArgTruncated(false)
-    setArgLoading(false)
-    setMentionTrigger(null)
-    setMentionItems([])
-    setMentionTruncated(false)
-    setMentionLoading(false)
   }
 
   useEffect(() => {
@@ -158,7 +276,6 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
   }, [activeSessionId, attachments])
 
   useEffect(() => {
-    argSeqRef.current += 1
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
     }
@@ -195,90 +312,39 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
     setSlashLoading(false)
   }, [])
 
-  const closeArgTrigger = useCallback(() => {
-    argSeqRef.current += 1
-    setArgTrigger(null)
-    setArgItems([])
-    setArgTruncated(false)
-    setArgLoading(false)
-  }, [])
-
-  const closeMentionTrigger = useCallback(() => {
-    mentionSeqRef.current += 1
-    setMentionTrigger(null)
-    setMentionItems([])
-    setMentionTruncated(false)
-    setMentionLoading(false)
-  }, [])
-
-  function findMentionTrigger(
-    currentValue: string,
-    cursorPos: number
-  ): { triggerStart: number; triggerEnd: number; query: string } | null {
-    const lineStart = Math.max(
-      0,
-      currentValue.lastIndexOf('\n', cursorPos - 1) + 1
-    )
-    const segment = currentValue.slice(lineStart, cursorPos)
-    const atIdx = segment.lastIndexOf('@')
-    if (atIdx === -1) return null
-    const beforeAt = atIdx === 0 ? '' : segment[atIdx - 1]
-    if (beforeAt !== '' && !/\s/.test(beforeAt)) return null
-    const afterAt = segment.slice(atIdx + 1)
-    if (/\s/.test(afterAt)) return null
-    return {
-      triggerStart: lineStart + atIdx,
-      triggerEnd: cursorPos,
-      query: afterAt,
-    }
-  }
-
-  useEffect(() => {
-    if (!mentionTrigger || !activeSessionId) return
-    const seq = ++mentionSeqRef.current
-    const timer = window.setTimeout(() => {
-      setMentionLoading(true)
-      api
-        .searchWorkspaceFiles(activeSessionId, mentionTrigger.query, 20)
-        .then((response) => {
-          if (mentionSeqRef.current !== seq) return
-          setMentionItems(response.items)
-          setMentionTruncated(response.truncated)
-        })
-        .catch(() => {
-          if (mentionSeqRef.current !== seq) return
-          setMentionItems([])
-          setMentionTruncated(false)
-        })
-        .finally(() => {
-          if (mentionSeqRef.current === seq) setMentionLoading(false)
-        })
-    }, 140)
-    return () => window.clearTimeout(timer)
-  }, [activeSessionId, mentionTrigger])
-
-  const handleMentionSelect = useCallback(
-    (item: WorkspaceSearchItemDto) => {
-      const trigger = mentionTrigger
-      if (!trigger) return
-      const before = value.slice(0, trigger.triggerStart)
-      const after = value.slice(trigger.triggerEnd)
-      const inserted = `@${item.path} `
-      const nextValue = `${before}${inserted}${after}`
-      const nextCursor = trigger.triggerStart + inserted.length
+  const insertAtRange = useCallback(
+    (
+      start: number,
+      end: number,
+      inserted: string,
+      afterInsert?: (nextValue: string, nextCursor: number) => void
+    ) => {
+      const nextValue = `${value.slice(0, start)}${inserted}${value.slice(end)}`
+      const nextCursor = start + inserted.length
       setValue(nextValue)
-      closeMentionTrigger()
-
       requestAnimationFrame(() => {
         const textarea = textareaRef.current
         if (!textarea) return
         textarea.focus()
         textarea.setSelectionRange(nextCursor, nextCursor)
-        textarea.style.height = 'auto'
-        textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
+        resizeTextarea(textarea)
+        afterInsert?.(nextValue, nextCursor)
       })
     },
-    [closeMentionTrigger, mentionTrigger, value]
+    [value]
+  )
+
+  const handleMentionSelect = useCallback(
+    (item: WorkspaceSearchItemDto) => {
+      if (!mentionTrigger) return
+      closeMentionTrigger()
+      insertAtRange(
+        mentionTrigger.triggerStart,
+        mentionTrigger.triggerEnd,
+        `@${item.path} `
+      )
+    },
+    [closeMentionTrigger, insertAtRange, mentionTrigger]
   )
 
   const updateArgTrigger = useCallback(
@@ -295,12 +361,16 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
             (c) => c.name.toLowerCase() === match[1].toLowerCase()
           )
         : undefined
-      const trigger =
+      const trigger: ArgTrigger | null =
         match && command?.argumentCompletions
           ? {
               commandName: command.name,
               argumentStart: lineStart + match[0].length,
               cursorPos,
+              argument: currentValue.slice(
+                lineStart + match[0].length,
+                cursorPos
+              ),
             }
           : null
       if (
@@ -308,7 +378,8 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         argTrigger &&
         trigger.commandName === argTrigger.commandName &&
         trigger.argumentStart === argTrigger.argumentStart &&
-        trigger.cursorPos === argTrigger.cursorPos
+        trigger.cursorPos === argTrigger.cursorPos &&
+        trigger.argument === argTrigger.argument
       ) {
         return
       }
@@ -318,99 +389,34 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       }
       setArgTrigger(trigger)
     },
-    [slashCommands, argTrigger, closeArgTrigger]
+    [slashCommands, argTrigger, closeArgTrigger, setArgTrigger]
   )
-
-  // 防抖拉取参数补全候选；序号守卫丢弃过期响应。
-  useEffect(() => {
-    if (!argTrigger || !activeSessionId) return
-    const seq = ++argSeqRef.current
-    const timer = window.setTimeout(() => {
-      setArgLoading(true)
-      const argument = value.slice(
-        argTrigger.argumentStart,
-        argTrigger.cursorPos
-      )
-      const cursorOffset = argTrigger.cursorPos - argTrigger.argumentStart
-      api
-        .completeExtensionCommand(
-          activeSessionId,
-          argTrigger.commandName,
-          argument,
-          cursorOffset
-        )
-        .then((response) => {
-          if (argSeqRef.current !== seq) return
-          setArgItems(response.items)
-          setArgTruncated(response.truncated)
-        })
-        .catch(() => {
-          if (argSeqRef.current !== seq) return
-          setArgItems([])
-        })
-        .finally(() => {
-          if (argSeqRef.current === seq) setArgLoading(false)
-        })
-    }, 250)
-    return () => window.clearTimeout(timer)
-  }, [activeSessionId, argTrigger, value])
 
   const handleArgSelect = useCallback(
     (item: CommandCompletionItem) => {
-      const trigger = argTrigger
-      if (!trigger) return
-      const before = value.slice(0, trigger.argumentStart)
-      const after = value.slice(trigger.cursorPos)
-      const nextValue = `${before}${item.insertText}${after}`
-      const nextCursor = trigger.argumentStart + item.insertText.length
-      setValue(nextValue)
+      if (!argTrigger) return
       closeArgTrigger()
-
-      requestAnimationFrame(() => {
-        const textarea = textareaRef.current
-        if (!textarea) return
-        textarea.focus()
-        textarea.setSelectionRange(nextCursor, nextCursor)
-        textarea.style.height = 'auto'
-        textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
-      })
+      insertAtRange(
+        argTrigger.argumentStart,
+        argTrigger.cursorPos,
+        item.insertText
+      )
     },
-    [argTrigger, value, closeArgTrigger]
+    [argTrigger, closeArgTrigger, insertAtRange]
   )
-
-  /** 在当前行找到光标位置的 `/` 触发上下文 */
-  function findSlashTrigger(
-    currentValue: string,
-    cursorPos: number
-  ): { triggerStart: number; triggerEnd: number; query: string } | null {
-    const lineStart = Math.max(
-      0,
-      currentValue.lastIndexOf('\n', cursorPos - 1) + 1
-    )
-    const segment = currentValue.slice(lineStart, cursorPos)
-    const slashIdx = segment.lastIndexOf('/')
-    if (slashIdx === -1) return null
-
-    const beforeSlash = slashIdx === 0 ? '' : segment[slashIdx - 1]
-    if (beforeSlash !== ' ' && slashIdx !== 0) return null
-
-    const afterSlash = segment.slice(slashIdx + 1)
-    if (/\s/.test(afterSlash)) return null
-
-    return {
-      triggerStart: lineStart + slashIdx,
-      triggerEnd: cursorPos,
-      query: afterSlash,
-    }
-  }
 
   const updateSlashTrigger = useCallback(
     (currentValue: string, cursorPos: number) => {
       if (!activeSessionId) return
 
-      const trigger = findSlashTrigger(currentValue, cursorPos)
+      const trigger = findLineTokenTrigger(
+        currentValue,
+        cursorPos,
+        '/',
+        'space'
+      )
       if (trigger) {
-        setArgTrigger(null)
+        if (argTrigger) closeArgTrigger()
         if (mentionTrigger) closeMentionTrigger()
         slashTriggerStartRef.current = trigger.triggerStart
         slashTriggerEndRef.current = trigger.triggerEnd
@@ -426,7 +432,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
         closeSlashTrigger()
       }
 
-      const mention = findMentionTrigger(currentValue, cursorPos)
+      const mention = findLineTokenTrigger(currentValue, cursorPos, '@')
       if (mention) {
         if (argTrigger) closeArgTrigger()
         setMentionTrigger(mention)
@@ -445,6 +451,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       closeMentionTrigger,
       closeSlashTrigger,
       mentionTrigger,
+      setMentionTrigger,
       slashTriggerVisible,
       updateArgTrigger,
     ]
@@ -466,26 +473,16 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
 
   const handleSlashCommandSelect = useCallback(
     (option: SlashCommandInfo) => {
-      const before = value.slice(0, slashTriggerStartRef.current)
-      const after = value.slice(slashTriggerEndRef.current)
-      const insertText = `/${option.name}`
-      const nextValue = `${before}${insertText} ${after}`
-      setValue(nextValue)
       closeSlashTrigger()
-
-      requestAnimationFrame(() => {
-        const textarea = textareaRef.current
-        if (!textarea) return
-        const nextCursor = before.length + insertText.length + 1
-        textarea.focus()
-        textarea.setSelectionRange(nextCursor, nextCursor)
-        textarea.style.height = 'auto'
-        textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
-        // 选中命令后立即检测参数补全上下文（如 /goal、/reviewnow）。
-        updateArgTrigger(nextValue, nextCursor)
-      })
+      // 选中命令后立即检测参数补全上下文（如 /goal、/reviewnow）。
+      insertAtRange(
+        slashTriggerStartRef.current,
+        slashTriggerEndRef.current,
+        `/${option.name} `,
+        updateArgTrigger
+      )
     },
-    [closeSlashTrigger, value, updateArgTrigger]
+    [closeSlashTrigger, insertAtRange, updateArgTrigger]
   )
 
   const handleInput = useCallback(
@@ -494,8 +491,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
       setValue(nextValue)
       const textarea = textareaRef.current
       if (!textarea) return
-      textarea.style.height = 'auto'
-      textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
+      resizeTextarea(textarea)
       updateSlashTrigger(nextValue, textarea.selectionStart)
     },
     [updateSlashTrigger]
@@ -801,8 +797,7 @@ export default function InputBar({ presentation = 'docked' }: InputBarProps) {
               const textarea = textareaRef.current
               if (!textarea) return
               textarea.focus()
-              textarea.style.height = 'auto'
-              textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
+              resizeTextarea(textarea)
             })
           }}
         />

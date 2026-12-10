@@ -51,7 +51,3 @@ export function getToolRenderer(
 ): ToolRenderer | undefined {
   return toolRenderers.find((renderer) => renderer.match(context))
 }
-
-export function listToolRenderers(): readonly ToolRenderer[] {
-  return toolRenderers
-}

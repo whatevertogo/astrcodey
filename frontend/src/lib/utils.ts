@@ -5,6 +5,20 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function toggleSetItem<T>(current: ReadonlySet<T>, item: T): Set<T> {
+  const next = new Set(current)
+  if (next.has(item)) {
+    next.delete(item)
+  } else {
+    next.add(item)
+  }
+  return next
+}
+
 export function projectNameFromDir(workingDir: string): string {
   return workingDir.split(/[\\/]/).filter(Boolean).pop() ?? workingDir
 }

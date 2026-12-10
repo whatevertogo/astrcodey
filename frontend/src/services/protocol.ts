@@ -70,11 +70,7 @@ function requiredString(source: JsonObject, name: string): string {
 }
 
 function optionalString(source: JsonObject, name: string): string | undefined {
-  const value = source[name]
-  if (value == null) return undefined
-  if (typeof value !== 'string')
-    throw new ProtocolDecodeError(`expected string ${name}`)
-  return value
+  return source[name] == null ? undefined : requiredString(source, name)
 }
 
 function requiredBoolean(source: JsonObject, name: string): boolean {
@@ -89,12 +85,7 @@ function optionalBoolean(
   source: JsonObject,
   name: string
 ): boolean | undefined {
-  const value = source[name]
-  if (value == null) return undefined
-  if (typeof value !== 'boolean') {
-    throw new ProtocolDecodeError(`expected boolean ${name}`)
-  }
-  return value
+  return source[name] == null ? undefined : requiredBoolean(source, name)
 }
 
 function optionalObject(
@@ -108,12 +99,7 @@ function optionalObject(
 }
 
 function optionalNumber(source: JsonObject, name: string): number | undefined {
-  const value = source[name]
-  if (value == null) return undefined
-  if (typeof value !== 'number') {
-    throw new ProtocolDecodeError(`expected number ${name}`)
-  }
-  return value
+  return source[name] == null ? undefined : requiredNumber(source, name)
 }
 
 function requiredNumber(source: JsonObject, name: string): number {

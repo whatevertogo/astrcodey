@@ -148,8 +148,11 @@ function updateToolCall(
   const block = blocks[index]
   if (block.kind !== 'toolCall') return blocks
 
+  const updated = update(block)
+  if (updated === block) return blocks
+
   const next = [...blocks]
-  next[index] = update(block)
+  next[index] = updated
   return next
 }
 

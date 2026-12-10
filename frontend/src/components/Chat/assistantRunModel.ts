@@ -248,25 +248,6 @@ export function buildMessageListItems(
   return items
 }
 
-export function streamingMessageListItemId(
-  items: MessageListItem[]
-): string | null {
-  // 会话级分叉入口和压缩态占位仅在末尾出现，跳过后检查真实末项。
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index]
-    if (item.type === 'forkRow' || item.type === 'compacting') continue
-    if (item.type !== 'assistantRun') return null
-    return item.blocks.some((block) =>
-      block.kind === 'toolCall'
-        ? !toolCallIsTerminal(block.status)
-        : block.status === 'streaming'
-    )
-      ? item.id
-      : null
-  }
-  return null
-}
-
 function assistantExtractionFor(block: AssistantBlock): ThinkingExtraction {
   if (block.reasoningContent) {
     return {
@@ -670,26 +651,6 @@ export function processSummaryTitle({
   return durationLabel ? `已处理 ${durationLabel}` : '已处理'
 }
 
-export function thinkingEntriesFor(block: AssistantBlock): ThinkingEntry[] {
-  return assistantThinkingBlocks(block).map((text, index) => ({
-    key: `${block.id}:thinking:${index}`,
-    blockId: block.id,
-    text,
-    streaming: block.status === 'streaming',
-  }))
-}
-
-export function finalReplyBlockFor(
-  blocks: AssistantLikeBlock[]
-): AssistantBlock | null {
-  for (let index = blocks.length - 1; index >= 0; index -= 1) {
-    const block = blocks[index]
-    if (block.kind !== 'assistant') continue
-    if (assistantVisibleText(block).trim()) return block
-  }
-  return null
-}
-
 function toolHasAttention(block: ToolBlock): boolean {
   if (toolCallIsTerminal(block.status)) return false
   return block.approval != null || block.name === 'askUser'
@@ -700,16 +661,24 @@ export function buildAssistantRunModel(
 ): AssistantRunModel {
   const segments = buildRunSegments(blocks)
   let finalReplyBlock: AssistantBlock | null = null
-  for (let index = segments.length - 1; index >= 0; index -= 1) {
-    const segment = segments[index]
+  const processEntries: ProcessEntry[] = []
+  let hasStreamingWork = false
+  let durationSeconds = 0
+  let hasAttention = false
+
+  for (const segment of segments) {
     if (segment.type === 'content') {
       finalReplyBlock = segment.block
-      break
+      continue
     }
+    for (const entry of segment.entries) {
+      processEntries.push(entry)
+    }
+    if (segment.hasStreamingWork) hasStreamingWork = true
+    durationSeconds += segment.durationSeconds
+    if (segment.hasAttention) hasAttention = true
   }
-  const processEntries = segments.flatMap((segment) =>
-    segment.type === 'process' ? segment.entries : []
-  )
+
   const status = blocks.some((block) =>
     block.kind === 'toolCall'
       ? toolCallHasError(block.status)
@@ -728,20 +697,6 @@ export function buildAssistantRunModel(
           )
         ? 'cancelled'
         : 'complete'
-  const hasStreamingWork = processEntries.some(
-    (entry) =>
-      (entry.type === 'thinking' && entry.entry.streaming) ||
-      (entry.type === 'tool' &&
-        !toolCallIsTerminal(entry.activity.block.status))
-  )
-  const durationSeconds = processEntries.reduce(
-    (sum, entry) =>
-      entry.type === 'tool' ? sum + durationSecondsFor(entry.activity) : sum,
-    0
-  )
-  const hasAttention = processEntries.some(
-    (entry) => entry.type === 'tool' && toolHasAttention(entry.activity.block)
-  )
 
   return {
     segments,

@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
-import { cn } from '../../../lib/utils'
+import { cn, errorMessage } from '../../../lib/utils'
 import * as api from '../../../services/api'
 import type {
   ConfigView,
@@ -11,6 +11,7 @@ import type {
   UpdateModelOptionsRequest,
 } from '../../../services/types'
 import { Badge, Button, Icon, Modal } from '../../ui'
+import type { RunSettingsOperation } from '../SettingsPage'
 import {
   deduplicateProfileName,
   type PendingOperation,
@@ -31,7 +32,7 @@ interface ProviderWorkbenchProps {
   configView: ConfigView | null
   providers: readonly ProviderSpecView[]
   operation: PendingOperation | null
-  onSetOperation: (op: PendingOperation | null) => void
+  onRunOperation: RunSettingsOperation
   onSetFeedback: (feedback: SettingsFeedback | null) => void
   onRefreshConfig: () => Promise<void>
   onReload: () => Promise<void>
@@ -104,7 +105,7 @@ export function ProviderWorkbench({
   configView,
   providers,
   operation,
-  onSetOperation,
+  onRunOperation,
   onSetFeedback,
   onRefreshConfig,
   onReload,
@@ -161,18 +162,19 @@ export function ProviderWorkbench({
     return items
   }, [dirtyDrafts, newDraft, profiles])
 
+  const activeProfileName = configView?.activeProfile
   const effectiveSelectedKey = useMemo(() => {
     if (selectedKey && sources.some((item) => item.key === selectedKey)) {
       return selectedKey
     }
-    if (configView?.activeProfile) {
-      const activeKey = profileKey(configView.activeProfile)
+    if (activeProfileName) {
+      const activeKey = profileKey(activeProfileName)
       if (sources.some((item) => item.key === activeKey)) {
         return activeKey
       }
     }
     return sources[0]?.key ?? null
-  }, [configView?.activeProfile, selectedKey, sources])
+  }, [activeProfileName, selectedKey, sources])
 
   const selectedSavedProfile = useMemo(() => {
     if (!effectiveSelectedKey || effectiveSelectedKey === DRAFT_KEY) {
@@ -252,53 +254,47 @@ export function ProviderWorkbench({
       activateModelId?: string
     ): Promise<string | null> => {
       const cleanName = draftToSave.name.trim()
-      onSetOperation({ kind: 'save-profile', profileName: cleanName })
-      onSetFeedback(null)
-      try {
-        const res = await api.upsertProfile({
-          originalName: draftToSave.originalName,
-          name: cleanName,
-          providerKind: draftToSave.providerKind.trim(),
-          wireFormat: draftToSave.wireFormat,
-          authScheme: draftToSave.authScheme,
-          baseUrl: draftToSave.baseUrl.trim(),
-          apiKey: draftToSave.apiKey.trim() || undefined,
-          clearApiKey: draftToSave.clearApiKey,
-          capabilities: draftToSave.capabilities,
-          models: draftToSave.models,
-          activateModelId,
-        })
-        await onRefreshConfig()
-        onBumpModelRefreshKey()
-
-        const nextKey = profileKey(res.profileName)
-        if (draftToSave.key === DRAFT_KEY) {
-          setNewDraft(null)
-        } else {
-          setDirtyDrafts((prev) => {
-            const next = { ...prev }
-            delete next[draftToSave.key]
-            delete next[nextKey]
-            return next
+      const saved = await onRunOperation(
+        { kind: 'save-profile', profileName: cleanName },
+        async () => {
+          const res = await api.upsertProfile({
+            originalName: draftToSave.originalName,
+            name: cleanName,
+            providerKind: draftToSave.providerKind.trim(),
+            wireFormat: draftToSave.wireFormat,
+            authScheme: draftToSave.authScheme,
+            baseUrl: draftToSave.baseUrl.trim(),
+            apiKey: draftToSave.apiKey.trim() || undefined,
+            clearApiKey: draftToSave.clearApiKey,
+            capabilities: draftToSave.capabilities,
+            models: draftToSave.models,
+            activateModelId,
           })
+          await onRefreshConfig()
+          onBumpModelRefreshKey()
+
+          const nextKey = profileKey(res.profileName)
+          if (draftToSave.key === DRAFT_KEY) {
+            setNewDraft(null)
+          } else {
+            setDirtyDrafts((prev) => {
+              const next = { ...prev }
+              delete next[draftToSave.key]
+              delete next[nextKey]
+              return next
+            })
+          }
+          setSelectedKey(nextKey)
+          onSetFeedback({
+            kind: res.warning ? 'error' : 'success',
+            message: res.warning ?? `已保存提供商 ${res.profileName}`,
+          })
+          return res.profileName
         }
-        setSelectedKey(nextKey)
-        onSetFeedback({
-          kind: res.warning ? 'error' : 'success',
-          message: res.warning ?? `已保存提供商 ${res.profileName}`,
-        })
-        return res.profileName
-      } catch (err) {
-        onSetFeedback({
-          kind: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        })
-        return null
-      } finally {
-        onSetOperation(null)
-      }
+      )
+      return saved ?? null
     },
-    [onBumpModelRefreshKey, onRefreshConfig, onSetFeedback, onSetOperation]
+    [onBumpModelRefreshKey, onRefreshConfig, onRunOperation, onSetFeedback]
   )
 
   const handleFetchModels = useCallback(async () => {
@@ -309,33 +305,33 @@ export function ProviderWorkbench({
       if (!savedName) return
       targetName = savedName
     }
-    onSetOperation({ kind: 'fetch-models', profileName: targetName })
-    onSetFeedback(null)
-    try {
-      const res = await api.fetchProfileModels(targetName)
-      setRemoteModelsByProfile((prev) => ({
-        ...prev,
-        [targetName]: res.models,
-      }))
-      await onRefreshConfig()
-      onSetFeedback({
-        kind: 'success',
-        message: `从 ${targetName} 获取到 ${res.models.length} 个可用模型`,
-      })
-    } catch (err) {
-      onSetFeedback({
-        kind: 'error',
-        message: `获取模型列表失败：${err instanceof Error ? err.message : String(err)}`,
-      })
-    } finally {
-      onSetOperation(null)
-    }
+    await onRunOperation(
+      { kind: 'fetch-models', profileName: targetName },
+      async () => {
+        const res = await api.fetchProfileModels(targetName)
+        setRemoteModelsByProfile((prev) => ({
+          ...prev,
+          [targetName]: res.models,
+        }))
+        await onRefreshConfig()
+        onSetFeedback({
+          kind: 'success',
+          message: `从 ${targetName} 获取到 ${res.models.length} 个可用模型`,
+        })
+      },
+      {
+        onError: (err) => ({
+          kind: 'error',
+          message: `获取模型列表失败：${errorMessage(err)}`,
+        }),
+      }
+    )
   }, [
     activeDraft,
     activeDraftDirty,
     onRefreshConfig,
+    onRunOperation,
     onSetFeedback,
-    onSetOperation,
     persistDraft,
   ])
 
@@ -373,39 +369,33 @@ export function ProviderWorkbench({
   const handleActivateMain = useCallback(
     async (modelId: string) => {
       if (!configView || !selectedSavedProfile) return
-      onSetOperation({
-        kind: 'activate-selection',
-        profileName: selectedSavedProfile.name,
-        modelId,
-      })
-      onSetFeedback(null)
-      try {
-        await api.updateActiveSelection(
-          selectedSavedProfile.name,
+      await onRunOperation(
+        {
+          kind: 'activate-selection',
+          profileName: selectedSavedProfile.name,
           modelId,
-          configView.approvalMode
-        )
-        await onRefreshConfig()
-        onBumpModelRefreshKey()
-        onSetFeedback({
-          kind: 'success',
-          message: `已将 ${selectedSavedProfile.name} / ${modelId} 设为全局默认模型`,
-        })
-      } catch (err) {
-        onSetFeedback({
-          kind: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        })
-      } finally {
-        onSetOperation(null)
-      }
+        },
+        async () => {
+          await api.updateActiveSelection(
+            selectedSavedProfile.name,
+            modelId,
+            configView.approvalMode
+          )
+          await onRefreshConfig()
+          onBumpModelRefreshKey()
+          onSetFeedback({
+            kind: 'success',
+            message: `已将 ${selectedSavedProfile.name} / ${modelId} 设为全局默认模型`,
+          })
+        }
+      )
     },
     [
       configView,
       onBumpModelRefreshKey,
       onRefreshConfig,
+      onRunOperation,
       onSetFeedback,
-      onSetOperation,
       selectedSavedProfile,
     ]
   )
@@ -413,48 +403,48 @@ export function ProviderWorkbench({
   const handleTestSpecificModel = useCallback(
     async (profileName: string, modelId: string) => {
       const key = `${profileName}:${modelId}`
-      onSetOperation({ kind: 'test-model', profileName, modelId })
-      onSetFeedback(null)
-      try {
-        const result = await api.testModel({ profileName, modelId })
-        setTestResults((prev) => ({ ...prev, [key]: result }))
-      } catch (err) {
-        setTestResults((prev) => ({
-          ...prev,
-          [key]: {
-            success: false,
-            message: err instanceof Error ? err.message : String(err),
+      await onRunOperation(
+        { kind: 'test-model', profileName, modelId },
+        async () => {
+          const result = await api.testModel({ profileName, modelId })
+          setTestResults((prev) => ({ ...prev, [key]: result }))
+        },
+        {
+          onError: (err) => {
+            setTestResults((prev) => ({
+              ...prev,
+              [key]: { success: false, message: errorMessage(err) },
+            }))
+            return null
           },
-        }))
-      } finally {
-        onSetOperation(null)
-      }
+        }
+      )
     },
-    [onSetFeedback, onSetOperation]
+    [onRunOperation]
   )
 
   const handleSaveModelOptions = useCallback(
     async (request: UpdateModelOptionsRequest) => {
-      onSetOperation({
-        kind: 'save-model-options',
-        profileName: request.profileName,
-        modelId: request.modelId,
-      })
-      onSetFeedback(null)
-      try {
-        await api.updateModelOptions(request)
-        await onRefreshConfig()
-        onBumpModelRefreshKey()
-        setEditingModel(null)
-        onSetFeedback({
-          kind: 'success',
-          message: `已更新模型 ${request.modelId} 参数`,
-        })
-      } finally {
-        onSetOperation(null)
-      }
+      await onRunOperation(
+        {
+          kind: 'save-model-options',
+          profileName: request.profileName,
+          modelId: request.modelId,
+        },
+        async () => {
+          await api.updateModelOptions(request)
+          await onRefreshConfig()
+          onBumpModelRefreshKey()
+          setEditingModel(null)
+          onSetFeedback({
+            kind: 'success',
+            message: `已更新模型 ${request.modelId} 参数`,
+          })
+        },
+        { rethrow: true }
+      )
     },
-    [onBumpModelRefreshKey, onRefreshConfig, onSetFeedback, onSetOperation]
+    [onBumpModelRefreshKey, onRefreshConfig, onRunOperation, onSetFeedback]
   )
 
   const handleConfirmDelete = useCallback(async () => {
@@ -465,61 +455,59 @@ export function ProviderWorkbench({
       return
     }
     const targetName = deleteTarget.savedName
-    onSetOperation({ kind: 'remove-profile', profileName: targetName })
-    onSetFeedback(null)
-    try {
-      const res = await api.removeProfile(targetName)
-      await onRefreshConfig()
-      onBumpModelRefreshKey()
-      setDirtyDrafts((prev) => {
-        const next = { ...prev }
-        delete next[profileKey(targetName)]
-        return next
-      })
-      setDeleteTarget(null)
-      onSetFeedback({
-        kind: 'success',
-        message: res.warning ?? `已移除提供商 ${res.removedProfileName}`,
-      })
-    } catch (err) {
-      onSetFeedback({
-        kind: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      })
-    } finally {
-      onSetOperation(null)
-    }
+    await onRunOperation(
+      { kind: 'remove-profile', profileName: targetName },
+      async () => {
+        const res = await api.removeProfile(targetName)
+        await onRefreshConfig()
+        onBumpModelRefreshKey()
+        setDirtyDrafts((prev) => {
+          const next = { ...prev }
+          delete next[profileKey(targetName)]
+          return next
+        })
+        setDeleteTarget(null)
+        onSetFeedback({
+          kind: 'success',
+          message: res.warning ?? `已移除提供商 ${res.removedProfileName}`,
+        })
+      }
+    )
   }, [
     deleteTarget,
     onBumpModelRefreshKey,
     onRefreshConfig,
+    onRunOperation,
     onSetFeedback,
-    onSetOperation,
   ])
 
-  const openDraftFromPreset = useCallback(
-    (spec: ProviderSpecView) => {
+  const openNewDraft = useCallback(
+    (spec?: ProviderSpecView) => {
       const existingNames = profiles.map((p) => p.name)
-      const uniqueName = deduplicateProfileName(spec.id, existingNames)
-      const defaultEndpoint =
-        spec.endpoints.find((ep) => ep.isDefault) ?? spec.endpoints[0]
+      const uniqueName = deduplicateProfileName(
+        spec ? spec.id : 'custom-openai',
+        existingNames
+      )
+      const defaultEndpoint = spec
+        ? (spec.endpoints.find((ep) => ep.isDefault) ?? spec.endpoints[0])
+        : undefined
       setNewDraft({
         key: DRAFT_KEY,
         name: uniqueName,
-        providerKind: spec.providerKind,
-        wireFormat: spec.wireFormat,
-        authScheme: spec.authScheme,
+        providerKind: spec ? spec.providerKind : 'openai-compatible',
+        wireFormat: spec ? spec.wireFormat : 'openai_chat_completions',
+        authScheme: spec ? spec.authScheme : 'bearer',
         baseUrl: defaultEndpoint?.baseUrl ?? '',
         apiKey: '',
         clearApiKey: false,
         hasSavedApiKey: false,
         capabilities: {
-          promptCacheKey: spec.capabilities.promptCacheKey,
+          promptCacheKey: spec ? spec.capabilities.promptCacheKey : false,
           promptCacheRetention: null,
-          streamUsage: spec.capabilities.streamUsage,
-          strictToolUse: spec.capabilities.strictToolUse,
+          streamUsage: spec ? spec.capabilities.streamUsage : false,
+          strictToolUse: spec ? spec.capabilities.strictToolUse : false,
         },
-        models: spec.defaultModel ? [{ id: spec.defaultModel }] : [],
+        models: spec?.defaultModel ? [{ id: spec.defaultModel }] : [],
       })
       setSelectedKey(DRAFT_KEY)
       setShowAddModal(false)
@@ -527,32 +515,6 @@ export function ProviderWorkbench({
     },
     [onSetFeedback, profiles]
   )
-
-  const openCustomDraft = useCallback(() => {
-    const existingNames = profiles.map((p) => p.name)
-    const uniqueName = deduplicateProfileName('custom-openai', existingNames)
-    setNewDraft({
-      key: DRAFT_KEY,
-      name: uniqueName,
-      providerKind: 'openai-compatible',
-      wireFormat: 'openai_chat_completions',
-      authScheme: 'bearer',
-      baseUrl: '',
-      apiKey: '',
-      clearApiKey: false,
-      hasSavedApiKey: false,
-      capabilities: {
-        promptCacheKey: false,
-        promptCacheRetention: null,
-        streamUsage: false,
-        strictToolUse: false,
-      },
-      models: [],
-    })
-    setSelectedKey(DRAFT_KEY)
-    setShowAddModal(false)
-    onSetFeedback(null)
-  }, [onSetFeedback, profiles])
 
   const defaultModelKey = configView
     ? `${configView.activeProfile}:${configView.activeModel}`
@@ -709,8 +671,8 @@ export function ProviderWorkbench({
       <AddProviderModal
         open={showAddModal}
         providers={providers}
-        onSelectPreset={openDraftFromPreset}
-        onSelectCustom={openCustomDraft}
+        onSelectPreset={openNewDraft}
+        onSelectCustom={() => openNewDraft()}
         onClose={() => setShowAddModal(false)}
       />
 

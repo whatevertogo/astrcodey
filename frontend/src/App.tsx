@@ -10,7 +10,7 @@ import TransientHintDialog from './components/TransientHintDialog'
 import CommandPalette from './components/CommandPalette/CommandPalette'
 import { WindowTitleBar } from './components/layout/WindowTitleBar'
 import { usePaneResize } from './hooks/usePaneResize'
-import { compareSessionsByLastUsed } from './components/Sidebar/projectFolderOrder'
+import { resolveDefaultWorkingDir } from './components/Sidebar/projectFolderOrder'
 
 const ExtensionWorkbenchHost = lazy(
   () => import('./components/Workbench/ExtensionWorkbenchHost')
@@ -179,18 +179,11 @@ export default function App() {
   }, [activeSessionId, goForward, switchSession])
 
   const handleCreateConversation = useCallback(() => {
-    const recentSession =
-      sessions.length > 0
-        ? sessions.reduce((latest, session) =>
-            compareSessionsByLastUsed(session, latest) < 0 ? session : latest
-          )
-        : undefined
-    const targetDir =
-      workingDir ??
-      sessions.find((session) => session.sessionId === activeSessionId)
-        ?.workingDir ??
-      recentSession?.workingDir ??
-      null
+    const targetDir = resolveDefaultWorkingDir(
+      sessions,
+      workingDir,
+      activeSessionId
+    )
     if (targetDir) {
       openView({ kind: 'chat' })
       void createSession(targetDir)

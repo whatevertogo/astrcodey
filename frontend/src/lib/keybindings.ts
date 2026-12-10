@@ -42,11 +42,6 @@ export function findKeybinding(
   return keybindings.find((item) => canonicalBindingKey(item.key) === pressedId)
 }
 
-export function slashCommandText(binding: KeybindingInfo): string {
-  const args = binding.arguments.trim()
-  return args ? `/${binding.command} ${args}`.trim() : `/${binding.command}`
-}
-
 /** 解析 `/name args`；非斜杠命令返回 null。 */
 export function parseSlashCommand(
   text: string

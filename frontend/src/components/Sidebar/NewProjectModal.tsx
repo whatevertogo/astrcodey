@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import * as api from '../../services/api'
 import type { ListDirectoriesResponse } from '../../services/types'
-import { cn, projectNameFromDir } from '../../lib/utils'
+import { cn, errorMessage, projectNameFromDir } from '../../lib/utils'
 import { Button, Icon, Input, Modal } from '../ui'
 
 type ModalMode = 'local' | 'manual'
@@ -47,7 +47,7 @@ export default function NewProjectModal({
         setListing(res)
         setSearchQuery('')
       } catch (err) {
-        setListingError(err instanceof Error ? err.message : String(err))
+        setListingError(errorMessage(err))
       } finally {
         setListingLoading(false)
       }
@@ -65,7 +65,7 @@ export default function NewProjectModal({
         }
       } catch (err) {
         if (active) {
-          setListingError(err instanceof Error ? err.message : String(err))
+          setListingError(errorMessage(err))
         }
       }
     }
@@ -94,7 +94,7 @@ export default function NewProjectModal({
           setPath(dir)
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err))
+        setError(errorMessage(err))
       }
       return
     }
@@ -120,7 +120,7 @@ export default function NewProjectModal({
       setPath(created.path)
       await loadDirectory(created.path, showHidden)
     } catch (err) {
-      setListingError(err instanceof Error ? err.message : String(err))
+      setListingError(errorMessage(err))
     } finally {
       setCreatingLoading(false)
     }
@@ -140,7 +140,7 @@ export default function NewProjectModal({
     try {
       await onConfirm(trimmed)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(errorMessage(err))
       setSubmitting(false)
     }
   }, [onConfirm, path, submitting])

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '../../store/conversation'
 import * as api from '../../services/api'
 import type { ExtensionStateView } from '../../services/types'
-import { cn } from '../../lib/utils'
+import { cn, errorMessage as formatErrorMessage } from '../../lib/utils'
 import { PageHeader } from '../layout/PageHeader'
 import { Badge, Button, Drawer, Icon, IconButton, Switch } from '../ui'
 import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
@@ -132,7 +132,7 @@ export default function PluginsPage({
     try {
       await refreshExtensionData()
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err))
+      setErrorMessage(formatErrorMessage(err))
     } finally {
       setRefreshing(false)
     }
@@ -146,7 +146,7 @@ export default function PluginsPage({
         await api.setExtensionEnabled(extensionId, enabled)
         await refreshExtensionData()
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err))
+        setErrorMessage(formatErrorMessage(err))
       } finally {
         setBusyExtensionId(null)
       }

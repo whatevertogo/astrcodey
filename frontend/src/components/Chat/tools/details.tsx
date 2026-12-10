@@ -1,10 +1,9 @@
-import { toolCallIsTerminal } from '../../../services/types'
+import { toolCallHasError, toolCallIsTerminal } from '../../../services/types'
 import {
   useElapsedSeconds,
   runningElapsedLabel,
 } from '../../../hooks/useElapsedSeconds'
 import { cn } from '../../../lib/utils'
-import { toolCallHasError } from '../../../services/types'
 import {
   arrayValue,
   boolValue,

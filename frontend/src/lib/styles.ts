@@ -36,8 +36,6 @@ export const dialogSurface =
   'rounded-xl border border-border bg-surface p-6 shadow-surface-lg w-[460px] max-w-[calc(100vw-32px)]'
 export const fieldInput =
   'w-full rounded-lg border border-border bg-surface px-3 py-2.5 text-[13px] text-text-primary outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-text-muted focus:border-border-strong focus:shadow-focus-accent'
-export const fieldButton =
-  'flex w-full items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2.5 text-[13px] text-text-primary transition-colors duration-150 hover:bg-surface-muted focus-visible:border-border-strong focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55'
 export const btnSecondary =
   'inline-flex items-center justify-center whitespace-nowrap rounded-lg border border-border bg-surface px-4 py-2 text-[13px] font-medium text-text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40'
 export const btnPrimary =

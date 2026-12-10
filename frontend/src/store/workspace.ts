@@ -4,8 +4,19 @@ import type {
   WorkspaceChangesResponseDto,
   WorkspaceFileDiffResponseDto,
 } from '../services/generated'
+import { errorMessage } from '../lib/utils'
 import { basenameOf } from '../lib/workspacePaths'
 import { useNavigationStore } from './navigation'
+
+export const WORKSPACE_CHANGE_STATUS_BADGE: Readonly<
+  Record<string, { label: string; color: string }>
+> = {
+  added: { label: 'A', color: 'text-success' },
+  untracked: { label: 'U', color: 'text-success' },
+  modified: { label: 'M', color: 'text-warning' },
+  deleted: { label: 'D', color: 'text-danger' },
+  renamed: { label: 'R', color: 'text-link' },
+}
 
 export type DockTab =
   | {
@@ -89,12 +100,54 @@ const EMPTY_DIFFS: Readonly<Record<string, WorkspaceDiffDoc>> =
   EMPTY_SESSION_WORKSPACE.diffsByPath
 const DIFF_TAB_ID = 'diff:review'
 
+class KeyedRequestGate {
+  private readonly controllers = new Map<string, AbortController>()
+  private readonly sequences = new Map<string, number>()
+
+  begin(key: string): { signal: AbortSignal; seq: number } {
+    this.controllers.get(key)?.abort()
+    const controller = new AbortController()
+    this.controllers.set(key, controller)
+    const seq = (this.sequences.get(key) ?? 0) + 1
+    this.sequences.set(key, seq)
+    return { signal: controller.signal, seq }
+  }
+
+  isCurrent(key: string, seq: number): boolean {
+    return this.sequences.get(key) === seq
+  }
+
+  finish(key: string, seq: number): void {
+    if (this.sequences.get(key) === seq) {
+      this.controllers.delete(key)
+    }
+  }
+
+  abort(key: string): void {
+    this.controllers.get(key)?.abort()
+    this.controllers.delete(key)
+    this.sequences.delete(key)
+  }
+
+  abortByPrefix(prefix: string): void {
+    for (const [key, controller] of this.controllers.entries()) {
+      if (key.startsWith(prefix)) {
+        controller.abort()
+        this.controllers.delete(key)
+      }
+    }
+    for (const key of this.sequences.keys()) {
+      if (key.startsWith(prefix)) {
+        this.sequences.delete(key)
+      }
+    }
+  }
+}
+
 let revealNonceCounter = 0
 const changesRefreshTimers = new Map<string, number>()
-const changesRequestAbort = new Map<string, AbortController>()
-const changesRequestSeq = new Map<string, number>()
-const diffRequestAbort = new Map<string, AbortController>()
-const diffRequestSeq = new Map<string, number>()
+const changesRequests = new KeyedRequestGate()
+const diffRequests = new KeyedRequestGate()
 
 function diffRequestKey(sessionId: string, path: string): string {
   return `${sessionId}\0${path}`
@@ -102,10 +155,6 @@ function diffRequestKey(sessionId: string, path: string): string {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 function fileTabId(path: string): string {
@@ -561,11 +610,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         return
       }
       const reqKey = diffRequestKey(sessionId, path)
-      diffRequestAbort.get(reqKey)?.abort()
-      const controller = new AbortController()
-      diffRequestAbort.set(reqKey, controller)
-      const seq = (diffRequestSeq.get(reqKey) ?? 0) + 1
-      diffRequestSeq.set(reqKey, seq)
+      const { signal, seq } = diffRequests.begin(reqKey)
 
       setDiffDoc(sessionId, path, {
         path,
@@ -575,13 +620,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       })
 
       try {
-        const diff = await api.getWorkspaceFileDiff(
-          sessionId,
-          path,
-          controller.signal
-        )
-        if (diffRequestSeq.get(reqKey) !== seq) return
-        diffRequestAbort.delete(reqKey)
+        const diff = await api.getWorkspaceFileDiff(sessionId, path, signal)
+        if (!diffRequests.isCurrent(reqKey, seq)) return
+        diffRequests.finish(reqKey, seq)
         setDiffDoc(sessionId, path, {
           path,
           diff,
@@ -589,8 +630,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           error: null,
         })
       } catch (error) {
-        if (isAbortError(error) || diffRequestSeq.get(reqKey) !== seq) return
-        diffRequestAbort.delete(reqKey)
+        if (isAbortError(error) || !diffRequests.isCurrent(reqKey, seq)) return
+        diffRequests.finish(reqKey, seq)
         setDiffDoc(sessionId, path, {
           path,
           diff: null,
@@ -641,11 +682,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     async refreshChanges(sessionId) {
-      changesRequestAbort.get(sessionId)?.abort()
-      const controller = new AbortController()
-      changesRequestAbort.set(sessionId, controller)
-      const seq = (changesRequestSeq.get(sessionId) ?? 0) + 1
-      changesRequestSeq.set(sessionId, seq)
+      const { signal, seq } = changesRequests.begin(sessionId)
 
       mutateSession(sessionId, (session) => ({
         ...session,
@@ -654,12 +691,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       }))
 
       try {
-        const changes = await api.getWorkspaceChanges(
-          sessionId,
-          controller.signal
-        )
-        if (changesRequestSeq.get(sessionId) !== seq) return
-        changesRequestAbort.delete(sessionId)
+        const changes = await api.getWorkspaceChanges(sessionId, signal)
+        if (!changesRequests.isCurrent(sessionId, seq)) return
+        changesRequests.finish(sessionId, seq)
         mutateSession(sessionId, (session) => {
           const validSelected =
             session.selectedDiffPath &&
@@ -675,10 +709,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           }
         })
       } catch (error) {
-        if (isAbortError(error) || changesRequestSeq.get(sessionId) !== seq) {
+        if (isAbortError(error) || !changesRequests.isCurrent(sessionId, seq)) {
           return
         }
-        changesRequestAbort.delete(sessionId)
+        changesRequests.finish(sessionId, seq)
         mutateSession(sessionId, (session) => ({
           ...session,
           changesLoading: false,
@@ -738,17 +772,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         window.clearTimeout(timer)
         changesRefreshTimers.delete(sessionId)
       }
-      changesRequestAbort.get(sessionId)?.abort()
-      changesRequestAbort.delete(sessionId)
-      changesRequestSeq.delete(sessionId)
-      const keyPrefix = `${sessionId}\0`
-      for (const [key, controller] of diffRequestAbort.entries()) {
-        if (key.startsWith(keyPrefix)) {
-          controller.abort()
-          diffRequestAbort.delete(key)
-          diffRequestSeq.delete(key)
-        }
-      }
+      changesRequests.abort(sessionId)
+      diffRequests.abortByPrefix(`${sessionId}\0`)
       set((state) => {
         if (!(sessionId in state.bySession)) return state
         const nextBySession = { ...state.bySession }

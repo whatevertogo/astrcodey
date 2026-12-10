@@ -8,7 +8,10 @@ import { useWorkspaceStore } from '../../store/workspace'
 import { cn, formatRelativeTime, projectNameFromDir } from '../../lib/utils'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, type IconName } from '../ui/Icon'
-import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
+import {
+  collectActiveWorkbenchViews,
+  resolveWorkbenchIcon,
+} from '../Workbench/resolveWorkbenchIcon'
 
 interface PaletteItem {
   id: string
@@ -146,25 +149,19 @@ export default function CommandPalette({
           onOpenPlugins()
         },
       },
-      ...extensions
-        .filter((ext) => ext.enabled && ext.loaded)
-        .flatMap((ext) =>
-          (ext.declaration?.workbenchViews ?? [])
-            .filter((view) => view.placement === 'primary_nav')
-            .map(
-              (view): PaletteItem => ({
-                id: `action:ext:${ext.extensionId}:${view.id}`,
-                group: 'action',
-                title: view.title,
-                subtitle: ext.extensionId,
-                icon: resolveWorkbenchIcon(view.icon),
-                onSelect: () => {
-                  close()
-                  onOpenExtensionView(ext.extensionId, view.id)
-                },
-              })
-            )
-        ),
+      ...collectActiveWorkbenchViews(extensions, 'primary_nav').map(
+        ({ extension: ext, view }): PaletteItem => ({
+          id: `action:ext:${ext.extensionId}:${view.id}`,
+          group: 'action',
+          title: view.title,
+          subtitle: ext.extensionId,
+          icon: resolveWorkbenchIcon(view.icon),
+          onSelect: () => {
+            close()
+            onOpenExtensionView(ext.extensionId, view.id)
+          },
+        })
+      ),
       {
         id: 'action:settings',
         group: 'action',

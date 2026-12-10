@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { cn } from '../../../lib/utils'
+import { cn, errorMessage } from '../../../lib/utils'
 import {
   submitToolGateApproval,
   type ToolGateApprovalDecision,
@@ -68,7 +68,7 @@ export function ToolApprovalCard({
       await submitToolGateApproval(sessionId, approval.callId, decision)
       await refreshConversationSnapshot()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(errorMessage(e))
     } finally {
       setBusy(false)
     }

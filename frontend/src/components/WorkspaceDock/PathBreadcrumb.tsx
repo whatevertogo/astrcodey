@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import * as api from '../../services/api'
 import type { WorkspaceTreeEntryDto } from '../../services/generated'
+import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
 import { cn, projectNameFromDir } from '../../lib/utils'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, IconButton } from '../ui'
@@ -35,22 +36,7 @@ export function PathBreadcrumb({
   const [loading, setLoading] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (openDir == null) return
-    const handleMouseDown = (event: MouseEvent) => {
-      if (menuRef.current?.contains(event.target as Node)) return
-      setOpenDir(null)
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpenDir(null)
-    }
-    document.addEventListener('mousedown', handleMouseDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [openDir])
+  useDismissOnOutsideClick(menuRef, openDir != null, () => setOpenDir(null))
 
   const openDirectoryMenu = (dirPath: string) => {
     if (openDir === dirPath) {

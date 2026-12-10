@@ -1,3 +1,4 @@
+import { errorMessage } from '../lib/utils'
 import { openConversationStream } from './api'
 import { decodeConversationStreamEnvelope } from './protocol'
 import { SessionStreamProtocolError } from './streamErrors'
@@ -66,9 +67,7 @@ export async function consumeSseStream(
         }
         onEnvelope(envelope)
       } catch (err) {
-        throw new SessionStreamProtocolError(
-          err instanceof Error ? err.message : String(err)
-        )
+        throw new SessionStreamProtocolError(errorMessage(err))
       }
     }
     eventType = 'message'

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { fieldInput } from '../../../lib/styles'
+import { errorMessage } from '../../../lib/utils'
 import type {
   ModelDto,
   UpdateModelOptionsRequest,
@@ -123,7 +124,7 @@ function ModelConfigDrawerBody({
           capability
         )
       } catch (err) {
-        setLocalError(err instanceof Error ? err.message : String(err))
+        setLocalError(errorMessage(err))
         return
       }
     }
@@ -142,7 +143,7 @@ function ModelConfigDrawerBody({
     try {
       await onSave(request)
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err))
+      setLocalError(errorMessage(err))
     }
   }
 

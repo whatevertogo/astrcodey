@@ -1,7 +1,9 @@
 import { useEffect, useState, useMemo, useRef } from 'react'
 import type { AvailableModel, CurrentModelInfo } from '../../services/types'
+import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
 import { providerWireFormatLabel } from '../../lib/providerLabels'
 import { cn } from '../../lib/utils'
+import { Icon } from '../ui'
 
 type ModelSelectorValue = CurrentModelInfo & { isOverride?: boolean }
 
@@ -65,30 +67,19 @@ export default function ModelSelector({
     }
   }, [getCurrentModel, listAvailableModels, refreshKey, scopeKey])
 
+  useDismissOnOutsideClick(
+    wrapperRef,
+    open,
+    () => {
+      setOpen(false)
+      setSearchQuery('')
+    },
+    { event: 'pointerdown' }
+  )
+
   useEffect(() => {
     if (!open) return
-    const handlePointerDown = (e: PointerEvent) => {
-      if (
-        wrapperRef.current &&
-        !wrapperRef.current.contains(e.target as Node)
-      ) {
-        setOpen(false)
-        setSearchQuery('')
-      }
-    }
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setOpen(false)
-        setSearchQuery('')
-      }
-    }
-    document.addEventListener('pointerdown', handlePointerDown)
-    window.addEventListener('keydown', handleKeyDown)
     requestAnimationFrame(() => searchInputRef.current?.focus())
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
-      window.removeEventListener('keydown', handleKeyDown)
-    }
   }, [open])
 
   const groupedOptions = useMemo(() => {
@@ -173,17 +164,14 @@ export default function ModelSelector({
             本会话
           </span>
         )}
-        <svg
-          className={`w-3.5 h-3.5 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <polyline points="6 9 12 15 18 9" />
-        </svg>
+        <Icon
+          name="chevron-down"
+          size={14}
+          className={cn(
+            'transition-transform duration-200',
+            open && 'rotate-180'
+          )}
+        />
       </button>
 
       {open && (
@@ -240,17 +228,11 @@ export default function ModelSelector({
                         >
                           <span className="truncate">{opt.modelId}</span>
                           {isActive && (
-                            <svg
-                              className="w-4 h-4 text-accent-strong shrink-0"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="2.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            >
-                              <polyline points="20 6 9 17 4 12" />
-                            </svg>
+                            <Icon
+                              name="check"
+                              size={16}
+                              className="shrink-0 text-accent-strong"
+                            />
                           )}
                         </button>
                       )

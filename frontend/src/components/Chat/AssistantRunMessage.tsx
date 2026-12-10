@@ -1,4 +1,4 @@
-import { memo, useCallback, useState } from 'react'
+import { memo, useCallback, useState, type ReactNode } from 'react'
 import {
   useElapsedSeconds,
   runningElapsedLabel,
@@ -17,6 +17,7 @@ import { MarkdownContent, StreamingMarkdown } from './MarkdownContent'
 import ToolCallBlock from './ToolCallBlock'
 import { AskUserCard } from './tools/AskUserCard'
 import { toolArgs } from './tools/helpers'
+import { GuardedDetails } from './tools/shared'
 import {
   activityGroupSummary,
   assistantRunCompletedReply,
@@ -101,6 +102,40 @@ function AssistantRunActions({
   )
 }
 
+function InlineActionTrigger({
+  className,
+  title,
+  onActivate,
+  children,
+}: {
+  className?: string
+  title?: string
+  onActivate: () => void
+  children: ReactNode
+}) {
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      className={className}
+      title={title}
+      onClick={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        onActivate()
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        event.stopPropagation()
+        onActivate()
+      }}
+    >
+      {children}
+    </span>
+  )
+}
+
 function toolNeedsAttention(block: ToolActivity['block']) {
   if (toolCallIsTerminal(block.status)) return false
   return block.approval != null || isPendingAskUser(block)
@@ -157,9 +192,7 @@ function ActivitySummaryContent({
       ) : null}
       {displayLabel ? (
         resolvedWorkbenchView && sessionId ? (
-          <span
-            role="button"
-            tabIndex={0}
+          <InlineActionTrigger
             className={cn(
               'inline-flex min-w-0 items-center gap-1 rounded px-0.5 transition-colors hover:bg-surface-muted hover:underline',
               toolCallHasError(activity.block.status)
@@ -167,17 +200,7 @@ function ActivitySummaryContent({
                 : 'text-text-secondary group-hover/row:text-text-primary'
             )}
             title={`在右侧打开 ${resolvedWorkbenchView.view.title}`}
-            onClick={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              onOpenWorkbenchView()
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== 'Enter' && event.key !== ' ') return
-              event.preventDefault()
-              event.stopPropagation()
-              onOpenWorkbenchView()
-            }}
+            onActivate={onOpenWorkbenchView}
           >
             <span className="truncate">{displayLabel}</span>
             <Icon
@@ -185,11 +208,9 @@ function ActivitySummaryContent({
               size={11}
               className="shrink-0 text-text-muted/75 opacity-70 transition-opacity group-hover/row:opacity-100"
             />
-          </span>
+          </InlineActionTrigger>
         ) : relPath && sessionId ? (
-          <span
-            role="button"
-            tabIndex={0}
+          <InlineActionTrigger
             className={cn(
               'min-w-0 truncate rounded px-0.5 transition-colors hover:bg-surface-muted hover:underline',
               toolCallHasError(activity.block.status)
@@ -197,22 +218,7 @@ function ActivitySummaryContent({
                 : 'text-text-secondary group-hover/row:text-text-primary'
             )}
             title={`在右侧打开 ${relPath}`}
-            onClick={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              if (activity.kind === 'edited') {
-                void openDiff(sessionId, relPath)
-              } else {
-                void openFile(sessionId, relPath, {
-                  lineStart: activity.lineStart,
-                  lineEnd: activity.lineEnd,
-                })
-              }
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== 'Enter' && event.key !== ' ') return
-              event.preventDefault()
-              event.stopPropagation()
+            onActivate={() => {
               if (activity.kind === 'edited') {
                 void openDiff(sessionId, relPath)
               } else {
@@ -224,7 +230,7 @@ function ActivitySummaryContent({
             }}
           >
             {displayLabel}
-          </span>
+          </InlineActionTrigger>
         ) : (
           <span
             className={cn(
@@ -337,16 +343,11 @@ function ToolGroupNode({
   const open = forceOpen || groupOpen
 
   return (
-    <details
+    <GuardedDetails
       className="group/sub bg-transparent"
       open={open}
-      onToggle={(event) => {
-        if (forceOpen) {
-          if (!event.currentTarget.open) event.currentTarget.open = true
-          return
-        }
-        setGroupOpen(event.currentTarget.open)
-      }}
+      forceOpen={forceOpen}
+      onOpenChange={setGroupOpen}
     >
       <summary className="inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[12.5px] text-text-secondary select-none transition-colors hover:text-text-primary [&::-webkit-details-marker]:hidden">
         <span className={cn('truncate', node.hasError && 'text-danger')}>
@@ -367,7 +368,7 @@ function ToolGroupNode({
           ))}
         </div>
       ) : null}
-    </details>
+    </GuardedDetails>
   )
 }
 
@@ -413,21 +414,14 @@ function ProcessSummary({
   const timelineNodes = open ? groupProcessEntries(entries) : []
 
   return (
-    <details
+    <GuardedDetails
       className={cn(
         'group bg-transparent border-none rounded-0 overflow-visible',
         hasFollowingContent ? 'mb-2.5' : 'my-2'
       )}
       open={open}
-      onToggle={(event) => {
-        if (forceOpen) {
-          if (!event.currentTarget.open) {
-            event.currentTarget.open = true
-          }
-          return
-        }
-        setUserOpen(event.currentTarget.open)
-      }}
+      forceOpen={forceOpen}
+      onOpenChange={setUserOpen}
     >
       <summary className="inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-[13px] font-medium leading-relaxed text-text-muted select-none transition-colors duration-150 hover:text-text-secondary [&::-webkit-details-marker]:hidden">
         <span className={cn('shrink-0', hasError && 'text-danger')}>
@@ -443,15 +437,11 @@ function ProcessSummary({
         </span>
         {sessionId && collapsedWorkbenchViews.length > 0
           ? collapsedWorkbenchViews.map((item) => (
-              <span
+              <InlineActionTrigger
                 key={`${item.extensionId}:${item.view.id}`}
-                role="button"
-                tabIndex={0}
                 className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[12px] font-normal text-text-secondary transition-colors hover:bg-surface-muted hover:text-text-primary"
                 title={`在右侧打开 ${item.view.title}`}
-                onClick={(event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
+                onActivate={() =>
                   openExtensionDockTab(
                     sessionId,
                     item.extensionId,
@@ -459,19 +449,7 @@ function ProcessSummary({
                     item.view.title,
                     item.view.icon
                   )
-                }}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Enter' && event.key !== ' ') return
-                  event.preventDefault()
-                  event.stopPropagation()
-                  openExtensionDockTab(
-                    sessionId,
-                    item.extensionId,
-                    item.view.id,
-                    item.view.title,
-                    item.view.icon
-                  )
-                }}
+                }
               >
                 <Icon
                   name={resolveWorkbenchIcon(item.view.icon)}
@@ -484,7 +462,7 @@ function ProcessSummary({
                   size={11}
                   className="shrink-0 text-text-muted/75"
                 />
-              </span>
+              </InlineActionTrigger>
             ))
           : null}
       </summary>
@@ -521,7 +499,7 @@ function ProcessSummary({
           })}
         </div>
       ) : null}
-    </details>
+    </GuardedDetails>
   )
 }
 

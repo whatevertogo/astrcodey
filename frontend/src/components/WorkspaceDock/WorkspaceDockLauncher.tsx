@@ -1,23 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as api from '../../services/api'
 import type { WorkspaceSearchItemDto } from '../../services/generated'
-import type {
-  AgentSessionStatus,
-  ExtensionStateView,
-  WorkbenchViewInfo,
-} from '../../services/types'
+import type { AgentSessionStatus } from '../../services/types'
 import { useAppStore } from '../../store/conversation'
 import { useNavigationStore } from '../../store/navigation'
 import { selectSessionChanges, useWorkspaceStore } from '../../store/workspace'
 import { cn } from '../../lib/utils'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon } from '../ui/Icon'
-import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
-
-interface ExtensionViewEntry {
-  extension: ExtensionStateView
-  view: WorkbenchViewInfo
-}
+import {
+  collectActiveWorkbenchViews,
+  resolveWorkbenchIcon,
+  type ActiveWorkbenchViewEntry,
+} from '../Workbench/resolveWorkbenchIcon'
 
 function agentStatusClass(status: AgentSessionStatus): string {
   switch (status) {
@@ -85,22 +80,10 @@ export function WorkspaceDockLauncher({
     }
   }, [sessionId, showFileResults, trimmedQuery])
 
-  const allWorkbenchViews = useMemo<ExtensionViewEntry[]>(() => {
-    const entries: ExtensionViewEntry[] = []
-    for (const extension of extensions) {
-      if (!extension.enabled || !extension.loaded) continue
-      for (const view of extension.declaration?.workbenchViews ?? []) {
-        entries.push({ extension, view })
-      }
-    }
-    entries.sort(
-      (a, b) =>
-        a.view.order - b.view.order ||
-        a.extension.extensionId.localeCompare(b.extension.extensionId) ||
-        a.view.id.localeCompare(b.view.id)
-    )
-    return entries
-  }, [extensions])
+  const allWorkbenchViews = useMemo(
+    () => collectActiveWorkbenchViews(extensions),
+    [extensions]
+  )
 
   // Plugin views explicitly declaring `placement: 'dock_tab'` (e.g. astrcode-mode Implementation Plan)
   // are surfaced directly in the Dock Artifacts / Panels section without frontend hardcoding.
@@ -140,7 +123,7 @@ export function WorkspaceDockLauncher({
   const totalInsertions = changes?.totalInsertions ?? 0
   const totalDeletions = changes?.totalDeletions ?? 0
 
-  const handleOpenExtensionInDock = (entry: ExtensionViewEntry) => {
+  const handleOpenExtensionInDock = (entry: ActiveWorkbenchViewEntry) => {
     if (sessionId) {
       openExtensionDockTab(
         sessionId,

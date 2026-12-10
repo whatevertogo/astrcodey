@@ -97,39 +97,3 @@ export interface RenderSpecRawAnsi {
   text: string
   tone?: RenderTone
 }
-
-/**
- * Plain-text fallback for accessibility, copy-to-clipboard, or clients without
- * rich rendering.
- */
-export function renderSpecToPlainText(spec: RenderSpec): string {
-  switch (spec.type) {
-    case 'text':
-    case 'markdown':
-    case 'diff':
-    case 'code':
-    case 'raw_ansi_limited':
-      return spec.text
-    case 'box': {
-      const parts: string[] = []
-      if (spec.title) parts.push(spec.title)
-      if (spec.children) {
-        for (const child of spec.children)
-          parts.push(renderSpecToPlainText(child))
-      }
-      return parts.join('\n')
-    }
-    case 'list':
-      return (spec.items ?? []).map(renderSpecToPlainText).join('\n')
-    case 'key_value':
-      return (spec.entries ?? []).map((e) => `${e.key}: ${e.value}`).join('\n')
-    case 'progress': {
-      let text = spec.label
-      if (spec.status) text += ` · ${spec.status}`
-      if (spec.value != null) text += ` · ${Math.round(spec.value * 100)}%`
-      return text
-    }
-    case 'image_ref':
-      return `[image: ${spec.alt ?? spec.uri}]`
-  }
-}

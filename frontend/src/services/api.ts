@@ -80,31 +80,48 @@ export function initBaseUrl(): void {
   }
 }
 
-async function formatRequestError(
-  response: Response,
-  body: string
-): Promise<string> {
+export class WorkspaceConflictError extends Error {
+  readonly currentEtag?: string
+
+  constructor(message: string, currentEtag?: string) {
+    super(message)
+    this.name = 'WorkspaceConflictError'
+    this.currentEtag = currentEtag
+  }
+}
+
+function parseRequestError(response: Response, body: string): Error {
   try {
-    const parsed = JSON.parse(body) as { code?: string; message?: string }
+    const parsed = JSON.parse(body) as {
+      code?: string
+      message?: string
+      currentEtag?: string
+    }
+    if (response.status === 409 && parsed.code === 'workspace_etag_conflict') {
+      return new WorkspaceConflictError(
+        parsed.message || '文件已被外部修改，请先重载或对比',
+        parsed.currentEtag
+      )
+    }
     if (parsed.code === 'no_active_turn') {
-      return '当前 turn 已结束，无法 inject（消息会保留在 queue 中）'
+      return new Error('当前 turn 已结束，无法 inject（消息会保留在 queue 中）')
     }
     if (parsed.code === 'unsupported_session_log_format') {
-      return '此会话的日志格式与当前版本不兼容，请使用兼容版本打开。'
+      return new Error('此会话的日志格式与当前版本不兼容，请使用兼容版本打开。')
     }
     if (parsed.code === 'session_log_corrupt') {
-      return '此会话的日志已损坏，无法打开。'
+      return new Error('此会话的日志已损坏，无法打开。')
     }
     if (parsed.message) {
-      return parsed.message
+      return new Error(parsed.message)
     }
   } catch {
     // ignore JSON parse errors
   }
   if (response.status === 404 && !body.trim()) {
-    return '接口不存在，请重新编译并重启 astrcode 服务'
+    return new Error('接口不存在，请重新编译并重启 astrcode 服务')
   }
-  return `${response.status} ${response.statusText}: ${body}`
+  return new Error(`${response.status} ${response.statusText}: ${body}`)
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -121,7 +138,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   })
   if (!response.ok) {
     const body = await response.text().catch(() => '')
-    throw new Error(await formatRequestError(response, body))
+    throw parseRequestError(response, body)
   }
   if (response.status === 204) {
     return undefined as T
@@ -133,31 +150,50 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return JSON.parse(text) as T
 }
 
+function querySuffix(
+  params: Record<string, string | number | boolean | null | undefined>
+): string {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value != null) {
+      query.set(key, String(value))
+    }
+  }
+  return query.size > 0 ? `?${query.toString()}` : ''
+}
+
+function sessionPath(sessionId: string, suffix = ''): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}${suffix}`
+}
+
+function postJson<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>(
+    path,
+    body === undefined
+      ? { method: 'POST' }
+      : { method: 'POST', body: JSON.stringify(body) }
+  )
+}
+
 export async function createSession(
   workingDir: string
 ): Promise<CreateSessionResponse> {
-  return request<CreateSessionResponse>('/api/sessions', {
-    method: 'POST',
-    body: JSON.stringify({ workingDir }),
-  })
+  return postJson<CreateSessionResponse>('/api/sessions', { workingDir })
 }
 
 export async function listSessions(
   params?: SessionListQuery
 ): Promise<SessionListResponse> {
-  const query = new URLSearchParams()
-  if (params?.q) query.set('q', params.q)
-  if (params?.workingDir) query.set('workingDir', params.workingDir)
-  if (params?.parentSessionId)
-    query.set('parentSessionId', params.parentSessionId)
-  if (params?.modelId) query.set('modelId', params.modelId)
-  if (params?.phase) query.set('phase', params.phase)
-  if (params?.includeSubagents != null) {
-    query.set('includeSubagents', String(params.includeSubagents))
-  }
-  if (params?.limit != null) query.set('limit', String(params.limit))
-  if (params?.offset != null) query.set('offset', String(params.offset))
-  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  const suffix = querySuffix({
+    q: params?.q || undefined,
+    workingDir: params?.workingDir || undefined,
+    parentSessionId: params?.parentSessionId || undefined,
+    modelId: params?.modelId || undefined,
+    phase: params?.phase || undefined,
+    includeSubagents: params?.includeSubagents,
+    limit: params?.limit,
+    offset: params?.offset,
+  })
   return request<SessionListResponse>(`/api/sessions${suffix}`)
 }
 
@@ -165,9 +201,7 @@ export async function getConversationState(
   sessionId: string
 ): Promise<ConversationState> {
   return decodeConversationState(
-    await request<unknown>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/conversation/state`
-    )
+    await request<unknown>(sessionPath(sessionId, '/conversation/state'))
   )
 }
 
@@ -176,13 +210,10 @@ export async function getConversationItems(
   before?: string,
   limit?: number
 ): Promise<ConversationItemsPage> {
-  const params = new URLSearchParams()
-  if (before) params.set('before', before)
-  if (limit != null) params.set('limit', String(limit))
-  const query = params.size > 0 ? `?${params.toString()}` : ''
+  const suffix = querySuffix({ before: before || undefined, limit })
   return decodeConversationItemsPage(
     await request<unknown>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/conversation/items${query}`
+      `${sessionPath(sessionId, '/conversation/items')}${suffix}`
     )
   )
 }
@@ -236,7 +267,7 @@ export function openConversationStream(
   signal: AbortSignal
 ): Promise<Response> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
-  const url = `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream${params}`
+  const url = `${baseUrl}${sessionPath(sessionId, '/stream')}${params}`
   return window.fetch(url, {
     headers: {
       Accept: 'text/event-stream',
@@ -252,13 +283,10 @@ export async function injectMessage(
   text: string,
   attachments: PromptAttachmentWire[] = []
 ): Promise<PromptSubmitResponse> {
-  return request<PromptSubmitResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/inject`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ text, attachments }),
-    }
-  )
+  return postJson<PromptSubmitResponse>(sessionPath(sessionId, '/inject'), {
+    text,
+    attachments,
+  })
 }
 
 export async function submitPrompt(
@@ -266,21 +294,16 @@ export async function submitPrompt(
   text: string,
   attachments: PromptAttachmentWire[] = []
 ): Promise<PromptSubmitResponse> {
-  return request<PromptSubmitResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ text, attachments }),
-    }
-  )
+  return postJson<PromptSubmitResponse>(sessionPath(sessionId, '/prompt'), {
+    text,
+    attachments,
+  })
 }
 
 export async function listCommands(
   sessionId: string
 ): Promise<SlashCommandListResponse> {
-  return request<SlashCommandListResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/commands`
-  )
+  return request<SlashCommandListResponse>(sessionPath(sessionId, '/commands'))
 }
 
 /** 执行扩展斜杠命令（与 CLI `ExecuteExtensionCommand` 对齐，不受 turn 忙碌影响）。 */
@@ -289,12 +312,9 @@ export async function executeExtensionCommand(
   command: string,
   argumentsText = ''
 ): Promise<CommandInvokeResponse> {
-  return request<CommandInvokeResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(command)}`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ arguments: argumentsText }),
-    }
+  return postJson<CommandInvokeResponse>(
+    sessionPath(sessionId, `/commands/${encodeURIComponent(command)}`),
+    { arguments: argumentsText }
   )
 }
 
@@ -304,23 +324,18 @@ export async function completeExtensionCommand(
   argument = '',
   cursor?: number
 ): Promise<CommandCompletionResponse> {
-  return request<CommandCompletionResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(command)}/complete`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ argument, cursor }),
-    }
+  return postJson<CommandCompletionResponse>(
+    sessionPath(sessionId, `/commands/${encodeURIComponent(command)}/complete`),
+    { argument, cursor }
   )
 }
 
 export async function abortSession(sessionId: string): Promise<void> {
-  await request(`/api/sessions/${encodeURIComponent(sessionId)}/abort`, {
-    method: 'POST',
-  })
+  await postJson<void>(sessionPath(sessionId, '/abort'))
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
-  await request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+  await request<void>(sessionPath(sessionId), {
     method: 'DELETE',
   })
 }
@@ -331,13 +346,7 @@ export async function forkSession(
   storageSeq?: number
 ): Promise<CreateSessionResponse> {
   const body: ForkSessionRequest = storageSeq == null ? {} : { storageSeq }
-  return request<CreateSessionResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/fork`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }
-  )
+  return postJson<CreateSessionResponse>(sessionPath(sessionId, '/fork'), body)
 }
 
 export async function deleteProject(
@@ -353,24 +362,20 @@ export async function listDirectories(
   path?: string,
   showHidden = false
 ): Promise<ListDirectoriesResponse> {
-  const params = new URLSearchParams()
-  if (path && path.trim()) {
-    params.set('path', path.trim())
-  }
-  if (showHidden) {
-    params.set('showHidden', 'true')
-  }
-  const query = params.size > 0 ? `?${params.toString()}` : ''
-  return request<ListDirectoriesResponse>(`/api/fs/directories${query}`)
+  const suffix = querySuffix({
+    path: path?.trim() || undefined,
+    showHidden: showHidden ? true : undefined,
+  })
+  return request<ListDirectoriesResponse>(`/api/fs/directories${suffix}`)
 }
 
 export async function createDirectory(
   parentPath: string,
   name: string
 ): Promise<CreateDirectoryResponse> {
-  return request<CreateDirectoryResponse>('/api/fs/directories', {
-    method: 'POST',
-    body: JSON.stringify({ parentPath, name }),
+  return postJson<CreateDirectoryResponse>('/api/fs/directories', {
+    parentPath,
+    name,
   })
 }
 
@@ -387,35 +392,31 @@ export async function getProviderCatalog(): Promise<ProviderCatalogView> {
 export async function removeProfile(
   profileName: string
 ): Promise<RemoveProfileResponse> {
-  return request<RemoveProfileResponse>('/api/config/profiles/remove', {
-    method: 'POST',
-    body: JSON.stringify({ profileName }),
+  return postJson<RemoveProfileResponse>('/api/config/profiles/remove', {
+    profileName,
   })
 }
 
 export async function upsertProfile(
   requestBody: UpsertProfileRequest
 ): Promise<UpsertProfileResponseDto> {
-  return request<UpsertProfileResponseDto>('/api/config/profiles/upsert', {
-    method: 'POST',
-    body: JSON.stringify(requestBody),
-  })
+  return postJson<UpsertProfileResponseDto>(
+    '/api/config/profiles/upsert',
+    requestBody
+  )
 }
 
 export async function fetchProfileModels(
   profileName: string
 ): Promise<FetchProfileModelsResponseDto> {
-  return request<FetchProfileModelsResponseDto>(
+  return postJson<FetchProfileModelsResponseDto>(
     '/api/config/profiles/fetch-models',
-    {
-      method: 'POST',
-      body: JSON.stringify({ profileName }),
-    }
+    { profileName }
   )
 }
 
 export async function reloadConfig(): Promise<ConfigReloadResponseDto> {
-  return request('/api/config/reload', { method: 'POST' })
+  return postJson('/api/config/reload')
 }
 
 export async function updateActiveSelection(
@@ -428,19 +429,13 @@ export async function updateActiveSelection(
     activeModel,
     approvalMode,
   }
-  return request('/api/config/active-selection', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
+  return postJson('/api/config/active-selection', body)
 }
 
 export async function updateModelOptions(
   requestBody: UpdateModelOptionsRequest
 ): Promise<UpdateModelOptionsResponseDto> {
-  return request('/api/config/model-options', {
-    method: 'POST',
-    body: JSON.stringify(requestBody),
-  })
+  return postJson('/api/config/model-options', requestBody)
 }
 
 export async function getCurrentModel(): Promise<CurrentModelInfo> {
@@ -450,22 +445,17 @@ export async function getCurrentModel(): Promise<CurrentModelInfo> {
 export async function getSessionModel(
   sessionId: string
 ): Promise<SessionModelInfo> {
-  return request<SessionModelInfo>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/model`
-  )
+  return request<SessionModelInfo>(sessionPath(sessionId, '/model'))
 }
 
 export async function configureSessionModel(
   sessionId: string,
   requestBody: ConfigureSessionModelRequest
 ): Promise<SessionModelInfo> {
-  return request<SessionModelInfo>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/model`,
-    {
-      method: 'PUT',
-      body: JSON.stringify(requestBody),
-    }
-  )
+  return request<SessionModelInfo>(sessionPath(sessionId, '/model'), {
+    method: 'PUT',
+    body: JSON.stringify(requestBody),
+  })
 }
 
 export async function listModels(): Promise<ModelListResponseDto['models']> {
@@ -476,15 +466,7 @@ export async function listModels(): Promise<ModelListResponseDto['models']> {
 export async function testModel(
   target?: ModelTestRequest
 ): Promise<ModelTestResult> {
-  return request<ModelTestResult>(
-    '/api/models/test',
-    target
-      ? {
-          method: 'POST',
-          body: JSON.stringify(target),
-        }
-      : { method: 'POST' }
-  )
+  return postJson<ModelTestResult>('/api/models/test', target)
 }
 
 export async function listExtensions(): Promise<
@@ -498,10 +480,7 @@ export async function setExtensionEnabled(
   extensionId: string,
   enabled: boolean
 ): Promise<SetExtensionEnabledResponseDto> {
-  return request('/api/extensions/set-enabled', {
-    method: 'POST',
-    body: JSON.stringify({ extensionId, enabled }),
-  })
+  return postJson('/api/extensions/set-enabled', { extensionId, enabled })
 }
 
 export function resolveApiUrl(path: string): string {
@@ -548,12 +527,9 @@ export async function updateExtensionConfig<T = unknown>(
   extensionId: string,
   body: object
 ): Promise<T> {
-  return request<T>(
+  return postJson<T>(
     `/api/extensions/${encodeURIComponent(extensionId)}/config`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }
+    body
   )
 }
 
@@ -581,40 +557,22 @@ export async function submitToolGateApproval(
   decision: ToolGateApprovalDecision
 ): Promise<void> {
   const body: ToolApprovalRequest = { callId, decision }
-  await request<void>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/approve`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }
-  )
+  await postJson<void>(sessionPath(sessionId, '/approve'), body)
 }
 
 // ── Session Workspace API ──
-
-export class WorkspaceConflictError extends Error {
-  readonly currentEtag?: string
-
-  constructor(message: string, currentEtag?: string) {
-    super(message)
-    this.name = 'WorkspaceConflictError'
-    this.currentEtag = currentEtag
-  }
-}
 
 export async function getWorkspaceTree(
   sessionId: string,
   params?: { path?: string; depth?: number; includeIgnored?: boolean }
 ): Promise<WorkspaceTreeResponseDto> {
-  const query = new URLSearchParams()
-  if (params?.path) query.set('path', params.path)
-  if (params?.depth != null) query.set('depth', String(params.depth))
-  if (params?.includeIgnored != null) {
-    query.set('includeIgnored', String(params.includeIgnored))
-  }
-  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  const suffix = querySuffix({
+    path: params?.path || undefined,
+    depth: params?.depth,
+    includeIgnored: params?.includeIgnored,
+  })
   return request<WorkspaceTreeResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/tree${suffix}`
+    `${sessionPath(sessionId, '/workspace/tree')}${suffix}`
   )
 }
 
@@ -622,9 +580,8 @@ export async function readWorkspaceFile(
   sessionId: string,
   path: string
 ): Promise<WorkspaceFileResponseDto> {
-  const query = new URLSearchParams({ path })
   return request<WorkspaceFileResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/file?${query.toString()}`
+    `${sessionPath(sessionId, '/workspace/file')}${querySuffix({ path })}`
   )
 }
 
@@ -632,39 +589,13 @@ export async function writeWorkspaceFile(
   sessionId: string,
   payload: WriteWorkspaceFileRequest
 ): Promise<WriteWorkspaceFileResponseDto> {
-  const fetchFn = await resolveFetch()
-  const response = await fetchFn(
-    `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/workspace/file`,
+  return request<WriteWorkspaceFileResponseDto>(
+    sessionPath(sessionId, '/workspace/file'),
     {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }
   )
-  if (response.status === 409) {
-    const body = await response.text().catch(() => '')
-    try {
-      const parsed = JSON.parse(body) as {
-        code?: string
-        message?: string
-        currentEtag?: string
-      }
-      if (parsed.code === 'workspace_etag_conflict') {
-        throw new WorkspaceConflictError(
-          parsed.message || '文件已被外部修改，请先重载或对比',
-          parsed.currentEtag
-        )
-      }
-    } catch (error) {
-      if (error instanceof WorkspaceConflictError) throw error
-    }
-    throw new Error(await formatRequestError(response, body))
-  }
-  if (!response.ok) {
-    const body = await response.text().catch(() => '')
-    throw new Error(await formatRequestError(response, body))
-  }
-  return (await response.json()) as WriteWorkspaceFileResponseDto
 }
 
 export async function searchWorkspaceFiles(
@@ -672,9 +603,8 @@ export async function searchWorkspaceFiles(
   q: string,
   limit = 40
 ): Promise<WorkspaceSearchResponseDto> {
-  const query = new URLSearchParams({ q, limit: String(limit) })
   return request<WorkspaceSearchResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/search?${query.toString()}`
+    `${sessionPath(sessionId, '/workspace/search')}${querySuffix({ q, limit })}`
   )
 }
 
@@ -683,7 +613,7 @@ export async function getWorkspaceChanges(
   signal?: AbortSignal
 ): Promise<WorkspaceChangesResponseDto> {
   return request<WorkspaceChangesResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/changes`,
+    sessionPath(sessionId, '/workspace/changes'),
     signal ? { signal } : undefined
   )
 }
@@ -693,9 +623,8 @@ export async function getWorkspaceFileDiff(
   path: string,
   signal?: AbortSignal
 ): Promise<WorkspaceFileDiffResponseDto> {
-  const query = new URLSearchParams({ path })
   return request<WorkspaceFileDiffResponseDto>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/diff?${query.toString()}`,
+    `${sessionPath(sessionId, '/workspace/diff')}${querySuffix({ path })}`,
     signal ? { signal } : undefined
   )
 }

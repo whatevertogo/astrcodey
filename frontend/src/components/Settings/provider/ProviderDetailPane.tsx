@@ -50,6 +50,17 @@ const AUTH_SCHEME_OPTIONS: readonly ProviderAuthScheme[] = [
   'none',
 ]
 
+type BooleanCapabilityKey = 'promptCacheKey' | 'streamUsage' | 'strictToolUse'
+
+const CAPABILITY_TOGGLES: readonly {
+  key: BooleanCapabilityKey
+  label: string
+}[] = [
+  { key: 'promptCacheKey', label: 'Prompt Cache Key' },
+  { key: 'streamUsage', label: 'Stream Usage' },
+  { key: 'strictToolUse', label: 'Strict Tool Use' },
+]
+
 const ANTHROPIC_CACHE_RETENTION_OPTIONS: readonly {
   value: '' | PromptCacheRetention
   label: string
@@ -403,65 +414,30 @@ export function ProviderDetailPane({
             </div>
 
             <div className="grid grid-cols-1 gap-3 border-t border-border pt-3 sm:grid-cols-3">
-              <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2">
-                <span className="text-[12px] font-medium text-text-primary">
-                  Prompt Cache Key
-                </span>
-                <Switch
-                  size="sm"
-                  checked={draft.capabilities.promptCacheKey}
-                  disabled={busy}
-                  ariaLabel="Prompt Cache Key"
-                  onChange={(checked) =>
-                    onChange({
-                      capabilities: {
-                        ...draft.capabilities,
-                        promptCacheKey: checked,
-                      },
-                    })
-                  }
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2">
-                <span className="text-[12px] font-medium text-text-primary">
-                  Stream Usage
-                </span>
-                <Switch
-                  size="sm"
-                  checked={draft.capabilities.streamUsage}
-                  disabled={busy}
-                  ariaLabel="Stream Usage"
-                  onChange={(checked) =>
-                    onChange({
-                      capabilities: {
-                        ...draft.capabilities,
-                        streamUsage: checked,
-                      },
-                    })
-                  }
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2">
-                <span className="text-[12px] font-medium text-text-primary">
-                  Strict Tool Use
-                </span>
-                <Switch
-                  size="sm"
-                  checked={draft.capabilities.strictToolUse}
-                  disabled={busy}
-                  ariaLabel="Strict Tool Use"
-                  onChange={(checked) =>
-                    onChange({
-                      capabilities: {
-                        ...draft.capabilities,
-                        strictToolUse: checked,
-                      },
-                    })
-                  }
-                />
-              </label>
+              {CAPABILITY_TOGGLES.map(({ key, label }) => (
+                <label
+                  key={key}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2"
+                >
+                  <span className="text-[12px] font-medium text-text-primary">
+                    {label}
+                  </span>
+                  <Switch
+                    size="sm"
+                    checked={draft.capabilities[key]}
+                    disabled={busy}
+                    ariaLabel={label}
+                    onChange={(checked) =>
+                      onChange({
+                        capabilities: {
+                          ...draft.capabilities,
+                          [key]: checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+              ))}
             </div>
 
             <div className="space-y-1.5">

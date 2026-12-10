@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
+import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
 import { getHostBridge } from '../../lib/hostBridge'
 import { cn } from '../../lib/utils'
 
@@ -33,22 +34,9 @@ export function WindowTitleBar({
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
   const menuBarRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (!openMenuId) return
-    const handleMouseDown = (event: MouseEvent) => {
-      if (menuBarRef.current?.contains(event.target as Node)) return
-      setOpenMenuId(null)
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpenMenuId(null)
-    }
-    document.addEventListener('mousedown', handleMouseDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [openMenuId])
+  useDismissOnOutsideClick(menuBarRef, Boolean(openMenuId), () =>
+    setOpenMenuId(null)
+  )
 
   if (!bridge.isDesktopHost || !bridge.canControlWindow) {
     return null

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
 import { useAppStore } from '../../../store/conversation'
 import { pendingAskUserKey } from '../../../store/delta/applyDelta'
-import { cn } from '../../../lib/utils'
+import { cn, errorMessage } from '../../../lib/utils'
 import {
   rejectAskUserQuestion,
   respondAskUserQuestion,
@@ -223,7 +223,7 @@ export function AskUserCard({
       await respondAskUserQuestion(sessionId, block.id, answers)
       setSubmittedAnswers(answers)
     } catch (e) {
-      setSubmitError(e instanceof Error ? e.message : String(e))
+      setSubmitError(errorMessage(e))
     } finally {
       setSubmitting(false)
     }
@@ -236,7 +236,7 @@ export function AskUserCard({
     try {
       await rejectAskUserQuestion(sessionId, block.id)
     } catch (e) {
-      setSubmitError(e instanceof Error ? e.message : String(e))
+      setSubmitError(errorMessage(e))
     } finally {
       setSubmitting(false)
     }

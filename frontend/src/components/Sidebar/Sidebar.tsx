@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useAppStore } from '../../store/conversation'
 import { useNavigationStore, type MainView } from '../../store/navigation'
-import { cn, formatRelativeTime, projectNameFromDir } from '../../lib/utils'
+import {
+  cn,
+  formatRelativeTime,
+  projectNameFromDir,
+  toggleSetItem,
+} from '../../lib/utils'
 import { PHASE_BG_CLASS } from '../../lib/styles'
 import { getHostBridge } from '../../lib/hostBridge'
 import {
@@ -13,15 +18,15 @@ import {
 import NewProjectModal from './NewProjectModal'
 import { Icon, IconButton } from '../ui'
 import {
-  compareSessionsByLastUsed,
   groupSessionsByWorkingDir,
+  resolveDefaultWorkingDir,
 } from './projectFolderOrder'
 import { effectiveConversationPhase } from '../../store/phaseHelpers'
-import type {
-  ExtensionStateView,
-  WorkbenchViewInfo,
-} from '../../services/types'
-import { resolveWorkbenchIcon } from '../Workbench/resolveWorkbenchIcon'
+import { useDismissOnOutsideClick } from '../../hooks/useDismissOnOutsideClick'
+import {
+  collectActiveWorkbenchViews,
+  resolveWorkbenchIcon,
+} from '../Workbench/resolveWorkbenchIcon'
 
 const COLLAPSED_PROJECTS_STORAGE_KEY = 'astrcode:collapsedProjectDirs'
 const DEFAULT_VISIBLE_SESSIONS_PER_PROJECT = 5
@@ -139,11 +144,6 @@ export default function Sidebar({
     () => groupSessionsByWorkingDir(sessions),
     [sessions]
   )
-  const activeWorkingDir =
-    workingDir ??
-    sessions.find((session) => session.sessionId === activeSessionId)
-      ?.workingDir ??
-    null
   const orderedWorkingDirs = useMemo(() => {
     const active = new Set(projectGroups.keys())
     const ordered = projectFolderOrder.filter((dir) => active.has(dir))
@@ -160,27 +160,11 @@ export default function Sidebar({
   }, [collapsedProjectDirs, orderedWorkingDirs])
 
   const toggleProjectCollapsed = useCallback((dir: string) => {
-    setCollapsedProjectDirs((current) => {
-      const next = new Set(current)
-      if (next.has(dir)) {
-        next.delete(dir)
-      } else {
-        next.add(dir)
-      }
-      return next
-    })
+    setCollapsedProjectDirs((current) => toggleSetItem(current, dir))
   }, [])
 
   const toggleProjectExpandedLimit = useCallback((dir: string) => {
-    setExpandedProjectLimits((current) => {
-      const next = new Set(current)
-      if (next.has(dir)) {
-        next.delete(dir)
-      } else {
-        next.add(dir)
-      }
-      return next
-    })
+    setExpandedProjectLimits((current) => toggleSetItem(current, dir))
   }, [])
 
   const handleSessionContextMenu = useCallback(
@@ -213,27 +197,10 @@ export default function Sidebar({
     []
   )
 
-  useEffect(() => {
-    if (!contextMenu) return
-
-    const handleMouseDown = (event: MouseEvent) => {
-      if (menuRef.current?.contains(event.target as Node)) return
-      setContextMenu(null)
-      setConfirmDelete(false)
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      setContextMenu(null)
-      setConfirmDelete(false)
-    }
-
-    document.addEventListener('mousedown', handleMouseDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [contextMenu])
+  useDismissOnOutsideClick(menuRef, Boolean(contextMenu), () => {
+    setContextMenu(null)
+    setConfirmDelete(false)
+  })
 
   useEffect(() => {
     window.localStorage.setItem(
@@ -252,45 +219,22 @@ export default function Sidebar({
   )
 
   const handleCreateConversation = useCallback(() => {
-    const recentSession =
-      sessions.length > 0
-        ? sessions.reduce((latest, session) =>
-            compareSessionsByLastUsed(session, latest) < 0 ? session : latest
-          )
-        : undefined
-    const currentWorkingDir =
-      activeWorkingDir ?? recentSession?.workingDir ?? null
+    const currentWorkingDir = resolveDefaultWorkingDir(
+      sessions,
+      workingDir,
+      activeSessionId
+    )
     if (currentWorkingDir) {
       onOpenChat()
       void createSession(currentWorkingDir)
     } else {
       setShowNewProject(true)
     }
-  }, [activeWorkingDir, createSession, onOpenChat, sessions])
-
-  const workbenchViews = useMemo(() => {
-    const entries: Array<{
-      extension: ExtensionStateView
-      view: WorkbenchViewInfo
-    }> = []
-    for (const extension of extensions) {
-      if (!extension.enabled || !extension.loaded) continue
-      for (const view of extension.declaration?.workbenchViews ?? []) {
-        entries.push({ extension, view })
-      }
-    }
-    entries.sort(
-      (a, b) =>
-        a.view.order - b.view.order ||
-        a.extension.extensionId.localeCompare(b.extension.extensionId) ||
-        a.view.id.localeCompare(b.view.id)
-    )
-    return entries
-  }, [extensions])
+  }, [activeSessionId, createSession, onOpenChat, sessions, workingDir])
 
   const primaryWorkbenchViews = useMemo(
-    () => workbenchViews.filter(({ view }) => view.placement === 'primary_nav'),
-    [workbenchViews]
+    () => collectActiveWorkbenchViews(extensions, 'primary_nav'),
+    [extensions]
   )
 
   const enabledExtensionCount = useMemo(

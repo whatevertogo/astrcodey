@@ -1,3 +1,4 @@
+import type { ComponentType } from 'react'
 import { toolCallIsTerminal } from '../../../services/types'
 import { stringValue } from './helpers'
 import {
@@ -10,6 +11,7 @@ import {
 } from './details'
 import {
   registerToolRenderer,
+  type ToolCallBlockModel,
   type ToolJsonRecord,
 } from '../toolRendererRegistry'
 import { todoWriteRenderSpec } from './todoWrite'
@@ -48,54 +50,40 @@ registerToolRenderer({
   },
 })
 
-registerToolRenderer({
-  id: 'builtin:read',
-  priority: 100,
-  match: ({ block }) => block.name === 'read',
-  render: ({ block }) => <ReadToolDetails block={block} />,
-})
+const BUILTIN_NAMED_RENDERERS: ReadonlyArray<{
+  id: string
+  names: readonly string[]
+  Details: ComponentType<{ block: ToolCallBlockModel }>
+}> = [
+  { id: 'builtin:read', names: ['read'], Details: ReadToolDetails },
+  {
+    id: 'builtin:read-tool-result',
+    names: ['read_tool_result'],
+    Details: ToolResultDetails,
+  },
+  { id: 'builtin:grep', names: ['grep'], Details: SearchToolDetails },
+  { id: 'builtin:find', names: ['find'], Details: SearchToolDetails },
+  {
+    id: 'builtin:file-change',
+    names: ['write', 'edit'],
+    Details: FileToolDetails,
+  },
+  {
+    id: 'builtin:shell',
+    names: ['shell', 'shell_poll'],
+    Details: ShellToolDetails,
+  },
+  { id: 'builtin:patch', names: ['patch'], Details: PatchToolDetails },
+]
 
-registerToolRenderer({
-  id: 'builtin:read-tool-result',
-  priority: 100,
-  match: ({ block }) => block.name === 'read_tool_result',
-  render: ({ block }) => <ToolResultDetails block={block} />,
-})
-
-registerToolRenderer({
-  id: 'builtin:grep',
-  priority: 100,
-  match: ({ block }) => block.name === 'grep',
-  render: ({ block }) => <SearchToolDetails block={block} />,
-})
-
-registerToolRenderer({
-  id: 'builtin:find',
-  priority: 100,
-  match: ({ block }) => block.name === 'find',
-  render: ({ block }) => <SearchToolDetails block={block} />,
-})
-
-registerToolRenderer({
-  id: 'builtin:file-change',
-  priority: 100,
-  match: ({ block }) => block.name === 'write' || block.name === 'edit',
-  render: ({ block }) => <FileToolDetails block={block} />,
-})
-
-registerToolRenderer({
-  id: 'builtin:shell',
-  priority: 100,
-  match: ({ block }) => block.name === 'shell' || block.name === 'shell_poll',
-  render: ({ block }) => <ShellToolDetails block={block} />,
-})
-
-registerToolRenderer({
-  id: 'builtin:patch',
-  priority: 100,
-  match: ({ block }) => block.name === 'patch',
-  render: ({ block }) => <PatchToolDetails block={block} />,
-})
+for (const { id, names, Details } of BUILTIN_NAMED_RENDERERS) {
+  registerToolRenderer({
+    id,
+    priority: 100,
+    match: ({ block }) => names.includes(block.name),
+    render: ({ block }) => <Details block={block} />,
+  })
+}
 
 registerToolRenderer({
   id: 'builtin:todoWrite',

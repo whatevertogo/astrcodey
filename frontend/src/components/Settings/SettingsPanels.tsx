@@ -137,21 +137,6 @@ export function SettingsFeedbackView({
   feedback: SettingsFeedback | null
 }) {
   if (!feedback) return null
-  if (feedback.kind === 'test') {
-    return (
-      <div
-        className={cn(
-          'mt-4 rounded-lg border px-4 py-3 text-[13px]',
-          feedback.result.success
-            ? 'border-success/20 bg-success-soft text-success'
-            : 'border-danger/20 bg-danger-soft text-danger'
-        )}
-      >
-        {feedback.result.success ? '连接成功' : '连接失败'}:{' '}
-        {feedback.result.message}
-      </div>
-    )
-  }
   return (
     <div
       className={cn(

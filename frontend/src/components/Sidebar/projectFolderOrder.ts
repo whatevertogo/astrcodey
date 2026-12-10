@@ -74,3 +74,20 @@ export function groupSessionsByWorkingDir(
   }
   return groups
 }
+
+export function resolveDefaultWorkingDir(
+  sessions: readonly SessionListItem[],
+  workingDir: string | null,
+  activeSessionId: string | null
+): string | null {
+  if (workingDir) return workingDir
+  const activeDir = sessions.find(
+    (session) => session.sessionId === activeSessionId
+  )?.workingDir
+  if (activeDir) return activeDir
+  if (sessions.length === 0) return null
+  const recentSession = sessions.reduce((latest, session) =>
+    compareSessionsByLastUsed(session, latest) < 0 ? session : latest
+  )
+  return recentSession.workingDir
+}

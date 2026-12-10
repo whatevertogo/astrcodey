@@ -1,3 +1,4 @@
+import { errorMessage } from '../lib/utils'
 import type { ConversationStreamEnvelope } from '../services/types'
 import { SessionStreamProtocolError } from '../services/streamErrors'
 
@@ -115,7 +116,7 @@ export class SessionStreamController {
       const requiresRehydrate = opened || protocolError
       this.host.updateStatus(
         requiresRehydrate ? 'degraded' : 'reconnecting',
-        error instanceof Error ? error.message : String(error)
+        errorMessage(error)
       )
       this.scheduleReconnect(
         opened && !protocolError ? 0 : attempt + 1,

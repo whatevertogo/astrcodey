@@ -5,11 +5,7 @@ import type {
   ThinkingConfigDto,
   UpdateModelOptionsRequest,
 } from '../../services/generated'
-import type {
-  ModelTestResult,
-  ProfileView,
-  ProviderSpecView,
-} from '../../services/types'
+import type { ProfileView, ProviderSpecView } from '../../services/types'
 import type { IconName } from '../ui'
 
 export type SettingsSection = 'providers' | 'permissions' | 'appearance'
@@ -209,7 +205,6 @@ export function deriveModelThinkingForm(
 export type PendingOperation =
   | { kind: 'save-permissions' }
   | { kind: 'reload' }
-  | { kind: 'test' }
   | { kind: 'save-profile'; profileName: string }
   | { kind: 'fetch-models'; profileName: string }
   | { kind: 'remove-profile'; profileName: string }
@@ -218,7 +213,6 @@ export type PendingOperation =
   | { kind: 'save-model-options'; profileName: string; modelId: string }
 
 export type SettingsFeedback =
-  | { kind: 'test'; result: ModelTestResult }
   | { kind: 'success'; message: string }
   | { kind: 'error'; message: string }
 

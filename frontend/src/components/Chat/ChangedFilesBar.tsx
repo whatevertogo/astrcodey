@@ -1,16 +1,12 @@
 import { useEffect, useState } from 'react'
 import { cn } from '../../lib/utils'
-import { selectSessionChanges, useWorkspaceStore } from '../../store/workspace'
+import {
+  selectSessionChanges,
+  useWorkspaceStore,
+  WORKSPACE_CHANGE_STATUS_BADGE,
+} from '../../store/workspace'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon } from '../ui/Icon'
-
-const STATUS_LETTER: Record<string, { label: string; color: string }> = {
-  added: { label: 'A', color: 'text-success' },
-  untracked: { label: 'U', color: 'text-success' },
-  modified: { label: 'M', color: 'text-warning' },
-  deleted: { label: 'D', color: 'text-danger' },
-  renamed: { label: 'R', color: 'text-link' },
-}
 
 export function ChangedFilesBar({ sessionId }: { sessionId: string }) {
   const changes = useWorkspaceStore((state) =>
@@ -40,7 +36,7 @@ export function ChangedFilesBar({ sessionId }: { sessionId: string }) {
             <div className="max-h-[168px] overflow-y-auto border-b border-border/80 px-2 py-1.5">
               <div className="space-y-px">
                 {changes.files.map((file) => {
-                  const status = STATUS_LETTER[file.status] ?? {
+                  const status = WORKSPACE_CHANGE_STATUS_BADGE[file.status] ?? {
                     label: 'M',
                     color: 'text-text-muted',
                   }

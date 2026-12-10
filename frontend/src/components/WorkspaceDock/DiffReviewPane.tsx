@@ -10,9 +10,10 @@ import {
   selectSessionDiffsByPath,
   selectSessionSelectedDiffPath,
   useWorkspaceStore,
+  WORKSPACE_CHANGE_STATUS_BADGE,
   type WorkspaceDiffDoc,
 } from '../../store/workspace'
-import { cn } from '../../lib/utils'
+import { cn, toggleSetItem } from '../../lib/utils'
 import { splitWorkspacePath } from '../../lib/workspacePaths'
 import { FileTypeBadge } from '../ui/FileTypeBadge'
 import { Icon, IconButton } from '../ui'
@@ -21,14 +22,6 @@ import {
   astrcodeSyntaxHighlighting,
   languageExtensionForPath,
 } from './codemirrorTheme'
-
-const STATUS_BADGE: Record<string, { label: string; color: string }> = {
-  added: { label: 'A', color: 'text-success' },
-  untracked: { label: 'U', color: 'text-success' },
-  modified: { label: 'M', color: 'text-warning' },
-  deleted: { label: 'D', color: 'text-danger' },
-  renamed: { label: 'R', color: 'text-link' },
-}
 
 interface ReviewFileCardProps {
   sessionId: string
@@ -382,15 +375,7 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
   )
 
   const handleToggleCollapse = useCallback((path: string) => {
-    setCollapsedPaths((prev) => {
-      const next = new Set(prev)
-      if (next.has(path)) {
-        next.delete(path)
-      } else {
-        next.add(path)
-      }
-      return next
-    })
+    setCollapsedPaths((prev) => toggleSetItem(prev, path))
   }, [])
 
   const handleLoadDiff = useCallback(
@@ -596,7 +581,7 @@ export function DiffReviewPane({ sessionId }: DiffReviewPaneProps) {
               </div>
               <div className="min-h-0 flex-1 space-y-px overflow-y-auto px-1.5 pb-3">
                 {filteredFiles.map((file) => {
-                  const badge = STATUS_BADGE[file.status] ?? {
+                  const badge = WORKSPACE_CHANGE_STATUS_BADGE[file.status] ?? {
                     label: 'M',
                     color: 'text-text-muted',
                   }

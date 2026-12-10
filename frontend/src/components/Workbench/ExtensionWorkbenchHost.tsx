@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { useAppStore } from '../../store/conversation'
 import { useWorkspaceStore } from '../../store/workspace'
+import { errorMessage } from '../../lib/utils'
 import { normalizeWorkspaceRelativePath } from '../../lib/workspacePaths'
 import * as api from '../../services/api'
 import type { WorkbenchViewInfo } from '../../services/types'
@@ -84,6 +92,51 @@ function buildWorkbenchEntryUrl(extensionId: string, entry: string): string {
   )
 }
 
+function WorkbenchPageHeader({
+  title,
+  icon,
+  iconClassName = 'text-accent',
+  extensionId,
+  isSidebarOpen,
+  onToggleSidebar,
+  actions,
+}: {
+  title: string
+  icon?: string | null
+  iconClassName?: string
+  extensionId?: string
+  isSidebarOpen: boolean
+  onToggleSidebar: () => void
+  actions?: ReactNode
+}) {
+  return (
+    <PageHeader>
+      <div className="flex min-w-0 items-center gap-2.5">
+        {!isSidebarOpen && (
+          <IconButton
+            icon="sidebar"
+            label="展开侧边栏"
+            onClick={onToggleSidebar}
+            className="-ml-1"
+          />
+        )}
+        <Icon
+          name={resolveWorkbenchIcon(icon)}
+          size={18}
+          className={iconClassName}
+        />
+        <span className="truncate text-[14px] font-semibold text-text-primary">
+          {title}
+        </span>
+        {extensionId && <Badge variant="neutral">{extensionId}</Badge>}
+      </div>
+      {actions && (
+        <div className="ml-auto flex items-center gap-2">{actions}</div>
+      )}
+    </PageHeader>
+  )
+}
+
 function WorkbenchFallbackShell({
   title,
   icon,
@@ -103,26 +156,13 @@ function WorkbenchFallbackShell({
 }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
-      <PageHeader>
-        <div className="flex min-w-0 items-center gap-2.5">
-          {!isSidebarOpen && (
-            <IconButton
-              icon="sidebar"
-              label="展开侧边栏"
-              onClick={onToggleSidebar}
-              className="-ml-1"
-            />
-          )}
-          <Icon
-            name={resolveWorkbenchIcon(icon)}
-            size={18}
-            className="text-text-muted"
-          />
-          <span className="truncate text-[14px] font-semibold text-text-primary">
-            {title}
-          </span>
-        </div>
-      </PageHeader>
+      <WorkbenchPageHeader
+        title={title}
+        icon={icon}
+        iconClassName="text-text-muted"
+        isSidebarOpen={isSidebarOpen}
+        onToggleSidebar={onToggleSidebar}
+      />
       <main className="flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="w-full max-w-[460px] rounded-xl border border-border bg-surface p-6 text-center shadow-soft">
           <h1 className="text-[18px] font-semibold text-text-primary">
@@ -236,10 +276,7 @@ function WebviewWorkbenchView({
                   type: 'response',
                   id: requestId,
                   ok: false,
-                  error:
-                    resultOrError instanceof Error
-                      ? resultOrError.message
-                      : String(resultOrError),
+                  error: errorMessage(resultOrError),
                 },
             '*'
           )
@@ -401,49 +438,36 @@ function WebviewWorkbenchView({
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
       {!embedded && (
-        <PageHeader>
-          <div className="flex min-w-0 items-center gap-2.5">
-            {!isSidebarOpen && (
-              <IconButton
-                icon="sidebar"
-                label="展开侧边栏"
-                onClick={onToggleSidebar}
-                className="-ml-1"
-              />
-            )}
-            <Icon
-              name={resolveWorkbenchIcon(view.icon)}
-              size={18}
-              className="text-accent"
-            />
-            <span className="truncate text-[14px] font-semibold text-text-primary">
-              {view.title}
-            </span>
-            <Badge variant="neutral">{extensionId}</Badge>
-          </div>
-
-          <div className="ml-auto flex items-center gap-2">
-            <Button
-              variant="secondary"
-              className="inline-flex h-9 items-center gap-1.5 px-3 text-[13px]"
-              onClick={handleReload}
-            >
-              <Icon
-                name="refresh"
-                size={14}
-                className={loading ? 'animate-spin' : undefined}
-              />
-              <span>重新加载</span>
-            </Button>
-            <Button
-              variant="ghost"
-              className="h-9 px-3 text-[13px]"
-              onClick={onOpenPlugins}
-            >
-              插件管理
-            </Button>
-          </div>
-        </PageHeader>
+        <WorkbenchPageHeader
+          title={view.title}
+          icon={view.icon}
+          extensionId={extensionId}
+          isSidebarOpen={isSidebarOpen}
+          onToggleSidebar={onToggleSidebar}
+          actions={
+            <>
+              <Button
+                variant="secondary"
+                className="inline-flex h-9 items-center gap-1.5 px-3 text-[13px]"
+                onClick={handleReload}
+              >
+                <Icon
+                  name="refresh"
+                  size={14}
+                  className={loading ? 'animate-spin' : undefined}
+                />
+                <span>重新加载</span>
+              </Button>
+              <Button
+                variant="ghost"
+                className="h-9 px-3 text-[13px]"
+                onClick={onOpenPlugins}
+              >
+                插件管理
+              </Button>
+            </>
+          }
+        />
       )}
 
       <div className="relative min-h-0 flex-1 bg-panel-bg">
@@ -498,47 +522,53 @@ function RenderSpecWorkbenchView({
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const fetchSpec = useCallback(async () => {
-    return api.getExtensionWorkbenchRenderSpec(extensionId, path, sessionId)
+  const loadSpec = useCallback(async (): Promise<
+    { ok: true; spec: RenderSpec } | { ok: false; error: string }
+  > => {
+    try {
+      return {
+        ok: true,
+        spec: await api.getExtensionWorkbenchRenderSpec(
+          extensionId,
+          path,
+          sessionId
+        ),
+      }
+    } catch (err) {
+      return { ok: false, error: errorMessage(err) }
+    }
   }, [extensionId, path, sessionId])
+
+  const applySpecResult = useCallback(
+    (result: { ok: true; spec: RenderSpec } | { ok: false; error: string }) => {
+      if (result.ok) {
+        setSpec(result.spec)
+        setError(null)
+      } else {
+        setError(result.error)
+      }
+    },
+    []
+  )
 
   useEffect(() => {
     let active = true
-    const load = async () => {
-      try {
-        const result = await fetchSpec()
-        if (active) {
-          setSpec(result)
-          setError(null)
-        }
-      } catch (err) {
-        if (active) {
-          setError(err instanceof Error ? err.message : String(err))
-        }
-      } finally {
-        if (active) {
-          setLoading(false)
-        }
-      }
-    }
-    void load()
+    void loadSpec().then((result) => {
+      if (!active) return
+      applySpecResult(result)
+      setLoading(false)
+    })
     return () => {
       active = false
     }
-  }, [fetchSpec, refreshSignal])
+  }, [applySpecResult, loadSpec, refreshSignal])
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true)
-    try {
-      const result = await fetchSpec()
-      setSpec(result)
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setRefreshing(false)
-    }
-  }, [fetchSpec])
+    const result = await loadSpec()
+    applySpecResult(result)
+    setRefreshing(false)
+  }, [applySpecResult, loadSpec])
 
   if (embedded) {
     return (
@@ -588,50 +618,37 @@ function RenderSpecWorkbenchView({
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-panel-bg">
-      <PageHeader>
-        <div className="flex min-w-0 items-center gap-2.5">
-          {!isSidebarOpen && (
-            <IconButton
-              icon="sidebar"
-              label="展开侧边栏"
-              onClick={onToggleSidebar}
-              className="-ml-1"
-            />
-          )}
-          <Icon
-            name={resolveWorkbenchIcon(view.icon)}
-            size={18}
-            className="text-accent"
-          />
-          <span className="truncate text-[14px] font-semibold text-text-primary">
-            {view.title}
-          </span>
-          <Badge variant="neutral">{extensionId}</Badge>
-        </div>
-
-        <div className="ml-auto flex items-center gap-2">
-          <Button
-            variant="secondary"
-            className="inline-flex h-9 items-center gap-1.5 px-3 text-[13px]"
-            disabled={refreshing || loading}
-            onClick={() => void handleRefresh()}
-          >
-            <Icon
-              name="refresh"
-              size={14}
-              className={refreshing ? 'animate-spin' : undefined}
-            />
-            <span>{refreshing ? '刷新中...' : '刷新'}</span>
-          </Button>
-          <Button
-            variant="ghost"
-            className="h-9 px-3 text-[13px]"
-            onClick={onOpenPlugins}
-          >
-            插件管理
-          </Button>
-        </div>
-      </PageHeader>
+      <WorkbenchPageHeader
+        title={view.title}
+        icon={view.icon}
+        extensionId={extensionId}
+        isSidebarOpen={isSidebarOpen}
+        onToggleSidebar={onToggleSidebar}
+        actions={
+          <>
+            <Button
+              variant="secondary"
+              className="inline-flex h-9 items-center gap-1.5 px-3 text-[13px]"
+              disabled={refreshing || loading}
+              onClick={() => void handleRefresh()}
+            >
+              <Icon
+                name="refresh"
+                size={14}
+                className={refreshing ? 'animate-spin' : undefined}
+              />
+              <span>{refreshing ? '刷新中...' : '刷新'}</span>
+            </Button>
+            <Button
+              variant="ghost"
+              className="h-9 px-3 text-[13px]"
+              onClick={onOpenPlugins}
+            >
+              插件管理
+            </Button>
+          </>
+        }
+      />
 
       <main className="min-h-0 flex-1 overflow-y-auto px-[var(--layout-page-padding-x)] py-7">
         <div className="mx-auto w-full max-w-[1040px] space-y-4">

@@ -16,7 +16,7 @@ import {
   type ToolRendererContext,
 } from './toolRendererRegistry'
 import { toolArgs, toolMeta } from './tools/helpers'
-import { DefaultToolDetails } from './tools/shared'
+import { DefaultToolDetails, GuardedDetails } from './tools/shared'
 import { buildStreamingAgentSpec } from './tools/agentSpec'
 import { AgentChildSessionPanel } from './tools/AgentChildSessionPanel'
 import { AskUserCard } from './tools/AskUserCard'
@@ -234,18 +234,11 @@ function ToolCallBlock({
   const open = forceOpen || isOpen
 
   return (
-    <details
+    <GuardedDetails
       className="group/row block max-w-full min-w-0 text-text-secondary"
       open={open}
-      onToggle={(event) => {
-        if (forceOpen) {
-          if (!event.currentTarget.open) {
-            event.currentTarget.open = true
-          }
-          return
-        }
-        setIsOpen(event.currentTarget.open)
-      }}
+      forceOpen={forceOpen}
+      onOpenChange={setIsOpen}
     >
       <summary className="flex min-h-7 max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-0.5 text-[12.5px] leading-snug text-text-secondary select-none transition-colors duration-100 hover:bg-surface-muted/70 hover:text-text-primary group-open/row:bg-surface-muted/50 [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 flex-1 items-center">
@@ -267,7 +260,7 @@ function ToolCallBlock({
           headerAction={headerAction}
         />
       ) : null}
-    </details>
+    </GuardedDetails>
   )
 }
 
