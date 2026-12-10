@@ -5,7 +5,7 @@ session truth:
 
 ```text
 EventLog / live EventPayload
-  → server conversation projection
+  → server conversation projection & SQLite materialized timeline (SqliteConversationTimeline)
   → ConversationStreamEnvelopeDto
   → frame-bounded frontend delta buffer
   → pure conversation reducer
@@ -14,8 +14,8 @@ EventLog / live EventPayload
 
 ## Ownership boundaries
 
-- `astrcode-core::EventPayload` contains runtime and durable domain facts.
-- `astrcode-server::http::projection` maps those facts at the HTTP boundary.
+- `astrcode-core::event::EventPayload` contains runtime and durable domain facts.
+- `astrcode-server::http::projection` maps those facts at the HTTP boundary; `astrcode-server::http::conversation_timeline` (`SqliteConversationTimeline` with `EventLogConversationTimeline` fallback) maintains a disposable SQLite WAL materialized read model (`<= confirmed_watermark`) for paginated history reads.
 - `astrcode-protocol` owns snapshot, block, delta, cursor, and envelope wire
   contracts.
 - `frontend/src/services/protocol.ts` validates unknown JSON and maps wire DTOs
@@ -81,12 +81,9 @@ cd frontend
 npm run profile:conversation
 ```
 
-The profile reduces 4,000 streaming fragments against a 10,000-block history
-and reports median, p95, and maximum reducer time. It also verifies that the
-active block is complete and unchanged history blocks preserve object identity.
+The profile measures two scenarios against a 10,000-block history — `streamFold` (4,000 streaming fragments, budget 25 ms) and `reconnectBurst100k` (100,000-delta reconnect burst, budget 100 ms) — along with `peakRssMb`, and verifies that the active block is complete and unchanged history blocks preserve object identity.
 
-Timing is diagnostic rather than a CI pass/fail threshold because developer and
-CI hardware differ. Correctness invariants remain part of `npm run check`.
+Local `npm run profile:conversation` reports diagnostic timing, while CI enforces calibrated budgets via `npm run profile:conversation -- --enforce-budgets` (in `.github/workflows/internal-benchmarks.yml`). Correctness invariants remain part of `npm run check`.
 
 ## Change checklist
 

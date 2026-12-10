@@ -1,39 +1,34 @@
-# Personal Agent 多用户可复用记忆基础设施设计
+# Personal Agent 多用户可复用记忆基础设施
 
-> 状态：设计草案（Architecture RFC）  
-> 目标模块：`crates/astrcode-extension-memory`（演进为多用户、可复用的记忆基础设施 Provider + 默认个人/项目记忆扩展）  
-> 读者：项目维护者（架构评审与产品对齐）& AI Agent（后续分阶段落地实现的唯一设计参考）
+> 状态：已实现（Phase 1–4 均已落地于 `crates/astrcode-extension-memory`，并通过 `astrcode-channels` 与 `memory.*@1` 服务集成验证）  
+> 实现模块：`crates/astrcode-extension-memory`（多用户、可复用的记忆基础设施 Provider + 默认个人/项目记忆扩展）  
+> 读者：项目维护者与扩展开发者
 
 ---
 
 ## 1. 背景与定位演进
 
-当前的 `astrcode-extension-memory` 是一套面向 Coding Agent 的极简 Markdown 记忆插件（`user_pref` + `projects/<working_dir>`）。随着 `astrcode` 通过 `astrcode-extension-channels` 接入 QQ、QQ Official、Telegram 等个人消息通道（已引入 UMO 概念），记忆系统需要从**“单项目小规模代码备忘录”**进化为**“面向 Personal Agent 的多用户、可复用长期记忆基础设施”**。
+早期 `astrcode-extension-memory` 是一套面向 Coding Agent 的极简 Markdown 记忆插件（`user_pref` + `projects/<working_dir>`）。随着 `astrcode` 通过 `astrcode-extension-channels` 接入 QQ、QQ Official、Telegram 等个人消息通道（引入 UMO 概念），记忆系统已演进为**面向 Personal Agent 的多用户、可复用长期记忆基础设施**。
 
-### 1.1 现有实现的 5 个结构性瓶颈
-
-对照现有代码，旧架构无法直接支撑 Personal Agent 场景：
+### 1.1 历史设计解决的 5 个结构性瓶颈
 
 1. **渠道会话被完全过滤，长会话无法沉淀**：
-   - `astrcode-extension-channels` 创建的根会话均带有 `source_extension: Some("astrcode.channels")`（见 `crates/astrcode-extensions/src/host_router/session/root.rs`）。
-   - 现有 `crates/astrcode-extension-memory/src/pipeline.rs` 硬过滤了 `s.source_extension.is_some()` 并跳过 `current_session_id`，且仅在 `SessionStart` / `memory_save` 后触发。IM 场景中单个会话往往持续数周，后台提取永远不会运行。
+   - `astrcode-extension-channels` 创建的根会话均带有 `source_extension: Some("astrcode-channels")`（见 `crates/astrcode-extensions/src/host_router/session/root.rs`）。
+   - 旧版硬过滤了 `s.source_extension.is_some()` 并跳过 `current_session_id`，且仅在 `SessionStart` / `memory_save` 后触发，IM 长会话永远无法沉淀。现已升级为基于 `consolidation_cursors` 的增量水位线巩固（`src/consolidation.rs` + `src/workers.rs`）。
 2. **作用域模型无法表达多用户与群聊隔离**：
-   - 现有 `crates/astrcode-extension-memory/src/scope.rs` 只有全局 `user_pref` 和按 `working_dir` 划分的 `project`，无法隔离私聊、群聊、不同联系人与不同业务插件。
+   - 旧版只有全局 `user_pref` 和按 `working_dir` 划分的 `project`，无法隔离私聊、群聊、不同联系人与不同业务插件。现已升级为 `namespace` + `subject_id` / `actor_id`（`src/model.rs` + `src/db.rs`）。
 3. **中文检索弱、短实体误匹配、过度个性化误注入（Over-Personalization）**：
-   - `crates/astrcode-extension-memory/src/index.rs` 依赖 `split_whitespace()` 与 `w.len() > 2`，中文几乎失效且丢失 `ai`/`ts`/`go`/`db` 等短技术词；
-   - 实体匹配使用无词边界的 `query_lower.contains(entity)`，短实体（如 `io`/`ci`/`rs`）会被子串误触发；
-   - 缺少 IDF、停用词、背景显著性校验与会话冷却，且在 `TurnEnd` 用上一轮对话预计算、下一轮注入，换话题即错位误注入，连续轮次会重复注入相同内容。
+   - 旧版依赖 `split_whitespace()` 与 `w.len() > 2`，中文几乎失效，实体采用无词边界子串匹配，且在 `TurnEnd` 滞后预计算。现已替换为内存多视图混合索引 `src/memory_index.rs` + `src/tokenizer.rs` 与当轮实时 `ProviderContribution` 召回。
 4. **多文件双写漂移 & 覆写脆弱**：
-   - 记忆分散在 `MEMORY.md`、`memory_index.json`、`entities_index.json`、`contexts/*.md`，无事务保证（如 `trim_to_max` 只删索引不删 `MEMORY.md` 和实体引用）；每次查询都现读磁盘 JSON；更新靠脆弱的 `replaces` 子串匹配。
+   - 旧版分散在 `MEMORY.md`、`memory_index.json`、`entities_index.json`、`contexts/*.md`，无事务保证。现已收敛到单文件 SQLite `memory.db`（`src/db.rs`）并支持旧版数据一次性自动迁移。
 5. **黑盒运维与不可复用**：
-   - 现有 WebUI（`crates/astrcode-extension-memory/ui/app.js`）只有配置开关表单，无法查看/编辑记忆、回滚画像或调试召回；
-   - 跨插件仅暴露了只读的 `memory.entries.list@1`，后续编写群聊记忆、陪伴记忆等插件时无法复用底座能力。
+   - 旧版 WebUI 只有配置开关表单，且跨插件仅暴露只读 `memory.entries.list@1`。现已升级为 6 标签 Workbench 控制台（27 条 HTTP 路由，`src/http_api.rs` + `ui/`）与 18 个版本化 `memory.*@1` 插件服务（`src/service.rs`）。
 
 ### 1.2 核心设计目标
 
 | 维度 | 目标 |
 | :--- | :--- |
-| **可复用基础设施** | `astrcode.memory` 通过 `docs/architecture/extension-services.md` 定义的 Plugin Services（`memory.*@1`）对外提供多租户记忆底座；上层插件（群聊记忆、私聊陪伴、领域知识、Python/Rust worker）无需重复造轮子 |
+| **可复用基础设施** | `astrcode.memory` 通过 [extension-services.md](extension-services.md) 定义的 Plugin Services（`memory.*@1`）对外提供多租户记忆底座；上层插件（群聊记忆、私聊陪伴、领域知识、Python/Rust worker）无需重复造轮子 |
 | **多用户强隔离** | 以 `namespace` + `subject_id` / `actor_id` 实现个人、多联系人、群聊、代码项目与第三方插件的硬隔离，防止群聊/他人消息污染主人私有画像 |
 | **端侧单进程高性能** | 零外部数据库服务；单文件 SQLite（`rusqlite` bundled）作唯一权威真相源，活跃视图加载进内存实现百微秒级检索，彻底解决“滞后一轮召回” |
 | **全对象完整覆盖** | 统一承载并清晰分层：`Soul`（人设/关系）、`Profile`（结构化画像 + 安全域红线 + 快照回滚）、`Semantic`（槽位事实）、`Episodic`（时间线 + 原文指针）、`Reflective`（行为教训）、`Memo`（跨会话约定） |
@@ -392,7 +387,7 @@ pub(crate) trait EmbeddingBackend: Send + Sync {
    - 运行时直接在只读映射字节上执行精确 `f64` Viterbi 切分（支持 `fuse_unk`、`byte_fallback` 与特殊词元），加载耗时压到数毫秒级。
 3. **跨平台只读内存映射与按需资产下载**：
    - **不打进 `astrcode` 主二进制**；资产放在 `<extension_global_data_dir>/models/potion-multilingual-128m/`，由用户在 Workbench UI 一键下载（或离线导入）并做完整校验。
-   - **跨平台 mmap**：使用跨平台只读内存映射（如 `memmap2` 或平台分支：Unix `mmap + MADV_RANDOM`、Windows `CreateFileMappingW + MapViewOfFile`），确保只按需换入查到的词表页，低常驻 RSS。
+   - **跨平台低常驻读取**：Unix 侧直接使用 `libc::mmap` + `MADV_RANDOM` 只读映射，Windows 侧使用标准文件按需 `seek` 读取（不引入 `memmap2` 依赖），避免启动期将整张词表读入常驻 RSS。
 
 ### 5.3 模型切换与后台回填
 
@@ -493,7 +488,7 @@ pub(crate) trait EmbeddingBackend: Send + Sync {
 不再依赖“等会话结束、下次 `SessionStart` 扫别人”，改为**基于 `consolidation_cursors` 的增量水位线巩固**：
 
 1. **纳入来源可配置**：
-   - 默认纳入：主界面会话 + `astrcode.channels` 渠道会话（通过 `session_bindings` 映射到对应 `namespace`）；
+   - 默认纳入：主界面会话 + `astrcode-channels` 渠道会话（通过 `session_bindings` 映射到对应 `namespace`）；
    - 默认排除：`parent_session_id.is_some()` 的内部子 Agent 会话、以及记忆插件自身调用的模型请求。
 2. **四种触发时机**：
    - **轮次/字符阈值**：某会话自 `last_consolidated_seq` 以来新增有效对话达到阈值（如 6 轮或 1200 字）且空闲超过宽限期（如 60 秒）；
@@ -533,34 +528,37 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 
 ## 8. 可复用基础设施：Plugin Services 契约设计
 
-严格遵循 `docs/architecture/extension-services.md`：所有服务为版本化 unary JSON 契约，Rust 内置扩展、Rust worker、Python worker 均可以完全一致的方式通过 `service_dependencies` 消费。
+严格遵循 [extension-services.md](extension-services.md)：所有服务为版本化 unary JSON 契约，Rust 内置扩展、Rust worker、Python worker 均可以完全一致的方式通过 `service_dependencies` 消费。
 
 ### 8.1 权限与隔离约定
 
 - **调用方归属只来自宿主 `ServiceContext`**，业务请求 JSON 中严禁接受伪造的 `caller_extension` 字段；
 - **命名空间授权矩阵**：
   - `custom:<caller_ext_id>:*`：调用方自动拥有读写全权；
-  - `owner` / `person:*` / `group:*` / `project:*`：默认仅 `astrcode.memory` 自身拥有全权；其他插件需在 `astrcode.memory` 配置的 `serviceAccessPolicy`（如允许 `astrcode.memory.group` 读写 `group:*`、只读 `owner` 公共名片）中显式授权，读写权限分离；
+  - `owner` / `person:*` / `group:*` / `project:*`：默认仅 `astrcode.memory` 自身拥有全权；其他插件需在 `astrcode.memory` 配置的 `serviceAccessPolicy` 中显式授权，读写权限分离（默认策略已预授权 `astrcode-channels` 写 `owner`、读写 `group:*` 与 `person:*`）；
 - 保留既有 `memory.entries.list@1` 向后兼容（映射到当前 workspace 的 `owner + project` 视图）；
-- **内置默认钩子可按需让位**：`astrcode.memory` 默认的 `PromptBuild` / `ProviderContribution` / 自动巩固钩子支持细粒度开关（如 `builtinHooks.personalEnabled` / `builtinHooks.projectEnabled`）。当你编写了更定制化的个人或群聊记忆插件时，可关闭内置默认钩子，将 `astrcode.memory` 当成纯引擎服务运行，零冲突。
+- **行为开关**：当前 `MemoryConfig` 提供 `autoExtract`、`autoExtractAfterSave`、`injectProjectMemoriesPerTurn`、`includeChannelSessions`、`exportMarkdownView` 等运行开关（见 [configuration.md](../configuration.md)）。
 
-### 8.2 服务清单（`memory.*@1`）
+### 8.2 服务清单（共 18 个 `@1` 服务）
+
+所有服务输入均受 `#[serde(deny_unknown_fields)]` 严格校验（字段使用 `camelCase`）：
 
 | Service Key | 职责 | 关键入参 | 关键出参 |
 | :--- | :--- | :--- | :--- |
-| `memory.namespace.ensure@1` | 注册/更新命名空间（含 `kind`、`trustLevel`） | `namespace, kind, displayName?, trustLevel?` | `{ namespace, created }` |
+| `memory.entries.list@1` | 兼容旧版只读列出/搜索当前 workspace 的 `owner + project` 记忆 | `query?, limit?` | `{ entries[] }` |
+| `memory.namespace.ensure@1` | 注册/更新命名空间（`kind` 由 `namespace` 前缀自动推导，不接受 `kind` 字段） | `namespace, displayName?, trustLevel?` | `{ namespace: NamespaceInfo, created }` |
 | `memory.session.bind@1` | 绑定 `sessionId -> namespace`、叠加只读域与参与者（渠道插件核心入口） | `sessionId, namespace, overlayScopes?, chatKind?, primarySubject?` | `{ bound: true }` |
-| `memory.record.upsert@1` | 写入或按 `memoryKey` 同事务覆写记忆（可选实体、三元组、原文指针） | `namespace, kind, domain?, subjectId?, actorId?, memoryKey?, content, importance?, source?, entities?, triples?, rawRef?` | `{ id, action: "added"\|"updated"\|"unchanged", previousId? }` |
+| `memory.record.upsert@1` | 写入或按 `memoryKey` 同事务覆写记忆（`source` 固定归属为 `service`，不接受入参 `source`） | `namespace, kind, domain?, subjectId?, actorId?, memoryKey?, content, importance?, confidence?, softInferred?, occurredAt?, replaces?, entities?, triples?, rawRef?` | `{ id, action: "added"\|"updated"\|"unchanged", previousId? }` |
 | `memory.record.delete@1` | 按 ID 或匹配条件软删除 | `namespace, ids? \| matchPattern?, hardDelete?` | `{ batchId, deletedIds, count }` |
 | `memory.record.restore@1` | 按 `batchId` 撤销删除 | `namespace, batchId` | `{ restoredIds }` |
 | `memory.record.set_status@1` | 治理状态流转（确认/暂停/驳回/归档） | `namespace, id, status` | `{ id, status }` |
 | `memory.recall@1` | 统一召回接口（`auto` 走 6 道门控；`explicit` 走四路 RRF） | `namespaces[], query, mode, sessionId?, limit?, maxChars?, includeExplain?` | `{ items: [{ id, namespace, kind, domain, content, score, signals?, rawRef? }], blockedCount? }` |
 | `memory.raw.trace@1` | 根据 `memoryId` 回溯源会话原话 | `namespace, memoryId, contextWindow?` | `{ sessionId, seqFrom, seqTo, messages[] }` |
-| `memory.profile.compile@1` | 按预算编译某 namespace 的常驻块（Soul + 红线 + Profile + Memo + 目录） | `namespace, overlayScopes?, sessionId?, maxChars?, compactEpoch?` | `{ fingerprint, promptText, catalogSummary }` |
-| `memory.profile.snapshots@1` / `memory.profile.rollback@1` | 查看画像版本列表与回滚指定版本 | `namespace, targetVersion?` | `{ activeVersion, snapshots[] }` |
-| `memory.soul.get@1` / `memory.soul.update@1` | 读取或更新 Soul 设定 | `namespace, content?, expectedRevision?` | `{ revision, content }` |
-| `memory.memo.upsert@1` / `memory.memo.list@1` / `memory.memo.set_status@1` | 跨会话约定/备忘管理 | `namespace, id?, title?, detail?, dueAt?, status?` | `{ memos[] }` |
-| `memory.consolidate.run@1` | 触发指定会话或显式对话片段的增量抽取巩固（复用引擎的辅助模型与冲突治理） | `namespace, sessionId? \| transcriptChunk?, actorLabels?` | `{ processedToSeq?, added, updated, deleted, pending }` |
+| `memory.profile.compile@1` | 按预算编译某 namespace 的常驻块（Soul + 红线 + Profile + Memo + 目录） | `namespace, overlayScopes?, maxChars?` | `{ fingerprint, promptText, catalogSummary }` |
+| `memory.profile.snapshots@1` / `memory.profile.rollback@1` | 查看画像版本列表与回滚指定版本 | `namespace, targetVersion?` | `snapshots` 返回 `{ snapshots[] }`；`rollback` 直接返回 `ProfileSnapshot` |
+| `memory.soul.get@1` / `memory.soul.update@1` | 读取或更新 Soul 设定 | `namespace, content?, expectedRevision?` | `get` 返回 `{ soul: Option<SoulDoc> }`；`update` 直接返回 `SoulDoc` |
+| `memory.memo.upsert@1` / `memory.memo.list@1` / `memory.memo.set_status@1` | 跨会话约定/备忘管理 | `namespace, id?, title?, detail?, dueAt?, status?` | `list` 返回 `{ memos[] }`；`upsert` / `set_status` 直接返回单条 `MemoItem` |
+| `memory.consolidate.run@1` | 触发指定会话或显式对话片段的增量抽取巩固（复用引擎的辅助模型与冲突治理） | `namespace, sessionId? \| transcriptChunk?, subjectId?, actorId?` | `{ processedToSeq?, added, updated, deleted, pending }` |
 
 ### 8.3 上层插件复用示例
 
@@ -582,9 +580,9 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 
 | 工具名 | 作用 |
 | :--- | :--- |
-| `memory_search` | 显式高召回搜索（支持 `query`、`scope`、`kind`、`limit`；兼容替代旧 `memory_list` 语义，保留 `memory_list` 别名或合并） |
+| `memory_search` / `memory_list` | 显式高召回搜索（参数为 `query`、`scope`、`limit`；`memory_list` 作为独立注册工具别名与 `memory_search` 共用实现） |
 | `memory_trace_raw` | 传入 `memory_id` 回溯该记忆对应的原始对话片段，防幻觉 |
-| `memory_save` | 显式保存/覆写事实或教训（支持可选 `memory_key` 槽位键、`domain`、`replace_match`） |
+| `memory_save` | 显式保存/覆写事实或教训（参数支持 `category`、`kind`、`memory_key`、`importance`、`entities`、`replace_match`） |
 | `memory_delete` | 按 ID 或匹配模式软删除（返回 `batch_id` 可撤销） |
 | `memory_soul_update` | 仅在用户明确要求修改助理人设/称呼时更新 `Soul` |
 | `memory_memo` | 跨会话备忘/约定的新增、列表与完成状态变更 |
@@ -621,7 +619,7 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 | 所需能力 | 仓库现有支撑 |
 | :--- | :--- |
 | 单文件嵌入式数据库 | 根 `Cargo.toml` 已有 `rusqlite`（`bundled`, `cache`） |
-| 跨插件版本化服务 | `docs/architecture/extension-services.md` + `Registrar::service` + `host.services().invoke` |
+| 跨插件版本化服务 | [extension-services.md](extension-services.md) + `Registrar::service` + `host.services()?.invoke` |
 | 指定轻量辅助模型 + 拉取模型列表 | `HostLlmChatRequest` 已有 `profile_name` / `model_id`；`astrcode.llm.list_models` 已就绪 |
 | 增量游标与原文指针 | `SessionInspectSequencedMessage.updated_seq: u64` 已就绪 |
 | 当轮实时召回与送达确认 | `ProviderPayload` 已有当前 `messages`；`ProviderContributionHandler::prepare/acknowledge` 已就绪 |
@@ -629,58 +627,22 @@ SDK 的 `HostLlmChatRequest`（`crates/astrcode-extension-sdk/src/wire/host/llm.
 | Workbench 管理界面与 API | `Registrar::http_route` 自托管 HTTP 路由 + `window.astrcode.api` + `astrcode.host.openSession` 已在 `channels` 验证 |
 | 外部 Embedding API 调用 | `ExtensionCapability::NetworkClient` 已就绪 |
 
-### 10.2 后续需补齐的最小协作点
+### 10.2 协作状态与可选后续演进
 
-1. **渠道会话与记忆作用域绑定（推荐解耦做法）**：
-   - **短期零核心改动方案**：`astrcode.channels` 在创建/复用渠道根会话时，可选调用 `memory.session.bind@1`（以 `Optional` 服务依赖调用，不强制依赖内存插件），把 `session_id` 绑定到 `owner`（主人私聊）或 `group:<umo>`（群聊）；
-   - **长期标准化方案**：若未来多插件都需要感知渠道归属，可在宿主 Session 元数据中增加标准化的只读 attribution tags。
-2. **可选宿主统一 Embedding Capability（`astrcode.llm.embed`）**：
-   - 短期：`astrcode.memory` 内部通过 `NetworkClient` 支持 OpenAI 兼容 / Ollama Embedding API，不阻塞推进；
-   - 长期：若宿主在全局模型配置中统一托管 Embedding Provider，再在 `EmbeddingBackend` 下新增一个 `HostEmbedBackend` 实现即可，上层零改动。
+1. **渠道会话与记忆作用域绑定（已落地）**：
+   - `astrcode-channels` 已通过 `Optional` 服务依赖接入 `memory.session.bind@1`（`crates/astrcode-extension-channels/src/lib.rs` 与 `src/router.rs`），`astrcode.memory` 的默认 `serviceAccessPolicy` 已预授权 `astrcode-channels` 写 `owner`、读写 `group:*` 与 `person:*`；
+   - 长期若多插件需要统一感知渠道归属，可在宿主 Session 元数据中增加标准化的只读 attribution tags。
+2. **可选宿主统一 Embedding Capability（`astrcode.llm.embed`）与细粒度内置钩子让位开关**：
+   - 当前 `astrcode.memory` 内置支持 API Embedding 与纯 Rust 本地 `potion-multilingual-128M`；若未来宿主全局托管 Embedding Provider，可在 `EmbeddingBackend` 下新增实现，上层零改动。
 
 ---
 
-## 11. 分阶段实施路线图与验收标准
+## 11. 落地状态总览（Phase 1–4 均已实现）
 
-为避免一次性改动面过大失控，严格按 4 个可独立验收的阶段推进：
-
-### Phase 1：多租户 SQLite 底座 + 迁移 + 增量游标（先打稳地基）
-- **交付**：
-  - `memory.db`（SQLite schema + migration + 旧 `MEMORY.md`/`memory_index.json` 自动一次性迁移）；
-  - `namespaces` / `session_bindings` / `memories`（含 `memory_key` 槽位同事务覆写）/ `soul_docs` / `memos` / `consolidation_cursors` / `deletion_batches`；
-  - 解除 `pipeline.rs` 对渠道会话与活跃会话的硬屏蔽，升级为基于 `updated_seq` 的增量游标巩固 + `PreCompact` 触发；
-  - 支持配置 `consolidationModel`（复用现有 `HostLlmChatRequest` 覆写），默认复用主模型。
-- **验收标准**：
-  - 旧用户升级后零数据丢失；同槽位覆写不产生双份脏记录；长会话无需新建 session 即可按游标增量巩固且不重复处理旧消息；软删除可跨重启撤销。
-
-### Phase 2：百微秒内存多视图索引 + 当轮实时召回 + 6 道防误注入门控 + 常驻编译
-- **交付**：
-  - 进程内 `NamespaceIndex`（代码标识符 BM25 + 零堆分配 `u32` CJK Bigram + 词边界实体 + Hub 抑制）；
-  - 自动召回从 `TurnEnd` 迁至 `ProviderContribution::prepare` 当轮实时触发，经 `acknowledge` 去重冷却、`PostCompact` 重置；
-  - 落地 6 道防误注入门控 + `UNTRUSTED DATA` 包装；
-  - 升级常驻区 `PromptBuild`：Soul + 安全域硬红线隔离 + 软配额 + Memo + `## 可查询目录` + 排除访问时间的指纹冻结；
-  - 显式工具升级为 `memory_search` + `memory_trace_raw`（Index-to-Raw 原文回溯）+ `memory_soul_update` + `memory_memo`。
-- **验收标准**：
-  - 中文与中英混合查询准确命中；短实体不再子串误触发；话题切换不发生滞后错位注入；同一会话内不变更常驻事实时 System Prompt 字节级完全一致（保 Prefix Cache）；内置离线评测用例（含正样本召回 + 无关问句拒识集）通过。
-
-### Phase 3：双路线 Embedding + 轻量双时态图谱 PPR + 深度画像与治理状态机
-- **交付**：
-  - 统一 `EmbeddingBackend` + `memory_vectors`（按 `model_id` 隔离）+ 后台异步回填；
-  - 落地 **API Embedding Backend**（OpenAI 兼容 / Ollama，支持分块均值池化）与 **本地 `potion-multilingual-128M` Backend**（流式 int8 量化缓存 + 流式 CSR Radix Trie 分词缓存 + 跨平台只读 mmap + 按需下载校验）；
-  - 接入向量背景显著性 Margin 门控、MMR 重排与安全域隔离凝聚聚类；
-  - 落地轻量双时态图谱（三档边权投影 + 跨类型归一 + 第三方人物共享键 + Hub 抑制 + 总出边权归一化 2-hop PPR）与时间意图重排；
-  - 落地软偏好状态机（`pending/usable/paused/rejected`）、同轮拒存传播、动态衰减强化与画像快照回滚。
-- **验收标准**：
-  - 无向量 / API / 本地 `potion` 三种模式自由切换不污染向量表；本地分词器在多语种测试集上逐 token 一致且冷启动低峰值内存；两跳关联测试通过且 OP-Bench 风格无关问句误注入率显著下降；被否决软偏好在重跑巩固后绝不复活。
-
-### Phase 4：开放全套 Plugin Services + Workbench 控制台 + 群聊插件端到端验证
-- **交付**：
-  - 开放完整 `memory.*@1` 服务集与命名空间读写授权策略；
-  - `astrcode.channels` 可选接入 `memory.session.bind@1`；
-  - 升级 Workbench WebUI 为 6 标签记忆控制台（含记忆编辑/待审偏好/原文直达/画像回滚/模型与 Embedding 配置/**召回调试台**）；
-  - 编写端到端集成测试（或最小示例群聊记忆插件），验证第三方插件仅靠 `memory.*@1` 即可实现群聊记忆且完全不触碰 `owner` 私有数据。
-- **验收标准**：
-  - 跨插件隔离测试通过（未授权扩展调用 `owner` 域返回 `PermissionDenied`）；WebUI 可完成配置轻量模型、测试召回各路得分明细、回滚画像快照与撤销删除的完整闭环。
+- **Phase 1（已完成）**：单文件 SQLite `memory.db`（11 张表 + schema 迁移 + 旧版 Markdown 一次性自动迁移）、`consolidation_cursors` 增量游标巩固（纳入 `astrcode-channels` 渠道会话与活跃会话）、`PreCompact` 触发与 `consolidationModel` / `profileModel` 辅助模型路由。
+- **Phase 2（已完成）**：内存多视图索引（`src/memory_index.rs` + `src/tokenizer.rs`）、当轮实时 `ProviderContribution` 召回与 `acknowledge` 去重冷却、6 道防误注入门控 + `UNTRUSTED DATA` 包装、常驻区冻结与 7 个 LLM 工具（`memory_save`、`memory_delete`、`memory_search`、`memory_list`、`memory_trace_raw`、`memory_soul_update`、`memory_memo`）。
+- **Phase 3（已完成）**：双路线 Embedding（`src/embedding.rs`：OpenAI/Ollama API + 本地 `potion-i8.cache` / `potion-tok.cache`）、按 `model_id` 隔离的 `memory_vectors`、轻量双时态图谱 PPR、软偏好状态机、同轮拒存传播与画像快照回滚。
+- **Phase 4（已完成）**：18 个 `memory.*@1` 插件服务（`src/service.rs`）、`astrcode-channels` 可选接入 `memory.session.bind@1`、6 标签 27 路由 Workbench 控制台（`src/http_api.rs` + `ui/`）与确定性回归套件（`crates/astrcode-extension-memory/tests/memory_regression.rs`）。
 
 ---
 

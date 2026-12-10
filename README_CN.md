@@ -15,7 +15,7 @@ AstrCode 是用 Rust 原生构建的个人 Agent 平台，基于统一的事件�
 **核心特性：**
 - **多用户持久化记忆（`astrcode.memory`）** — 单文件 SQLite（`memory.db`）权威存储，统一承载 `Soul`、`Profile`（安全域隔离与版本快照回滚）、`Semantic` 槽位事实、`Episodic` 时间线（带 Index-to-Raw 原文指针）、`Reflective` 行为教训与 `Memo` 跨会话备忘；支持四信号混合召回（BM25 + CJK2 + API/本地 `potion-i8` 向量 + 2-hop 双时态图谱 PPR）、可复用 `memory.*@1` 插件服务与 6 页签 Workbench 控制台。
 - **随时随地触达（`astrcode-channels` 与多端统一内核）** — 通过 Telegram、QQ（OneBot v11）与 QQ 官方机器人直接对话，具备 UMO 会话路由与私聊/群聊记忆隔离，并与全屏终端 TUI（`ratatui`）、无头 `exec`、HTTP/SSE 服务（`Axum`）、Web 界面、Tauri 桌面应用及 ACP v1（stdio + WebSocket `/api/acp`）共用同一套无传输层内核。
-- **纯 SDK 扩展架构** — 12 个第一方内置扩展全部仅依赖 `astrcode-extension-sdk`（记忆、通道、网页工具、技能、MCP、子 Agent、目标管理、代码工程、LSP、Code/Plan 模式）；支持沙箱 Workbench Webview 与基于 S5R 3.0 stdio 协议的 Rust / 零依赖 Python（`sdks/python`）子进程扩展。
+- **纯 SDK 扩展架构** — 13 个第一方内置扩展全部仅依赖 `astrcode-extension-sdk`（记忆、通道、定时任务、网页工具、技能、MCP、子 Agent、目标管理、代码工程、LSP、Code/Plan 模式、结构化提问、Todo）；支持沙箱 Workbench Webview 与基于 S5R 3.0 stdio 协议的 Rust / 零依赖 Python（`sdks/python`）子进程扩展。
 - **事件溯源运行时与物化时间线** — 追加式 JSONL v3 事件日志、`SessionReadModel` 零拷贝快照共享、zstd 冷数据外置存储，以及可随时重建的 SQLite WAL + FTS5 会话索引与对话时间线。
 - **多 Provider LLM 与三层上下文压缩** — 支持 Anthropic Messages、OpenAI Chat Completions 与 OpenAI Responses API，内置跨 chunk UTF-8 安全 SSE 解码、严格工具 Schema 编译、Prompt Cache 断点、无 LLM 微压缩、共享缓存前缀的增量摘要与 `PromptTooLong` 反应式恢复。
 
@@ -48,7 +48,7 @@ AstrCode 是用 Rust 原生构建的个人 Agent 平台，基于统一的事件�
 - **记忆作用域联动与运维面板** — 启用 `astrcode.memory` 时自动通过 `memory.session.bind@1` 绑定作用域（私聊归入 `owner`，群聊/频道归入 `group:<umo>`），并提供 Workbench 控制台查看在线状态、管理会话绑定、审阅未授权来源与测试草稿凭据。
 
 ### 技能、网页检索、MCP 与原生编程能力
-- **日常助理工具链** — 用 `SKILL.md` 沉淀可复用工作流（`astrcode-skill`），通过常驻连接池接入 `stdio` / `http` MCP 工具生态（`astrcode-mcp`，含 `tool_search_tool` 延迟加载 Schema），使用带 SSRF 防护的 `web-search` / `fetch-url` 联网检索（`astrcode-web-tools`），并将多步任务委派给独立子 Agent（`astrcode-agent-tools`）。
+- **日常助理工具链** — 用 `future_task` 与 PrimaryNav 管理面板编排 5 字段 cron 或一次性定时任务（`astrcode-future-tasks`），用 `SKILL.md` 沉淀可复用工作流（`astrcode-skill`），通过常驻连接池接入 `stdio` / `http` MCP 工具生态（`astrcode-mcp`，含 `tool_search_tool` 延迟加载 Schema），使用带 SSRF 防护的 `web-search` / `fetch-url` 联网检索（`astrcode-web-tools`），并将多步任务委派给独立子 Agent（`astrcode-agent-tools`）。
 - **随时切入完整本地开发** — 工作区读写、补丁、持久 Shell（`astrcode-coding`）、stdio LSP 代码导航与诊断（`astrcode-lsp`）、只读 `Plan` 与 `Code` 双模式切换（`astrcode-mode`）、结构化提问（`astrcode-ask-user`）、进度清单（`astrcode-todo-tool`）与 Token 预算目标自动续跑（`astrcode-goal`）——全部以纯 SDK 扩展交付，可按需启停、配置或替换。
 
 ## 快速开始
@@ -96,14 +96,12 @@ cargo run -- server                # 启动 HTTP/SSE 与 WebSocket ACP 后端（
 
 ### LLM Provider（`~/.astrcode/config.toml`）
 
-建议用 `env:VAR_NAME` 引用环境变量，避免明文保存密钥。`activeSmallProfile` / `activeSmallModel` 用于记忆巩固、网页摘要等轻量后台任务。Web / 桌面端也内置双栏「模型与提供商」设置工作台，支持远端 `/models` 拉取与连通性测试。
+建议用 `env:VAR_NAME` 引用环境变量，避免明文保存密钥。记忆巩固、画像编译等后台辅助模型可在对应扩展下单独配置（如 `[extensions."astrcode.memory"]`，默认复用当前会话模型）。Web / 桌面端也内置双栏「模型与提供商」设置工作台，支持远端 `/models` 拉取与连通性测试。
 
 ```toml
 version = "1"
 activeProfile = "deepseek"
 activeModel = "deepseek-v4-flash"
-activeSmallProfile = "deepseek"
-activeSmallModel = "deepseek-v4-flash"
 
 [[profiles]]
 name = "deepseek"
@@ -212,6 +210,7 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
 | `astrcode.memory` | `astrcode-extension-memory` | 关闭 | 多用户 SQLite 记忆引擎（`memory.db`），支持 `Soul`/`Profile`/`Semantic`/`Episodic`/`Reflective`/`Memo`、BM25 + CJK2 + API/本地 `potion-i8` 向量 + 双时态图谱召回、`memory.*@1` 服务及 6 页签 Workbench 控制台 |
 | `astrcode-channels` | `astrcode-extension-channels` | 关闭 | 外部聊天通道桥接，支持 Telegram Bot、QQ（OneBot v11）与 QQ 官方机器人，含 UMO 会话路由、记忆作用域绑定与 Workbench 管理面板 |
 | `astrcode-web-tools` | `astrcode-extension-web-tools` | 启用 | `web-search`（`duckduckgo` / `brave` / `serper` / `deepseek`）与 `fetch-url`（内置私网/本地地址 SSRF 拦截与抓取缓存） |
+| `astrcode-future-tasks` | `astrcode-extension-future-tasks` | 启用 | 定时（5 字段 cron，支持 IANA 时区）与一次性任务调度（`future_task`）、SQLite WAL 存储与 PrimaryNav Workbench 管理面板 |
 | `astrcode-skill` | `astrcode-builtin-extensions`（`skill`） | 启用 | `SKILL.md` 扫描索引、`Skill` 加载工具与动态斜杠命令注册 |
 | `astrcode-mcp` | `astrcode-extension-mcp` | 启用 | MCP 客户端，支持常驻进程池、后台预热与 `tool_search_tool` 延迟按需加载 Schema |
 | `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 派生（`agent`），支持 `forkContext`、`isolation="worktree"` 自动隔离回收、`outputSchema` 校验修复与 Agent 发现 |
@@ -233,7 +232,7 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
                │                   │ / WS (/api/acp)       │ (stdio 或 WS)
                └─────────┬─────────┴───────────────────────┘
                    ┌─────┴──────┐
-                   │astrcode-cli│  TUI / exec / server / acp 入口
+                   │astrcode-cli│  TUI / exec / server / daemon / acp 入口
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
@@ -264,9 +263,10 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
                    │ 扩展层                                │
                    │ memory（SQLite + memory.*@1）         │
                    │ channels（Telegram · QQ · QQ 官机）   │
-                   │ web-tools · skill · mcp · agent-tools │
-                   │ coding · lsp · mode · ask-user · goal │
-                   │ todo-tool · S5R 子进程（Rust/Python） │
+                   │ future-tasks · web-tools · skill · mcp│
+                   │ agent-tools · coding · lsp · mode     │
+                   │ ask-user · goal · todo-tool           │
+                   │ S5R 3.0 子进程（Rust / Python）       │
                    └───────────────────────────────────────┘
         ┌────────────────────────────────────────────┐
         │                共享基础层                  │
@@ -277,11 +277,11 @@ QQ 官方机器人（`[extensions.astrcode-channels.qqOfficial]`）同样支持 
 
 ## Workspace 与 Crate
 
-Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`src-tauri/`](src-tauri/)（共 **27 个成员**），由 [`scripts/check-deps.py`](scripts/check-deps.py) 强制执行 8 层单向依赖检查。仓库同时在 [`sdks/python/`](sdks/python/) 提供零第三方依赖的 Python S5R 3.0 扩展 SDK（`astrcode-s5r`，Python ≥ 3.10）。
+Cargo workspace 包含 [`crates/`](crates/) 下 **27 个 crate** 与桌面壳 [`src-tauri/`](src-tauri/)（共 **28 个成员**），由 [`scripts/check-deps.py`](scripts/check-deps.py) 强制执行 8 层单向依赖检查。仓库同时在 [`sdks/python/`](sdks/python/) 提供零第三方依赖的 Python S5R 3.0 扩展 SDK（`astrcode-s5r`，Python ≥ 3.10）。
 
 | 层级 | Crate | 职责边界 |
 |---|---|---|
-| **L1 基础设施与根契约** | [`astrcode-infra`](crates/astrcode-infra) | 进程目录原语（`paths`）与可选 `tracing` 日志初始化 |
+| **L1 基础设施与根契约** | [`astrcode-infra`](crates/astrcode-infra) | 进程目录原语（`paths`）、原子写盘（`fs`）、共享 daemon 双锁/租约（`daemon`）与可选 `tracing` 日志初始化 |
 | | [`astrcode-core`](crates/astrcode-core) | 领域事件、配置解析与 `provider_catalog`、工具与权限契约、`hooks` 与 `runtime_ports` |
 | **L2 纯投影原语** | [`astrcode-session-projection`](crates/astrcode-session-projection) | 无 I/O 的持久化事件 reducer 与 `SessionReadModel` |
 | **L3 基础服务** | [`astrcode-ai`](crates/astrcode-ai) | Anthropic 与 OpenAI 兼容 Provider、严格工具 Schema 编译、SSE 流式解码与重试 |
@@ -294,12 +294,12 @@ Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`
 | | [`astrcode-extensions`](crates/astrcode-extensions) | 扩展生命周期、Generation 发布、Hook 调度、`HostRouter` 与 S5R 子进程加载 |
 | | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | 承载进程外 Rust 扩展的 S5R 3.0 stdio worker 运行时 |
 | | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 4 个轻量纯 SDK 内置扩展：`agent_tools`、`goal`、`skill`、`todo_tool` |
-| | `astrcode-extension-*` | 8 个独立纯 SDK 扩展 crate：[`memory`](crates/astrcode-extension-memory)、[`channels`](crates/astrcode-extension-channels)、[`web-tools`](crates/astrcode-extension-web-tools)、[`mcp`](crates/astrcode-extension-mcp)、[`coding`](crates/astrcode-extension-coding)、[`lsp`](crates/astrcode-extension-lsp)、[`mode`](crates/astrcode-extension-mode)、[`ask-user`](crates/astrcode-extension-ask-user) |
-| **L5 内置扩展组合** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：按 feature 链接第一方扩展并统一校验配置 |
-| **L6 应用内核** | [`astrcode-runtime`](crates/astrcode-runtime) | 无传输层内核：`SessionManager`、`TurnScheduler`、`ConfigManager`、`SessionCommandService`、`RuntimeEventBus` |
-| **L7 协议网关** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE 服务、SQLite 物化时间线、WebSocket ACP（`/api/acp`）与 stdio ACP v1 网关 |
-| **L8 入口与评测** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` 主程序：全屏交互式 TUI、`exec`、`server`、`acp`、`version` |
-| | [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 桌面壳、sidecar 托管与单实例协调 |
+| | `astrcode-extension-*` | 9 个独立纯 SDK 扩展 crate：[`memory`](crates/astrcode-extension-memory)、[`channels`](crates/astrcode-extension-channels)、[`future-tasks`](crates/astrcode-extension-future-tasks)、[`web-tools`](crates/astrcode-extension-web-tools)、[`mcp`](crates/astrcode-extension-mcp)、[`coding`](crates/astrcode-extension-coding)、[`lsp`](crates/astrcode-extension-lsp)、[`mode`](crates/astrcode-extension-mode)、[`ask-user`](crates/astrcode-extension-ask-user) |
+| **L5 内置扩展组合** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | 组合根：按 feature 链接全部 13 个第一方扩展并统一校验配置 |
+| **L6 应用内核** | [`astrcode-runtime`](crates/astrcode-runtime) | 无传输层内核：`SessionManager`、`TurnScheduler`、`ConfigManager`、`SessionCommandService`、`RuntimeEventBus`、`WorkspaceService` |
+| **L7 协议网关** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE 服务、SQLite 物化时间线、共享 daemon 协调、WebSocket ACP（`/api/acp`）与 stdio ACP v1 网关 |
+| **L8 入口与评测** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` 主程序：全屏交互式 TUI、`exec`、`server`、`daemon`、`acp`、`version` |
+| | [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 桌面壳、系统托盘、共享 daemon 复用/拉起与 WebSocket 租约、单实例协调 |
 | | [`astrcode-eval`](crates/astrcode-eval) | SWE-bench / 任务评测运行器与零网络内部性能基准套件 |
 
 ## 核心设计
@@ -330,10 +330,11 @@ Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`
 |---|---|---|
 | **TUI** | `cargo run` 或 `cargo run -- tui [--yolo \| --manual]` | 全屏交互式终端界面（默认子命令） |
 | **Exec** | `cargo run -- exec "提示词" [--jsonl] [--timeout 600]` | 无头单次执行（支持 `--yolo` / `--manual`） |
-| **Server** | `cargo run -- server [--addr 127.0.0.1:3847]` | Axum HTTP/SSE 后端与 WebSocket ACP（`GET /api/acp`） |
+| **Server** | `cargo run -- server [--addr 127.0.0.1:3847] [--auto-shutdown]` | Axum HTTP/SSE 后端与 WebSocket ACP（`GET /api/acp`），支持租约空闲自动停服 |
+| **Daemon** | `cargo run -- daemon <status\|start\|stop\|install\|uninstall>` | 管理共享后台常驻服务（`systemd --user` / `LaunchAgent` / Windows 启动项） |
 | **ACP** | `cargo run -- acp` | ACP v1 JSON-RPC stdio 适配器（支持 `loadSession`、`list`/`load`/`resume`/`close`/`delete`、图片与内嵌上下文） |
-| **Web** | `cd frontend && npm ci && npm run dev` | 浏览器前端（经 HTTP/SSE 连接后端，含记忆与通道 Workbench 控制台） |
-| **Desktop** | `cd frontend && npm ci && npm run tauri:dev` | Tauri v2 桌面端（自动拉起后端 sidecar，同时暴露 `/api/acp`） |
+| **Web** | `cd frontend && npm ci && npm run dev` | 浏览器前端（经 HTTP/SSE 连接后端，含记忆、通道与定时任务 Workbench 面板） |
+| **Desktop** | `cd frontend && npm ci && npm run tauri:dev` | Tauri v2 桌面端（复用或拉起共享后台 daemon 并持 WebSocket 租约，支持系统托盘） |
 | **Eval** | `cargo run -p astrcode-eval --` | 任务与 SWE-bench 评测运行器 |
 | **Internal Bench** | `cargo run --release -p astrcode-eval -- --internal-bench` | 零网络内部性能基准（生成 `target/astrcode-bench/report.html`） |
 
@@ -345,9 +346,9 @@ Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`
 | `Shift+Enter` / `Alt+Enter` | 插入换行 | `/resume [id]` | 打开会话选择器或按 ID 恢复 |
 | `Ctrl+P` | 打开命令面板（Command Palette） | `/fork` | 将当前会话分叉到新分支 |
 | `Ctrl+R` | 搜索并恢复历史会话 | `/model` | 切换当前会话或全局默认模型 |
-| `Ctrl+O` / 点击卡片 | 折叠或展开工具卡片与思考块 | `/compact [turns]` | 手动压缩当前会话上下文 |
+| `Ctrl+O` / 点击卡片 | 折叠或展开最新工具卡片（点击可切换单个卡片） | `/compact [turns]` | 手动压缩当前会话上下文 |
 | `Ctrl+T` | 切换思考块显示模式 | `/recap` | 生成当前进展与下一步简报 |
-| `F2` | 打开视图与交互设置面板 | `/mode [code\|plan]` | 切换 Code / Plan 运行模式 |
+| `F2` / `Ctrl+L` / `?` | 打开设置 / 清空本地视口 / 快捷键帮助 | `/mode [code\|plan]` | 切换 Code / Plan 运行模式 |
 | `PageUp` / `PageDown` / 滚轮 | 滚动对话记录（`Ctrl+Home`/`End` 跳至首尾） | `/goal ...` | 管理会话目标与 Token 预算 |
 | `Ctrl+V` / `Alt+V` | 粘贴剪贴板图片作为附件 | `/theme` / `/tools` / `/thinking` | 切换明暗主题、工具卡片密度或思考展示 |
 | `@path` | 自动补全工作区文件引用 | `/settings` | 打开视图与交互设置弹窗 |
@@ -374,7 +375,7 @@ Cargo workspace 包含 [`crates/`](crates/) 下 **26 个 crate** 与桌面壳 [`
 
 ## 发行
 
-每次发布标签会自动使用固定 stable Rust 工具链与 `--locked` 构建 Linux、macOS、Windows（`x86_64` + `aarch64`）预编译二进制与桌面安装包，并发布至 GitHub Releases 与 [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode)。发版采用 Release PR 模式：`Prepare Release PR` 工作流在确认 `main` CI 全绿后按提交语义计算版本号、同步 Cargo/npm/前端元数据并通过 `git-cliff` 更新 `CHANGELOG.md`，审核合并后自动打 tag 并触发 `Release` 发布。详见[发布指南](docs/release.md)。
+每次发布标签会自动使用固定 stable Rust 工具链与 `--locked` 构建 6 个平台 CLI 二进制（Linux、macOS、Windows `x86_64` + `aarch64`）与 4 个平台桌面安装包（Linux/Windows `x86_64`、macOS `x86_64` + `aarch64`），并发布至 GitHub Releases 与 [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode)。发版采用 Release PR 模式：`Prepare Release PR` 工作流在确认 `main` CI 全绿后按提交语义计算版本号、同步 Cargo/npm/前端元数据并通过 `git-cliff` 更新 `CHANGELOG.md`，审核合并后自动打 tag 并触发 `Release` 发布。详见[发布指南](docs/release.md)。
 
 ## 致谢
 

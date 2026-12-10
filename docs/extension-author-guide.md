@@ -187,23 +187,20 @@ use astrcode_extension_sdk::{
     wire::session::HostCreateRootSessionRequest,
 };
 
-// 主模型（当前 session 的 activeModel，需声明 ExtensionCapability::MainModel 或 Model）
-let out = ctx.host().models()?.main_chat(vec![
+// 当前会话模型（需声明 ExtensionCapability::Model）
+let out = ctx.host().models()?.chat(vec![
     LlmMessage::user("summarize this"),
 ]).await?;
 
-// 小模型（activeSmallModel，需声明 ExtensionCapability::SmallModel 或 Model）
-let out = ctx.host().models()?.small_chat(vec![
-    LlmMessage::user("tag this line"),
-]).await?;
-
-// 只限制本次模型生成；默认 main_chat/small_chat 不覆盖 provider 上限
+// 显式指定模型与单次输出上限（默认 chat 不覆盖 provider 上限）
 let request = llm_chat_request(vec![
     LlmMessage::user("summarize in at most 512 tokens"),
-]).with_max_output_tokens(512);
-let out = ctx.host().models()?.small_chat_request(request).await?;
+])
+.with_model_id("deepseek-chat")
+.with_max_output_tokens(512);
+let out = ctx.host().models()?.chat_request(request).await?;
 
-// 受限子进程（总超时包含并发排队，cwd 必须在 workspace 内，需 ProcessSpawn）
+// 受限子进程（总超时包含并发排队，相对 cwd 限定工作区内、绝对 cwd 按文件系统解析，需 ProcessSpawn）
 let output = ctx.host().process()?.spawn(HostProcessRequest::new("rustc")).await?;
 
 // 受限出站 HTTP(S)（需 NetworkClient）
@@ -253,13 +250,13 @@ let response = ctx.host().extension_http()?.dispatch_public(
 
 `create_root` 的 `working_dir` 显式指定时必须是已存在的目录（宿主做 canonicalize 与存在性校验）；该 root session 内的宿主工具将在指定目录运行，**超出 workspace 圈禁**，宿主会记录 `(extension_id, working_dir)` 归因日志。只在确需驱动其它目录的顶层会话时显式指定。
 
-在具有 turn attribution 的 hook 或 tool handler 中，`ModelClient` 使用 Session 为该 turn 固定的 main/small provider binding；运行中 reload 不会把旧 turn 切到新 provider。只有 startup 或其他明确没有 turn attribution 的调用使用 live fallback。扩展不应缓存或自行解析 provider handle。
+在具有 turn attribution 的 hook 或 tool handler 中，`ModelClient` 使用 Session 为该 turn 固定的 `llm_provider` binding（显式指定模型时通过 `ModelProviderResolver` 解析）；运行中 reload 不会把旧 turn 切到新 provider。只有 startup 或其他明确没有 turn attribution 的调用使用 live fallback。扩展不应缓存或自行解析 provider handle。
 
 `network.client` 的作者 API 以原始字节返回响应 body，S5R 线缆使用 base64。请求的 body 解码后不得超过 10 MiB，`max_bytes` 不得超过 10 MiB，`timeout_ms` 必须位于 `1..=60_000`；`Manual` 不跟随重定向，但仍会返回受 `max_bytes` 限制的原始 3xx 响应 body。同名响应头的重复值不会保留。worker 与 web-tools 共享宿主的全局并发上限，当前协议不提供 extension 级公平配额。进程请求的 `stdin` 以 UTF-8 字节计最多 1 MiB。
 
 `workspace_write`、`process_spawn` 与 `network_client` 都是敏感授权；只在插件确实需要时声明。前者拒绝越界、symlink 和密钥类路径；进程能力只提供 Host-supervised stdin/stdout/stderr pipes，Unix 由 process group、Windows 由 Job Object 管理进程树，不提供 PTY 或 resize，也不是操作系统 sandbox；后者允许访问宿主网络可达的 HTTP(S) 地址。这些能力有并发和 I/O 大小限制，并响应所属调用或会话的生命周期清理。`process.spawn` 和网络请求保留默认总超时；`process.start` 省略 `timeout_ms` 时无总时限，需要固定运行上限的扩展应显式传入。
 
-S5R 同时支持 `public_http` 和按扩展 id 隔离的 `authenticated_http`（兼容保留名称，当前 HTTP 运输不校验 bearer token）；两者都不能注册在 `/api` 下。s5r 工具默认串行；显式声明 `ExecutionMode::Parallel` 时，宿主会在同一 worker 内启用最多 8 个并行调用，并按 request id 隔离 session/working directory 上下文。S5R 3.0 初始化会协商 `nested_invoke_v1`、`model_stream_v1`、`custom_event_v1`、`extension_services_v1` 与 `config_api_v1`；宿主只把归因所需的 `nested_invoke_v1` 设为 required。流式调用在实际使用时检查 `model_stream_v1`；声明 custom event 或 subscription 的 manifest 必须协商 `custom_event_v1`，否则宿主在发布注册前拒绝加载。只有双方 feature 约束满足后 peer 才进入 Initialized；宿主完成全局注册校验并发送 Activate 后才进入 Ready，之后 `ExtensionStartContext::tasks()` 上登记的后台任务才被唤醒并可使用 `ctx.host()`。嵌套调用通过 `parent_invoke_id` 关联父请求，并继承父请求的取消与授权上下文。`public_http_dispatch` 仍拒绝同步调用自己的公开路由，因为路由和非并行 handler 需要取得顺序执行通道，重入会形成等待环。
+S5R 同时支持 `public_http` 和按扩展 id 隔离的 `authenticated_http`（兼容保留名称，当前 HTTP 运输不校验 bearer token）；两者都不能注册在 `/api` 下。s5r 工具默认串行；显式声明 `ExecutionMode::Parallel` 时，宿主会在同一 worker 内启用最多 8 个并行调用，并按 request id 隔离 session/working directory 上下文。S5R 3.0 初始化会协商 `nested_invoke_v1`、`model_stream_v1`、`custom_event_v1`、`extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`；宿主只把归因所需的 `nested_invoke_v1` 设为 required。流式调用在实际使用时检查 `model_stream_v1`；声明 custom event/subscription、插件服务、配置视图/更新或 `provider_request_error` 的 manifest 必须协商对应 feature，否则宿主在发布注册前拒绝加载。只有双方 feature 约束满足后 peer 才进入 Initialized；宿主完成全局注册校验并发送 Activate 后才进入 Ready，之后 `ExtensionStartContext::tasks()` 上登记的后台任务才被唤醒并可使用 `ctx.host()`。嵌套调用通过 `parent_invoke_id` 关联父请求，并继承父请求的取消与授权上下文。`public_http_dispatch` 仍拒绝同步调用自己的公开路由，因为路由和非并行 handler 需要取得顺序执行通道，重入会形成等待环。
 
 完整 wire 名与能力对照见 [extension-system.md](extension-system.md)。
 
@@ -389,22 +386,22 @@ struct MockHost;
 #[async_trait::async_trait]
 impl HostApi for MockHost {
     fn host_supports(&self, op: HostOperation) -> bool {
-        op == HostOperation::LlmMainChat
+        op == HostOperation::LlmChat
     }
 
     async fn call(&self, cap: &str, _input: Value) -> Result<Value, ErrorPayload> {
         match cap {
-            "astrcode.llm.main_chat" => Ok(serde_json::json!({
+            "astrcode.llm.chat" => Ok(serde_json::json!({
                 "content": "mocked",
-                "model": "test-main"
+                "model": "test-model"
             })),
             _ => Err(ErrorPayload::new(WireErrorCode::UnknownCapability, cap)),
         }
     }
 }
 
-let host = host_from_api([ExtensionCapability::MainModel], Arc::new(MockHost), true, true);
-let output = host.models()?.main_chat(vec![LlmMessage::user("hello")]).await?;
+let host = host_from_api([ExtensionCapability::Model], Arc::new(MockHost), true, true);
+let output = host.models()?.chat(vec![LlmMessage::user("hello")]).await?;
 ```
 
 如果需要端到端验证整条 S5R 3.0 协议与生命周期，也可在测试中使用 `astrcode_extension_worker::run_transport` 对接内存双工帧传输，或直接运行真实子进程 E2E（`s5r_e2e_test`）。
@@ -523,7 +520,7 @@ impl Extension for MyAgentExtension {
 }
 ```
 
-`Registrar::on_lifecycle(event, mode, priority, handler)` 用于运行时支持多种调度模式的事件；`prompt_build`、`pre_compact`、`post_compact`、`after_provider_response` 和 `continue_after_stop` 使用对应的强类型 `on_*` 方法。
+`Registrar::on_lifecycle(event, mode, priority, handler)` 仅用于通用生命周期观察/通知事件；所有强类型 hook（`on_tool_input_transform`、`on_pre_tool_use`、`on_post_tool_use`、`on_before_provider_request`、`on_after_provider_response`、`on_provider_contribution`、`on_provider_request_error`、`on_prompt_build`、`on_pre_compact`、`on_post_compact`、`on_continue_after_stop`、`on_user_message_envelope`）必须使用对应的 `on_*` 方法（传给 `on_lifecycle` 会在注册校验期被拒绝）。
 
 ### `agent` 工具（核心）
 
@@ -616,6 +613,7 @@ use astrcode_extension_sdk::{
     },
 };
 
+// 实现 `start` / `stop` 等异步方法时，需在 `impl Extension` 上标注 `#[async_trait::async_trait]`。
 async fn start(&self, ctx: ExtensionStartContext) -> Result<(), ExtensionError> {
     let host = ctx.host().clone();
     ctx.tasks().spawn("agent-pipeline", async move {

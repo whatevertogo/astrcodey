@@ -252,8 +252,8 @@ actor 或工具请求即使在 `.await` 期间被取消，task 仍会完成 even
 | `EventPayload::is_durable()` 运行时判断 | 不照搬；AstrCode 的 `DurableEvent` / `LiveEvent` 类型分离更强 |
 | sink 对同批 durable 做 batch append | 暂不照搬；AstrCode 每次 append 同步更新 storage projection，批处理会扩大原子提交语义 |
 
-ServerEventBus 也没有并入 session event sink。它负责 child 到 root conversation 的路由、
-streaming snapshot、全局通知和 legacy 映射；event sink 只负责单 session 的提交顺序。
+`RuntimeEventBus`（位于 `astrcode-runtime`）也没有并入 `SessionEventSink`。前者负责 child 到 root conversation 的进度路由、
+streaming snapshot、全局通知和下游 observer 分发；`SessionEventSink` 只负责单 session 的提交顺序与批量写盘。
 
 ## 8. 可观测性与验证
 
@@ -269,14 +269,14 @@ streaming snapshot、全局通知和 legacy 映射；event sink 只负责单 ses
 | 内容 | 文件 |
 |---|---|
 | event sink | `crates/astrcode-session/src/session_event_sink.rs` |
-| read port | `crates/astrcode-session/src/session_state.rs` |
 | session facade | `crates/astrcode-session/src/session.rs` |
 | runtime binding | `crates/astrcode-session/src/session_runtime.rs` |
 | turn ingress | `crates/astrcode-session/src/turn_publish.rs` |
 | storage ports | `crates/astrcode-storage/src/traits.rs` |
 | projection/lease/commit | `crates/astrcode-storage/src/session_repo/` |
 | file writer | `crates/astrcode-storage/src/event_log.rs` |
-| lifecycle registry | `crates/astrcode-server/src/session_manager.rs` |
+| lifecycle registry | `crates/astrcode-runtime/src/session_manager.rs` |
+| runtime event bus | `crates/astrcode-runtime/src/runtime_event_bus.rs` |
 
 大范围修改必须通过：
 

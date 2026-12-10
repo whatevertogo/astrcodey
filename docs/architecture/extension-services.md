@@ -38,7 +38,7 @@ Explicit reload/re-enable can recover the still-enabled dependency closure; ther
 
 ## Calls and authority
 
-`host.services().invoke(key, input)` uses the existing `HostClientTransport` and the canonical
+`host.services()?.invoke(&key, input)` uses `ExtensionHost` and `HostInvoker` over the canonical
 `astrcode.service.invoke` host operation. Effective permission is the union of dependency keys
 and extra invoke keys. Permission does not propagate along dependency edges.
 
@@ -70,11 +70,15 @@ blocked reasons. `enabled` remains user intent; `loaded` identifies actual runti
 Blocked disk plugins retain their source and declaration. Public DTOs are mapped at the HTTP
 boundary and TypeScript bindings are generated from Rust.
 
-`astrcode.memory` provides `memory.entries.list@1` with optional `query` and `limit` and responds
-with `{ "entries": [...] }`. It shares the existing listing/search implementation and limits with
-`memory_list`. Entries retain the existing user/project labels. Workspace scope comes from the
-host context; unscoped requests and extra input fields (including paths) are rejected. The global
-user-preference store is intentionally shared while project memory stays workspace scoped.
+`astrcode.memory` is the first major service provider, exposing 18 versioned services: the legacy
+`memory.entries.list@1` compatibility entry plus 17 `memory.*@1` infrastructure services
+(`memory.namespace.ensure@1`, `memory.session.bind@1`, `memory.record.*@1`, `memory.recall@1`,
+`memory.raw.trace@1`, `memory.profile.*@1`, `memory.soul.*@1`, `memory.memo.*@1`, and
+`memory.consolidate.run@1`). All services are backed by `astrcode.memory`'s single-file SQLite
+`memory.db` with namespace-level isolation (`owner`, `project:*`, `group:*`, `person:*`,
+`custom:<caller>:*`) and `serviceAccessPolicy` authorization based on host-attributed
+`caller_extension_id`. See [personal-agent-memory-infrastructure.md](personal-agent-memory-infrastructure.md)
+for the exact service contracts.
 
 ## Extension boundary
 

@@ -1,8 +1,8 @@
 # 配置指南
 
-> 以当前代码为准（`astrcode-core::config`、`astrcode-storage::config_store`、`astrcode-server` 启动流程）。
+> 以当前代码为准（`astrcode-core::config`、`astrcode-storage::config_store`、`astrcode-runtime` 启动流程）。
 
-AstrCode 使用 **TOML 配置文件 + 环境变量** 管理 LLM、运行时行为、权限与内置扩展参数。所有用户可见字段使用 **camelCase**；未知字段会导致反序列化失败（`deny_unknown_fields`），拼写错误时错误信息会提示可能的 camelCase 写法。
+AstrCode 使用 **TOML 配置文件 + 环境变量** 管理 LLM、运行时行为、权限与内置扩展参数。所有用户可见字段使用 **camelCase**；顶层 `Config`、`ConfigOverlay`、`Profile`、`ModelConfig`、`PermissionsSection` 等结构启用了 `deny_unknown_fields`（拼写错误时错误信息会提示可能的 camelCase 写法），`runtime` 段为兼容演进未开启 `deny_unknown_fields`。
 
 ---
 
@@ -31,7 +31,7 @@ Extension 实例；所有候选完成配置校验和 `start()` 后才保存配�
 
 ## 2. 主配置结构示例
 
-以下为接近**内置默认值**的示例（首次运行若不存在 `config.toml` 会自动生成类似内容）：
+以下为一个带常见字段的完整示例（首次运行若不存在 `config.toml`，程序实际仅写入空骨架 `version = "1"`、`activeProfile = ""`、`activeModel = ""`、`profiles = []`，不会预填任何 provider）：
 
 ```toml
 version = "1"
@@ -84,12 +84,12 @@ provider = "duckduckgo"
 | `version` | string | 配置格式版本，当前 `"1"` |
 | `activeProfile` | string | 当前 profile 名称 |
 | `activeModel` | string | 当前模型 `id`（须存在于该 profile 的 `models`） |
-| `activeSmallProfile` | string? | 小模型 profile；与 `activeSmallModel` **同时**设置才生效 |
-| `activeSmallModel` | string? | 小模型 id（memory 提取、部分扩展宿主能力） |
 | `runtime` | object | 超时、compact、Agent、审批模式、扩展开关，见 §4 |
 | `permissions` | object | Tool Gate DSL，见 §5 |
 | `profiles` | array | LLM 提供者列表，见 §6 |
 | `extensions` | object | 扩展 id → 扩展自定义配置，见 §8 |
+
+> 迁移说明：旧版顶层 `activeSmallProfile` / `activeSmallModel` 已移除；读取旧 `config.toml` 时会自动剥离并在下次保存时丢弃。后台辅助模型请按扩展单独配置（例如 `[extensions."astrcode.memory".consolidationModel]` / `profileModel`）。
 
 ---
 
@@ -125,19 +125,19 @@ provider = "duckduckgo"
 
 ```toml
 [permissions]
-deny = [{ tool = "shell", pattern = "rm -rf *" }]
+deny = [{ tool = "shell", pattern = "rm -rf" }]
 ask = [{ tool = "write", path = "/etc/**" }]
 allow = [{ tool = "read" }]
 ```
 
 | 字段 | 说明 |
 |------|------|
-| `deny` / `ask` / `allow` | 规则数组，按链优先级评估（实现见 `astrcode-core::permission`） |
+| `deny` / `ask` / `allow` | 规则数组，按链优先级评估（实现见 `astrcode-session::permission`） |
 | 规则.`tool` | 工具名 |
-| 规则.`pattern` | 可选，匹配工具输入 |
-| 规则.`path` | 可选，路径相关工具 |
+| 规则.`pattern` | 可选，对序列化后的工具输入 JSON 做**字面子串**匹配（非 glob） |
+| 规则.`path` | 可选，对路径型资源做 **glob** 匹配（非法 glob 模式会 fail-closed 拒绝） |
 
-未匹配任何 allow 且非显式 allow 时 **fail-closed**（拒绝）。
+默认权限链顺序：`deny` → `SessionToolSelection` → `YoloMode` → `allow` → `ask` → 敏感文件 / 进程 / Opaque 资源询问 → `FallbackAllow`。也就是说，常规非敏感工具若未命中 `deny`/`ask` 且未触发资源保护策略，默认放行；只有非法 `path` glob 或显式规则才会 fail-closed 拒绝。
 
 ---
 
@@ -172,8 +172,8 @@ Anthropic 还限制单次请求中的 strict 工具、可选参数和 union 数�
 Bundled → Extension 的顺序尽可能保留 strict，并在必要时把部分 optional 编译
 为 nullable union；仍无法容纳的工具仅在该次 Anthropic 请求中降级为非 strict，并输出包含工具
 名的 warning。Bundled composition catalog 把 Coding Extension 放在其他第一方工具之前，因而
-`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll` 优先保留 strict。
-九个 Coding Schema 按稳定顺序参与 Anthropic strict-tool 预算；若与其他 bundled Extension 的
+`read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`、`shell_session` 优先保留 strict。
+十个 Coding Schema 按稳定顺序参与 Anthropic strict-tool 预算；若与其他 bundled Extension 的
 schema 合计超过 provider 容量，wire compiler 只对本次请求中靠后的超限项做确定性降级，注册表中的
 原始 strict 定义不会被修改。不要通过提高本地上限或把可选字段强制改成非 nullable required 来
 伪装全部工具均可 strict：前者会被 provider 拒绝，后者会改变模型可见的工具语义。
@@ -237,30 +237,29 @@ thinkingCapability = { wireMapping = "open_ai_chat", allowedEffort = [], canDisa
 | 全大写 `VAR_NAME` | 尝试作环境变量；未设置则 **警告** 并把字符串当作明文 key |
 | 其他字符串 | 明文 key（不推荐提交到仓库） |
 
-按 profile 名的环境变量回退：`openai` → `OPENAI_API_KEY`，`deepseek` → `DEEPSEEK_API_KEY`，`anthropic` → `ANTHROPIC_API_KEY`。
-
-### 6.4 小模型
-
-同时设置 `activeSmallProfile` 与 `activeSmallModel` 时，扩展宿主能力（如 `small_model`）使用独立 provider；否则与主模型相同。
+省略 `apiKey`（且 `authScheme != "none"`）时，按 `name` / `providerKind` / `baseUrl` host 自动回退已知环境变量：`openai` → `OPENAI_API_KEY`，`deepseek` → `DEEPSEEK_API_KEY`，`anthropic`（及 `anthropic_messages` wireFormat）→ `ANTHROPIC_API_KEY`，`qwen` → `DASHSCOPE_API_KEY` / `QWEN_API_KEY`，`ark` → `ARK_API_KEY` / `VOLCENGINE_API_KEY`，`zhipu` / `zai` → `ZHIPU_API_KEY` / `BIGMODEL_API_KEY`。
 
 ---
 
 ## 7. 扩展启停（`runtime.extensionStates`）
 
+全部 13 个第一方内置扩展的默认开关如下（与 `BUNDLED_EXTENSION_CATALOG` 及 [`extension-system.md`](extension-system.md) 一致；`/compact` 与 `/recap` 为宿主内置会话命令，不再由单独扩展承载）：
+
 | 扩展 ID | 默认 | 说明 |
 |---------|------|------|
-| `astrcode-coding` | 启用 | workspace 与受监管 shell 工具 |
-| `astrcode-agent-tools` | 启用 | 子 Agent 工具 |
-| `astrcode-mcp` | 启用 | MCP 客户端 |
-| `astrcode-skill` | 启用 | Skill 斜杠命令 |
-| `astrcode-session-commands` | 启用 | `/compact`、`/model` 会话斜杠命令 |
-| `astrcode-todo-tool` | 启用 | Todo 工具 |
-| `astrcode-mode` | 启用 | Code / Plan 模式 |
+| `astrcode-coding` | 启用 | workspace 文件读写、搜索与受监管/持久 shell 工具 |
+| `astrcode-lsp` | 启用 | stdio LSP 语义导航与诊断（`lsp`） |
+| `astrcode-agent-tools` | 启用 | 子 Agent 工具（`agent`） |
+| `astrcode-mcp` | 启用 | MCP 客户端与 `tool_search_tool` |
+| `astrcode-skill` | 启用 | `SKILL.md` 发现、`Skill` 工具与动态斜杠命令 |
+| `astrcode-todo-tool` | 启用 | Todo 进度追踪工具（`todoWrite`） |
+| `astrcode-mode` | 启用 | Code / Plan 模式切换与只读门控 |
 | `astrcode-ask-user` | 启用 | `askUser` 结构化提问交互 |
 | `astrcode-goal` | 启用 | session goal 与自动续跑 |
 | `astrcode-web-tools` | 启用 | `web-search` / `fetch-url` |
-| `astrcode.memory` | **关闭** | 项目记忆 |
-| `astrcode-channels` | **关闭** | Telegram、QQ (OneBot v11) 与 QQ 官方机器人通道 |
+| `astrcode-future-tasks` | 启用 | 定时（5 字段 cron）与一次性 Future Tasks 调度器 |
+| `astrcode.memory` | **关闭** | 多用户 SQLite 持久化记忆底座与 `memory.*@1` 服务 |
+| `astrcode-channels` | **关闭** | Telegram、QQ（OneBot v11）与 QQ 官方机器人通道 |
 
 ```toml
 [runtime.extensionStates]
@@ -291,26 +290,33 @@ shellTimeoutSecs = 180
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| `maxContexts` | `10` | 每作用域索引记录上限 |
-| `autoExtract` | `true` | Session 启动时自动提取 |
-| `autoExtractAfterSave` | `true` | `memory_save` 后后台同步变更 session |
-| `maxChangedSessions` | `5` | 单次 pipeline 最多处理 session 数 |
-| `minConversationChars` | `200` | 短于此次数的会话跳过提取 |
-| `maxContextAgeDays` | `90` | `contexts/` 文件保留天数 |
-| `injectProjectMemoriesPerTurn` | `true` | turn 末排名，下轮首包注入 |
-| `maxInjectedProjectMemories` | `5` | 每轮最多注入条数 |
-| `minProjectMemoryScore` | `0.35` | 注入最低相关分（0–1） |
+| `maxContexts` | `10` | 每作用域基础容量上限（>= 1） |
+| `autoExtract` | `true` | 是否启用后台增量巩固提取 |
+| `autoExtractAfterSave` | `true` | `memory_save` 后是否触发增量同步 |
+| `maxChangedSessions` | `5` | 单轮扫描最多处理的变更 session 数 |
+| `minConversationChars` | `200` | 短于此次数的增量片段跳过提取 |
+| `maxContextAgeDays` | `90` | 经历记录基础半衰期/归档参考天数 |
+| `injectProjectMemoriesPerTurn` | `true` | 是否在每轮请求前实时注入相关记忆 |
+| `maxInjectedProjectMemories` | `5` | 每轮项目/自动召回条数上限 |
+| `minProjectMemoryScore` | `0.35` | 召回最低相关分阈值（0–1） |
 | `maxInjectedMemoryChars` | `1500` | 注入块总字符上限 |
-| `minRecallQueryChars` | `12` | 过短 exchange 跳过 turn 末召回 |
+| `minRecallQueryChars` | `12` | 过短输入跳过自动召回 |
+| `profileBudgetChars` | `2000` | 常驻画像编译块字符预算（>= 200） |
+| `autoRecallMaxItems` | `3` | 单轮自动召回条数上限（>= 1） |
+| `autoRecallMaxChars` | `500` | 单轮自动召回字符上限（>= 80） |
+| `consolidationTurnThreshold` | `6` | 触发增量巩固的新增轮次阈值（>= 1） |
+| `consolidationIdleSecs` | `60` | 触发增量巩固前的空闲宽限秒数 |
+| `includeChannelSessions` | `true` | 是否纳入 `astrcode-channels` 渠道会话进行巩固 |
+| `exportMarkdownView` | `false` | 是否额外导出只读 Markdown 视图（`MEMORY.md`、`projects/<key>/MEMORY.md`、`exports/<ns>.md`） |
+| `consolidationModel` | 复用会话模型 | 后台巩固辅助模型：`{ profileName?, modelId?, fallbackToSessionModel = true }` |
+| `profileModel` | 跟随 `consolidationModel` | 深度画像重塑模型：`{ profileName?, modelId?, fallbackToSessionModel = true }` |
+| `embedding` | `{ mode = "auto" }` | 向量后端：`mode`（`"auto" \| "api" \| "local" \| "none"`）、`apiBaseUrl?`、`apiKey?`、`apiKeyEnv?`、`apiModel?`、`apiChunkChars = 1200`（>= 64）、`localModelDir?`、`localDownloadBaseUrl`（默认 HuggingFace `potion-multilingual-128M`） |
+| `serviceAccessPolicy` | 预授权 `astrcode-channels` | 跨插件 `memory.*@1` 命名空间授权规则数组：`[{ extensionId, namespacePattern, allowRead, allowWrite }]`（默认授予 `astrcode-channels` 写 `owner`、读写 `group:*` 与 `person:*`） |
 
 **数据目录**（与 config 分离）：
 
-- 用户偏好：`~/.astrcode/extension_data/astrcode.memory/`（`user_pref` 类别）
-- 项目记忆：`~/.astrcode/extension_data/astrcode.memory/projects/<project_key>/`
-
-> Breaking change：旧目录 `~/.astrcode/memory/` 和
-> `~/.astrcode/projects/<project_key>/extension_data/astrcode.memory/` 不再读取，也不会自动
-> 迁移。如需保留旧数据，升级前手动复制到上述新目录。
+- 唯一权威存储：`~/.astrcode/extension_data/astrcode.memory/memory.db`（单文件 SQLite，首次启动检测到旧版 Markdown 文件时自动执行一次性迁移并备份）。
+- 本地向量模型缓存（启用 `local` / `auto` 且下载后）：`~/.astrcode/extension_data/astrcode.memory/models/potion-multilingual-128m/`。
 
 ### 8.3 `astrcode-web-tools`
 
@@ -497,7 +503,7 @@ allowAllPrivate = true
 #### 内置通道命令
 
 - `/help`（或 `/start`）：显示使用说明与可用命令
-- `/sid`：查看当前聊天 UMO（`platform:instance:direct|group:chatId`）、`chatId`、`senderId` 与绑定的 `sessionId`（未授权聊天被拒绝时日志也会输出 UMO，便于配置白名单）
+- `/sid`：查看当前聊天 UMO（`platform:instance:direct|group|channel|guild_dm:chatId`）、`chatId`、`senderId` 与绑定的 `sessionId`（未授权聊天被拒绝时日志也会输出 UMO，便于配置白名单）
 - `/new`（或 `/reset`）：回收当前绑定会话并开启新会话
 - `/status`：查看当前绑定会话的生命周期、执行阶段、排队数与消息数
 - `/fork`：分叉当前会话并在新分支上继续对话
@@ -508,10 +514,9 @@ allowAllPrivate = true
 
 除编辑 `config.toml` 外，`astrcode-server` 与 `astrcode-channels` 暴露了一组同构 HTTP API 供前端或管理界面调用：
 
-- **配置管理（`astrcode-server`）**
-  - `GET /api/config`：响应新增 `channels` 字段（`ChannelsConfigViewDto`），返回扩展开关及各通道脱敏视图（不包含明文 `botToken`、`accessToken`、`clientSecret`，仅返回 `hasBotToken` / `hasAccessToken` / `hasClientSecret` 等状态标志与 `*Env` 字段）。
-  - `GET /api/config/channels`：单独获取当前 `channels` 脱敏配置视图。
-  - `POST /api/config/channels`：支持部分更新顶层 `enabled`（对应 `runtime.extensionStates["astrcode-channels"]`）与任意单个或多个子通道（`telegram` / `qq` / `qqOfficial`）；空字符串或未提交的密钥保持原值，传入 `clearBotToken` / `clearAccessToken` / `clearClientSecret: true` 可清除内联密钥；提交前自动通过 `validate_config` 校验并热重载扩展。
+- **统一扩展配置管理（`astrcode-server`）**
+  - `GET /api/extensions/{extension_id}/config`（如 `GET /api/extensions/astrcode-channels/config`）：获取指定扩展的脱敏配置视图（不返回明文 `botToken`、`accessToken`、`clientSecret`，仅返回 `has*` 标志与 `*Env` 字段；同样适用于 `astrcode-coding`、`astrcode.memory`、`astrcode-web-tools`）。
+  - `POST /api/extensions/{extension_id}/config`（如 `POST /api/extensions/astrcode-channels/config`）：支持部分更新顶层 `enabled` 与子段配置（如 `telegram` / `qq` / `qqOfficial`）；空字符串或未提交的密钥保持原值，传入 `clearBotToken` / `clearAccessToken` / `clearClientSecret: true` 可清除内联密钥；提交前自动通过 `validate_config` 校验并热重载扩展。
 - **扩展运行态与操作（`astrcode-channels`，`AuthenticatedHttp` 命名空间 `/api/extensions/astrcode-channels/*`）**
   - `GET /api/extensions/astrcode-channels/status`：返回各通道实时状态（`disabled` / `starting` / `listening` / `polling` / `connected` / `reconnecting` / `error`）、入站/出站/拒绝计数、`lastError`、QQ OneBot 活跃连接数与 `connectedSelfIds`、QQ 官机 Webhook 地址与 `botId` 等。
   - `GET /api/extensions/astrcode-channels/sessions`：列出持久化在 `channel-sessions.json` 中的 UMO → `sessionId` 映射（含解析出的 `platform`、`instanceId`、`chatKind`、`chatId`）。
@@ -519,7 +524,28 @@ allowAllPrivate = true
   - `GET /api/extensions/astrcode-channels/rejected` / `DELETE /api/extensions/astrcode-channels/rejected`：查看或清空最近 50 条未授权来源记录（按 UMO 去重计数，包含 `senderId`、`chatId` 与脱敏消息预览，便于一键加入白名单）。
   - `POST /api/extensions/astrcode-channels/test`：按 `"telegram"` / `"qq"` / `"qqOfficial"` 探测凭据与连通性（支持传入未保存的表单草稿字段覆盖测试；返回 `{ ok, channel, message, details }`，错误日志已过滤密钥）。
 
-### 8.5 MCP（**不在** `extensions` 内）
+### 8.5 `astrcode-lsp`
+
+通过 `[extensions.astrcode-lsp.servers.<lang>]` 覆盖内置语言服务器（默认内置 `rust`、`typescript`、`javascript`、`python`、`go`、`cpp`）或新增自定义语言服务器：
+
+```toml
+[extensions.astrcode-lsp.servers.rust]
+command = "rust-analyzer"
+args = []
+extensions = ["rs"]
+```
+
+| 字段 | 必填 | 说明 |
+|------|------|------|
+| `command` | 是 | 非空可执行文件名或路径 |
+| `args` | 否（默认 `[]`） | 启动参数数组 |
+| `extensions` | 否（默认 `[]`） | 关联的文件扩展名（不含点号） |
+
+### 8.6 `astrcode-future-tasks` 与其他无配置内置扩展
+
+`astrcode-future-tasks`（数据保存在 `~/.astrcode/extension_data/astrcode-future-tasks/future_tasks.db`）以及 `astrcode-agent-tools`、`astrcode-mcp`、`astrcode-skill`、`astrcode-todo-tool`、`astrcode-mode`、`astrcode-ask-user`、`astrcode-goal` 不接受 `[extensions.<id>]` 下的配置字段，写入任何非空字段都会在配置校验期被拒绝。
+
+### 8.7 MCP（**不在** `extensions` 内）
 
 MCP 服务器仅通过 `mcp.json` 配置，由 `astrcode-mcp` 扩展加载。全局配置 `~/.astrcode/mcp.json` 默认启用；项目级配置 `<workspace>/.astrcode/mcp.json` 默认关闭，需显式设置环境变量 `ASTRCODE_ENABLE_PROJECT_MCP=1` 后才会加载。
 
@@ -577,7 +603,7 @@ braveApiKeyEnv = "BRAVE_API_KEY"
 
 | 覆盖字段 | 合并方式 |
 |----------|----------|
-| `activeProfile` / `activeModel` / `activeSmall*` | 替换 |
+| `activeProfile` / `activeModel` | 替换 |
 | `profiles` | **整体替换**列表（非按 name 合并） |
 | `runtime` | **按字段**合并；`extensionStates` 同 key 覆盖 |
 | `permissions` | **整体替换** |
@@ -587,11 +613,11 @@ braveApiKeyEnv = "BRAVE_API_KEY"
 
 ## 10. 解析与校验
 
-- `Config::effective_from()` 要求 `activeProfile` / `activeModel` 存在且可解析 API key。
-- 配置文件含未知字段 → **加载失败**（不自动覆盖你的文件）；修正字段名或删除废弃键后重试。成功加载时可能回写 `config.toml` 以补齐新版本字段（不删除已有自定义段）。
-- 解析失败时服务尝试 `.last-known-good.toml`；仍失败则使用 dummy LLM（HTTP 仍可用，但无法对话直至修复配置）。
+- `Config::effective_from()`：当 `activeProfile` 与 `activeModel` 均为空时解析为 `LlmSettings::unconfigured()`（服务正常启动，待用户在 UI 或配置文件中配置模型）；否则要求对应的 profile/model 存在且在 `authScheme != "none"` 时可解析 API key。
+- 配置文件含未知字段 → **加载失败**（不会覆盖你的文件）；修正字段名或删除废弃键后重试。`load()` 仅在 `config.toml` 不存在时生成空骨架，不会主动改写已有 `config.toml`（成功解析后会写入 `~/.astrcode/.last-known-good.toml`）。
+- 解析失败时服务尝试回退到 `.last-known-good.toml`；仍失败则回退到未配置模型状态（`LlmSettings::unconfigured()`，HTTP/UI 仍可用，修复配置后热重载即可对话）。
 
-实现入口：[`effective.rs`](../crates/astrcode-core/src/config/effective.rs)、启动 [`bootstrap/mod.rs`](../crates/astrcode-server/src/bootstrap/mod.rs)。
+实现入口：[`effective.rs`](../crates/astrcode-core/src/config/effective.rs)、[`resolve.rs`](../crates/astrcode-core/src/config/resolve.rs)、运行时引导 [`bootstrap/mod.rs`](../crates/astrcode-runtime/src/bootstrap/mod.rs) 与 [`config_resolve.rs`](../crates/astrcode-runtime/src/bootstrap/config_resolve.rs)。
 
 ---
 

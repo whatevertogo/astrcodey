@@ -9,16 +9,16 @@ The host constructs every bundled handler context after selecting an immutable e
 generation. Context fields are private: extension authors read runtime attribution through
 accessors and use `astrcode_extension_sdk::testing` builders in tests.
 
-| Shared fact | `ExtensionCallContext` accessor (via `ctx.call()`) |
+| Shared fact | Accessor location |
 | --- | --- |
-| Manifest identity | `extension_id()` |
-| Optional session and turn attribution | `session_id()`, `turn_id()` |
-| Optional normalized workspace | `working_dir()` |
-| Extension-namespaced storage | `paths()` |
-| Scoped typed host clients | `host()` |
-| Declared custom events | `events()` |
-| Generation-owned tasks | `tasks()` |
-| Call/lifecycle cancellation | `cancellation()` |
+| Manifest identity | `ctx.call().extension_id()` / `ctx.extension_id()` |
+| Extension-namespaced storage | `ctx.call().paths()` / `ctx.paths()` |
+| Scoped typed host clients | `ctx.call().host()` / `ctx.host()` |
+| Declared custom events | `ctx.call().events()` / `ctx.events()` |
+| Call/lifecycle cancellation | `ctx.call().cancellation()` / `ctx.cancellation()` |
+| Session and turn attribution | Inherent methods on session-scoped contexts (`HookContext::session_id()`, `turn_id()`, `ToolContext`, `CommandContext`, `SessionCallContext`) |
+| Normalized workspace | Inherent methods on workspace-scoped contexts (`HookContext::working_dir()`, `ToolContext`, `CommandContext`, `WorkspaceCallContext`) |
+| Generation-owned background tasks | `ExtensionStartContext::tasks()` only (intentionally excluded from hook/tool call contexts) |
 
 Specialized contexts add only the input for their family: tool call facts, provider messages,
 compact statistics, lifecycle summaries, or discovery generation. Production extensions must not
@@ -33,13 +33,16 @@ Default session context/API, no manifest capability required:
 | Context or API | Semantics |
 | --- | --- |
 | `ctx.paths().session_data_dir()` in bundled hook/tool/command contexts | Returns a directory already namespaced by current session and extension id; reports context unavailable outside a session. |
-| `astrcode.session.state.read` for S5R workers | Reads state namespaced by current session and extension id. |
-| `astrcode.session.state.write` for S5R workers | Writes state namespaced by current session and extension id. |
+| `astrcode.session.state.{read,write}` (`host.session_state()?`) | Reads/writes state namespaced by current session and extension id. |
+| `astrcode.storage.{get,set,delete,list}` (`host.storage()?`) | Persistent extension-scoped KV storage under the extension's global data directory. |
+| `astrcode.llm.list_models` (`host.models()?.list_models()`) | Lists host-configured models without requiring `model` capability. |
+| `astrcode.service.invoke` (`host.services()?.invoke(...)`) | Authorized via manifest `service_dependencies` / `allow_service`, not `ExtensionCapability`. |
 
-Sensitive APIs include `input_delivery`, `session_control`, `session_history`, `session_inspect`,
-`main_model`, `small_model`, `emit_custom_events`, `consume_custom_events`, `workspace_read`,
-`workspace_write`, `tool_result_read`, `process_spawn`, `network_client`, and
-`public_http_dispatch`.
+Sensitive capabilities (`ExtensionCapability`, 20 variants) include `input_delivery`, `session_control`,
+`session_history`, `session_inspect`, `model`, `emit_custom_events`, `consume_custom_events`,
+`workspace_read`, `workspace_write`, `workspace_sensitive_paths` (bundled-only), `tool_result_read`,
+`process_spawn`, `network_client`, `public_http`, `authenticated_http`, `public_http_dispatch`,
+`provider_request`, `tool_intercept`, `turn_continuation_control`, and `live_conversation`.
 
 The runner rejects privileged registrations that omit their capability:
 
@@ -48,7 +51,7 @@ The runner rejects privileged registrations that omit their capability:
 | Custom event declaration | `emit_custom_events` |
 | Custom event subscription | `consume_custom_events` |
 | Compact hook | `session_history` |
-| Before/after/error provider hook or user-message envelope | `provider_request` |
+| Before/after/error provider hook, provider contribution, or user-message envelope | `provider_request` |
 | Tool input transform, pre-tool admission, or blocking post-tool hook | `tool_intercept` |
 | Continue after stop | `turn_continuation_control` |
 
@@ -62,9 +65,11 @@ The runner rejects privileged registrations that omit their capability:
 | Pre tool use | `on_pre_tool_use*` | `PreToolUseContext` | `emit_pre_tool_use` | Blocking-only admission. Every handler sees the same normalized final input; Ask requirements accumulate and any Block wins. |
 | Post tool use | `on_post_tool_use*` | `PostToolUseContext` | `emit_post_tool_use` | Runs after a completed tool result, including semantic errors. Blocking handlers may replace visible content or block; observer results are ignored. |
 | Before provider request | `on_before_provider_request(mode, priority, handler)` | `ProviderContext` | `prepare_provider_request` | Context exposes `tools`, `candidate_models`, and `max_output_tokens`. Blocking handlers fold `ProviderRequestEffect` into `ProviderRequestChain`: replace/append messages, override model, monotonically narrow visible tools (`ReplaceTools`), clamp/override `max_output_tokens`, combine via `Composite`, or block only the current provider call. |
+| Provider contribution | `on_provider_contribution(priority, handler)` | `ProviderContext` (`prepare`) + `ProviderSettlementContext` (`acknowledge`) | `prepare_provider_request` + `acknowledge_provider_request` | Blocking two-phase transient message contribution: `prepare` returns `PreparedProviderContribution` (`PreparedProviderEffect` + opaque token) folded alongside `before_provider_request`, and `acknowledge` settles once the assistant response commits (or fails/cancels) so extensions only advance cursor/state on real delivery. |
 | After provider response | `on_after_provider_response(priority, handler)` | `ProviderContext` | `notify_after_provider_response` | Registrar fixes the mode to Advisory (the sole registration entry for `AfterProviderResponse`). `AfterProviderResponseHandler` returns `Result<(), ExtensionError>` and observes the completed response with single-step `response_usage` and `response_finish_reason`; it cannot block or rewrite turn output. |
 | Provider request error | `on_provider_request_error(priority, options, handler)` | `ProviderRequestErrorContext` | `emit_provider_request_error` | Fixed Blocking decision hook for pre-output provider failures after HTTP retries exhaust and before durable error persistence (`ContextWindowExceeded`, `Interrupted`, and mid-stream failures after output/tool previews are excluded). Handlers return `Fail`, `Retry`, or `RetryWithEffect` within per-extension `options.max_retries`. |
-| Compact | `on_compact(event, priority, handler)` | `CompactContext` | `emit_compact` | Pre-compact may block or contribute instructions; post-compact is notification/contribution collection. |
+| Pre compact | `on_pre_compact(priority, handler)` | `PreCompactContext` | `collect_pre_compact` | Blocking hook before compaction snapshot; returns `PreCompactResult` (`Allow`, `Contributions` for instructions/retained context, or `Block` — in-process only; S5R returns `Unsupported`). |
+| Post compact | `on_post_compact(priority, handler)` | `PostCompactContext` | `notify_post_compact` | Notification hook after durable `TranscriptRewritten` commit; returns `Result<(), ExtensionError>` (does not collect contributions). |
 | Continue after stop | `on_continue_after_stop(priority, options, handler)` | `ContinueAfterStopContext` | `emit_continue_after_stop` | Blocking-only decision hook. First `ContinueOneStep` wins; `options.max_per_turn` may limit a handler and defaults to unlimited. |
 | User-message envelope | `on_user_message_envelope(priority, handler)` | `UserMessageEnvelopeContext` | `emit_user_message_envelope` | Blocking-only typed hook before durable transcript write. Handlers may replace, append, or block text (exposed to both in-process and S5R workers). |
 | Tool discovery | `tool_discovery(handler)` | `ToolDiscoveryContext` | `tool_catalog_snapshot_typed` | Contributes complete `DiscoveredTool` aggregates for one workspace/generation pass. |
@@ -113,17 +118,17 @@ single-step `response_usage` and `response_finish_reason`.
 
 ## S5R Boundary
 
-Process-internal Rust extensions register all typed hooks through `Registrar` and receive the
-host-constructed contexts above. The S5R adapter converts the same attributed runtime facts to wire
-input for external workers; worker authors do not receive or construct bundled Rust contexts.
+Both bundled extensions and Rust S5R workers implement `astrcode_extension_sdk::extension::Extension`
+and register all hooks through `Registrar`, receiving the same host-attributed SDK contexts (`astrcode-extension-worker::run_stdio` compiles `Registrar` into the S5R `InitializeManifest` and decodes inbound wire inputs back into SDK contexts). Python S5R workers use `s5r.Worker` (`Worker.hook(on, mode, handler)` for multi-mode hooks and `on_*` methods for fixed-mode hooks).
 
-`Worker::hook(event, mode, handler)` only accepts hook families whose dispatcher implements a
-caller-selected mode: lifecycle hooks, pre/post tool hooks, and before-provider hooks. Fixed-mode
-families use typed authoring methods and emit exactly one valid wire mode:
+Fixed-mode hook families emit exactly one valid wire mode in S5R manifests:
 
-| S5R hook | Worker authoring API | Required wire mode |
+| S5R hook | Registration API (`Registrar` / Python `Worker`) | Required wire mode |
 | --- | --- | --- |
+| Tool input transform | `on_tool_input_transform*` | Blocking |
+| Pre tool use | `on_pre_tool_use*` | Blocking |
 | Prompt build | `on_prompt_build` | Blocking |
+| Provider contribution | `on_provider_contribution` | Blocking |
 | Pre compact | `on_pre_compact` | Blocking |
 | Post compact | `on_post_compact` | Blocking |
 | After provider response | `on_after_provider_response` | Advisory |
@@ -138,8 +143,8 @@ preserve parity with in-process payloads: `ToolUseHookInput` forwards `approval_
 `attempt`, `step_end_reason`, `turn_end_reason`, and `turn_step_count`, `UserMessageEnvelope`
 receives `UserMessageEnvelopeHookInput` (with `MessageAttachmentDto`) and returns `replace_text` /
 `append_text` / `block`, and negotiating `provider_rewrite_v1` unlocks `tools` /
-`candidate_models` / `max_output_tokens`, `ProviderRequestEffect` overrides, and
-`provider_request_error` retries.
+`candidate_models` / `max_output_tokens`, `ProviderRequestEffect` overrides, `AfterProviderResponse`
+`response_usage` / `response_finish_reason`, and `provider_request_error` retries.
 
 Every S5R manifest hook may declare an optional `priority` (non-negative integer, default `0`;
 negative values are rejected at the manifest normalization boundary). The host dispatches hooks in
@@ -149,6 +154,6 @@ bundled Rust registration API uses. A hook that omits `priority` behaves exactly
 The three tool hooks (`tool_input_transform`, `pre_tool_use`, `post_tool_use`) may additionally
 declare `tools`: an exact tool-name list that scopes the hook to those tools (default: all tools,
 same as bundled `ToolHookTarget`). The wire type encodes this per hook family — `tools` does not
-exist on other events' payloads and is rejected during manifest deserialization. Workers declare
-it through the registration guard (`worker.on_pre_tool_use(handler)?.tools(["shell"])?` in Rust,
-`tools=[...]` keyword in the Python SDK).
+exist on other events' payloads and is rejected during manifest deserialization. Rust extensions
+(both bundled and S5R worker) declare it via `Registrar` (`registrar.on_pre_tool_use_for(ToolHookTarget::names(["shell"]), 5, handler)`);
+Python SDK workers pass the `tools=[...]` keyword argument.

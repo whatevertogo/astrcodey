@@ -15,7 +15,7 @@ AstrCode is a Rust-native personal agent platform built on a single event-source
 **Highlights:**
 - **Persistent multi-user memory (`astrcode.memory`)** — single-file SQLite (`memory.db`) authority covering `Soul`, `Profile` (with safety-domain isolation and versioned rollback), `Semantic` slots, `Episodic` timelines with Index-to-Raw transcript pointers, `Reflective` lessons, and `Memo` commitments; 4-signal hybrid recall (BM25 + CJK2 + API / local `potion-i8` embeddings + 2-hop bi-temporal graph PPR), reusable `memory.*@1` plugin services, and a 6-tab Workbench console.
 - **Reachable anywhere (`astrcode-channels` & unified surfaces)** — chat from Telegram, QQ (OneBot v11), or QQ Official Bot with UMO session routing and DM/group memory isolation, sharing the same transport-agnostic runtime as the full-screen terminal TUI (`ratatui`), headless `exec`, HTTP/SSE server (`Axum`), Web UI, Tauri desktop app, and ACP v1 (stdio + WebSocket `/api/acp`).
-- **Pure-SDK extension architecture** — 12 first-party extensions built strictly on `astrcode-extension-sdk` (memory, channels, web tools, skills, MCP, sub-agents, goals, coding, LSP, Plan/Code modes), plus sandboxed Workbench Webviews and S5R 3.0 stdio subprocess extensions in Rust or zero-dependency Python (`sdks/python`).
+- **Pure-SDK extension architecture** — 13 first-party extensions built strictly on `astrcode-extension-sdk` (memory, channels, future tasks, web tools, skills, MCP, sub-agents, goals, coding, LSP, Plan/Code modes, ask-user, todo), plus sandboxed Workbench Webviews and S5R 3.0 stdio subprocess extensions in Rust or zero-dependency Python (`sdks/python`).
 - **Event-sourced runtime & materialized timeline** — append-only JSONL v3 event log, zero-copy `SessionReadModel` snapshots, externalized zstd cold blobs, and rebuildable SQLite WAL + FTS5 session index and conversation timeline.
 - **Multi-provider LLM & three-tier compaction** — Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses APIs with UTF-8 chunk-safe SSE decoding, strict tool schemas, prompt-cache breakpoints, zero-LLM micro-compaction, cache-sharing incremental summarization, and reactive `PromptTooLong` recovery.
 
@@ -48,7 +48,7 @@ AstrCode is a Rust-native personal agent platform built on a single event-source
 - **Memory-aware & operable** — automatically invokes `memory.session.bind@1` when `astrcode.memory` is active (binding private DMs to `owner` and group chats to `group:<umo>`), and ships a Workbench UI for live channel diagnostics, session bindings, unauthorized-origin inspection, and draft credential tests.
 
 ### Skills, Research, MCP & Coding Superpowers
-- **Everyday assistant tools** — teach repeatable workflows with `SKILL.md` (`astrcode-skill`), connect external tools and data sources through pooled `stdio` / `http` MCP servers (`astrcode-mcp` with `tool_search_tool` deferred schema loading), browse and research with SSRF-protected `web-search` and `fetch-url` (`astrcode-web-tools`), and delegate multi-step work to isolated sub-agents (`astrcode-agent-tools`).
+- **Everyday assistant tools** — schedule recurring cron or one-time agent jobs with `future_task` and a PrimaryNav Workbench panel (`astrcode-future-tasks`), teach repeatable workflows with `SKILL.md` (`astrcode-skill`), connect external tools and data sources through pooled `stdio` / `http` MCP servers (`astrcode-mcp` with `tool_search_tool` deferred schema loading), browse and research with SSRF-protected `web-search` and `fetch-url` (`astrcode-web-tools`), and delegate multi-step work to isolated sub-agents (`astrcode-agent-tools`).
 - **Native coding workflow when you need it** — full workspace file editing, patching, session-persistent shell (`astrcode-coding`), stdio LSP code intelligence (`astrcode-lsp`), read-only `Plan` vs. `Code` modes (`astrcode-mode`), structured user prompts (`astrcode-ask-user`), progress lists (`astrcode-todo-tool`), and token-budgeted goal auto-continuation (`astrcode-goal`) — all implemented as pure-SDK extensions you can enable, configure, or swap out.
 
 ## Quick Start
@@ -96,14 +96,12 @@ Full reference: [Configuration Guide](docs/configuration.md).
 
 ### LLM Providers (`~/.astrcode/config.toml`)
 
-Use `env:VAR_NAME` so API keys stay out of config files. `activeSmallProfile` / `activeSmallModel` configure a lightweight model for background tasks such as memory consolidation and URL summarization. In the Web/Desktop app, providers and models can also be managed interactively in the dual-pane settings workbench with upstream `/models` discovery and connectivity tests.
+Use `env:VAR_NAME` so API keys stay out of config files. Background auxiliary models (such as memory consolidation and profile compilation) are configured per extension under `[extensions."astrcode.memory"]` (defaulting to the active session model). In the Web/Desktop app, providers and models can also be managed interactively in the dual-pane settings workbench with upstream `/models` discovery and connectivity tests.
 
 ```toml
 version = "1"
 activeProfile = "deepseek"
 activeModel = "deepseek-v4-flash"
-activeSmallProfile = "deepseek"
-activeSmallModel = "deepseek-v4-flash"
 
 [[profiles]]
 name = "deepseek"
@@ -212,6 +210,7 @@ First-party extensions are wired in [`astrcode-bundled-extensions`](crates/astrc
 | `astrcode.memory` | `astrcode-extension-memory` | Off | Multi-user SQLite memory (`memory.db`), `Soul`/`Profile`/`Semantic`/`Episodic`/`Reflective`/`Memo`, BM25 + CJK2 + API/local `potion-i8` vector + bi-temporal graph recall, `memory.*@1` services, and 6-tab Workbench console |
 | `astrcode-channels` | `astrcode-extension-channels` | Off | External chat bridge for Telegram Bot, QQ (OneBot v11), and QQ Official Bot with UMO session routing, memory scope binding, and Workbench UI |
 | `astrcode-web-tools` | `astrcode-extension-web-tools` | On | `web-search` (`duckduckgo` / `brave` / `serper` / `deepseek`) and `fetch-url` with SSRF protection and TTL cache |
+| `astrcode-future-tasks` | `astrcode-extension-future-tasks` | On | Recurring 5-field cron (IANA timezone) & one-time scheduled agent runs (`future_task`), SQLite WAL store, and PrimaryNav Workbench view |
 | `astrcode-skill` | `astrcode-builtin-extensions` (`skill`) | On | `SKILL.md` discovery, `Skill` loader tool, and dynamic slash commands |
 | `astrcode-mcp` | `astrcode-extension-mcp` | On | MCP client with persistent pool, background pre-warm, and `tool_search_tool` deferred schema loading |
 | `astrcode-agent-tools` | `astrcode-builtin-extensions` (`agent_tools`) | On | Sub-agent delegation (`agent`) with `forkContext`, `isolation="worktree"`, `outputSchema` validation/repair, and agent discovery |
@@ -233,7 +232,7 @@ First-party extensions are wired in [`astrcode-bundled-extensions`](crates/astrc
                │                   │ / WS (/api/acp)       │ (stdio or WS)
                └─────────┬─────────┴───────────────────────┘
                    ┌─────┴──────┐
-                   │astrcode-cli│  TUI / exec / server / acp launcher
+                   │astrcode-cli│  TUI / exec / server / daemon / acp launcher
                    └─────┬──────┘
                          │
                    ┌─────┴──────┐
@@ -264,9 +263,10 @@ First-party extensions are wired in [`astrcode-bundled-extensions`](crates/astrc
                    │ Extension layer                       │
                    │ memory (SQLite + memory.*@1)          │
                    │ channels (Telegram · QQ OneBot · Bot) │
-                   │ web-tools · skill · mcp · agent-tools │
-                   │ coding · lsp · mode · ask-user · goal │
-                   │ todo-tool · S5R workers (Rust/Python) │
+                   │ future-tasks · web-tools · skill · mcp│
+                   │ agent-tools · coding · lsp · mode     │
+                   │ ask-user · goal · todo-tool           │
+                   │ S5R 3.0 workers (Rust / Python)       │
                    └───────────────────────────────────────┘
         ┌────────────────────────────────────────────┐
         │                Shared layer                │
@@ -277,11 +277,11 @@ First-party extensions are wired in [`astrcode-bundled-extensions`](crates/astrc
 
 ## Workspace & Crates
 
-The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src-tauri/`](src-tauri/) (**27 workspace members** total), enforced across 8 strict unidirectional layers by [`scripts/check-deps.py`](scripts/check-deps.py). Out-of-process Python extensions are supported via [`sdks/python/`](sdks/python/) (`astrcode-s5r`, Python ≥ 3.10, stdlib-only).
+The Cargo workspace contains **27 crates** under [`crates/`](crates/) plus [`src-tauri/`](src-tauri/) (**28 workspace members** total), enforced across 8 strict unidirectional layers by [`scripts/check-deps.py`](scripts/check-deps.py). Out-of-process Python extensions are supported via [`sdks/python/`](sdks/python/) (`astrcode-s5r`, Python ≥ 3.10, stdlib-only).
 
 | Layer | Crate | Responsibility |
 |---|---|---|
-| **L1 Foundation** | [`astrcode-infra`](crates/astrcode-infra) | Process directory primitives (`paths`) and optional `tracing` log initialization |
+| **L1 Foundation** | [`astrcode-infra`](crates/astrcode-infra) | Process directory primitives (`paths`), atomic file writes (`fs`), shared daemon locks/leases (`daemon`), and optional `tracing` log initialization |
 | | [`astrcode-core`](crates/astrcode-core) | Domain events, config & `provider_catalog`, tools, permissions, `hooks` & `runtime_ports` |
 | **L2 Primitives** | [`astrcode-session-projection`](crates/astrcode-session-projection) | Pure durable-event reducer and `SessionReadModel` |
 | **L3 Services** | [`astrcode-ai`](crates/astrcode-ai) | Anthropic & OpenAI-compatible providers, strict tool schema compiler, SSE decoder, retry |
@@ -294,12 +294,12 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 | | [`astrcode-extensions`](crates/astrcode-extensions) | Extension lifecycle, generation publishing, hook dispatch, `HostRouter`, S5R host loader |
 | | [`astrcode-extension-worker`](crates/astrcode-extension-worker) | S5R 3.0 stdio worker runtime for out-of-process Rust extensions |
 | | [`astrcode-builtin-extensions`](crates/astrcode-builtin-extensions) | 4 lightweight pure-SDK extensions: `agent_tools`, `goal`, `skill`, `todo_tool` |
-| | `astrcode-extension-*` | 8 dedicated pure-SDK extension crates: [`memory`](crates/astrcode-extension-memory), [`channels`](crates/astrcode-extension-channels), [`web-tools`](crates/astrcode-extension-web-tools), [`mcp`](crates/astrcode-extension-mcp), [`coding`](crates/astrcode-extension-coding), [`lsp`](crates/astrcode-extension-lsp), [`mode`](crates/astrcode-extension-mode), [`ask-user`](crates/astrcode-extension-ask-user) |
-| **L5 Bundled** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | Composition root linking and validating first-party extensions |
-| **L6 Kernel** | [`astrcode-runtime`](crates/astrcode-runtime) | Transport-agnostic kernel: `SessionManager`, `TurnScheduler`, `ConfigManager`, `SessionCommandService`, `RuntimeEventBus` |
-| **L7 Gateway** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE server, SQLite materialized timeline, WebSocket ACP (`/api/acp`), and stdio ACP v1 gateway |
-| **L8 Entrypoints** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` binary: full-screen interactive TUI, `exec`, `server`, `acp`, `version` |
-| | [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 shell, sidecar lifecycle, single-instance guard |
+| | `astrcode-extension-*` | 9 dedicated pure-SDK extension crates: [`memory`](crates/astrcode-extension-memory), [`channels`](crates/astrcode-extension-channels), [`future-tasks`](crates/astrcode-extension-future-tasks), [`web-tools`](crates/astrcode-extension-web-tools), [`mcp`](crates/astrcode-extension-mcp), [`coding`](crates/astrcode-extension-coding), [`lsp`](crates/astrcode-extension-lsp), [`mode`](crates/astrcode-extension-mode), [`ask-user`](crates/astrcode-extension-ask-user) |
+| **L5 Bundled** | [`astrcode-bundled-extensions`](crates/astrcode-bundled-extensions) | Composition root linking and validating all 13 first-party extensions |
+| **L6 Kernel** | [`astrcode-runtime`](crates/astrcode-runtime) | Transport-agnostic kernel: `SessionManager`, `TurnScheduler`, `ConfigManager`, `SessionCommandService`, `RuntimeEventBus`, `WorkspaceService` |
+| **L7 Gateway** | [`astrcode-server`](crates/astrcode-server) | Axum HTTP/SSE server, SQLite materialized timeline, shared daemon coordinator, WebSocket ACP (`/api/acp`), and stdio ACP v1 gateway |
+| **L8 Entrypoints** | [`astrcode-cli`](crates/astrcode-cli) | `astrcode` binary: full-screen interactive TUI, `exec`, `server`, `daemon`, `acp`, `version` |
+| | [`src-tauri/`](src-tauri) | `astrcode-desktop` Tauri v2 shell, system tray, shared daemon attach/spawn with WebSocket lease, single-instance guard |
 | | [`astrcode-eval`](crates/astrcode-eval) | SWE-bench / task evaluation harness and zero-network internal performance benchmarks |
 
 ## Core Design
@@ -330,10 +330,11 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 |---|---|---|
 | **TUI** | `cargo run` or `cargo run -- tui [--yolo \| --manual]` | Full-screen interactive terminal pager (default subcommand) |
 | **Exec** | `cargo run -- exec "prompt" [--jsonl] [--timeout 600]` | Headless single-shot run (`--yolo` / `--manual` supported) |
-| **Server** | `cargo run -- server [--addr 127.0.0.1:3847]` | Axum HTTP/SSE backend + WebSocket ACP (`GET /api/acp`) |
+| **Server** | `cargo run -- server [--addr 127.0.0.1:3847] [--auto-shutdown]` | Axum HTTP/SSE backend + WebSocket ACP (`GET /api/acp`) with optional lease-managed auto-shutdown |
+| **Daemon** | `cargo run -- daemon <status\|start\|stop\|install\|uninstall>` | Manage the shared background daemon (`systemd --user` / `LaunchAgent` / Windows user startup) |
 | **ACP** | `cargo run -- acp` | ACP v1 JSON-RPC stdio adapter (`loadSession`, `list`/`load`/`resume`/`close`/`delete`, image & embedded context) |
-| **Web** | `cd frontend && npm ci && npm run dev` | Browser UI connected to the HTTP/SSE server (includes Memory & Channels Workbench views) |
-| **Desktop** | `cd frontend && npm ci && npm run tauri:dev` | Tauri v2 desktop app (manages server sidecar, also exposes `/api/acp`) |
+| **Web** | `cd frontend && npm ci && npm run dev` | Browser UI connected to the HTTP/SSE server (includes Memory, Channels & Future Tasks Workbench views) |
+| **Desktop** | `cd frontend && npm ci && npm run tauri:dev` | Tauri v2 desktop app (attaches to or spawns the shared daemon with WebSocket lease + system tray) |
 | **Eval** | `cargo run -p astrcode-eval --` | Task & SWE-bench evaluation runner |
 | **Internal Bench** | `cargo run --release -p astrcode-eval -- --internal-bench` | Zero-network performance & scaling suite (outputs `target/astrcode-bench/report.html`) |
 
@@ -345,9 +346,9 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 | `Shift+Enter` / `Alt+Enter` | Insert newline | `/resume [id]` | Open session picker or resume by ID |
 | `Ctrl+P` | Open Command Palette | `/fork` | Fork current session into a new branch |
 | `Ctrl+R` | Search and resume previous sessions | `/model` | Switch active session or global default model |
-| `Ctrl+O` / Click card | Expand or collapse tool & thinking cards | `/compact [turns]` | Compact session context |
+| `Ctrl+O` / Click card | Toggle latest tool card (click to toggle individual cards) | `/compact [turns]` | Compact session context |
 | `Ctrl+T` | Cycle thinking visibility | `/recap` | Summarize current progress and next step |
-| `F2` | Open View & Interaction Settings | `/mode [code\|plan]` | Switch between Code and Plan modes |
+| `F2` / `Ctrl+L` / `?` | Settings / clear local viewport / help modal | `/mode [code\|plan]` | Switch between Code and Plan modes |
 | `PageUp` / `PageDown` / Wheel | Scroll transcript (`Ctrl+Home`/`End` jump) | `/goal ...` | Manage session goal and token budget |
 | `Ctrl+V` / `Alt+V` | Paste clipboard image as attachment | `/theme` / `/tools` / `/thinking` | Toggle Light/Dark theme, tool density, or thinking view |
 | `@path` | Autocomplete workspace file mention | `/settings` | Open view & interaction settings modal |
@@ -374,7 +375,7 @@ The Cargo workspace contains **26 crates** under [`crates/`](crates/) plus [`src
 
 ## Distribution
 
-Every release tag publishes pre-built binaries for Linux, macOS, and Windows (`x86_64` + `aarch64`) to GitHub Releases and [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode), built with the pinned stable Rust toolchain and `--locked`. Releases follow a Release PR workflow: `Prepare Release PR` verifies green CI on `main`, computes the SemVer bump, syncs Cargo/npm/frontend metadata, and updates `CHANGELOG.md` via `git-cliff`; merging the PR automatically tags and triggers the `Release` workflow. See [Release Guide](docs/release.md).
+Every release tag publishes pre-built CLI binaries for 6 targets (Linux, macOS, and Windows `x86_64` + `aarch64`) and Desktop installers for 4 targets (Linux/Windows `x86_64`, macOS `x86_64` + `aarch64`) to GitHub Releases and [`@whatevertogo/astrcode`](https://www.npmjs.com/package/@whatevertogo/astrcode), built with the pinned stable Rust toolchain and `--locked`. Releases follow a Release PR workflow: `Prepare Release PR` verifies green CI on `main`, computes the SemVer bump, syncs Cargo/npm/frontend metadata, and updates `CHANGELOG.md` via `git-cliff`; merging the PR automatically tags and triggers the `Release` workflow. See [Release Guide](docs/release.md).
 
 ## Acknowledgments
 

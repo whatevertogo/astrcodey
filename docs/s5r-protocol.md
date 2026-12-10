@@ -19,8 +19,8 @@ S5R 3.0 不兼容 1.0/2.0 worker，也不提供双协议运行。旧 manifest �
 - envelope 与具体 payload 都严格解析；未知字段被拒绝。`InitializeManifest` 是 initialize
   output 的严格类型字段，不经过通用 `metadata`。只有明确声明为任意 JSON 的业务 input、
   output 与错误 `details` 不由 envelope 解析器限制。
-- envelope、manifest、handler input 与 `astrcode.*` DTO 的字段名统一使用 `snake_case`，
-  不接受 `camelCase` alias；HTTP/前端 DTO 在各自边界单独映射。
+- envelope、manifest、handler input 与 `astrcode.*` DTO 的字段名默认使用 `snake_case`，
+  不接受未声明别名；唯一例外是 `HostLlmChatRequest`（`maxOutputTokens`、`profileName`、`modelId`）使用 `camelCase`；HTTP/前端 DTO 在各自边界单独映射。
 - bundled extension 不经过该编码层，直接使用 typed request/response。
 
 ## 初始化与 feature negotiation
@@ -38,8 +38,8 @@ S5R 3.0 不兼容 1.0/2.0 worker，也不提供双协议运行。旧 manifest �
    `Ready`，随后才启动 driver 并允许双向 `invoke`。
 
 `manifest.commands` 的每项必须完整携带 `name`、`description`、`args_schema`（无 schema 时
-显式为 `null`）、`requires_idle`、`argument_completions`、`priority`、`availability` 与
-`execution`。这些字段没有旧格式默认值；缺字段会使 initialize 失败，避免 worker command 在
+显式为 `null`）、`requires_idle`、`argument_completions`、`priority` 与
+`availability` 共 7 个字段（均受 `deny_unknown_fields` 约束，没有旧格式默认值）；缺字段或未知字段会使 initialize 失败，避免 worker command 在
 跨进程后静默退化成另一份宿主默认契约。
 
 required feature 必须同时出现在本方 supported 集合中。协商结果严格等于双方 supported 的交集，
@@ -50,12 +50,14 @@ required feature 必须同时出现在本方 supported 集合中。协商结果�
 | `nested_invoke_v1` | handler 内发起的反向调用携带 `parent_invoke_id` |
 | `model_stream_v1` | 增量 model stream 与唯一终态 |
 | `custom_event_v1` | typed custom-event 注册、投递与错误语义 |
-| `provider_rewrite_v1` | `BeforeProviderRequest` 扩展改写面（`tools`/`candidate_models`/`max_output_tokens` 及模型/工具/输出上限覆盖）与 `ProviderRequestError` 重试决策 |
+| `extension_services_v1` | 版本化跨扩展插件服务（`services`、`service_dependencies`、`service_permissions`） |
+| `config_api_v1` | 扩展配置脱敏视图与增量更新（`s5r.config.view` / `s5r.config.update`） |
+| `provider_rewrite_v1` | `BeforeProviderRequest` 扩展改写面（`tools`/`candidate_models`/`max_output_tokens` 及模型/工具/输出上限覆盖）、`AfterProviderResponse` 的 `response_usage`/`response_finish_reason` 与 `ProviderRequestError` 重试决策 |
 
-当前宿主把 `nested_invoke_v1` 设为 required；worker 仅在 manifest 声明了对应能力或钩子时把可选
-feature（如 `extension_services_v1`、`custom_event_v1`、`provider_rewrite_v1`）加入
+当前宿主把 `nested_invoke_v1` 设为 required；worker 仅在 manifest 声明了对应能力、服务、配置入口或钩子时把可选
+feature（如 `extension_services_v1`、`custom_event_v1`、`config_api_v1`、`provider_rewrite_v1`）加入
 `required_features`。`model_stream_v1` 在流式调用时校验，缺失时返回 `unsupported_feature`。声明
-custom event 或 subscription 的 manifest 必须协商 `custom_event_v1`；声明 `provider_request_error`
+custom event 或 subscription 的 manifest 必须协商 `custom_event_v1`；声明 `services`/`service_dependencies`/`service_permissions` 的 manifest 必须协商 `extension_services_v1`；声明 `has_config_view`/`has_config_update` 的 manifest 必须协商 `config_api_v1`；声明 `provider_request_error`
 的 manifest 必须协商 `provider_rewrite_v1`（未协商时 `before_provider_request` 仍可按原有
 消息改写语义运行，宿主不发送新增的改写输入字段）。不使用对应能力的 worker 不会因未协商可选
 feature 而初始化失败。
@@ -88,8 +90,8 @@ delta、tool-call、usage，最后恰好一个 `completed` 或 `failed`。终态
 `None`。调用 future 或 stream 被 drop 会发送 `cancel`；取消后的迟到终态被有界墓碑吸收，
 不会误杀 peer，真正未知 request 的 result/stream 仍是协议错误。
 
-`cancel.reason` 是调用方生成的稳定、非敏感原因标识。Worker 可在
-`WorkerInvocationContext::cancel_token().reason()` 读取首个取消原因；后续连接关闭等清理不会
+`cancel.reason` 是调用方生成的稳定、非敏感原因标识。在 Rust `astrcode-s5r-runtime` 中可通过
+`InvocationCancellation::reason(&self)` 读取首个取消原因（Python SDK 中通过 `ctx.cancel_token.reason` 读取；Rust SDK `ExtensionCall::cancellation()` 暴露标准的 `CancellationToken`）；后续连接关闭等清理不会
 覆盖它。reason 用于诊断与选择安全的提前退出路径，不是授权信息，也不应携带用户输入。
 
 握手后的所有帧由单一 FIFO WritePump 写入；协议 driver 不等待物理写入，因此慢写不会阻塞读取
@@ -103,7 +105,9 @@ delta、tool-call、usage，最后恰好一个 `completed` 或 `failed`。终态
 | operation | 用途 |
 |---|---|
 | `s5r.runtime.ping` | peer runtime 内建 liveness round-trip |
-| `handler.invoke` | 宿主调用 worker 注册的 tool、command、hook、HTTP 或 event handler |
+| `s5r.config.view` | 宿主查询 worker 扩展脱敏配置视图（需协商 `config_api_v1`） |
+| `s5r.config.update` | 宿主向 worker 扩展应用结构化配置更新（需协商 `config_api_v1`） |
+| `handler.invoke` | 宿主调用 worker 注册的 tool、command、hook、service、HTTP 或 event handler |
 | `astrcode.*` | worker 调用宿主能力；由 SDK wire operation catalog 定义 |
 
 Tool handler 使用同一个 handler identity 和严格的 `ToolInvocationRequest`。请求只包含
@@ -120,8 +124,8 @@ output 可携带可选 `metadata`（如 presentation intent），供 UI 消费�
 
 `host_operations` 是去重的 operation 名字符串列表，只表示该 Host 版本实现了哪些 operation。
 operation 的类型化参数、返回值、能力要求和 stream/cancel 属性由共享 wire 模块定义，不在握手中
-重复传输。Worker 可通过
-`HostClient::host_supports(HostOperation)` 查询，typed client 也会在缺失时本地返回
+重复传输。底层 Rust runtime 可通过 `PeerHandle::host_supports(&str)` 查询（Python SDK 为
+`HostClient.host_supports(HostOperation)`），Rust SDK typed client 也会在操作缺失时本地返回
 `unsupported`；返回 `true` 不代表 Worker 已获授权、当前 session/workspace context 存在，
 也不代表具体 backend 可用。宿主仍固定执行 manifest capability → runtime context/scope →
 backend 检查。`WireErrorCode` 单点定义在
@@ -153,4 +157,4 @@ unary、stream、cancel、nested invoke、未知错误码、clean shutdown，
 以及畸形/超大帧拒绝。Rust 参考 guest 位于
 `crates/astrcode-extensions/tests/s5r-guest/`。注意套件比运行时宿主更严格：它把
 `nested_invoke_v1`、`model_stream_v1`、`custom_event_v1` 设为 required（同时在
-`supported` 中协商 `provider_rewrite_v1`），只声明 `nested_invoke_v1` 的 worker 能跑通真实宿主但过不了 conformance。
+`supported` 中协商 `extension_services_v1`、`config_api_v1` 与 `provider_rewrite_v1`），只声明 `nested_invoke_v1` 的 worker 能跑通真实宿主但过不了 conformance。

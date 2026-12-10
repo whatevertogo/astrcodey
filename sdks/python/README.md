@@ -1,8 +1,8 @@
 # astrcode-s5r (Python)
 
 astrcode **S5R 3.0** 扩展线缆协议的薄 Python SDK:仅标准库,Python ≥ 3.10,零依赖。
-语义以 Rust 参考实现(`crates/astrcode-extension-worker` 与
-`crates/astrcode-extension-sdk::wire`)为准;协议文档见
+语义以 Rust 参考实现（`crates/astrcode-extension-worker`、`crates/astrcode-s5r-runtime` 与
+`crates/astrcode-extension-sdk::wire`）为准；协议文档见
 [`docs/s5r-protocol.md`](../../docs/s5r-protocol.md)。
 
 - 传输:子进程 stdio,帧格式 `"<decimal length>\n<JSON>"`(上限 16 MiB,header 32 字节,
@@ -53,7 +53,7 @@ EOF(stdin 关闭)时干净退出。
 
 ## API 概览
 
-### Worker(注册面,对标 `astrcode_extension_worker::worker::Worker`)
+### Worker（注册面，对标 Rust `Extension` + `Registrar` 与 `astrcode_extension_worker::run_stdio`）
 
 | 方法 | 说明 |
 |---|---|
@@ -148,7 +148,7 @@ stream、cancel、nested invoke、未知错误码透传、clean shutdown、畸�
 
 ```bash
 # 在仓库根目录执行(已验证通过:输出 "S5R 3.0 conformance passed")
-PYTHONPATH=sdks/python/src cargo run -p astrcode-extension-sdk --features conformance \
+PYTHONPATH=sdks/python/src cargo run -p astrcode-s5r-runtime --features conformance \
   --bin s5r-conformance -- \
   --extension-id s5r-echo-example -- python3 sdks/python/examples/echo_extension.py
 ```

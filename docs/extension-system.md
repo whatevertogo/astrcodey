@@ -9,16 +9,14 @@
 
 | 层级 | 实现 | 说明 |
 |------|------|------|
-| **内置扩展** | `astrcode-bundled-extensions` + `astrcode-builtin-extensions` / 各 `astrcode-extension-*` | 进程内 Rust，使用与 worker 同源的作用域化宿主 API |
+| **内置扩展** | `astrcode-bundled-extensions` + `astrcode-builtin-extensions` / 各 `astrcode-extension-*` | 进程内 Rust，实现 `Extension` trait，使用与 worker 同源的作用域化宿主 API |
 | **磁盘扩展** | s5r 子进程 | `~/.astrcode/extensions/`、`<project>/.astrcode/extensions/` |
-| **外部工具** | `astrcode-extension-mcp` | MCP 子进程/HTTP，**不**实现 `Extension` trait |
+| **MCP 桥接** | `astrcode-extension-mcp` | 本身作为内置扩展实现 `Extension` trait，并将外部 MCP stdio/HTTP server 工具动态发现并暴露为标准工具 |
 
 磁盘扩展使用 **s5r** 协议：stdio 长度前缀帧 + JSON `WireMessage`（非 JSON-RPC）。详见 [s5r-protocol.md](s5r-protocol.md)。
 
-**插件作者入门**：[extension-author-guide.md](extension-author-guide.md)
-
-**内置 Rust 扩展实现规范**：
-[bundled-extension-authoring-design.md](bundled-extension-authoring-design.md)
+**插件作者入门**：[extension-author-guide.md](extension-author-guide.md)  
+**跨插件服务契约**：[architecture/extension-services.md](architecture/extension-services.md)
 
 ---
 
@@ -31,9 +29,9 @@
 | `astrcode-extensions::s5r_ext` | `S5rExtension`、Peer 会话、宿主 `invoke` 路由 |
 | `astrcode-extensions::host_router` | 唯一 `astrcode.*` 宿主能力实现 |
 | `astrcode-extensions::runner` | 统一运行时 manifest、registration 校验、索引发布与生命周期 |
-| `astrcode-extensions::extension_manifest` / `s5r_handler` | typed S5R manifest 规范化与 handler 返回值解析 |
+| `astrcode-extensions::extension_manifest` | typed S5R manifest 规范化与能力/feature 校验 |
 | `astrcode-extension-sdk::wire` | 稳定错误码（`WireErrorCode`）、宿主操作 catalog 与跨边界命令/会话 DTO |
-| `astrcode-s5r-runtime` | S5R 3.0 线缆帧（`frame`）、握手 manifest/协议消息与 hook/plan DTO（`wire`、`s5r`）、`Peer` 状态机、多路复用 I/O driver 与 `s5r-conformance` |
+| `astrcode-s5r-runtime` | S5R 3.0 线缆帧（`wire::frame`）、握手 manifest/协议消息与 hook/plan DTO（`wire`、`s5r`）、`Peer` 状态机、多路复用 I/O driver 与 `s5r-conformance` |
 | `astrcode-extension-worker` | `run_stdio` / `run_transport`、SDK `Extension` 到 S5R 3.0 线缆与宿主能力适配 |
 
 参考实现：`crates/astrcode-extensions/tests/s5r-guest/`  
@@ -104,8 +102,8 @@ pub fn extension() -> Arc<dyn Extension> {
 
 ```rust
 use astrcode_extension_sdk::{
-    extension::{ExtensionCall, ExtensionError},
-    tool::{ToolContext, ToolExecutionResult, ToolHandler, ToolPlan, ToolPlanContext, ToolResult},
+    extension::{ExtensionCall, ExtensionError, ToolHandler},
+    tool::{ToolContext, ToolExecutionResult, ToolPlan, ToolPlanContext, ToolResult},
 };
 use serde::Deserialize;
 
@@ -151,13 +149,14 @@ capability。
 
 | 范围 | Context | 主要 accessor / 专用事实 |
 |------|---------|--------------------------|
-| 公共调用 | `ExtensionCallContext` | `extension_id`、可选 session/turn、可选 working dir、`paths`、`host`、`events`、`tasks`、`cancellation` |
-| 启动 | `ExtensionStartContext` | `config()`、`startup_working_dir()`；没有隐式 session |
-| 工具 | `ToolContext` | tool name、call id、raw/typed arguments、main/small model id、available tools |
+| 公共调用 | `ExtensionCallContext` | `extension_id()`、`paths()`、`host()`、`events()`、`cancellation()` |
+| 会话/工作区作用域 | `SessionCallContext` / `WorkspaceCallContext` | 各自提供 `session_id()`/`turn_id()` 与 `working_dir()`（具体工具/命令/Hook context 直接透出对应 accessor） |
+| 启动 | `ExtensionStartContext` | `config()`、`startup_working_dir()`、`tasks()`（唯一提供 generation 级后台任务监督的入口；没有隐式 session） |
+| 工具 | `ToolContext` | tool name、call id、raw/typed arguments、`model_id()`、available tools |
 | 命令 | `CommandContext` / `CommandCompletionContext` | command name、argument、model；补全额外包含 cursor |
 | HTTP | `HttpContext` | route、已校验 request、可选 caller extension；`json<T>()` 解码 body |
 | 动态发现 | `ToolDiscoveryContext` / `CommandDiscoveryContext` | workspace 与 discovery generation |
-| Hook | `PreToolUseContext`、`PostToolUseContext`、`ProviderContext`、`PromptBuildContext`、`CompactContext`、`ContinueAfterStopContext`、`UserMessageEnvelopeContext`、`LifecycleContext` | `ToolInputTransformHandler` 与 `PreToolUseHandler` 共用只读的 `PreToolUseContext`，但前者只变换输入、后者只做 Allow/Ask/Block 准入；其他 context 也只增加所属 hook 的输入 |
+| Hook | `PreToolUseContext`、`PostToolUseContext`、`ProviderContext`、`ProviderSettlementContext`、`ProviderRequestErrorContext`、`PromptBuildContext`、`PreCompactContext`、`PostCompactContext`、`ContinueAfterStopContext`、`UserMessageEnvelopeContext`、`LifecycleContext` | `ToolInputTransformHandler` 与 `PreToolUseHandler` 共用只读的 `PreToolUseContext`，但前者只变换输入、后者只做 Allow/Ask/Block 准入；`PreCompact`/`PostCompact` 分离为独立 context 与 handler；其他 context 也只增加所属 hook 的输入 |
 
 `SlashCommand` 是 list、execute、completion 共用的完整声明：参数 schema、idle 要求、completion、priority 和 transport availability 只定义一次。命令名在注册期规范化为小写 `[a-z][a-z0-9_-]*`，输入侧用同一套 trim/去斜杠/小写规则匹配。命令冲突只比较显式 priority，再用来源 ID/name 确定稳定顺序；runtime 不按某个产品 Extension ID 推断“skill”来源或隐式优先级。扩展命令一律由 extension handler 完成；宿主内置会话命令（`/compact`、`/recap`）由 `SessionCommandService` 直接以固定 priority（`100`）合并进命令面并在 session operation gate 内执行（第三方扩展仍可通过更高 priority 覆写）。server 在 dispatch 前统一执行 transport/busy admission。非空 `/name` 始终按命令语法解析；未注册的命令按普通文本透传给模型（与 TUI/前端一致），只有显式命令端点（execute API）返回 UnknownCommand。
 
@@ -167,29 +166,32 @@ capability。
 ### 3.4 类型化 host 与 capability
 
 `ctx.host()` 返回当前调用已绑定的 `ExtensionHost`。领域 accessor 返回 owned client，且都返回
-`Result<Client, HostError>`（`models()` 在 `MainModel`/`SmallModel` 任一 capability 未授权时同样提前失败）。特别是
+`Result<Client, HostError>`（`models()` 需声明 `ExtensionCapability::Model`，仅调用 `list_models()` 除外）。特别是
 `workspace()` 也是 `Result<WorkspaceClient, HostError>`，调用前会区分权限、backend 与 workspace
 上下文缺失。
 
 | 入口 | Capability | 调用范围与示例 |
 |------|------------|----------------|
-| `host.models()` | `main_model` / `small_model` | `main_chat`、`small_chat` 默认使用 provider 输出上限；`llm_chat_request(...).with_max_output_tokens(n)` 配合对应的 `*_request` 入口可限制单次生成。`*_chat_events` 返回渐进式 `ModelStream`，`*_chat_collected` 返回最终 content 与 model。 |
-| `host.session_control()?` | `session_control` 或 `input_delivery` | `create_root`、`submit_root_turn`、`root_state` 使用 `input_delivery`；子 session 的创建、提交、注入、中断、取消、状态、工具配置、回收与重新激活使用 session-scoped `session_control`。`inject_or_start` 在活跃 turn 注入、idle 开新 turn；`queue_or_start` 在活跃时 FIFO 排队、当前 turn 结束自动开新 turn；`defer_context` 只注入活跃 turn（下一 step 边界吸收），无活跃 turn 返回 `no_active_turn`，不开新 turn。`cancel_turn` 返回 `HostSessionCancelOutput { cancelled }`。 |
+| `host.models()?` | `model`（`list_models` 无需 capability） | `list_models()`、`chat()`、`chat_request()`、`chat_events()`、`chat_events_request()`、`chat_collected()`、`chat_collected_request()`；通过 `llm_chat_request(...).with_model(profile, model_id)` / `.with_model_id(...)` / `.with_max_output_tokens(n)` 指定模型与输出预算。 |
+| `host.session_control()?` | `session_control` 或 `input_delivery` | `create_root`、`submit_root_turn`、`root_state`、`dispose_root`、`fork_root`、`configure_root_model` 使用 `input_delivery`；子 session 的创建、提交、注入、中断、取消、状态、工具/模型配置、回收与重新激活使用 session-scoped `session_control`。`inject_or_start` 在活跃 turn 注入、idle 开新 turn；`queue_or_start` 在活跃时 FIFO 排队、当前 turn 结束自动开新 turn；`defer_context` 只注入活跃 turn（下一 step 边界吸收），无活跃 turn 返回 `no_active_turn`，不开新 turn。`cancel_turn` 返回 `HostSessionCancelOutput { cancelled }`。 |
 | `host.session_history()?` | `session_history` | 当前 session 及其已授权后代的 `list_summaries`、`transcript`、`provider_messages`、`token_usage`、`events_page` 与 `snapshot`。 |
 | `host.session_inspect()?` | `session_inspect` | 全局跨 session 只读能力；只授予确需全局观察的扩展。 |
+| `host.session_state()?` | 无额外 capability | 读写当前 session 下按 extension id 隔离的私有状态（`astrcode.session.state.{read,write}`）。 |
+| `host.storage()?` | 无额外 capability | 读写扩展级持久化 KV 存储（`astrcode.storage.{get,set,delete,list}`）。 |
+| `host.services()?` | manifest `service_dependencies` / `allow_service` | 按 `name@major` 调用其他扩展注册的插件服务（`astrcode.service.invoke`）。 |
 | `host.tool_results()?` | `tool_result_read` | `read(HostToolResultReadRequest)` 分页读取当前 session 的持久化工具结果；artifact ID 是不含路径语义的 opaque token。 |
-| `host.workspace()?` | `workspace_read` / `workspace_write` | 必须有 workspace context；read/list/grep/glob 与 write/edit 分别重新校验所需能力。 |
+| `host.workspace()?` | `workspace_read` / `workspace_write` | 必须有 workspace context；read/list/grep/glob 与 write/edit/apply_patch 分别重新校验所需能力。 |
 | `host.process()?` | `process_spawn` | 在受限 workspace cwd 启动 Host-supervised pipes process；不提供 PTY/resize，也不是 OS sandbox。 |
 | `host.network()?` | `network_client` | 受限公网 HTTP(S)，拒绝本机、内网和链路本地目标；body 在作者 API 中是原始字节，线缆使用 base64。`max_bytes <= 10 MiB`，`timeout_ms` 为 `1..=60_000`，`Manual` 返回有界 3xx body。 |
 | `host.extension_http()?` | `public_http_dispatch` | 调用另一扩展的公开路由；同步自调用被拒绝。 |
 | `ctx.events()` | `emit_custom_events` | 只能发射 manifest 已声明的事件。 |
-| `ctx.paths().session_data_dir()` | 无额外 capability | 需要 session context，目录已按 extension id 隔离。 |
+| `ctx.paths().session_data_dir()` | 无额外 capability | 需要 session context，目录已按 extension id 隔离（仅进程内可用；S5R worker 使用 `host.session_state()?` / `host.storage()?`）。 |
 
 `HostError` 无损保存 `code`、`message`、`hint`、`retryable` 和 `details`；
 `HostError::code_enum()` 将已知 code 解析为 `WireErrorCode`，未知 code 返回 `None`，原始字符串仍
 保留在 `HostError::code` 中。
 
-具有 turn attribution 的 hook/tool context 会携带本 turn 固定的 main/small provider binding；
+具有 turn attribution 的 hook/tool context 会携带本 turn 固定的 `llm_provider` binding（显式指定其他模型时通过 `ModelProviderResolver` 解析）；
 `host.models()` 的 session-scoped 调用始终使用该 binding，即使 live provider 已 reload。只有 startup
 或其他明确没有 turn attribution 的调用使用 live fallback。这个约束防止单 turn 内模型漂移，
 不表示 core config generation 与 Extension publication 已经原子化。
@@ -201,12 +203,36 @@ capability。
 ### 3.5 测试入口
 
 ```rust
+use std::sync::Arc;
+
 use astrcode_extension_sdk::{
     extension::{Extension, ExtensionCall, ExtensionCapability, Registrar},
     host::HostOperation,
     llm::LlmMessage,
-    testing::{MockExtensionHost, ToolContextBuilder},
+    testing::ToolContextBuilder,
+    wire::{WireErrorCode, protocol::ErrorPayload},
 };
+use astrcode_extension_worker::testing::{HostApi, host_from_api};
+use serde_json::Value;
+
+struct FakeHost;
+
+#[async_trait::async_trait]
+impl HostApi for FakeHost {
+    fn host_supports(&self, op: HostOperation) -> bool {
+        op == HostOperation::LlmChat
+    }
+
+    async fn call(&self, cap: &str, _input: Value) -> Result<Value, ErrorPayload> {
+        match cap {
+            "astrcode.llm.chat" => Ok(serde_json::json!({
+                "content": "hello",
+                "model": "test-model",
+            })),
+            _ => Err(ErrorPayload::new(WireErrorCode::UnknownCapability, cap)),
+        }
+    }
+}
 
 #[tokio::test]
 async fn bundled_extension_uses_the_real_authoring_boundaries() {
@@ -217,53 +243,42 @@ async fn bundled_extension_uses_the_real_authoring_boundaries() {
         .unwrap();
     assert_eq!(manifest.id(), "example-ping");
 
-    let mock = MockExtensionHost::new()
-        .grant(ExtensionCapability::MainModel)
-        .workspace_context(true)
-        .respond(
-            HostOperation::LlmMainChat,
-            serde_json::json!({
-                "content": "hello",
-                "model": "test-main",
-            }),
-        );
+    let host = host_from_api([ExtensionCapability::Model], Arc::new(FakeHost), true, true);
     let ctx = ToolContextBuilder::new("example-ping", "ping")
         .workspace("/workspace")
-        .host(mock.host())
+        .host(host)
         .build();
     let output = ctx
         .host()
         .models()
         .unwrap()
-        .main_chat(vec![LlmMessage::user("ping")])
+        .chat(vec![LlmMessage::user("ping")])
         .await
         .unwrap();
 
     assert_eq!(output.content, "hello");
-    assert_eq!(mock.invocations().len(), 1);
 }
 ```
 
-`CommandContextBuilder`、`HttpContextBuilder` 和 `HookContextBuilder` 构造其它私有 context；
-builder 的默认值没有 session、workspace、capability 或可用 backend，测试必须显式 grant 与
-配置响应。
+`ToolContextBuilder`、`CommandContextBuilder` 和 `HookContextBuilder` 默认提供确定性测试上下文（session `"test-session"`、workspace `"."`），但不授予任何 capability 也不提供可用 host backend；`HttpContextBuilder` 默认不带 session/workspace；测试需通过 `.capability(...)` / `.host(...)` 显式注入所需宿主响应。
 
-### 3.6 当前 bundled 扩展
+### 3.6 当前 bundled 扩展（13 个）
 
 | 扩展 ID | Crate | 默认 | 说明 |
 |---------|-------|------|------|
 | `astrcode-coding` | `astrcode-extension-coding` | 启用 | `read`、`read_tool_result`、`write`、`edit`、`patch`、`glob`、`grep`、`shell`、`shell_poll`、`shell_session` |
 | `astrcode-lsp` | `astrcode-extension-lsp` | 启用 | `lsp`（语义定义/引用/悬停/符号/诊断） |
-| `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 委派与发现 |
-| `astrcode-mcp` | `astrcode-extension-mcp` | 启用 | MCP 客户端（stdio/HTTP） |
-| `astrcode-skill` | `astrcode-builtin-extensions`（`skill`） | 启用 | 斜杠命令 Skill 发现与调度 |
-| `astrcode-todo-tool` | `astrcode-builtin-extensions`（`todo_tool`） | 启用 | Todo 进度追踪工具 |
-| `astrcode-mode` | `astrcode-extension-mode` | 启用 | Code / Plan 模式切换 |
-| `astrcode-ask-user` | `astrcode-extension-ask-user` | 启用 | `askUser` 结构化用户提问与挂起交互恢复 |
-| `astrcode-goal` | `astrcode-builtin-extensions`（`goal`） | 启用 | Codex-style session goal 与自动续跑 |
-| `astrcode.memory` | `astrcode-extension-memory` | **关闭** | 项目级 Markdown 记忆 |
-| `astrcode-channels` | `astrcode-extension-channels` | **关闭** | Telegram 通道桥接 |
+| `astrcode-agent-tools` | `astrcode-builtin-extensions`（`agent_tools`） | 启用 | 子 Agent 委派与发现（支持 `forkContext`、`worktree`、`outputSchema`） |
+| `astrcode-mcp` | `astrcode-extension-mcp` | 启用 | MCP 客户端（stdio/HTTP + `tool_search_tool` 延迟发现） |
+| `astrcode-skill` | `astrcode-builtin-extensions`（`skill`） | 启用 | `SKILL.md` 发现、`Skill` 加载与动态斜杠命令 |
+| `astrcode-todo-tool` | `astrcode-builtin-extensions`（`todo_tool`） | 启用 | Todo 进度追踪工具与提醒 |
+| `astrcode-mode` | `astrcode-extension-mode` | 启用 | Code / Plan 模式切换、Plan 工件与权限门控 |
+| `astrcode-ask-user` | `astrcode-extension-ask-user` | 启用 | `askUser` 结构化用户提问与挂起交互恢复（需要 `AuthenticatedHttp` transport） |
+| `astrcode-goal` | `astrcode-builtin-extensions`（`goal`） | 启用 | Codex-style session goal 与 `ContinueAfterStop` 自动续跑 |
+| `astrcode.memory` | `astrcode-extension-memory` | **关闭** | 多用户 SQLite 长期记忆底座、多视图混合检索、`memory.*@1` 服务与 6 页签 Workbench 控制台 |
+| `astrcode-channels` | `astrcode-extension-channels` | **关闭** | Telegram、QQ（OneBot v11）与 QQ 官方机器人通道桥接及 Workbench 面板 |
 | `astrcode-web-tools` | `astrcode-extension-web-tools` | 启用 | `web-search` / `fetch-url` 内置 Web 工具 |
+| `astrcode-future-tasks` | `astrcode-extension-future-tasks` | 启用 | 定时/一次性 Future Tasks SQLite 调度器、`future_task` 工具与 PrimaryNav Workbench 面板 |
 
 通过 `config.toml` 的 `runtime.extensionStates` 覆盖默认开关。配置示例见 [configuration.md](configuration.md#83-astrcode-web-tools)。
 
@@ -305,13 +320,12 @@ builder 的默认值没有 session、workspace、capability 或可用 backend，
 3. 宿主完成 Registrar 校验及跨扩展冲突检查后发送 `Activate`；worker 调用 `Extension::validate_config` 与 `Extension::start` 后回复 Ready，随后激活 `ctx.tasks().spawn(...)` 中的受管后台任务
 4. Ready 后宿主经 `handler.invoke` 调用工具 / 命令 / 钩子，子进程经 `ctx.host()` 调用 `astrcode.*` 宿主能力
 
-S5R 消息和 session host-operation DTO 的字段统一使用 `snake_case`。面向 HTTP/前端的 DTO
-可在其独立边界使用 `camelCase`，不得把该命名约定带回 S5R payload。
+S5R 消息和 host-operation DTO 的字段默认使用 `snake_case`（唯一例外是 `HostLlmChatRequest` 使用 `camelCase`）。面向 HTTP/前端的 DTO
+可在其独立边界使用 `camelCase`，不得把该命名约定随意带回 S5R payload。
 
 宿主只把 `nested_invoke_v1` 列为 required，因为 handler invoke 的归因依赖
-`parent_invoke_id`；`model_stream_v1` 与 `custom_event_v1` 属于可选能力，双方支持时协商。
-未协商 `model_stream_v1` 的流式调用返回 `unsupported_feature`；声明 custom event 或
-subscription 却未协商 `custom_event_v1` 的 manifest 在发布注册前被拒绝。在 handler 作用域内发起的
+`parent_invoke_id`；其余 5 个可选 feature（`model_stream_v1`、`custom_event_v1`、`extension_services_v1`、`config_api_v1`、`provider_rewrite_v1`）在双方支持时按需协商。
+未协商 `model_stream_v1` 的流式调用返回 `unsupported_feature`；声明 custom event/subscription、插件服务、配置视图/更新或 `provider_request_error` 却未协商对应 feature 的 manifest 在发布注册前被拒绝。在 handler 作用域内发起的
 嵌套 invoke 会携带父请求 ID，宿主据此恢复该请求自己的 session、working directory、
 取消令牌和授权上下文。未完成激活、feature 交集不满足任一方 required 集合、或携带
 未知父请求的调用都会在边界拒绝。
@@ -323,27 +337,29 @@ detached root-scoped 宿主调用。
 
 ## 5. 宿主能力
 
-见 `HostRouter`；除默认 session state API 外，子进程 invoke 的 capability 须以
+见 `HostRouter`；除默认免 capability 操作与服务权限操作外，子进程 invoke 的操作均以
 `astrcode.` 开头，且 manifest 中已声明对应 capability。
 
 宿主从唯一的 `HOST_OPERATION_SPECS` 生成握手支持目录，并用同一目录查找、授权和选择类型化能力域；
-LLM、session、context、workspace、process、network 与公开扩展 HTTP 各自持有窄后端并实现行为，
+LLM、session、context、storage、workspace、tool_result、process、network、service 与公开扩展 HTTP 各自持有窄后端并实现行为，
 `HostRouter` 仅负责解析、授权和分发。
 
 握手目录不按 Worker manifest、当前 backend 或调用上下文过滤，只说明当前 Host 版本实现该
 operation。`host_supports == true` 不是授权或可用性承诺；每次调用仍按 manifest capability、
 可信 `InvokeContext` 和 backend 状态逐层检查。
 
-默认可用、无需 manifest capability：
+默认可用、无需 `ExtensionCapability`（共 8 项）：
 
 | API | 说明 |
 |------|------|
-| `astrcode.session.state.read` | 读取当前 session 下按 extension id 隔离的状态。 |
-| `astrcode.session.state.write` | 写入当前 session 下按 extension id 隔离的状态。 |
+| `astrcode.session.state.read` / `write` | 读写当前 session 下按 extension id 隔离的私有状态。 |
+| `astrcode.storage.get` / `set` / `delete` / `list` | 读写扩展全局数据目录下的持久化 KV 存储。 |
+| `astrcode.llm.list_models` | 列出当前宿主配置的模型列表。 |
+| `astrcode.service.invoke` | 调用跨扩展版本化服务（由 manifest 的 `service_dependencies` / `allow_service` 鉴权，不使用 `ExtensionCapability`）。 |
 
-`session_state` 不是有效 capability，插件不要在 manifest 中声明它。
+`session_state` 与 `storage` 不是有效 `ExtensionCapability`，插件不要在 manifest 中声明它们。
 
-须在 manifest 声明后才可调用：
+须在 manifest 声明后才可调用（20 种 `ExtensionCapability`）：
 
 安装并启用扩展表示宿主接受其 manifest 中声明的能力；运行时不允许扩展再动态提升能力。
 因此第三方扩展启用前必须审查 `session_inspect`、`session_control`、`network_client`、
@@ -351,23 +367,23 @@ operation。`host_supports == true` 不是授权或可用性承诺；每次调�
 
 | Manifest capability | API | 说明 |
 |------|------|------|
-| `main_model` | `astrcode.llm.main_chat` | 调用当前会话主模型。 |
-| `small_model` | `astrcode.llm.small_chat` | 调用宿主小模型。 |
+| `model` | `astrcode.llm.chat` | 调用当前会话模型或经 `ModelProviderResolver` 解析的显式配置模型（支持单次与流式）。 |
 | `session_history` | `astrcode.session.history.*` / `astrcode.session.read_events` | 列出当前 session lineage 的稳定摘要，读取 transcript、provider messages、token usage、snapshot 或按游标读取 durable events；仅在 session-scoped 调用上下文中可用，不能读取无关顶层 session。 |
-| `input_delivery` | `astrcode.session.root.*` | 创建 extension-owned 顶层 session、向其提交输入并读取生命周期状态；`root.create` 可选定制 system_prompt（进持久化稳定提示词）/model_preference（须为运行时可切换的 effective 主/小模型 id，`"inherit"` 与空串视为未指定）/tool_selection（仅收窄）；`root.fork` 把「本扩展拥有的顶层会话或当前调用上下文会话」分叉为归属本扩展的新 root（working_dir、模型与提示词前缀含指纹继承，`at_cursor` 十进制事件 seq 截断，不可覆盖继承内容）。用于 channel 等进程级入口，不授予任意 session 控制。 |
-| `session_control` | `astrcode.session.control.*` | 创建、提交、注入（`inject_or_start`）、FIFO 排队（`queue_or_start`）、仅活跃 turn 注入（`defer_context`，无活跃 turn 返回 `no_active_turn`）、中断、取消、查询执行状态或回收子会话。中断并提交在 session delivery gate 内切换 turn。 |
+| `input_delivery` | `astrcode.session.root.*` | 创建、提交、查询、回收（`dispose`）、配置模型（`configure_model`）与分叉（`fork`）extension-owned 顶层 session；`root.create` 可选定制 `system_prompt` / `model_preference`（经 `ModelProviderResolver` 解析，`"inherit"` 与空串视为未指定）/ `tool_selection`（仅收窄）；`root.fork` 把本扩展拥有的顶层会话或当前调用上下文会话分叉为归属本扩展的新 root。用于 channel 等进程级入口，不授予任意 session 控制。 |
+| `session_control` | `astrcode.session.control.*` | 创建、配置工具与模型（`configure_tools` / `configure_model`）、提交、注入（`inject_or_start`）、FIFO 排队（`queue_or_start`）、仅活跃 turn 注入（`defer_context`，无活跃 turn 返回 `no_active_turn`）、中断、取消、查询执行状态或回收子会话。中断并提交在 session delivery gate 内切换 turn。 |
 | `session_inspect` | `astrcode.session.inspect.*` | 宿主级全局读取权限：跨 session lineage 列出所有宿主可见会话，读取快照、完整投影或 provider 可见消息。只应授予需要全局观察或后台接续会话的扩展。 |
 | `public_http` | 公开路由注册 | 注册 JSON HTTP 路由；禁止占用 `/api` 命名空间。 |
 | `authenticated_http` | 管理路由注册 | 注册按扩展 id 隔离的管理面 JSON HTTP 路由；名称为兼容保留，当前 HTTP 运输不校验 bearer token。 |
 | `public_http_dispatch` | `astrcode.extension.http.public` | 从插件内部调用另一插件的公开路由；同步自调用会被拒绝以避免 s5r 重入死锁。 |
 | `emit_custom_events` | `astrcode.event.emit` | 发射 manifest 已声明的扩展事件。 |
 | `consume_custom_events` | custom event subscription | 注册并消费符合 source filter 的扩展事件。 |
-| `provider_request` | Provider 与 user-message hooks | 读取或改写 provider 请求、观察 provider 响应，并变换 durable user-message envelope；after-response 返回值不会改写 turn。 |
-| `tool_intercept` | Blocking tool transform/admission 与 post-tool hooks | `ToolInputTransform` 先按确定顺序折叠输入；Session normalize 后，全部 `PreToolUse` handler 在同一 canonical arguments 上聚合 Ask 或返回 Block；`PostToolUse` 处理结果。 |
+| `provider_request` | Provider 与 user-message hooks | 读取或改写 provider 请求（`BeforeProviderRequest`、`ProviderContribution`、`ProviderRequestError`）、观察 provider 响应（`AfterProviderResponse`），并变换 durable user-message envelope；after-response 返回值不会改写 turn。 |
+| `tool_intercept` | Blocking tool transform/admission 与 post-tool hooks | `ToolInputTransform` 先按确定顺序折叠输入；Session normalize 后，全部 `PreToolUse` handler 在同一 canonical arguments 与 `plan.resources()` 上聚合 Ask 或返回 Block；`PostToolUse` 处理结果。 |
 | `turn_continuation_control` | Continue-after-stop hook | 决定 LLM 自然停止后是否继续一个 agent step。 |
+| `live_conversation` | 实时对话事件流订阅能力 | 声明扩展对 live conversation 交互/实时流语义的访问意图。 |
 | `tool_result_read` | `astrcode.tool_result.read` | 读取当前 session 拥有的 opaque 工具结果 artifact；按 `4..=20_000` UTF-8 字节分页，并使用响应中的 `next_byte_offset` 续读。 |
 | `workspace_read` | `astrcode.workspace.read/list/grep/glob` | 有界读取、目录遍历、正则搜索和 glob；相对路径限定工作区内并拒绝 symlink 组件，绝对路径按文件系统解析；均拒绝 `..` 穿越与密钥类路径，默认忽略 `.git`/`node_modules`。 |
-| `workspace_write` | `astrcode.workspace.write` / `astrcode.workspace.edit` | 创建、替换或精确编辑非敏感文件；相对路径限定工作区内并拒绝 symlink 组件，绝对路径按文件系统解析；写入目标为 symlink 时拒绝；均拒绝 `..` 穿越与密钥类路径。 |
+| `workspace_write` | `astrcode.workspace.write` / `edit` / `apply_patch` | 创建、替换、精确编辑或应用 unified diff patch 到非敏感文件；相对路径限定工作区内并拒绝 symlink 组件，绝对路径按文件系统解析；写入目标为 symlink 时拒绝；均拒绝 `..` 穿越与密钥类路径。 |
 | `workspace_sensitive_paths` | 敏感路径绕过（随 resource lease 生效） | 宿主信任特权：在已批准 tool plan（resource lease）的执行期间允许读写密钥类路径（`.env`、`.git`、credentials 等）。仅第一方 bundled 扩展可声明；磁盘 s5r manifest 声明该 capability 会被直接拒绝加载。 |
 | `process_spawn` | `astrcode.process.*` | 运行并管理受监管的 stdin/stdout/stderr pipes process；cwd 默认工作区，可传绝对路径（按文件系统解析）或相对路径（限定工作区内）。并发、总时长、stdin 和输出均受限；Unix 用 process group、Windows 用 Job Object 管理完整进程树；不提供 PTY 或 resize operation。 |
 | `network_client` | `astrcode.network.client` | 向公网发起 HTTP(S) 请求。worker 与进程内扩展共用同一个宿主出站网络服务；统一拒绝本机、内网、链路本地地址及解析到这些地址的域名。作者 API 接收原始响应字节，线缆使用 base64；`max_bytes <= 10 MiB`，`timeout_ms` 为 `1..=60_000`，`Manual` 不跟随重定向但返回有界 3xx body。同名响应头不保留重复值，并通过 `final_url` 返回最终地址。并发、总时长和重定向次数均受限；并发上限全局共享，当前不承诺 extension 级公平配额。 |
@@ -451,15 +467,15 @@ Rust 磁盘扩展直接实现 `astrcode_extension_sdk::extension::Extension`（�
 
 磁盘 s5r 扩展的握手 manifest 可在 `continue_after_stop` hook 的 `options.max_per_turn` 上携带数字字段；缺省表示不限制，`-1` 也表示无限续跑，非负数表示每 turn 上限。宿主调用 hook 时会在 input 中传入 `continuations_this_turn`，表示当前 turn 已经发生的自动续跑次数。
 
-### Typed decision hooks
+### Typed decision hooks 与两阶段贡献
 
-进程内扩展还可以注册 typed decision hook：
+进程内扩展与磁盘 S5R 扩展均可注册以下固定 Blocking 强类型决策/贡献钩子（不接收 `HookMode`，宿主按优先级同步等待）：
 
 | Hook | 用途 |
 |------|------|
-| `on_user_message_envelope(priority, handler)` | 用户消息写入 durable transcript 前的改写或阻断。 |
-
-该 hook 不接收 `HookMode`，宿主总是按优先级同步等待。它暂不暴露给磁盘
-s5r manifest；s5r manifest 中声明 `user_message_envelope` 会在握手校验阶段失败。
+| `on_continue_after_stop(priority, options, handler)` | LLM 自然停止后决定是否继续下一个 agent step。 |
+| `on_user_message_envelope(priority, handler)` | 用户消息写入 durable transcript 前的改写或阻断（支持进程内与 S5R worker）。 |
+| `on_provider_request_error(priority, options, handler)` | 输出前 provider 失败的扩展级重试决策（S5R 需协商 `provider_rewrite_v1`）。 |
+| `on_provider_contribution(priority, handler)` | 两阶段瞬态消息贡献（`prepare` 注入、`acknowledge` 在助手消息提交后结算，保持系统提示词 KV cache 稳定）。 |
 
 协议细节见 [s5r-protocol.md](s5r-protocol.md)。
