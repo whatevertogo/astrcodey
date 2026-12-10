@@ -6,7 +6,10 @@
 //! 由 [`astrcode_infra::paths`] 提供，这里为保持 `config::defaults` 作为逻辑归属地
 //! 继续 re-export。
 
-pub use astrcode_infra::paths::{astrcode_dir, extension_data_dir, user_home_dir};
+pub use astrcode_infra::paths::{
+    astrcode_dir, daemon_runtime_dir, daemon_runtime_dir_for, daemon_scope_id, extension_data_dir,
+    user_home_dir,
+};
 
 
 // ── 配置文件版本与默认选项 ──────────────────────────────────────────────

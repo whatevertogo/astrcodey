@@ -14,12 +14,13 @@ use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, Phase},
     types::SessionId,
 };
-use astrcode_protocol::http::{ConversationBlockDto, ConversationDeltaDto};
+use astrcode_protocol::http::{ConversationBlockDto, ConversationDeltaDto, DaemonClientKindDto};
 use astrcode_runtime::{RuntimeEventBus, RuntimeNotification};
 use astrcode_session_projection::AgentSessionStatus;
 use astrcode_storage::SessionBlobStore;
 use axum::{
     extract::{Path, Query, State},
+    http::StatusCode,
     response::{
         IntoResponse, Response,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -30,10 +31,13 @@ use futures_util::{StreamExt, stream};
 use replay::{ReplayedSettlements, parse_replay_cursor, replay_after_cursor};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     HttpState,
+    daemon::DaemonLeaseGuard,
+    error_response,
     projection::{
         blocks::hydrate_event_for_http,
         live::{event_to_deltas, event_to_replay_deltas},
@@ -49,6 +53,9 @@ type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
 struct LiveStreamState {
     /// 保活网关广播发送端，确保活跃 SSE 连接生命周期内全局通知流不被提前关闭。
     _event_bus: Arc<RuntimeEventBus>,
+    /// 绑定到本 SSE 连接的后台租约，连接断开或流结束时自动释放。
+    _lease: Option<DaemonLeaseGuard>,
+    shutdown_token: Option<CancellationToken>,
     blob_store: Option<Arc<dyn SessionBlobStore>>,
     event_rx: broadcast::Receiver<Arc<Event>>,
     notification_rx: broadcast::Receiver<Arc<RuntimeNotification>>,
@@ -129,6 +136,17 @@ pub(in crate::http) async fn session_stream(
     Path(raw_session_id): Path<String>,
     Query(query): Query<StreamQuery>,
 ) -> Response {
+    let Ok(lease) = http_state
+        .daemon
+        .try_acquire_lease(DaemonClientKindDto::Web)
+    else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon_shutting_down",
+            "Daemon is shutting down",
+        );
+    };
+    let shutdown_token = http_state.app.runtime().shutdown_token().clone();
     tracing::info!(session_id = %raw_session_id, cursor = ?query.cursor, "SSE stream connected");
     let session_id = SessionId::from(raw_session_id);
 
@@ -217,6 +235,8 @@ pub(in crate::http) async fn session_stream(
     let live_stream = stream::unfold(
         LiveStreamState {
             _event_bus: event_bus,
+            _lease: Some(lease),
+            shutdown_token: Some(shutdown_token),
             blob_store: Some(blob_store),
             event_rx,
             notification_rx,
@@ -277,7 +297,14 @@ async fn recv_live_input(state: &mut LiveStreamState) -> Option<LiveInput> {
     // Conversation events and global notifications are intentionally separate
     // channels. We preserve ordering inside each channel, but do not promise a
     // total order across them.
+    let shutdown_fut = async {
+        match state.shutdown_token.as_ref() {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
+        () = shutdown_fut => None,
         event = state.event_rx.recv() => match event {
             Ok(event) => Some(LiveInput::Event(event)),
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -589,6 +616,8 @@ mod tests {
     ) -> LiveStreamState {
         LiveStreamState {
             _event_bus: Arc::new(RuntimeEventBus::new()),
+            _lease: None,
+            shutdown_token: None,
             blob_store: None,
             event_rx,
             notification_rx,

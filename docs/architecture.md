@@ -318,10 +318,12 @@ Mode 扩展已从内置逻辑迁移为完整插件：通过 `Registrar` 注册 `
 - **`astrcode-protocol`**：wire types（commands / events / framing / HTTP DTO）独立 crate
 - **外部协议入口（`astrcode-server`）**：提供 HTTP/SSE 与 WebSocket ACP（`GET /api/acp`，由 `astrcode server` 与桌面端 sidecar `astrcode-http-server` 共同暴露）以及独立 ACP stdio（`astrcode acp`）；ACP v1 支持会话全生命周期（`new`/`list`/`load`/`resume`/`close`/`delete`）、模式与模型配置（`set_mode`/`set_config_option`）、图片与内嵌资源输入、工具权限交互（`session/request_permission`）及流式增量更新（`ToolCall`/`Plan`/`UsageUpdate`/`AvailableCommandsUpdate`/`SessionInfoUpdate`/按客户端能力协商的 `Notice` 与 `CompactionUpdate`）
 
-### Desktop GUI (Tauri)
+### Desktop GUI (Tauri) 与共享后台服务（Daemon）
 
-- **Sidecar 模式**：嵌入 `astrcode-http-server` 作为 sidecar 进程
-- **通信方式**：HTTP API + SSE + WebSocket ACP（`/api/acp`，本地动态端口，发现文件 `~/.astrcode/run.json`），前端通过 `tauri-plugin-http` 绕过 webkit2gtk 网络栈
+- **共享后台服务与多前台订阅**：桌面端、Web 浏览器多标签页、外部 ACP 客户端、Eval 与 CLI 共用按数据目录作用域隔离的本地后台服务（OS 临时运行时目录下的 `daemon.lock` + `bootstrap.lock` + 原子 `endpoint.json`，不再写入 `~/.astrcode/run.json`）
+- **优先连接再启动 + 连接租约自动关闭**：客户端先探测 `daemon.lock` 与 `endpoint.json` 并尝试复用已有服务，仅无存活实例时经 `bootstrap.lock` 双检锁拉起 detached 后台 `astrcode-http-server --auto-shutdown`；每个前台客户端通过 WebSocket `/api/daemon/lease`（以及 SSE `/api/sessions/{id}/stream`、WebSocket `/api/acp`）持有连接级租约，最后一个客户端断开并越过空闲宽限期后服务端自动原子关机；显式 `astrcode server` / `astrcode daemon start` 则以 `Pinned` 模式常驻后台
+- **跨平台系统后台可见**：Tauri v2 启用系统托盘（Windows 系统托盘、macOS 菜单栏、Linux AppIndicator），关闭主窗口默认隐藏到托盘继续后台常驻，托盘菜单实时显示连接状态与退出/停服入口；CLI 提供 `astrcode daemon {status,start,stop,install,uninstall}` 管理用户级后台服务（Linux `systemd --user`、macOS `LaunchAgent`、Windows `HKCU\...\Run`）
+- **通信方式**：HTTP API + SSE + WebSocket（`/api/daemon/lease`、`/api/acp`，loopback `Host` 头校验防 DNS Rebinding），前端通过 `tauri-plugin-http` 绕过 webkit2gtk 网络栈
 - **技术栈**：Tauri v2 + React 19 + TypeScript + Tailwind CSS v4
 - **状态管理**：Zustand
 

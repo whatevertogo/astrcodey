@@ -1,28 +1,39 @@
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::Arc,
+    net::{SocketAddr, TcpStream},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use tauri::{Manager, State};
-use tauri_plugin_shell::{ShellExt, process::CommandChild};
+use astrcode_infra::daemon::{
+    DaemonEndpoint, DaemonLeaseHandle, DaemonMode, DaemonPaths, LiveEndpointProbe,
+    spawn_detached_command,
+};
+use serde::Deserialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_shell::ShellExt;
+
+use crate::tray::TrayController;
 
 const SIDECAR_NAME: &str = "astrcode-http-server";
-const SIDECAR_ADDR_ENV: &str = "ASTRCODE_HTTP_ADDR";
+const BOOTSTRAP_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const STARTUP_ATTEMPTS: usize = 200;
-const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
+const ATTACH_MAX_ATTEMPTS: usize = 3;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(700);
-const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// sidecar 进程的运行时状态：port 和 child 绑定在同一个锁内，
-/// 避免单独操作 port / child 时出现竞态。
-struct Inner {
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonStatusSnapshot {
+    addr: String,
+    mode: DaemonMode,
+    active_leases: usize,
+}
+
+struct ConnectionInner {
     port: i32,
-    pid: Option<u32>,
-    child: Option<CommandChild>,
+    addr: Option<String>,
+    lease: Option<DaemonLeaseHandle>,
 }
 
 #[derive(serde::Serialize)]
@@ -31,227 +42,313 @@ pub struct StartServerResponse {
     port: i32,
 }
 
-pub struct SidecarState {
-    startup: tokio::sync::Mutex<()>,
-    inner: std::sync::Mutex<Inner>,
+/// Manages this desktop client's attachment and connection-bound WebSocket lease to the shared
+/// AstrCode background daemon.
+pub struct DaemonConnectionState {
+    attach_lock: tokio::sync::Mutex<()>,
+    inner: Mutex<ConnectionInner>,
 }
 
-impl SidecarState {
+impl DaemonConnectionState {
     pub fn new() -> Self {
         Self {
-            startup: tokio::sync::Mutex::new(()),
-            inner: std::sync::Mutex::new(Inner {
+            attach_lock: tokio::sync::Mutex::new(()),
+            inner: Mutex::new(ConnectionInner {
                 port: 0,
-                pid: None,
-                child: None,
+                addr: None,
+                lease: None,
             }),
         }
     }
 
-    /// Takes `(port, pid, child)` and resets state when `expected_pid` is `None` or matches
-    /// `inner.pid`. Always drops the lock before callers terminate the process.
-    fn take_if_matching(
-        &self,
-        expected_pid: Option<u32>,
-    ) -> (i32, Option<u32>, Option<CommandChild>) {
-        let mut inner = lock_inner(self);
-        if let Some(expected) = expected_pid
-            && inner.pid != Some(expected)
+    /// Attaches to an already-running shared daemon for this runtime scope, or spawns one in
+    /// detached auto-shutdown mode if none is running. Holds a connection-bound WebSocket lease
+    /// for the lifetime of this desktop process.
+    pub async fn attach_or_spawn(&self, app: &AppHandle) -> Result<StartServerResponse, String> {
+        let _guard = self.attach_lock.lock().await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(800))
+            .build()
+            .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+
+        if let Some((port, addr)) = self.current_live_target()
+            && let Some(status) = fetch_daemon_status(&client, &addr).await
         {
-            return (0, None, None);
+            if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+                tray.set_connected(
+                    &status.addr,
+                    mode_label(status.mode),
+                    Some(status.active_leases),
+                );
+            }
+            tracing::info!("Reusing attached shared daemon on {addr}");
+            return Ok(StartServerResponse { port });
         }
-        let port = std::mem::replace(&mut inner.port, 0);
-        (port, inner.pid.take(), inner.child.take())
-    }
 
-    pub fn shutdown_blocking(&self) {
-        let (port, pid, child) = self.take_if_matching(None);
-        if port > 0 {
-            post_shutdown_blocking(port as u16);
+        self.release_lease();
+
+        let paths = DaemonPaths::for_current_process();
+        let client_id = format!("desktop-{}", std::process::id());
+
+        // Fast path: probe and attach directly without taking bootstrap.lock.
+        if let Some((endpoint, lease)) = try_probe_and_lease(app, &paths, &client_id).await {
+            return Ok(self.install_attached(app, &client, endpoint, lease).await);
         }
-        terminate_sidecar(child, pid);
+
+        // Slow path: serialize attach-or-spawn across concurrent clients using bootstrap.lock.
+        let mut last_error = String::from("Failed to attach or spawn AstrCode daemon");
+        for attempt in 0..ATTACH_MAX_ATTEMPTS {
+            let paths_for_lock = paths.clone();
+            let bootstrap_guard = tokio::task::spawn_blocking(move || {
+                paths_for_lock.acquire_bootstrap_lock(BOOTSTRAP_LOCK_TIMEOUT)
+            })
+            .await
+            .map_err(|e| format!("Bootstrap lock task failed: {e}"))?
+            .map_err(|e| format!("Failed to acquire daemon bootstrap lock: {e}"))?;
+
+            // Double-check after acquiring bootstrap.lock in case another client just started it.
+            if let Some((endpoint, lease)) = try_probe_and_lease(app, &paths, &client_id).await {
+                drop(bootstrap_guard);
+                return Ok(self.install_attached(app, &client, endpoint, lease).await);
+            }
+
+            spawn_detached_daemon(app, &paths)?;
+
+            let deadline = tokio::time::Instant::now() + STARTUP_READY_TIMEOUT;
+            let mut acquired = None;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(LiveEndpointProbe::Live(endpoint)) = paths.probe_live_endpoint() {
+                    match connect_desktop_lease(app, &endpoint, &client_id).await {
+                        Ok(lease) => {
+                            acquired = Some((endpoint, lease));
+                            break;
+                        },
+                        Err(err) => last_error = err,
+                    }
+                }
+                tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+            }
+
+            drop(bootstrap_guard);
+
+            if let Some((endpoint, lease)) = acquired {
+                return Ok(self.install_attached(app, &client, endpoint, lease).await);
+            }
+
+            tracing::warn!(
+                attempt = attempt + 1,
+                error = %last_error,
+                "daemon attach attempt did not complete; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+            tray.set_disconnected("后台服务: 启动失败");
+        }
+        Err(format!(
+            "Shared daemon did not become ready within {}s ({last_error})",
+            STARTUP_READY_TIMEOUT.as_secs()
+        ))
+    }
+
+    /// Cleanly drops this desktop app's WebSocket lease without force-killing the shared daemon.
+    pub fn release_lease(&self) {
+        let lease = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.port = 0;
+            inner.addr = None;
+            inner.lease.take()
+        };
+        drop(lease);
+    }
+
+    /// Explicitly requests the shared daemon to shut down and releases this client's lease.
+    pub fn shutdown_daemon_blocking(&self) {
+        let addr = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .addr
+            .clone();
+        self.release_lease();
+        if let Some(addr) = addr {
+            post_shutdown_blocking(&addr);
+        }
+    }
+
+    fn current_live_target(&self) -> Option<(i32, String)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = inner
+            .lease
+            .as_ref()
+            .is_some_and(DaemonLeaseHandle::is_alive);
+        if alive && inner.port > 0 {
+            inner.addr.clone().map(|addr| (inner.port, addr))
+        } else {
+            None
+        }
+    }
+
+    async fn install_attached(
+        &self,
+        app: &AppHandle,
+        client: &reqwest::Client,
+        endpoint: DaemonEndpoint,
+        lease: DaemonLeaseHandle,
+    ) -> StartServerResponse {
+        let port = i32::from(endpoint.port);
+        let addr = endpoint.addr.clone();
+        let lease_id = lease.lease_id().to_owned();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.port = port;
+            inner.addr = Some(addr.clone());
+            inner.lease = Some(lease);
+        }
+
+        if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+            if let Some(status) = fetch_daemon_status(client, &addr).await {
+                tray.set_connected(
+                    &status.addr,
+                    mode_label(status.mode),
+                    Some(status.active_leases),
+                );
+            } else {
+                tray.set_connected(&addr, mode_label(endpoint.mode), None);
+            }
+        }
+
+        tracing::info!(
+            addr = %endpoint.addr,
+            instance_id = %endpoint.instance_id,
+            %lease_id,
+            mode = ?endpoint.mode,
+            "attached to shared AstrCode daemon"
+        );
+        StartServerResponse { port }
     }
 }
 
-fn terminate_sidecar(child: Option<CommandChild>, pid: Option<u32>) {
-    if let Some(child) = child {
-        let _ = child.kill();
-    }
-    kill_process_tree(pid);
+async fn try_probe_and_lease(
+    app: &AppHandle,
+    paths: &DaemonPaths,
+    client_id: &str,
+) -> Option<(DaemonEndpoint, DaemonLeaseHandle)> {
+    let LiveEndpointProbe::Live(endpoint) = paths.probe_live_endpoint().ok()? else {
+        return None;
+    };
+    let lease = connect_desktop_lease(app, &endpoint, client_id)
+        .await
+        .ok()?;
+    Some((endpoint, lease))
 }
 
-fn lock_inner(state: &SidecarState) -> std::sync::MutexGuard<'_, Inner> {
-    state.inner.lock().unwrap_or_else(|e| e.into_inner())
+async fn connect_desktop_lease(
+    app: &AppHandle,
+    endpoint: &DaemonEndpoint,
+    client_id: &str,
+) -> Result<DaemonLeaseHandle, String> {
+    let app_handle = app.clone();
+    let instance_id = endpoint.instance_id.clone();
+    DaemonLeaseHandle::connect(
+        endpoint,
+        "desktop",
+        Some(client_id),
+        Some(Box::new(move || {
+            tracing::info!(%instance_id, "shared daemon lease WebSocket closed");
+            if let Some(tray) = app_handle.try_state::<Arc<TrayController>>() {
+                tray.set_disconnected("后台服务: 已断开");
+            }
+        })),
+    )
+    .await
 }
 
-async fn server_ready(client: &reqwest::Client, port: u16) -> bool {
-    client
-        .get(format!("http://127.0.0.1:{port}/api/sessions"))
+fn spawn_detached_daemon(app: &AppHandle, paths: &DaemonPaths) -> Result<(), String> {
+    let sidecar_cmd = app
+        .shell()
+        .sidecar(SIDECAR_NAME)
+        .map_err(|e| format!("Failed to resolve sidecar `{SIDECAR_NAME}`: {e}"))?
+        .args([
+            "--addr",
+            "127.0.0.1:0",
+            "--auto-shutdown",
+            "--runtime-dir",
+            &paths.root().to_string_lossy(),
+        ]);
+
+    let mut std_cmd: std::process::Command = sidecar_cmd.into();
+    let pid = spawn_detached_command(&mut std_cmd)
+        .map_err(|e| format!("Failed to spawn detached `{SIDECAR_NAME}` daemon: {e}"))?;
+    tracing::info!(
+        pid,
+        runtime_dir = %paths.root().display(),
+        "spawned detached AstrCode background daemon"
+    );
+    Ok(())
+}
+
+async fn fetch_daemon_status(client: &reqwest::Client, addr: &str) -> Option<DaemonStatusSnapshot> {
+    let response = client
+        .get(format!("http://{addr}/api/daemon/status"))
         .send()
         .await
-        .is_ok_and(|response| response.status().is_success())
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<DaemonStatusSnapshot>().await.ok()
 }
 
-fn post_shutdown_blocking(port: u16) {
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        SHUTDOWN_TIMEOUT,
-    ) else {
+fn mode_label(mode: DaemonMode) -> &'static str {
+    match mode {
+        DaemonMode::Pinned => "常驻",
+        DaemonMode::ManagedByLeases => "按需托管",
+    }
+}
+
+fn post_shutdown_blocking(addr: &str) {
+    let Ok(socket_addr) = addr.parse::<SocketAddr>() else {
+        return;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, SHUTDOWN_TIMEOUT) else {
         return;
     };
     let _ = stream.set_read_timeout(Some(SHUTDOWN_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SHUTDOWN_TIMEOUT));
     let request = format!(
-        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: \
-         0\r\nConnection: close\r\n\r\n"
+        "POST /api/shutdown HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: \
+         close\r\n\r\n"
     );
     let _ = stream.write_all(request.as_bytes());
     let mut buf = [0u8; 256];
     let _ = stream.read(&mut buf);
 }
 
-fn kill_process_tree(pid: Option<u32>) {
-    #[cfg(target_os = "windows")]
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = pid;
-}
-
 #[tauri::command]
 pub async fn start_server(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<SidecarState>>,
+    app: AppHandle,
+    state: State<'_, Arc<DaemonConnectionState>>,
 ) -> Result<StartServerResponse, String> {
-    let _startup_guard = state.startup.lock().await;
-    let client = reqwest::Client::builder()
-        .timeout(HEALTH_TIMEOUT)
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
-
-    let existing_port = lock_inner(&state).port;
-    if existing_port > 0 && server_ready(&client, existing_port as u16).await {
-        tracing::info!("Reusing ready server on port {existing_port}");
-        return Ok(StartServerResponse {
-            port: existing_port,
-        });
-    }
-    let (_, stale_pid, stale_child) = state.take_if_matching(None);
-    terminate_sidecar(stale_child, stale_pid);
-
-    let port = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|e| format!("No available port found: {e}"))?;
-    let addr = format!("127.0.0.1:{port}");
-    let sidecar_command = app
-        .shell()
-        .sidecar(SIDECAR_NAME)
-        .map_err(|e| format!("Failed to resolve sidecar `{SIDECAR_NAME}`: {e}"))?
-        .env(SIDECAR_ADDR_ENV, &addr);
-    let (mut rx, child) = sidecar_command
-        .spawn()
-        .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
-    let expected_pid = child.pid();
-    {
-        let mut inner = lock_inner(&state);
-        inner.port = port as i32;
-        inner.pid = Some(expected_pid);
-        inner.child = Some(child);
-    }
-
-    let sidecar_state = Arc::clone(&state);
-    tauri::async_runtime::spawn(async move {
-        use tauri_plugin_shell::process::CommandEvent;
-        while let Some(event) = rx.recv().await {
-            match event {
-                CommandEvent::Stdout(line) => {
-                    tracing::info!("[sidecar stdout] {}", String::from_utf8_lossy(&line));
-                },
-                CommandEvent::Stderr(line) => {
-                    tracing::info!("[sidecar stderr] {}", String::from_utf8_lossy(&line));
-                },
-                CommandEvent::Terminated(_) | CommandEvent::Error(_) => {
-                    match event {
-                        CommandEvent::Terminated(status) => {
-                            tracing::warn!("[sidecar] exited with status: {status:?}");
-                        },
-                        CommandEvent::Error(err) => {
-                            tracing::error!("[sidecar error] {err}");
-                        },
-                        _ => {},
-                    }
-                    let _ = sidecar_state.take_if_matching(Some(expected_pid));
-                    break;
-                },
-                _ => {},
-            }
-        }
-    });
-
-    for _ in 0..STARTUP_ATTEMPTS {
-        tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
-        let still_current = {
-            let inner = lock_inner(&state);
-            inner.pid == Some(expected_pid) && inner.port == port as i32
-        };
-        if !still_current {
-            return Err("Server startup was superseded by another request".to_string());
-        }
-        if server_ready(&client, port).await {
-            tracing::info!("Server ready on port {port}");
-            return Ok(StartServerResponse { port: port as i32 });
-        }
-    }
-
-    let (_, pid, child) = state.take_if_matching(Some(expected_pid));
-    terminate_sidecar(child, pid.or(Some(expected_pid)));
-
-    Err("Server did not become ready within 10s".to_string())
+    state.attach_or_spawn(&app).await
 }
 
 #[tauri::command]
-pub async fn stop_server(state: State<'_, Arc<SidecarState>>) -> Result<(), String> {
-    let (port, target_pid) = {
-        let inner = lock_inner(&state);
-        (inner.port, inner.pid)
-    };
-    // Try graceful shutdown via HTTP first
-    if port > 0 {
-        let client = reqwest::Client::builder()
-            .timeout(STOP_WAIT_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let _ = client
-            .post(format!("http://127.0.0.1:{port}/api/shutdown"))
-            .send()
-            .await;
-        if let Some(expected_pid) = target_pid {
-            let deadline = tokio::time::Instant::now() + STOP_WAIT_TIMEOUT;
-            while tokio::time::Instant::now() < deadline {
-                if lock_inner(&state).pid != Some(expected_pid) {
-                    break;
-                }
-                tokio::time::sleep(STOP_POLL_INTERVAL).await;
-            }
-        }
-    }
-
-    // Force kill if the targeted instance is still running
-    if let Some(expected_pid) = target_pid {
-        let (_, pid, child) = state.take_if_matching(Some(expected_pid));
-        terminate_sidecar(child, pid);
+pub async fn stop_server(
+    app: AppHandle,
+    state: State<'_, Arc<DaemonConnectionState>>,
+) -> Result<(), String> {
+    state.shutdown_daemon_blocking();
+    if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+        tray.set_disconnected("后台服务: 已停止");
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn select_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn select_directory(app: AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |path| {
@@ -278,9 +375,15 @@ pub fn maximize_window(window: tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 pub fn close_window(
     window: tauri::WebviewWindow,
-    state: State<'_, Arc<SidecarState>>,
+    tray: State<'_, Arc<TrayController>>,
+    daemon: State<'_, Arc<DaemonConnectionState>>,
 ) -> Result<(), String> {
-    state.shutdown_blocking();
-    window.app_handle().exit(0);
+    if tray.is_available() {
+        window.hide().map_err(|e| e.to_string())?;
+    } else {
+        tray.mark_quitting();
+        daemon.release_lease();
+        window.app_handle().exit(0);
+    }
     Ok(())
 }

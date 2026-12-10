@@ -1,12 +1,12 @@
-//! 服务器组装：路由注册、TCP 启动、`run.json` 写入。
+//! 服务器组装：路由注册、TCP 启动、共享 daemon 锁与 `endpoint.json` 发布。
 
-use std::{path::Path, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
-use astrcode_protocol::http::RunInfoDto;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
     http::{Method, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::{any, delete, get, post, put},
 };
@@ -19,8 +19,13 @@ use super::{
         ConversationTimelineReader, EventLogConversationTimeline,
         sqlite::SqliteConversationTimeline,
     },
+    daemon::{
+        DaemonCoordinator, DaemonLifecycleMode, DaemonServerOptions, enforce_loopback_host,
+        run_idle_watcher,
+    },
     routes::{
-        acp, config, event_consumers, extensions, filesystem, models, sessions, ui_kit, workspace,
+        acp, config, daemon as daemon_routes, event_consumers, extensions, filesystem, models,
+        sessions, ui_kit, workspace,
     },
     stream,
 };
@@ -38,11 +43,18 @@ pub enum HttpServerError {
     /// I/O error during server operation.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// Another daemon instance already holds `daemon.lock` for this runtime scope.
+    #[error("another AstrCode daemon is already running for runtime scope {}", runtime_dir.display())]
+    AlreadyRunning { runtime_dir: PathBuf },
 }
 
-/// Build an axum router for the HTTP/SSE API.
+/// Build an axum router for the HTTP/SSE API with a default pinned daemon coordinator.
 pub fn router(server_app: Arc<ServerApp>) -> Router {
-    router_parts(server_app)
+    router_with_daemon(
+        server_app,
+        Arc::new(DaemonCoordinator::new(DaemonLifecycleMode::Pinned)),
+        false,
+    )
 }
 
 fn build_conversation_timeline(
@@ -68,12 +80,19 @@ fn build_conversation_timeline(
     }
 }
 
-fn router_parts(server_app: Arc<ServerApp>) -> Router {
+/// Build an axum router wired to an explicit [`DaemonCoordinator`] and optional loopback `Host`
+/// validation (blocking DNS rebinding).
+pub fn router_with_daemon(
+    server_app: Arc<ServerApp>,
+    daemon: Arc<DaemonCoordinator>,
+    enforce_loopback_host_header: bool,
+) -> Router {
     let conversation_timeline =
         build_conversation_timeline(Arc::clone(server_app.runtime().event_store()));
     let allowed_origins = collect_allowed_origins();
     let state = HttpState {
         app: server_app,
+        daemon,
         conversation_timeline,
         allowed_origins: Arc::from(allowed_origins.clone()),
     };
@@ -232,6 +251,11 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
             get(ui_kit::serve_bridge_js),
         )
         .route("/api/acp", get(acp::upgrade_acp_websocket))
+        .route("/api/daemon/status", get(daemon_routes::daemon_status))
+        .route(
+            "/api/daemon/lease",
+            get(daemon_routes::upgrade_daemon_lease_websocket),
+        )
         .route("/api/models/current", get(models::get_current_model))
         .route("/api/models", get(models::list_models))
         .route("/api/models/test", post(models::test_model))
@@ -242,149 +266,195 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .layer(DefaultBodyLimit::max(
             astrcode_extension_sdk::extension::MAX_EXTENSION_HTTP_BODY_BYTES,
         ));
-    Router::new()
+    let router = Router::new()
         .merge(management_api)
         .merge(public_extension_http)
         .layer(cors)
-        .with_state(state)
+        .with_state(state);
+    if enforce_loopback_host_header {
+        router.layer(middleware::from_fn(enforce_loopback_host))
+    } else {
+        router
+    }
 }
 
-/// Convenience wrapper: build router and run until graceful shutdown.
+/// Run the HTTP/SSE/WS daemon with explicit lifecycle and runtime discovery options.
 pub async fn run_http_server(
     server_app: Arc<ServerApp>,
-    addr: std::net::SocketAddr,
+    options: DaemonServerOptions,
 ) -> Result<(), HttpServerError> {
-    if !addr.ip().is_loopback() {
+    let advertised_paths = options
+        .advertise_endpoint
+        .then(|| astrcode_infra::daemon::DaemonPaths::resolve(options.runtime_dir.clone()));
+    let daemon_lock = match advertised_paths.as_ref() {
+        Some(paths) => {
+            let paths_clone = paths.clone();
+            let acquired =
+                tokio::task::spawn_blocking(move || paths_clone.try_acquire_daemon_lock())
+                    .await
+                    .map_err(std::io::Error::other)??;
+            let Some(guard) = acquired else {
+                return Err(HttpServerError::AlreadyRunning {
+                    runtime_dir: paths.root().to_path_buf(),
+                });
+            };
+            Some(guard)
+        },
+        None => None,
+    };
+
+    if !options.addr.ip().is_loopback() {
         tracing::warn!(
-            %addr,
+            addr = %options.addr,
             "HTTP server has no authentication and is binding to a non-loopback address"
         );
     }
+
     server_app.initialize().await;
     let shutdown_token = server_app.runtime().shutdown_token().clone();
-    let app = router(Arc::clone(&server_app));
+    let daemon = Arc::new(DaemonCoordinator::new(options.lifecycle));
 
-    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
-        tracing::error!("failed to bind HTTP server at {addr}: {error}");
-        HttpServerError::Io(error)
-    })?;
+    let listener = tokio::net::TcpListener::bind(options.addr)
+        .await
+        .map_err(|error| {
+            tracing::error!("failed to bind HTTP server at {}: {error}", options.addr);
+            HttpServerError::Io(error)
+        })?;
     let local_addr = listener.local_addr()?;
-    let local_port = local_addr.port();
-    write_run_info(local_port);
-    tracing::info!("HTTP server ready at http://{local_addr}");
+    daemon.set_bound_addr(local_addr);
+
+    let app = router_with_daemon(
+        Arc::clone(&server_app),
+        Arc::clone(&daemon),
+        options.addr.ip().is_loopback(),
+    );
+
+    if let Some(paths) = advertised_paths.as_ref() {
+        let endpoint = daemon.endpoint(local_addr);
+        let paths_clone = paths.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || paths_clone.write_endpoint(&endpoint))
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|res| res)
+        {
+            tracing::warn!(
+                path = %paths.endpoint_path().display(),
+                %error,
+                "failed to publish daemon endpoint.json"
+            );
+        }
+    }
+
+    let idle_watcher = match options.lifecycle {
+        DaemonLifecycleMode::Pinned => None,
+        DaemonLifecycleMode::ManagedByLeases {
+            startup_grace,
+            idle_grace,
+        } => Some(tokio::spawn(run_idle_watcher(
+            Arc::clone(&daemon),
+            Arc::clone(&server_app),
+            advertised_paths.clone(),
+            startup_grace,
+            idle_grace,
+        ))),
+    };
+
+    tracing::info!(
+        addr = %local_addr,
+        instance_id = daemon.instance_id(),
+        mode = ?options.lifecycle,
+        "HTTP daemon ready at http://{local_addr}"
+    );
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_token.cancelled().await;
             tracing::info!("graceful shutdown triggered");
         })
         .await;
+
+    if let Some(watcher) = idle_watcher {
+        watcher.abort();
+        let _ = watcher.await;
+    }
+
+    daemon.force_begin_drain();
     server_app.shutdown().await;
-    remove_run_info_if_current(local_port);
+
+    if let Some(paths) = advertised_paths.as_ref()
+        && let Err(error) = paths.remove_endpoint_if_matching(daemon.instance_id())
+    {
+        tracing::warn!(
+            path = %paths.endpoint_path().display(),
+            %error,
+            "failed to remove daemon endpoint.json during shutdown"
+        );
+    }
+
+    // Lock release ordering invariant: release `daemon.lock` before releasing any idle-drain
+    // `bootstrap.lock` so a waiting client immediately sees a free `daemon.lock`.
+    drop(daemon_lock);
+    drop(daemon.take_drain_bootstrap_lock());
+
     result?;
     Ok(())
 }
 
-/// 将运行时端口写入 `~/.astrcode/run.json`，供前端 dev server 发现后端地址。
-fn write_run_info(port: u16) {
-    let dir = astrcode_core::config::defaults::astrcode_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(path = %dir.display(), error = %e, "failed to create astrcode dir for run.json");
-        return;
-    }
-    let path = dir.join("run.json");
-    write_run_info_at(&path, port);
-}
+/// Spawns a background task that triggers graceful [`ServerApp`] shutdown on `SIGINT` / `SIGTERM`.
+pub fn spawn_shutdown_signal_listener(server_app: Arc<ServerApp>) {
+    tokio::spawn(async move {
+        let shutdown_token = server_app.runtime().shutdown_token().clone();
+        #[cfg(unix)]
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => Some(signal),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to install SIGTERM listener");
+                    None
+                },
+            };
 
-fn write_run_info_at(path: &Path, port: u16) {
-    let run_info = RunInfoDto { port };
-    let Ok(content) = serde_json::to_string(&run_info) else {
-        tracing::error!("failed to serialize run.json");
-        return;
-    };
-    if let Err(e) = astrcode_core::hostpaths::write_file_atomic_bytes_with_mode(
-        path,
-        content.as_bytes(),
-        Some(0o600),
-    ) {
-        tracing::warn!(path = %path.display(), error = %e, "failed to write run.json");
-    }
+        #[cfg(unix)]
+        tokio::select! {
+            () = shutdown_token.cancelled() => return,
+            res = tokio::signal::ctrl_c() => {
+                if let Err(error) = res {
+                    tracing::warn!(%error, "ctrl_c listener failed");
+                    return;
+                }
+                tracing::info!("received SIGINT; requesting graceful daemon shutdown");
+            },
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(signal) => {
+                        signal.recv().await;
+                    },
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                tracing::info!("received SIGTERM; requesting graceful daemon shutdown");
+            }
+        }
+
+        #[cfg(not(unix))]
+        tokio::select! {
+            () = shutdown_token.cancelled() => return,
+            res = tokio::signal::ctrl_c() => {
+                if let Err(error) = res {
+                    tracing::warn!(%error, "ctrl_c listener failed");
+                    return;
+                }
+                tracing::info!("received Ctrl+C; requesting graceful daemon shutdown");
+            },
+        }
+
+        server_app.request_shutdown();
+    });
 }
 
 async fn shutdown(State(state): State<HttpState>) -> Response {
     tracing::info!("shutdown requested via HTTP");
+    state.daemon.force_begin_drain();
     state.app.request_shutdown();
     StatusCode::NO_CONTENT.into_response()
-}
-
-/// 退出时清理 `run.json`。
-fn remove_run_info_if_current(port: u16) {
-    let path = astrcode_core::config::defaults::astrcode_dir().join("run.json");
-    remove_run_info_if_current_at(&path, port);
-}
-
-fn remove_run_info_if_current_at(path: &Path, port: u16) {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(run_info) = serde_json::from_str::<RunInfoDto>(&content) else {
-        return;
-    };
-    if run_info.port == port {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use astrcode_protocol::http::RunInfoDto;
-
-    use super::{remove_run_info_if_current_at, write_run_info_at};
-
-    #[test]
-    fn run_info_is_replaced_completely_and_removed_only_by_current_server() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("run.json");
-        fs::write(&path, vec![b'x'; 4096]).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-
-        write_run_info_at(&path, 2222);
-        let content = fs::read_to_string(&path).unwrap();
-        let run_info: RunInfoDto = serde_json::from_str(&content).unwrap();
-        assert_eq!(run_info.port, 2222);
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-
-        let blocked_path = root.path().join("occupied");
-        fs::create_dir(&blocked_path).unwrap();
-        fs::write(blocked_path.join("old"), "old").unwrap();
-        assert!(
-            astrcode_core::hostpaths::write_file_atomic_bytes_with_mode(
-                &blocked_path,
-                b"new",
-                Some(0o600)
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read_to_string(blocked_path.join("old")).unwrap(), "old");
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
-
-        remove_run_info_if_current_at(&path, 1111);
-        assert!(path.exists());
-
-        remove_run_info_if_current_at(&path, 2222);
-        assert!(!path.exists());
-    }
 }

@@ -7,12 +7,14 @@ mod commands;
 mod instance;
 #[cfg(target_os = "macos")]
 mod startup;
+mod tray;
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use instance::{InstanceBootstrap, InstanceCoordinator};
 use tauri::Manager;
+use tray::TrayController;
 
 fn main() {
     if let Err(e) = run() {
@@ -50,14 +52,6 @@ fn wait_for_dev_server() {
     }
 }
 
-/// 同步终止 sidecar 进程：先 child.kill()，再按 PID 杀进程树兜底。
-fn shutdown_sidecar(app_handle: &tauri::AppHandle) {
-    let Some(state) = app_handle.try_state::<std::sync::Arc<commands::SidecarState>>() else {
-        return;
-    };
-    state.shutdown_blocking();
-}
-
 fn run() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     startup::normalize_tmp_launch()?;
@@ -71,14 +65,30 @@ fn run() -> anyhow::Result<()> {
 
     let coord_setup = Arc::clone(&coordinator);
     let coord_run = Arc::clone(&coordinator);
+    let tray_controller = Arc::new(TrayController::new());
+    let tray_setup = Arc::clone(&tray_controller);
+    let tray_window = Arc::clone(&tray_controller);
+    let tray_run = Arc::clone(&tray_controller);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
-        .manage(std::sync::Arc::new(commands::SidecarState::new()))
+        .manage(Arc::new(commands::DaemonConnectionState::new()))
+        .manage(tray_controller)
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && tray_window.is_available()
+                && !tray_window.is_quitting()
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
             coord_setup.attach_app_handle(app.handle().clone());
+            tray_setup.setup(app.handle());
 
             #[cfg(debug_assertions)]
             {
@@ -120,12 +130,28 @@ fn run() -> anyhow::Result<()> {
         .build(tauri::generate_context!())
         .context("error building tauri application")?
         .run(move |app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { .. } => {
-                coord_run.shutdown();
-                shutdown_sidecar(app_handle);
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                tray::show_main_window(app_handle);
+            },
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if tray_run.is_available() && !tray_run.is_quitting() {
+                    api.prevent_exit();
+                } else {
+                    coord_run.shutdown();
+                    if let Some(state) =
+                        app_handle.try_state::<Arc<commands::DaemonConnectionState>>()
+                    {
+                        state.release_lease();
+                    }
+                }
             },
             tauri::RunEvent::Exit => {
-                shutdown_sidecar(app_handle);
+                coord_run.shutdown();
+                if let Some(state) = app_handle.try_state::<Arc<commands::DaemonConnectionState>>()
+                {
+                    state.release_lease();
+                }
             },
             _ => {},
         });

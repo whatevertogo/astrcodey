@@ -12,7 +12,7 @@ name = "astrcode-eval"
 path = "src/main.rs"
 
 [dependencies]
-astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
+astrcode-infra = { path = "../astrcode-infra", features = ["log", "daemon-client"] }
 astrcode-core = { path = "../astrcode-core" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-context = { path = "../astrcode-context" }

@@ -59,7 +59,7 @@ struct EvalCli {
     /// 保留临时工作目录
     #[arg(long)]
     keep_workdir: bool,
-    /// 已运行 server 的 Astrcode 数据目录（用于定位 run.json）
+    /// 已运行 server 的 Astrcode 数据目录（用于定位对应作用域的 daemon endpoint.json）
     #[arg(
         long,
         conflicts_with = "server_addr",

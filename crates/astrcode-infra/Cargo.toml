@@ -9,6 +9,8 @@ description = "Process-level directory primitives and optional logging initializ
 
 [features]
 default = []
+daemon = ["dep:serde", "dep:serde_json"]
+daemon-client = ["daemon", "dep:futures-util", "dep:tokio", "dep:tokio-tungstenite"]
 log = [
     "dep:jiff",
     "dep:tracing",
@@ -18,13 +20,22 @@ log = [
 
 [dependencies]
 dirs = { workspace = true }
+futures-util = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"], optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

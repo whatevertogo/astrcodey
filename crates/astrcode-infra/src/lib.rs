@@ -3,13 +3,19 @@
 //! Keeps directory discovery (`paths`) free of domain dependencies while providing
 //! optional process logging initialization (`log`) behind the `log` Cargo feature.
 
+#[cfg(feature = "daemon")]
+pub mod daemon;
+pub mod fs;
 #[cfg(feature = "log")]
 pub mod log;
 pub mod paths;
 
 #[cfg(target_os = "macos")]
 pub use paths::trusted_tmp_launch_path;
-pub use paths::{astrcode_dir, extension_data_dir, user_home_dir};
+pub use paths::{
+    astrcode_dir, daemon_runtime_dir, daemon_runtime_dir_for, daemon_scope_id, extension_data_dir,
+    user_home_dir,
+};
 
 /// Encode raw bytes as a lowercase hexadecimal string without intermediate formatting allocations.
 pub fn encode_lower_hex(bytes: &[u8]) -> String {

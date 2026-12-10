@@ -16,12 +16,69 @@ use crate::wire::{
     ToolOutputStreamDto, impl_wire_values,
 };
 
-/// 本机运行中 server 的发现文件（`run.json`）。
+/// 共享后台服务生命周期模式。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DaemonModeDto {
+    Pinned,
+    ManagedByLeases,
+}
+
+/// 连接到共享后台服务的前台客户端分类。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum DaemonClientKindDto {
+    Desktop,
+    Web,
+    Cli,
+    Eval,
+    Acp,
+    Other,
+}
+
+/// 按客户端分类统计的活跃租约计数。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct RunInfoDto {
+pub struct DaemonClientCountDto {
+    pub kind: DaemonClientKindDto,
+    pub count: usize,
+}
+
+/// 共享后台服务实时状态（`GET /api/daemon/status`）。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusResponseDto {
+    pub instance_id: String,
+    pub pid: u32,
+    pub addr: String,
     pub port: u16,
+    pub protocol_version: u32,
+    pub app_version: String,
+    pub mode: DaemonModeDto,
+    pub active_leases: usize,
+    pub client_counts: Vec<DaemonClientCountDto>,
+    pub draining: bool,
+    pub started_at: String,
+}
+
+/// `GET /api/daemon/lease` WebSocket 控制帧。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum DaemonLeaseEventDto {
+    LeaseGranted {
+        instance_id: String,
+        lease_id: String,
+        protocol_version: u32,
+    },
 }
 
 /// 新建会话请求。

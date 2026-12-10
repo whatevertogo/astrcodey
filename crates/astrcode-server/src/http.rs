@@ -17,17 +17,25 @@ use crate::{HandlerError, SessionManagerError, bootstrap::ServerApp};
 
 mod auth;
 mod conversation_timeline;
+pub mod daemon;
 mod projection;
 mod routes;
 mod server;
 mod stream;
 
-pub use server::{HttpServerError, router, run_http_server};
+pub use daemon::{
+    DEFAULT_DAEMON_IDLE_GRACE, DEFAULT_DAEMON_STARTUP_GRACE, DaemonCoordinator,
+    DaemonLifecycleMode, DaemonServerOptions,
+};
+pub use server::{
+    HttpServerError, router, router_with_daemon, run_http_server, spawn_shutdown_signal_listener,
+};
 
 /// HTTP router shared state.
 #[derive(Clone)]
 pub(crate) struct HttpState {
     pub(crate) app: Arc<ServerApp>,
+    pub(in crate::http) daemon: Arc<DaemonCoordinator>,
     pub(in crate::http) conversation_timeline:
         Arc<dyn conversation_timeline::ConversationTimelineReader>,
     pub(in crate::http) allowed_origins: Arc<[HeaderValue]>,

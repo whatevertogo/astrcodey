@@ -69,6 +69,10 @@ export function setServerPort(port: number): void {
   baseUrl = `http://127.0.0.1:${port}`
 }
 
+export function getBaseUrl(): string {
+  return baseUrl
+}
+
 export function initBaseUrl(): void {
   const origin = getHostBridge().getServerOrigin()
   if (origin) {

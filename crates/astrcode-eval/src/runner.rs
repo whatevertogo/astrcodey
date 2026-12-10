@@ -10,6 +10,7 @@ use std::{
 };
 
 use astrcode_core::types::SessionId;
+use astrcode_infra::daemon::{DaemonEndpoint, DaemonLeaseHandle, DaemonPaths, LiveEndpointProbe};
 use astrcode_storage::session_repo::replay_session_events_read_only;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::sync::Semaphore;
@@ -31,6 +32,7 @@ pub struct EvalRunner {
     config: EvalConfig,
     server_addr: Option<String>,
     resumed_results: Vec<EvalResult>,
+    _daemon_lease: Option<DaemonLeaseHandle>,
 }
 
 impl EvalRunner {
@@ -58,14 +60,19 @@ impl EvalRunner {
                 config: config.clone(),
                 server_addr: None,
                 resumed_results,
+                _daemon_lease: None,
             });
         }
 
-        let server_addr = match &config.server_addr {
-            Some(addr) => addr.clone(),
+        let (server_addr, daemon_lease) = match &config.server_addr {
+            Some(addr) => (addr.clone(), None),
             None => {
-                let run_info = read_run_info(config.storage_root.as_deref())?;
-                format!("http://127.0.0.1:{}", run_info.port)
+                let endpoint = resolve_live_daemon_endpoint(config.storage_root.as_deref())?;
+                let client_id = format!("eval-{}", std::process::id());
+                let lease = DaemonLeaseHandle::connect(&endpoint, "eval", Some(&client_id), None)
+                    .await
+                    .map_err(EvalError::Server)?;
+                (endpoint.http_base_url(), Some(lease))
             },
         };
 
@@ -81,6 +88,7 @@ impl EvalRunner {
             config: config.clone(),
             server_addr: Some(server_addr),
             resumed_results,
+            _daemon_lease: daemon_lease,
         })
     }
 
@@ -210,7 +218,9 @@ impl EvalRunner {
 fn validate_connection_options(config: &EvalConfig) -> Result<(), EvalError> {
     if config.storage_root.is_some() && config.server_addr.is_some() {
         return Err(EvalError::Setup(
-            "storage_root cannot be combined with server_addr; it only locates run.json".into(),
+            "storage_root cannot be combined with server_addr; it only locates the scoped daemon \
+             endpoint"
+                .into(),
         ));
     }
     if config.storage_root.is_some() && config.swe_bench_instance.is_some() {
@@ -555,17 +565,35 @@ pub(crate) async fn collect_case_metrics_from_root(
     }
 }
 
-/// 从显式或进程默认的 Astrcode 数据目录读取 server 连接信息。
-fn read_run_info(
+/// 从显式数据目录或默认作用域的 OS daemon 运行时目录发现存活的共享 daemon。
+fn resolve_live_daemon_endpoint(
     storage_root: Option<&std::path::Path>,
-) -> Result<astrcode_protocol::http::RunInfoDto, EvalError> {
-    let path = storage_root
-        .map(|root| root.join("run.json"))
-        .unwrap_or_else(|| astrcode_core::config::defaults::astrcode_dir().join("run.json"));
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| EvalError::Server(format!("cannot read {}: {e}", path.display())))?;
-    serde_json::from_str(&content)
-        .map_err(|e| EvalError::Server(format!("invalid {}: {e}", path.display())))
+) -> Result<DaemonEndpoint, EvalError> {
+    let paths = match storage_root {
+        Some(root) => DaemonPaths::for_data_dir(root),
+        None => DaemonPaths::for_current_process(),
+    };
+    match paths.probe_live_endpoint().map_err(|e| {
+        EvalError::Server(format!(
+            "cannot probe daemon at {}: {e}",
+            paths.root().display()
+        ))
+    })? {
+        LiveEndpointProbe::Live(endpoint) => Ok(endpoint),
+        LiveEndpointProbe::StartingOrStopping => Err(EvalError::Server(format!(
+            "AstrCode daemon in {} is starting or shutting down; retry shortly or pass \
+             --server-addr",
+            paths.root().display()
+        ))),
+        LiveEndpointProbe::NotRunning | LiveEndpointProbe::StaleCleaned => {
+            Err(EvalError::Server(format!(
+                "no live AstrCode daemon found in {} (start one with `astrcode daemon start` or \
+                 pass --server-addr)",
+                paths.root().display()
+            )))
+        },
+        LiveEndpointProbe::InvalidEndpoint(reason) => Err(EvalError::Server(reason)),
+    }
 }
 
 #[cfg(test)]
@@ -574,16 +602,34 @@ mod tests {
     use crate::{case::Setup, report::SweBenchPrediction};
 
     #[test]
-    fn storage_root_locates_run_info_and_rejects_ignored_combinations() {
+    fn storage_root_locates_live_daemon_endpoint_and_rejects_stale_or_ignored_combinations() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(
-            directory.path().join("run.json"),
-            r#"{"port":4312,"schemaVersion":2}"#,
-        )
-        .unwrap();
+        let paths = DaemonPaths::for_data_dir(directory.path());
+        let endpoint = DaemonEndpoint {
+            schema_version: astrcode_infra::daemon::DAEMON_SCHEMA_VERSION,
+            instance_id: "eval-test-daemon".into(),
+            pid: std::process::id(),
+            addr: "127.0.0.1:4312".into(),
+            port: 4312,
+            protocol_version: astrcode_infra::daemon::DAEMON_PROTOCOL_VERSION,
+            app_version: "0.4.1".into(),
+            mode: astrcode_infra::daemon::DaemonMode::Pinned,
+            started_at: "2026-12-10T10:00:00Z".into(),
+        };
 
-        let run_info = read_run_info(Some(directory.path())).unwrap();
-        assert_eq!(run_info.port, 4312);
+        // Without daemon.lock held, stale endpoint.json must be rejected and cleaned.
+        paths.write_endpoint(&endpoint).unwrap();
+        assert!(resolve_live_daemon_endpoint(Some(directory.path())).is_err());
+        assert!(!paths.endpoint_path().exists());
+
+        // With daemon.lock held, endpoint resolves cleanly.
+        let lock = paths.try_acquire_daemon_lock().unwrap().unwrap();
+        paths.write_endpoint(&endpoint).unwrap();
+        let resolved = resolve_live_daemon_endpoint(Some(directory.path())).unwrap();
+        assert_eq!(resolved.port, 4312);
+        assert_eq!(resolved.instance_id, "eval-test-daemon");
+        drop(lock);
+        let _ = paths.remove_endpoint_if_matching("eval-test-daemon");
 
         let mut config = EvalConfig {
             storage_root: Some(directory.path().to_path_buf()),
@@ -674,6 +720,7 @@ mod tests {
             config: EvalConfig::default(),
             server_addr: None,
             resumed_results: vec![result.clone()],
+            _daemon_lease: None,
         };
 
         let report = runner.run_all(vec![case.clone()]).await.unwrap();
@@ -684,6 +731,7 @@ mod tests {
             config: EvalConfig::default(),
             server_addr: None,
             resumed_results: vec![result.clone(), result],
+            _daemon_lease: None,
         };
         let duplicate_error = duplicate_runner
             .run_all(vec![case.clone()])
@@ -701,6 +749,7 @@ mod tests {
                 String::new(),
                 0,
             )],
+            _daemon_lease: None,
         };
         let unknown_error = unknown_runner.run_all(vec![case]).await.unwrap_err();
         assert!(unknown_error.to_string().contains("not present"));

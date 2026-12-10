@@ -26,8 +26,8 @@ astrcode-session = { path = "../astrcode-session" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
 astrcode-bundled-extensions = { path = "../astrcode-bundled-extensions" }
-astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
-tokio = { workspace = true, features = ["sync", "time", "fs", "net", "rt-multi-thread", "macros", "process", "io-util"] }
+astrcode-infra = { path = "../astrcode-infra", features = ["log", "daemon"] }
+tokio = { workspace = true, features = ["sync", "time", "fs", "net", "rt-multi-thread", "macros", "process", "io-util", "signal"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 async-trait = { workspace = true }
@@ -36,6 +36,7 @@ tracing = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
 base64 = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
+jiff = { workspace = true }
 parking_lot = { workspace = true }
 rusqlite = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
@@ -45,6 +46,10 @@ agent-client-protocol = { workspace = true }
 
 [[test]]
 name = "http_routes"
+required-features = ["testing"]
+
+[[test]]
+name = "daemon_lifecycle"
 required-features = ["testing"]
 
 [dev-dependencies]

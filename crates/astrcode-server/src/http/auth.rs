@@ -1,6 +1,11 @@
-//! CORS 来源收集。HTTP 鉴权已停用，token 管道已移除。
+//! CORS 来源收集与 WebSocket Origin 校验。HTTP 鉴权已停用，token 管道已移除。
 
-use axum::http::HeaderValue;
+use axum::{
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::Response,
+};
+
+use super::{HttpState, error_response};
 
 pub(super) fn collect_allowed_origins() -> Vec<HeaderValue> {
     let mut origins = vec![
@@ -23,4 +28,21 @@ pub(super) fn collect_allowed_origins() -> Vec<HeaderValue> {
         }
     }
     origins
+}
+
+/// Browsers skip CORS preflight before WebSocket upgrades. Enforce the same Origin allowlist as
+/// `CorsLayer` while allowing native clients that omit `Origin`.
+pub(super) fn reject_disallowed_ws_origin(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let origin = headers.get(header::ORIGIN)?;
+    if state.allowed_origins.contains(origin) {
+        return None;
+    }
+    Some(error_response(
+        StatusCode::FORBIDDEN,
+        "origin_not_allowed",
+        "WebSocket origin is not allowed",
+    ))
 }

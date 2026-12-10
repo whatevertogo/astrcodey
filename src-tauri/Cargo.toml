@@ -7,8 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-astrcode-infra = { path = "../crates/astrcode-infra", features = ["log"] }
-tauri = { workspace = true }
+astrcode-infra = { path = "../crates/astrcode-infra", features = ["log", "daemon-client"] }
+tauri = { workspace = true, features = ["tray-icon", "image-png"] }
 tauri-plugin-shell = { workspace = true }
 tauri-plugin-dialog = { workspace = true }
 tauri-plugin-http = { workspace = true }

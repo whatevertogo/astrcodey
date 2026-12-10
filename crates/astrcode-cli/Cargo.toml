@@ -17,8 +17,10 @@ astrcode-server = { path = "../astrcode-server" }
 astrcode-runtime = { path = "../astrcode-runtime" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-core = { path = "../astrcode-core" }
-astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
-tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
+astrcode-protocol = { path = "../astrcode-protocol" }
+astrcode-infra = { path = "../astrcode-infra", features = ["log", "daemon"] }
+tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros", "net", "io-util"] }
+reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true }
 clap = { workspace = true }
 ratatui = { workspace = true }
@@ -30,6 +32,9 @@ thiserror = { workspace = true }
 arboard = { workspace = true }
 image = { workspace = true }
 base64 = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }

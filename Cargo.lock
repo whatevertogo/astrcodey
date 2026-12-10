@@ -257,6 +257,7 @@ dependencies = [
  "arboard",
  "astrcode-core",
  "astrcode-infra",
+ "astrcode-protocol",
  "astrcode-runtime",
  "astrcode-server",
  "astrcode-session-projection",
@@ -265,7 +266,9 @@ dependencies = [
  "crossterm",
  "futures-util",
  "image",
+ "libc",
  "ratatui",
+ "reqwest 0.12.28",
  "serde_json",
  "thiserror 2.0.19",
  "tokio",
@@ -301,7 +304,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -569,12 +571,19 @@ name = "astrcode-infra"
 version = "0.4.1"
 dependencies = [
  "dirs",
+ "futures-util",
  "jiff",
  "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -654,6 +663,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "image",
+ "jiff",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -5804,6 +5814,7 @@ dependencies = [
  "gtk",
  "heck 0.5.0",
  "http",
+ "image",
  "jni",
  "libc",
  "log",

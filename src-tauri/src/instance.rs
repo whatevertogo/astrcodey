@@ -15,11 +15,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 fn instance_lock_path() -> std::path::PathBuf {
-    astrcode_infra::astrcode_dir().join("desktop.lock")
+    astrcode_infra::daemon::DaemonPaths::for_current_process().desktop_lock_path()
 }
 
 fn instance_info_path() -> std::path::PathBuf {
-    astrcode_infra::astrcode_dir().join("desktop-instance.json")
+    astrcode_infra::daemon::DaemonPaths::for_current_process().desktop_instance_path()
 }
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -72,7 +72,7 @@ impl InstanceCoordinator {
 
         let lock_file = OpenOptions::new()
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)

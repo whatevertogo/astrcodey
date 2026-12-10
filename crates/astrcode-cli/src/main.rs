@@ -7,18 +7,25 @@
 //! - `acp`：ACP stdio 服务器
 //! - `version`：版本信息
 
+mod daemon;
 mod exec;
 mod transport;
 mod tui;
 
-use std::{net::SocketAddr, process::ExitCode, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use astrcode_core::{
     permission::ApprovalMode,
     transport::{TransportFeature, TransportProfile},
 };
 use astrcode_runtime::{BootstrapOptions, bootstrap_with};
-use astrcode_server::bootstrap::ServerApp;
+use astrcode_server::{
+    bootstrap::ServerApp,
+    http::{
+        DEFAULT_DAEMON_IDLE_GRACE, DEFAULT_DAEMON_STARTUP_GRACE, DaemonLifecycleMode,
+        DaemonServerOptions, run_http_server, spawn_shutdown_signal_listener,
+    },
+};
 use clap::{Parser, Subcommand};
 
 fn cli_approval_bootstrap_opts(yolo: bool, manual: bool) -> BootstrapOptions {
@@ -83,6 +90,23 @@ enum Commands {
         /// 监听地址
         #[arg(long, default_value = "127.0.0.1:3847")]
         addr: SocketAddr,
+        /// 最后一个客户端断开且空闲宽限期满后自动关闭
+        #[arg(long)]
+        auto_shutdown: bool,
+        /// 末客户端断开后的空闲宽限期（毫秒）
+        #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_GRACE.as_millis() as u64)]
+        idle_grace_ms: u64,
+        /// 启动后无任何客户端附着时的宽限期（毫秒）
+        #[arg(long, default_value_t = DEFAULT_DAEMON_STARTUP_GRACE.as_millis() as u64)]
+        startup_grace_ms: u64,
+        /// 显式指定 daemon 运行时目录
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+    },
+    /// 管理共享后台常驻服务（status / start / stop / install / uninstall）
+    Daemon {
+        #[command(subcommand)]
+        action: daemon::DaemonAction,
     },
     /// 启动 ACP (Agent Client Protocol) stdio 服务器
     Acp,
@@ -159,15 +183,33 @@ async fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        Commands::Server { addr } => {
+        Commands::Server {
+            addr,
+            auto_shutdown,
+            idle_grace_ms,
+            startup_grace_ms,
+            runtime_dir,
+        } => {
             let server_app =
                 bootstrap_server_app(TransportProfile::new([TransportFeature::AuthenticatedHttp]))
                     .await;
-            if let Err(e) = astrcode_server::http::run_http_server(server_app, addr).await {
+            spawn_shutdown_signal_listener(Arc::clone(&server_app));
+            let options = DaemonServerOptions {
+                addr,
+                runtime_dir,
+                lifecycle: DaemonLifecycleMode::from_flags(
+                    auto_shutdown,
+                    Duration::from_millis(startup_grace_ms),
+                    Duration::from_millis(idle_grace_ms),
+                ),
+                advertise_endpoint: true,
+            };
+            if let Err(e) = run_http_server(server_app, options).await {
                 tracing::error!("Server failed: {e}");
                 return ExitCode::from(1);
             }
         },
+        Commands::Daemon { action } => return daemon::run(action).await,
         Commands::Acp => {
             let server_app = bootstrap_server_app(TransportProfile::default()).await;
             if let Err(e) = astrcode_server::acp::run_acp_server(server_app).await {

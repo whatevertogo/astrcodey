@@ -154,14 +154,16 @@ jobs:
           SERVER_PID=$!
           trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
 
+          READY=0
           for _ in $(seq 1 60); do
-            if [ -f "${EVAL_DATA_DIR}/run.json" ]; then
+            if ASTRCODE_HOME_DIR="${EVAL_HOME}" target/release/astrcode daemon status >/dev/null 2>&1; then
+              READY=1
               break
             fi
             sleep 0.5
           done
-          if [ ! -f "${EVAL_DATA_DIR}/run.json" ]; then
-            echo "::error::Embedded astrcode server failed to write run.json" >&2
+          if [ "${READY}" -ne 1 ]; then
+            echo "::error::Embedded astrcode server failed to become ready" >&2
             cat target/real-api-eval/server.log >&2 || true
             exit 1
           fi

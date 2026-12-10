@@ -12,12 +12,13 @@ use std::{
 };
 
 use agent_client_protocol::Lines;
+use astrcode_protocol::http::DaemonClientKindDto;
 use axum::{
     extract::{
         State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket, close_code},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
 use futures_util::{SinkExt, Stream, StreamExt, stream::SplitStream};
@@ -25,9 +26,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
 use super::HttpState;
-use crate::{bootstrap::ServerApp, http::error_response};
+use crate::{
+    bootstrap::ServerApp,
+    http::{auth::reject_disallowed_ws_origin, daemon::DaemonLeaseGuard, error_response},
+};
 
-const ERROR_ORIGIN_NOT_ALLOWED: &str = "origin_not_allowed";
 const ERROR_SERVER_SHUTTING_DOWN: &str = "server_shutting_down";
 const WS_OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -49,18 +52,8 @@ pub(in crate::http) async fn upgrade_acp_websocket(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // Browsers do not run CORS preflight before WebSocket upgrades. Enforce the
-    // same Origin allowlist as `CorsLayer` to prevent cross-site WebSocket
-    // hijacking from arbitrary web pages while allowing non-browser ACP clients
-    // that omit `Origin`.
-    if let Some(origin) = headers.get(header::ORIGIN)
-        && !state.allowed_origins.contains(origin)
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            ERROR_ORIGIN_NOT_ALLOWED,
-            "WebSocket origin is not allowed",
-        );
+    if let Some(rejection) = reject_disallowed_ws_origin(&state, &headers) {
+        return rejection;
     }
 
     if state.app.runtime().shutdown_token().is_cancelled() {
@@ -71,13 +64,25 @@ pub(in crate::http) async fn upgrade_acp_websocket(
         );
     }
 
+    let Ok(lease) = state.daemon.try_acquire_lease(DaemonClientKindDto::Acp) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon_shutting_down",
+            "Daemon is shutting down",
+        );
+    };
+
     let server_app = Arc::clone(&state.app);
     ws.max_message_size(MAX_ACP_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_ACP_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve_acp_websocket(socket, server_app))
+        .on_upgrade(move |socket| serve_acp_websocket(socket, server_app, lease))
 }
 
-async fn serve_acp_websocket(socket: WebSocket, server_app: Arc<ServerApp>) {
+async fn serve_acp_websocket(
+    socket: WebSocket,
+    server_app: Arc<ServerApp>,
+    _lease: DaemonLeaseGuard,
+) {
     let (mut ws_tx, ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(WS_OUTBOUND_QUEUE_CAPACITY);
     let shutdown_token = server_app.runtime().shutdown_token().clone();

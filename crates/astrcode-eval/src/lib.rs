@@ -33,7 +33,7 @@ pub struct EvalConfig {
     pub tags_filter: Option<Vec<String>>,
     /// 是否保留临时工作目录供调试。
     pub keep_workdir: bool,
-    /// 服务地址（若已有运行中的 server 则指定，否则从 run.json 读取）。
+    /// 服务地址（若已有运行中的 server 则指定，否则从作用域 daemon 运行时目录发现）。
     pub server_addr: Option<String>,
     /// 每完成一个 case 后追加一行的 JSONL checkpoint 路径。
     pub checkpoint_path: Option<PathBuf>,
@@ -41,8 +41,8 @@ pub struct EvalConfig {
     pub resume_checkpoint: bool,
     /// 已运行 server 的 Astrcode 数据目录。
     ///
-    /// 未显式指定 `server_addr` 时，从该目录的 `run.json` 读取连接信息；
-    /// `None` 使用进程默认的 Astrcode 数据目录。该选项不会修改 server 的存储位置。
+    /// 未显式指定 `server_addr` 时，从该数据目录对应的 daemon 运行时作用域读取 `endpoint.json`
+    /// 并校验 `daemon.lock` 存活；`None` 使用进程默认作用域。该选项不会修改 server 存储位置。
     pub storage_root: Option<PathBuf>,
     /// 在官方 SWE-bench instance image 中逐例启动求解服务。
     pub swe_bench_instance: Option<SweBenchInstanceConfig>,

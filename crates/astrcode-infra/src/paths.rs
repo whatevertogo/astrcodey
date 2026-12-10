@@ -7,12 +7,16 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::trusted_tmp_launch_path;
 
 const USER_HOME_ENV: &str = "ASTRCODE_HOME_DIR";
+pub const RUNTIME_DIR_ENV: &str = "ASTRCODE_RUNTIME_DIR";
+const DAEMON_SCOPE_HEX_LEN: usize = 16;
 
 /// Returns the user home directory used by AstrCode.
 ///
@@ -29,10 +33,120 @@ pub fn astrcode_dir() -> PathBuf {
     user_home_dir().join(".astrcode")
 }
 
+/// Returns the volatile OS runtime directory for the current process's daemon scope.
+///
+/// Honors `ASTRCODE_RUNTIME_DIR` when set; otherwise resolves the platform runtime base
+/// directory and appends the deterministic scope ID derived from [`astrcode_dir`].
+pub fn daemon_runtime_dir() -> PathBuf {
+    env_path(RUNTIME_DIR_ENV).unwrap_or_else(|| daemon_runtime_dir_for(&astrcode_dir()))
+}
+
+/// Returns the volatile OS runtime directory scoped to a specific AstrCode data directory.
+///
+/// Volatile lock files and daemon endpoint metadata live here rather than inside `~/.astrcode`
+/// so configuration backups/sync tools never see transient runtime state and separate data
+/// directories never collide.
+pub fn daemon_runtime_dir_for(data_dir: &Path) -> PathBuf {
+    os_runtime_base_dir().join(daemon_scope_id(data_dir))
+}
+
+/// Computes a deterministic 16-hex-character scope identifier for an AstrCode data directory.
+///
+/// Canonicalizes the longest existing path prefix, strips Windows verbatim prefixes, normalizes
+/// separators to `/`, and hashes the resulting UTF-8 path with SHA-256 so Rust and Node.js
+/// tooling derive the exact same runtime directory.
+pub fn daemon_scope_id(data_dir: &Path) -> String {
+    let normalized = normalize_scope_path(data_dir);
+    let digest = Sha256::digest(normalized.as_bytes());
+    crate::encode_lower_hex(&digest)[..DAEMON_SCOPE_HEX_LEN].to_owned()
+}
+
 /// Returns the data directory for an extension below the given storage base:
 /// `<base>/extension_data/<extension_id>`.
 pub fn extension_data_dir(base: &Path, extension_id: &str) -> PathBuf {
     base.join("extension_data").join(extension_id)
+}
+
+fn os_runtime_base_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| user_home_dir().join("AppData").join("Local"))
+            .join("astrcode")
+            .join("run")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::temp_dir().join("astrcode-run")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs::runtime_dir()
+            .map(|dir| dir.join("astrcode"))
+            .unwrap_or_else(|| {
+                // SAFETY: `geteuid` has no preconditions and always returns the effective UID.
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("astrcode-run-{uid}"))
+            })
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        std::env::temp_dir().join("astrcode-run")
+    }
+}
+
+fn normalize_scope_path(path: &Path) -> String {
+    let resolved = canonicalize_existing_prefix(path);
+    let raw = resolved.to_string_lossy();
+    let stripped = strip_windows_verbatim_prefix(&raw);
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        #[cfg(target_os = "windows")]
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        normalized.make_ascii_lowercase();
+    }
+    normalized
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut current = path.to_path_buf();
+    let mut tail = Vec::new();
+    while let Some(name) = current.file_name().map(std::ffi::OsStr::to_os_string) {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        tail.push(name);
+        current = parent.to_path_buf();
+        if let Ok(mut canonical) = std::fs::canonicalize(&current) {
+            for component in tail.into_iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -65,6 +179,34 @@ mod tests {
             Some(value) => unsafe { std::env::set_var(USER_HOME_ENV, value) },
             // SAFETY: tests accessing this variable serialize through `env_lock`.
             None => unsafe { std::env::remove_var(USER_HOME_ENV) },
+        }
+    }
+
+    #[test]
+    fn daemon_runtime_dir_scopes_by_data_dir_and_honors_env_override() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let scope_a1 = daemon_scope_id(dir_a.path());
+        let scope_a2 = daemon_scope_id(&dir_a.path().join("."));
+        let scope_b = daemon_scope_id(dir_b.path());
+        assert_eq!(scope_a1.len(), DAEMON_SCOPE_HEX_LEN);
+        assert_eq!(scope_a1, scope_a2);
+        assert_ne!(scope_a1, scope_b);
+        assert_ne!(
+            daemon_runtime_dir_for(dir_a.path()),
+            daemon_runtime_dir_for(dir_b.path())
+        );
+
+        let _guard = env_lock().lock().unwrap();
+        let previous = std::env::var_os(RUNTIME_DIR_ENV);
+        // SAFETY: tests accessing this variable serialize through `env_lock`.
+        unsafe { std::env::set_var(RUNTIME_DIR_ENV, dir_a.path()) };
+        assert_eq!(daemon_runtime_dir(), dir_a.path());
+        match previous {
+            // SAFETY: tests accessing this variable serialize through `env_lock`.
+            Some(value) => unsafe { std::env::set_var(RUNTIME_DIR_ENV, value) },
+            // SAFETY: tests accessing this variable serialize through `env_lock`.
+            None => unsafe { std::env::remove_var(RUNTIME_DIR_ENV) },
         }
     }
 

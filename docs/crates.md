@@ -544,22 +544,23 @@ Feature：
 - `bootstrap`：桥接 `astrcode-runtime` 引导与网关级 `ServerApp` 门面，暴露 `SessionCommandService` 与 `RuntimeEventBus`。
 - `protocol_mapping`：将内核模型/命令面映射为 HTTP DTO。
 - `acp`：Agent Client Protocol v1 网关核心（`serve_acp_connection` 供 stdio 与 WebSocket 复用，`run_acp_server` 供独立 stdio 使用），覆盖会话生命周期（`new`/`list`/`load`/`resume`/`close`/`delete`）、模式/模型配置、多模态 prompt、工具审批桥接、历史回放与富 `SessionUpdate` 事件映射。
-- `http`：Axum HTTP server、认证、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、WebSocket ACP（`GET /api/acp`）、REST routes 与 conversation projection。
+- `http`：Axum HTTP server、loopback `Host` 校验、共享 daemon 生命周期与租约协调（`GET /api/daemon/status`、`GET /api/daemon/lease`）、SSE stream（含 `http/stream/replay` 游标回放与 `http/stream/child_sessions` 子会话投影）、WebSocket ACP（`GET /api/acp`）、REST routes 与 conversation projection。
 - `test_support`：`testing` feature 下的测试辅助。
 
-依赖边界：依赖 `astrcode-runtime`、`astrcode-protocol`、`astrcode-infra`（启用 `log` feature），以及 `astrcode-core`、`astrcode-context`、`astrcode-session`、`astrcode-session-projection`、`astrcode-storage`、`astrcode-extensions`、`astrcode-extension-sdk`、`astrcode-bundled-extensions`。
+依赖边界：依赖 `astrcode-runtime`、`astrcode-protocol`、`astrcode-infra`（启用 `log`、`daemon` feature），以及 `astrcode-core`、`astrcode-context`、`astrcode-session`、`astrcode-session-projection`、`astrcode-storage`、`astrcode-extensions`、`astrcode-extension-sdk`、`astrcode-bundled-extensions`。
 
-测试线索：`tests/http_routes.rs` 覆盖 HTTP 路由、SSE 与 WebSocket ACP 端到端契约；模块内测试覆盖协议映射、HTTP projection 与 ACP 转换。
+测试线索：`tests/http_routes.rs` 与 `tests/daemon_lifecycle.rs` 覆盖 HTTP 路由、SSE、WebSocket ACP 及共享 daemon 多客户端租约/宽限期关机契约；模块内测试覆盖协议映射、HTTP projection 与 ACP 转换。
 
 ## `astrcode-cli`
 
 路径：`crates/astrcode-cli`
 
-职责：命令行入口和 TUI（L8）。默认 workspace member 是它，产物名为 `astrcode`，提供 `tui`（默认）、`exec`、`server`、`acp`、`version` 子命令。
+职责：命令行入口和 TUI（L8）。默认 workspace member 是它，产物名为 `astrcode`，提供 `tui`（默认）、`exec`、`server`、`daemon`、`acp`、`version` 子命令。
 
 主要模块：
 
 - `main.rs`：CLI 参数解析和子命令入口。
+- `daemon.rs`：共享后台常驻服务管理（`status` / `start` / `stop` / `install` / `uninstall`），支持 Linux `systemd --user`、macOS `LaunchAgent` 与 Windows 用户级启动项。
 - `exec.rs`：非交互式单次执行模式（支持 `--jsonl`）。
 - `transport.rs`：进程内直连层（`InProcessRuntime` 与 `RuntimeNotificationStream`），在后台引导 `RuntimeApp` 后直接调用 `SessionCommandService` 并订阅 `RuntimeEventBus` 广播通知，无需子进程或跨进程序列化。
 - `tui/mod.rs`、`tui/app.rs`、`tui/app/handle_event.rs`：TUI 主循环、状态管理与事件处理。
@@ -570,7 +571,7 @@ Feature：
 - `tui/render`、`tui/streaming`、`tui/store`、`tui/ext`：scrollback/render spec、流式分块控制器、transcript/session picker/child agent 状态与工具结果展示。
 - `tui/clipboard_image.rs`、`tui/theme.rs`、`viewport.rs`、`tool_vocab.rs`：剪贴板图片粘贴、主题、视口与工具文案。
 
-依赖边界：TUI 与 exec 直接依赖 `astrcode-runtime`、`astrcode-core`、`astrcode-context`、`astrcode-session-projection` 与 `astrcode-infra`（启用 `log` feature）；`server` / `acp` 子命令复用 `astrcode-server`；不依赖 `astrcode-protocol`，且 `scripts/check-deps.py` 明确禁止它依赖 `astrcode-extension-sdk` 或 `astrcode-eval`。
+依赖边界：TUI 与 exec 直接依赖 `astrcode-runtime`、`astrcode-core`、`astrcode-context`、`astrcode-session-projection` 与 `astrcode-infra`（启用 `log`、`daemon` feature）；`server` / `daemon` / `acp` 子命令复用 `astrcode-server` 与 `astrcode-protocol`；`scripts/check-deps.py` 明确禁止它依赖 `astrcode-extension-sdk` 或 `astrcode-eval`。
 
 测试线索：`transport.rs` 与 TUI 各子模块包含丰富的单元测试，覆盖进程内引导/通知流、viewport、render spec、streaming chunking、session picker 与 child agent store。
 
@@ -599,22 +600,22 @@ Feature：
 
 路径：`src-tauri`
 
-职责：Tauri v2 桌面壳（L8）。作为 workspace 成员 binary，负责启动/协调本地 HTTP sidecar，并向 React 前端暴露 Tauri commands。
+职责：Tauri v2 桌面壳（L8）。作为 workspace 成员 binary，负责附着或按需拉起共享本地后台 daemon、维护桌面端系统托盘与 WebSocket 租约，并向 React 前端暴露 Tauri commands。
 
 主要模块：
 
-- `main.rs`、`startup.rs`：Tauri app builder、启动编排，注册插件和 commands。
-- `commands.rs`：Tauri command，包含启动 sidecar server、窗口最小化/最大化/关闭、sidecar state 和端口响应等。
-- `instance.rs`：单实例协调、锁文件、已有实例唤起/复用。
-- `paths.rs`：`~/.astrcode`、instance lock/info 路径。
+- `main.rs`、`startup.rs`：Tauri app builder、窗口关闭隐藏至托盘与 macOS `Reopen` 唤起编排。
+- `tray.rs`：跨平台系统托盘（Windows 托盘、macOS 菜单栏、Linux AppIndicator），展示后台状态并提供显示窗口、重连、退出与停服菜单。
+- `commands.rs`：Tauri command，包含共享 daemon 优先复用/按需拉起（`DaemonConnectionState`）、WebSocket `ClientLease` 保活、窗口控制等。
+- `instance.rs`：单实例协调、运行时目录锁文件与已有窗口唤起/复用。
 - `build.rs`：Tauri build hook。
 
 关键行为：
 
-- sidecar 模式运行 `astrcode-http-server`，动态选择本地端口。
+- 通过 OS 运行时目录的双锁（`daemon.lock` / `bootstrap.lock`）和 `endpoint.json` 优先复用已有后台服务，无存活实例时以 detached 模式拉起 `astrcode-http-server --auto-shutdown`，并由 Rust 壳持有 WebSocket `ClientLease`。
+- 关闭主窗口默认隐藏到系统托盘继续后台常驻；通过托盘「退出 AstrCode」仅释放本客户端租约，若无其他前台订阅则由托管 daemon 自动关机。
 - 前端通过 HTTP API + SSE 与后端通信，并使用 `tauri-plugin-http` 绕过平台 webview 网络栈差异。
-- 用标准库文件锁（`std::fs::File::try_lock`）和 instance info 管理单实例。
 
-依赖边界：workspace 内仅依赖 `astrcode-infra`（不启用 `log` feature）解析 `~/.astrcode` 数据目录与单实例锁路径；通过 sidecar 进程和 HTTP 协议与后端交互。
+依赖边界：workspace 内仅依赖 `astrcode-infra`（启用 `log`、`daemon` feature）解析运行时目录与双锁原语；通过共享后台进程与 HTTP/WS 协议交互。
 
 测试线索：当前该 crate 主要依赖编译检查和桌面集成验证；改 commands 或 sidecar 协议时应同步前端调用方。

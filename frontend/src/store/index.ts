@@ -1,5 +1,9 @@
 import { create } from 'zustand'
 import * as api from '../services/api'
+import {
+  startWebDaemonLease,
+  type ActiveDaemonLease,
+} from '../services/daemonLease'
 import { resolveHostBridge, shouldExpectTauriHost } from '../lib/hostBridge'
 import type { ConversationDelta, PromptAttachment } from '../services/types'
 import {
@@ -45,6 +49,7 @@ let conversationRehydrateGeneration = 0
 let pendingAskRefreshGeneration = 0
 let pendingAskUserPoller: PendingAskUserPoller | null = null
 let pendingQueueFlusher: PendingQueueFlusher | null = null
+let webDaemonLease: ActiveDaemonLease | null = null
 
 function createPromptSubmitFollowUp(get: () => AppState): PromptSubmitFollowUp {
   return {
@@ -121,10 +126,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   projectFolderOrder: [],
 
   initServer: async () => {
+    let isDesktopHost = false
     if (shouldExpectTauriHost()) {
       set({ connectionStatus: 'connecting', connectionError: null })
 
       const bridge = await resolveHostBridge()
+      isDesktopHost = bridge.isDesktopHost
 
       if (bridge.isDesktopHost) {
         try {
@@ -132,7 +139,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           const result = await withTimeout(
             invoke<{ port: number }>('start_server'),
             15_000,
-            '启动 AstrCode 服务超时，请关闭残留 astrcode-http-server 进程后重试'
+            '连接或启动 AstrCode 后台服务超时，请检查后台服务日志后重试'
           )
           api.setServerPort(result.port)
           set({ serverPort: result.port })
@@ -149,6 +156,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     } else {
       api.initBaseUrl()
     }
+
+    webDaemonLease?.stop()
+    webDaemonLease = isDesktopHost
+      ? null
+      : startWebDaemonLease(api.getBaseUrl())
 
     set({ connectionStatus: 'connected', connectionError: null })
     pendingAskUserPoller?.stop()
