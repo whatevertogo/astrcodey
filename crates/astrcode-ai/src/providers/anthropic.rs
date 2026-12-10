@@ -64,8 +64,13 @@ fn is_claude_4_5_or_newer(model_id: &str) -> bool {
 }
 
 fn is_deepseek_flash(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    lower.starts_with("deepseek-") && lower.contains("flash")
+    let bytes = model_id.as_bytes();
+    bytes
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"deepseek-"))
+        && bytes
+            .windows(5)
+            .any(|window| window.eq_ignore_ascii_case(b"flash"))
 }
 
 pub(crate) struct AnthropicProvider {
@@ -73,6 +78,10 @@ pub(crate) struct AnthropicProvider {
     model_id: String,
     model_limits_val: ModelLimits,
     client: reqwest::Client,
+    endpoint: String,
+    count_tokens_endpoint: String,
+    base_snapshot: ConnectionSnapshot,
+    count_snapshot: ConnectionSnapshot,
     deferred_tools_support: AnthropicDeferredToolsSupport,
 }
 
@@ -84,6 +93,15 @@ impl AnthropicProvider {
         context_limit: usize,
     ) -> Result<Self, LlmError> {
         let client = build_client(&config)?;
+        let endpoint = anthropic_wire::endpoint_url(&config.base_url);
+        let count_tokens_endpoint = anthropic_wire::count_tokens_endpoint(&config.base_url);
+        let base_snapshot = ConnectionSnapshot::from_config(&config);
+        let mut count_snapshot = base_snapshot.clone();
+        crate::common::ensure_header(
+            &mut count_snapshot.headers,
+            "anthropic-version",
+            anthropic_wire::body::ANTHROPIC_API_VERSION,
+        );
         let deferred_tools_support = resolve_deferred_tools_support(&config.base_url, &model_id);
         Ok(Self {
             config,
@@ -93,16 +111,12 @@ impl AnthropicProvider {
                 max_output_tokens: max_tokens as usize,
             },
             client,
+            endpoint,
+            count_tokens_endpoint,
+            base_snapshot,
+            count_snapshot,
             deferred_tools_support,
         })
-    }
-
-    fn endpoint(&self) -> String {
-        anthropic_wire::endpoint_url(&self.config.base_url)
-    }
-
-    fn count_tokens_endpoint(&self) -> String {
-        anthropic_wire::count_tokens_endpoint(&self.config.base_url)
     }
 
     fn wire_config(
@@ -157,17 +171,6 @@ impl AnthropicProvider {
             tools,
         )
     }
-
-    /// count_tokens（JSON）路径用的连接快照：基础头 + 重试策略，附 Anthropic 版本头。
-    fn count_snapshot(&self) -> ConnectionSnapshot {
-        let mut snapshot = ConnectionSnapshot::from_config(&self.config);
-        crate::common::ensure_header(
-            &mut snapshot.headers,
-            "anthropic-version",
-            anthropic_wire::body::ANTHROPIC_API_VERSION,
-        );
-        snapshot
-    }
 }
 
 #[async_trait::async_trait]
@@ -202,9 +205,9 @@ impl LlmProvider for AnthropicProvider {
             cache_policy,
             true,
         )?;
-        let endpoint = self.endpoint();
+        let endpoint = self.endpoint.clone();
         let client = self.client.clone();
-        let mut snapshot = ConnectionSnapshot::from_config(&self.config);
+        let mut snapshot = self.base_snapshot.clone();
         if self.deferred_tools_support == AnthropicDeferredToolsSupport::AnthropicBeta
             && !tools.is_empty()
             && !deferred_tools.is_empty()
@@ -241,10 +244,10 @@ impl LlmProvider for AnthropicProvider {
             self.config.supports_strict_tool_use,
             StrictToolProvider::Anthropic,
         )?;
-        let snapshot = self.count_snapshot();
+        let snapshot = self.count_snapshot.clone();
         let value = HttpPostRequest {
             client: self.client.clone(),
-            endpoint: self.count_tokens_endpoint(),
+            endpoint: self.count_tokens_endpoint.clone(),
             headers: snapshot.headers,
             body: self.build_count_tokens_body(&messages, &tools)?,
             retry: snapshot.retry,

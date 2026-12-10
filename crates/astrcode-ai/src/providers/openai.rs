@@ -22,6 +22,9 @@ pub(crate) struct StandardProvider {
     model_id: String,
     model_limits_val: ModelLimits,
     client: reqwest::Client,
+    endpoint: String,
+    input_tokens_endpoint: String,
+    base_snapshot: ConnectionSnapshot,
 }
 
 impl StandardProvider {
@@ -33,6 +36,9 @@ impl StandardProvider {
         context_limit: usize,
     ) -> Result<Self, LlmError> {
         let client = build_client(&config)?;
+        let endpoint = openai_wire::endpoint_url(api_mode, &config.base_url);
+        let input_tokens_endpoint = openai_wire::input_tokens_endpoint(&config.base_url);
+        let base_snapshot = ConnectionSnapshot::from_config(&config);
         Ok(Self {
             config,
             api_mode,
@@ -42,15 +48,10 @@ impl StandardProvider {
                 max_output_tokens: max_tokens as usize,
             },
             client,
+            endpoint,
+            input_tokens_endpoint,
+            base_snapshot,
         })
-    }
-
-    fn endpoint(&self) -> String {
-        openai_wire::endpoint_url(self.api_mode, &self.config.base_url)
-    }
-
-    fn input_tokens_endpoint(&self) -> String {
-        openai_wire::input_tokens_endpoint(&self.config.base_url)
     }
 
     fn wire_config(
@@ -113,10 +114,10 @@ impl LlmProvider for StandardProvider {
         )?;
         let body = self.build_request_body(&messages, &tools, max_output_tokens)?;
 
-        let endpoint = self.endpoint();
+        let endpoint = self.endpoint.clone();
         let client = self.client.clone();
         let api_mode = self.api_mode;
-        let snapshot = ConnectionSnapshot::from_config(&self.config);
+        let snapshot = self.base_snapshot.clone();
 
         let tx_stream = tx.clone();
         spawn_stream_task(
@@ -147,10 +148,10 @@ impl LlmProvider for StandardProvider {
             StrictToolProvider::OpenAi,
         )?;
 
-        let snapshot = ConnectionSnapshot::from_config(&self.config);
+        let snapshot = self.base_snapshot.clone();
         let value = HttpPostRequest {
             client: self.client.clone(),
-            endpoint: self.input_tokens_endpoint(),
+            endpoint: self.input_tokens_endpoint.clone(),
             headers: snapshot.headers,
             body: self.build_responses_count_body(&messages, &tools)?,
             retry: snapshot.retry,
@@ -352,7 +353,7 @@ mod tests {
         );
 
         assert_eq!(
-            p.input_tokens_endpoint(),
+            p.input_tokens_endpoint,
             "https://api.test/v1/responses/input_tokens"
         );
         assert_eq!(body["model"], "gpt-test");

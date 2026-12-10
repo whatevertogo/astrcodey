@@ -6,6 +6,8 @@
 //! SSE 事件处理和请求体构造。
 
 use std::{
+    borrow::Cow,
+    fmt::Write as _,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -129,6 +131,286 @@ pub(crate) fn base_headers(config: &LlmClientConfig) -> Vec<(String, String)> {
     headers
 }
 
+fn drain_seq<'de, A: serde::de::SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map
+        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+        .is_some()
+    {}
+    Ok(())
+}
+
+/// 生成容错 `serde::de::Visitor` 的非匹配分支（全部零分配跳过并返回 `$ret`）。
+macro_rules! ignore_non_matching_visits {
+    ($ret:expr; $($kind:ident),+ $(,)?) => {
+        $(ignore_non_matching_visits!(@arm $ret, $kind);)+
+    };
+    (@arm $ret:expr, unit) => {
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm $ret:expr, bool) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm $ret:expr, i64) => {
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm $ret:expr, u64) => {
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm $ret:expr, f64) => {
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm $ret:expr, str) => {
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm $ret:expr, seq) => {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok($ret)
+        }
+    };
+    (@arm $ret:expr, map) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok($ret)
+        }
+    };
+}
+
+/// 反序列化可选 JSON 字符串为 `Option<Cow<'de, str>>`：
+/// - 未转义字符串零分配返回 `Cow::Borrowed`
+/// - 含转义序列返回 `Cow::Owned`（可直接移动进下游事件）
+/// - `null` 或非字符串类型跳过并返回 `None`（与旧 `Value::as_str()`
+///   的容错行为一致，避免兼容代理异形字段打断整帧 SSE）
+///
+/// 之所以不用 `#[serde(borrow)]` 直接派生，是因为 `serde` 默认的 `Cow<str>` 反序列化在包裹进
+/// `Option<Cow<'a, str>>` 时会退化为总是分配 `String`。
+pub(crate) fn deserialize_opt_cow<'de, D>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptCowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCowVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional JSON string")
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+
+        ignore_non_matching_visits!(None; unit, bool, i64, u64, f64, seq, map);
+    }
+
+    deserializer.deserialize_any(OptCowVisitor)
+}
+
+/// 反序列化可选无符号整数为 `Option<u64>`：非负整数返回 `Some`，`null`/负数/浮点/其他类型
+/// 零分配跳过并返回 `None`（与 `serde_json::Value::as_u64()` 语义一致）。
+pub(crate) fn deserialize_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptU64Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional unsigned integer")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        ignore_non_matching_visits!(None; unit, bool, i64, f64, str, seq, map);
+    }
+
+    deserializer.deserialize_any(OptU64Visitor)
+}
+
+/// 反序列化可选 JSON 对象为 `Option<T>`：JSON 对象通过 `MapAccessDeserializer` 零拷贝转发给
+/// `T`（保留 `'de` 借用与 `&'de RawValue`），`null` 或非对象类型零分配跳过并返回 `None`。
+pub(crate) fn deserialize_opt_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct OptObjectVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for OptObjectVisitor<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+
+        ignore_non_matching_visits!(None; unit, bool, i64, u64, f64, str, seq);
+    }
+
+    deserializer.deserialize_any(OptObjectVisitor(std::marker::PhantomData))
+}
+
+/// 容错对象包装：仅当 JSON 值为对象时反序列化为 `Some(T)`，其余合法 JSON 值零分配忽略为 `None`。
+pub(crate) struct TolerantObject<T>(pub(crate) Option<T>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TolerantObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_opt_object(deserializer).map(Self)
+    }
+}
+
+/// 0/1/多元素 JSON 对象数组容器：单元素数组（OpenAI SSE 99%+ 帧）内联在栈上零堆分配；
+/// `null`、缺失、非数组或数组内的非对象元素均零分配跳过。
+#[derive(Default)]
+pub(crate) enum OneOrMany<T> {
+    #[default]
+    Empty,
+    One(T),
+    Many(Vec<T>),
+}
+
+pub(crate) enum OneOrManyIter<T> {
+    Empty,
+    One(Option<T>),
+    Many(std::vec::IntoIter<T>),
+}
+
+impl<T> Iterator for OneOrManyIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::Empty => None,
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl<T> IntoIterator for OneOrMany<T> {
+    type Item = T;
+    type IntoIter = OneOrManyIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => OneOrManyIter::Empty,
+            Self::One(item) => OneOrManyIter::One(Some(item)),
+            Self::Many(items) => OneOrManyIter::Many(items.into_iter()),
+        }
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for SeqVisitor<T> {
+            type Value = OneOrMany<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON array of objects or null")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = OneOrMany::Empty;
+                while let Some(TolerantObject(item)) = seq.next_element()? {
+                    let Some(item) = item else {
+                        continue;
+                    };
+                    out = match out {
+                        OneOrMany::Empty => OneOrMany::One(item),
+                        OneOrMany::One(first) => {
+                            let mut vec =
+                                Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(2));
+                            vec.push(first);
+                            vec.push(item);
+                            OneOrMany::Many(vec)
+                        },
+                        OneOrMany::Many(mut vec) => {
+                            vec.push(item);
+                            OneOrMany::Many(vec)
+                        },
+                    };
+                }
+                Ok(out)
+            }
+
+            ignore_non_matching_visits!(OneOrMany::Empty; unit, bool, i64, u64, f64, str, map);
+        }
+
+        deserializer.deserialize_any(SeqVisitor(std::marker::PhantomData))
+    }
+}
+
+/// 将原始 JSON 片段解码为借用字符串（仅当其本身是 JSON 字符串字面量时返回 `Some`）。
+pub(crate) fn decode_raw_json_str(raw: &serde_json::value::RawValue) -> Option<Cow<'_, str>> {
+    let text = raw.get().trim();
+    if !text.starts_with('"') {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    deserialize_opt_cow(&mut de).ok().flatten()
+}
+
+/// 判断可选 `RawValue` 是否存在且不为 JSON `null`。
+pub(crate) fn is_present_raw(raw: Option<&serde_json::value::RawValue>) -> bool {
+    raw.is_some_and(|value| value.get().trim() != "null")
+}
+
+/// 从 JSON 对象形态的错误载荷中提取 `message` 字符串字段（非对象或缺失时返回 `None`）。
+pub(crate) fn extract_raw_error_message(
+    raw: Option<&serde_json::value::RawValue>,
+) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ErrorMessageObject<'a> {
+        #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+        message: Option<Cow<'a, str>>,
+    }
+
+    let text = raw?.get().trim();
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<ErrorMessageObject<'_>>(text)
+        .ok()
+        .and_then(|obj| obj.message)
+        .map(Cow::into_owned)
+}
+
 /// 累积/增量文本去重器。
 ///
 /// 部分兼容 provider（如 glm Anthropic/OpenAI 网关）会在 SSE 中发送**累积全文**而非
@@ -165,19 +447,23 @@ impl TextDeltaAccumulator {
     }
 
     /// 喂入一个文本片段，返回应向下游发送的增量；重复或完全过期的片段返回 `None`。
-    pub(crate) fn push(&mut self, fragment: &str) -> Option<String> {
+    ///
+    /// 接受 `Cow<'_, str>`：当 JSON 反序列化因转义已分配 `Cow::Owned` 且流处于纯增量模式时，
+    /// 直接转移所有权，避免二次 `String` 分配。
+    pub(crate) fn push<'a>(&mut self, fragment: impl Into<Cow<'a, str>>) -> Option<String> {
+        let fragment = fragment.into();
         if fragment.is_empty() {
             return None;
         }
         if self.incremental_confirmed {
             if self.retain_accumulated {
-                self.accumulated.push_str(fragment);
+                self.accumulated.push_str(&fragment);
             }
-            return Some(fragment.to_string());
+            return Some(fragment.into_owned());
         }
         if self.accumulated.is_empty() {
-            self.accumulated.push_str(fragment);
-            return Some(fragment.to_string());
+            self.accumulated.push_str(&fragment);
+            return Some(fragment.into_owned());
         }
         if let Some(suffix) = fragment.strip_prefix(self.accumulated.as_str()) {
             if suffix.is_empty() {
@@ -186,16 +472,16 @@ impl TextDeltaAccumulator {
             self.accumulated.push_str(suffix);
             return Some(suffix.to_string());
         }
-        if self.accumulated.starts_with(fragment) {
+        if self.accumulated.starts_with(fragment.as_ref()) {
             return None;
         }
         self.incremental_confirmed = true;
         if self.retain_accumulated {
-            self.accumulated.push_str(fragment);
+            self.accumulated.push_str(&fragment);
         } else {
             self.accumulated = String::new();
         }
-        Some(fragment.to_string())
+        Some(fragment.into_owned())
     }
 
     pub(crate) fn into_accumulated(self) -> String {
@@ -295,6 +581,7 @@ fn retry_policy_from_config(config: &LlmClientConfig) -> RetryPolicy {
 ///
 /// 鉴权头与重试策略永远来自同一代配置，in-flight 请求不受后续配置变更影响；
 /// 也避免每次请求整体 clone `LlmClientConfig`。
+#[derive(Clone)]
 pub(crate) struct ConnectionSnapshot {
     /// 基础请求头：用户自定义头 + 鉴权头。协议头（`Accept`、`anthropic-version`）
     /// 由各 wire transport 追加。
@@ -706,10 +993,9 @@ pub(crate) fn classify_error(status: u16, retry_after_ms: Option<u64>, body: &st
         error_value
             .and_then(|error| error.get(key))
             .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
     };
-    let message = field("message").unwrap_or_else(|| body.to_string());
-    let code = field("code").or_else(|| field("type")).unwrap_or_default();
+    let message = field("message").unwrap_or(body).to_owned();
+    let code = field("code").or_else(|| field("type")).unwrap_or("");
     let haystack = format!("{code} {message}").to_ascii_lowercase();
 
     match status {
@@ -793,8 +1079,7 @@ fn error_source_chain(error: &reqwest::Error) -> String {
     let mut message = String::new();
     let mut source = std::error::Error::source(error);
     while let Some(error) = source {
-        message.push_str("; caused by: ");
-        message.push_str(&error.to_string());
+        let _ = write!(message, "; caused by: {error}");
         source = error.source();
     }
     message
@@ -832,10 +1117,16 @@ fn redacted_endpoint(endpoint: &str) -> String {
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "key" | "api_key" | "apikey" | "access_token" | "token" | "authorization"
-    )
+    [
+        "key",
+        "api_key",
+        "apikey",
+        "access_token",
+        "token",
+        "authorization",
+    ]
+    .iter()
+    .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
 }
 
 /// 行为脚本式 HTTP 测试服务器（仅测试用）：脚本按 FIFO 消费，第 N 个请求
@@ -963,6 +1254,31 @@ mod tests {
         assert_eq!(acc.push(" asks"), Some(" asks".into()));
         assert_eq!(acc.push(" more"), Some(" more".into()));
         assert!(acc.into_accumulated().is_empty());
+    }
+
+    #[test]
+    fn deserialize_opt_cow_borrows_unescaped_owns_escaped_and_ignores_non_strings() {
+        #[derive(serde::Deserialize)]
+        struct Sample<'a> {
+            #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+            plain: Option<Cow<'a, str>>,
+            #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+            escaped: Option<Cow<'a, str>>,
+            #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+            null_val: Option<Cow<'a, str>>,
+            #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+            missing: Option<Cow<'a, str>>,
+            #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+            wrong_type: Option<Cow<'a, str>>,
+        }
+
+        let input = r#"{"plain":"hello","escaped":"a\nb","null_val":null,"wrong_type":{"nested":[1,true]}}"#;
+        let parsed: Sample<'_> = serde_json::from_str(input).unwrap();
+        assert!(matches!(parsed.plain, Some(Cow::Borrowed("hello"))));
+        assert!(matches!(parsed.escaped, Some(Cow::Owned(ref s)) if s == "a\nb"));
+        assert!(parsed.null_val.is_none());
+        assert!(parsed.missing.is_none());
+        assert!(parsed.wrong_type.is_none());
     }
 
     #[test]

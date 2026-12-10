@@ -1,15 +1,208 @@
 //! OpenAI-compatible SSE parsing and event accumulation.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use astrcode_core::llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use super::OpenAiApiMode;
 use crate::{
-    common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value},
-    stream_decoder::clean_json_fragment,
+    common::{
+        DoneOnce, OneOrMany, TextDeltaAccumulator, TolerantObject, decode_raw_json_str,
+        deserialize_opt_cow, deserialize_opt_object, deserialize_opt_u64,
+        extract_raw_error_message, is_present_raw, send_event, token_usage_has_value,
+    },
+    stream_decoder::{clean_json_fragment, clean_json_fragment_cow},
 };
+
+// ─── 借用 SSE 线缆 DTO（零 Value 树反序列化） ───────────────────────────
+
+#[derive(Default, Clone, Copy, Deserialize)]
+struct CachedTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Default, Clone, Copy, Deserialize)]
+struct ReasoningTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    reasoning_tokens: Option<u64>,
+}
+
+#[derive(Default, Clone, Copy, Deserialize)]
+struct OpenAiUsageWire {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    prompt_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    prompt_tokens_details: Option<CachedTokensDetails>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    input_tokens_details: Option<CachedTokensDetails>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    completion_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    completion_tokens_details: Option<ReasoningTokensDetails>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    output_tokens_details: Option<ReasoningTokensDetails>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    total_tokens: Option<u64>,
+}
+
+impl OpenAiUsageWire {
+    fn into_token_usage(self) -> Option<LlmTokenUsage> {
+        let usage = LlmTokenUsage {
+            input_tokens: self.prompt_tokens.or(self.input_tokens),
+            cached_input_tokens: self
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens)
+                .or_else(|| self.input_tokens_details.and_then(|d| d.cached_tokens)),
+            cache_creation_input_tokens: None,
+            input_accounting: Some(astrcode_core::llm::LlmInputTokenAccounting::Inclusive),
+            output_tokens: self.completion_tokens.or(self.output_tokens),
+            reasoning_output_tokens: self
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens)
+                .or_else(|| self.output_tokens_details.and_then(|d| d.reasoning_tokens)),
+            total_tokens: self.total_tokens,
+            source: Some(LlmTokenUsageSource::ProviderUsage),
+        };
+        token_usage_has_value(&usage).then_some(usage)
+    }
+}
+
+#[derive(Deserialize)]
+struct ResponseEnvelopeWire<'a> {
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    usage: Option<OpenAiUsageWire>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionChunk<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow"
+    )]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    message: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    response: Option<ResponseEnvelopeWire<'a>>,
+    #[serde(default, borrow)]
+    choices: OneOrMany<ChatChoice<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    usage: Option<OpenAiUsageWire>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    delta: Option<ChatDelta<'a>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ReasoningDetail<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ChatFunctionDelta<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ChatToolCallDelta<'a> {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    index: Option<u64>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    function: Option<ChatFunctionDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ChatDelta<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_details: OneOrMany<ReasoningDetail<'a>>,
+    #[serde(default, borrow)]
+    tool_calls: OneOrMany<ChatToolCallDelta<'a>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    function_call: Option<ChatFunctionDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesOutputItem<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow"
+    )]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesStreamEvent<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow"
+    )]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    message: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    response: Option<ResponseEnvelopeWire<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    usage: Option<OpenAiUsageWire>,
+    #[serde(default, borrow)]
+    delta: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    item: Option<ResponsesOutputItem<'a>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    item_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<&'a RawValue>,
+}
 
 // ─── StandardAccumulator ────────────────────────────────────────────────
 
@@ -157,58 +350,37 @@ impl StandardAccumulator {
     fn ingest_tool_call_like_delta(
         &mut self,
         index: u64,
-        id: Option<&str>,
+        id: Option<Cow<'_, str>>,
         fallback_id: Option<&str>,
-        function: &serde_json::Value,
+        function: ChatFunctionDelta<'_>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) {
         let partial = self.tool_calls.entry(index).or_default();
         if let Some(id) = id {
-            partial.call_id = Some(id.to_string());
+            partial.call_id = Some(id.into_owned());
         } else if partial.call_id.is_none()
             && let Some(fallback_id) = fallback_id
         {
             partial.call_id = Some(fallback_id.to_string());
         }
-        if let Some(name) = function["name"].as_str() {
-            partial.name = Some(name.to_string());
+        if let Some(name) = function.name {
+            partial.name = Some(name.into_owned());
         }
 
-        let arguments = function.get("arguments").and_then(json_argument_fragment);
+        let arguments = function.arguments.and_then(raw_argument_fragment);
         partial.try_start(|| index.to_string(), tx, &mut self.saw_tool_call);
         if let Some(arguments) = arguments {
             partial.push_arguments(|| index.to_string(), arguments, tx);
         }
     }
 
-    fn ingest_chat_tool_call_delta(
-        &mut self,
-        index: u64,
-        tool_call: &serde_json::Value,
-        tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
-        let id = tool_call["id"].as_str();
-        let Some(function) = tool_call.get("function") else {
-            return;
-        };
-        self.ingest_tool_call_like_delta(index, id, None, function, tx);
-    }
-
-    fn ingest_legacy_function_call_delta(
-        &mut self,
-        function_call: &serde_json::Value,
-        tx: &mpsc::UnboundedSender<LlmEvent>,
-    ) {
-        self.ingest_tool_call_like_delta(0, None, Some("function_call"), function_call, tx);
-    }
-
     fn report_usage_once(
         &mut self,
-        event: &serde_json::Value,
+        usage: Option<OpenAiUsageWire>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) {
         if !self.cache_usage_reported
-            && let Some(usage) = extract_token_usage(event)
+            && let Some(usage) = usage.and_then(OpenAiUsageWire::into_token_usage)
         {
             send_event(tx, LlmEvent::Usage { usage });
             self.cache_usage_reported = true;
@@ -217,105 +389,104 @@ impl StandardAccumulator {
 
     fn ingest_chat_completion(
         &mut self,
-        event: &serde_json::Value,
+        chunk: ChatCompletionChunk<'_>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) {
-        self.report_usage_once(event, tx);
-        if let Some(choices) = event["choices"].as_array() {
-            for choice in choices {
-                if let Some(delta) = choice.get("delta") {
-                    if let Some(content) = delta["content"].as_str()
-                        && let Some(incremental) = self.text.push(content)
-                    {
-                        send_event(tx, LlmEvent::ContentDelta { delta: incremental });
-                    }
-                    if let Some(reasoning) = delta
-                        .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
-                        .or_else(|| delta.get("thinking"))
-                        .and_then(|value| value.as_str())
-                        && let Some(incremental) = self.reasoning_accumulated.push(reasoning)
-                    {
+        let usage = chunk
+            .usage
+            .or_else(|| chunk.response.as_ref().and_then(|r| r.usage));
+        self.report_usage_once(usage, tx);
+        for choice in chunk.choices {
+            if let Some(delta) = choice.delta {
+                if let Some(content) = delta.content
+                    && let Some(incremental) = self.text.push(content)
+                {
+                    send_event(tx, LlmEvent::ContentDelta { delta: incremental });
+                }
+                if let Some(reasoning) = delta
+                    .reasoning_content
+                    .or(delta.reasoning)
+                    .or(delta.thinking)
+                    && let Some(incremental) = self.reasoning_accumulated.push(reasoning)
+                {
+                    send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
+                }
+                // Some providers emit cumulative reasoning_details[].text.
+                let mut texts = delta.reasoning_details.into_iter().filter_map(|d| d.text);
+                if let Some(first) = texts.next() {
+                    let combined = match texts.next() {
+                        None => first,
+                        Some(second) => {
+                            let mut joined = String::with_capacity(first.len() + second.len());
+                            joined.push_str(&first);
+                            joined.push_str(&second);
+                            for next in texts {
+                                joined.push_str(&next);
+                            }
+                            Cow::Owned(joined)
+                        },
+                    };
+                    if let Some(incremental) = self.reasoning_accumulated.push(combined) {
                         send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
                     }
-                    // Some providers emit cumulative reasoning_details[].text.
-                    if let Some(details) = delta.get("reasoning_details").and_then(|v| v.as_array())
-                    {
-                        let mut texts = details
-                            .iter()
-                            .filter_map(|d| d.get("text").and_then(|t| t.as_str()));
-                        if let Some(first) = texts.next() {
-                            let combined: std::borrow::Cow<'_, str> = match texts.next() {
-                                None => std::borrow::Cow::Borrowed(first),
-                                Some(second) => {
-                                    let mut joined =
-                                        String::with_capacity(first.len() + second.len());
-                                    joined.push_str(first);
-                                    joined.push_str(second);
-                                    for next in texts {
-                                        joined.push_str(next);
-                                    }
-                                    std::borrow::Cow::Owned(joined)
-                                },
-                            };
-                            if let Some(incremental) = self.reasoning_accumulated.push(&combined) {
-                                send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
-                            }
-                        }
-                    }
-                    if let Some(tool_calls) = delta["tool_calls"].as_array() {
-                        for tc in tool_calls {
-                            let idx = tc["index"].as_u64().unwrap_or(0);
-                            self.ingest_chat_tool_call_delta(idx, tc, tx);
-                        }
-                    }
-                    if let Some(function_call) = delta.get("function_call") {
-                        self.ingest_legacy_function_call_delta(function_call, tx);
+                }
+                for tc in delta.tool_calls {
+                    if let Some(function) = tc.function {
+                        let idx = tc.index.unwrap_or(0);
+                        self.ingest_tool_call_like_delta(idx, tc.id, None, function, tx);
                     }
                 }
-                if let Some(finish) = choice["finish_reason"].as_str() {
-                    self.finish_reason = Some(finish.to_string());
+                if let Some(function_call) = delta.function_call {
+                    self.ingest_tool_call_like_delta(
+                        0,
+                        None,
+                        Some("function_call"),
+                        function_call,
+                        tx,
+                    );
                 }
+            }
+            if let Some(finish) = choice.finish_reason {
+                self.finish_reason = Some(finish.into_owned());
             }
         }
     }
 
     fn ingest_responses(
         &mut self,
-        event: &serde_json::Value,
+        event: ResponsesStreamEvent<'_>,
         tx: &mpsc::UnboundedSender<LlmEvent>,
     ) {
-        self.report_usage_once(event, tx);
-        let Some(event_type) = event["type"].as_str() else {
+        let usage = event
+            .usage
+            .or_else(|| event.response.as_ref().and_then(|r| r.usage));
+        self.report_usage_once(usage, tx);
+        let Some(event_type) = event.kind.as_deref() else {
             return;
         };
         match event_type {
             "response.output_text.delta" => {
-                if let Some(delta) = event["delta"].as_str()
+                if let Some(delta) = event.delta.and_then(decode_raw_json_str)
                     && let Some(incremental) = self.text.push(delta)
                 {
                     send_event(tx, LlmEvent::ContentDelta { delta: incremental });
                 }
             },
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(delta) = event["delta"].as_str()
+                if let Some(delta) = event.delta.and_then(decode_raw_json_str)
                     && let Some(incremental) = self.reasoning_accumulated.push(delta)
                 {
                     send_event(tx, LlmEvent::ThinkingDelta { delta: incremental });
                 }
             },
             "response.output_item.added" => {
-                let Some(item) = event["item"].as_object() else {
+                let Some(item) = event.item else {
                     return;
                 };
-                if item.get("type").and_then(|v| v.as_str()) != Some("function_call") {
+                if item.kind.as_deref() != Some("function_call") {
                     return;
                 }
-                let Some(item_id) = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| event["item_id"].as_str())
-                else {
+                let Some(item_id) = item.id.or(event.item_id) else {
                     tracing::warn!(
                         "OpenAI Responses output_item.added function_call missing item id; \
                          skipping event"
@@ -323,25 +494,25 @@ impl StandardAccumulator {
                     return;
                 };
                 let call_id = item
-                    .get("call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(item_id)
-                    .to_string();
-                let name = match item.get("name").and_then(|v| v.as_str()) {
-                    Some(name) => name,
+                    .call_id
+                    .map(Cow::into_owned)
+                    .unwrap_or_else(|| item_id.as_ref().to_owned());
+                let name = match item.name {
+                    Some(name) => name.into_owned(),
                     None => {
                         tracing::warn!(
                             "OpenAI Responses output_item.added function_call missing `name`"
                         );
-                        ""
+                        String::new()
                     },
                 };
-                let item_arguments = item.get("arguments").and_then(json_argument_fragment);
-                self.with_response_tool_item(item_id, |partial, saw_tool_call| {
+                let item_arguments = item.arguments.and_then(raw_argument_fragment);
+                let item_id_ref = item_id.as_ref();
+                self.with_response_tool_item(item_id_ref, |partial, saw_tool_call| {
                     partial.call_id = Some(call_id);
-                    partial.name = Some(name.to_string());
+                    partial.name = Some(name);
                     if let Some(call_id) =
-                        partial.try_start(|| item_id.to_string(), tx, saw_tool_call)
+                        partial.try_start(|| item_id_ref.to_string(), tx, saw_tool_call)
                         && let Some(arguments) = item_arguments
                         && !arguments.is_empty()
                     {
@@ -358,18 +529,14 @@ impl StandardAccumulator {
                 });
             },
             "response.function_call_arguments.delta" => {
-                let Some(item_id) = event
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|id| !id.is_empty())
-                else {
+                let Some(item_id) = event.item_id.as_deref().filter(|id| !id.is_empty()) else {
                     tracing::warn!(
                         "OpenAI Responses function_call_arguments.delta missing `item_id`; \
                          skipping event"
                     );
                     return;
                 };
-                if let Some(delta) = event.get("delta").and_then(json_argument_fragment) {
+                if let Some(delta) = event.delta.and_then(raw_argument_fragment) {
                     if delta.is_empty() {
                         return;
                     }
@@ -380,31 +547,29 @@ impl StandardAccumulator {
                 }
             },
             "response.function_call_arguments.done" => {
-                let Some(item_id) = event
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|id| !id.is_empty())
-                else {
+                let Some(item_id) = event.item_id.as_deref().filter(|id| !id.is_empty()) else {
                     tracing::warn!(
                         "OpenAI Responses function_call_arguments.done missing `item_id`; \
                          skipping event"
                     );
                     return;
                 };
+                let call_id_override = event.call_id;
+                let name_override = event.name;
+                let done_arguments = event.arguments;
                 self.with_response_tool_item(item_id, |partial, saw_tool_call| {
-                    if let Some(call_id) = event["call_id"].as_str() {
-                        partial.call_id = Some(call_id.to_string());
+                    if let Some(call_id) = call_id_override {
+                        partial.call_id = Some(call_id.into_owned());
                     }
-                    if let Some(name) = event["name"].as_str() {
-                        partial.name = Some(name.to_string());
+                    if let Some(name) = name_override {
+                        partial.name = Some(name.into_owned());
                     }
                     let call_id = partial
                         .try_start(|| item_id.to_string(), tx, saw_tool_call)
                         .map(str::to_owned)
                         .unwrap_or_else(|| partial.resolved_call_id(|| item_id.to_string()));
                     if !partial.arguments_delta_seen
-                        && let Some(arguments) =
-                            event.get("arguments").and_then(json_argument_fragment)
+                        && let Some(arguments) = done_arguments.and_then(raw_argument_fragment)
                         && !arguments.is_empty()
                     {
                         send_event(
@@ -431,10 +596,6 @@ impl StandardAccumulator {
 
     pub(crate) fn done_sent(&self) -> bool {
         self.done.sent()
-    }
-
-    fn finish_reason(&self) -> Option<&str> {
-        self.finish_reason.as_deref()
     }
 
     fn emit_pending_tool_completions(&mut self, tx: &mpsc::UnboundedSender<LlmEvent>) {
@@ -483,7 +644,10 @@ pub(crate) fn emit_done_once(
         return;
     }
     accumulator.emit_pending_tool_completions(tx);
-    let finish_reason = accumulator.finish_reason().unwrap_or("stop").to_string();
+    let finish_reason = accumulator
+        .finish_reason
+        .take()
+        .unwrap_or_else(|| "stop".to_string());
     accumulator.done.emit(tx, finish_reason);
 }
 
@@ -493,16 +657,13 @@ fn process_sse_data(
     api_mode: OpenAiApiMode,
     tx: &mpsc::UnboundedSender<LlmEvent>,
 ) {
-    if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-        ingest_sse_event(&event, accumulator, api_mode, tx);
+    if try_ingest_sse_data(data, accumulator, api_mode, tx) {
         return;
     }
 
-    let cleaned = clean_json_fragment(data);
-    if cleaned != data
-        && let Ok(event) = serde_json::from_str::<serde_json::Value>(&cleaned)
+    if let Cow::Owned(cleaned) = clean_json_fragment(data)
+        && try_ingest_sse_data(&cleaned, accumulator, api_mode, tx)
     {
-        ingest_sse_event(&event, accumulator, api_mode, tx);
         return;
     }
 
@@ -518,112 +679,101 @@ fn process_sse_data(
     );
 }
 
-fn ingest_sse_event(
-    event: &serde_json::Value,
+fn try_ingest_sse_data(
+    data: &str,
     accumulator: &mut StandardAccumulator,
     api_mode: OpenAiApiMode,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-) {
-    if emit_stream_error(event, accumulator, tx) {
-        return;
-    }
+) -> bool {
     match api_mode {
-        OpenAiApiMode::ChatCompletions => accumulator.ingest_chat_completion(event, tx),
-        OpenAiApiMode::Responses => accumulator.ingest_responses(event, tx),
+        OpenAiApiMode::ChatCompletions => {
+            let Ok(TolerantObject(chunk)) =
+                serde_json::from_str::<TolerantObject<ChatCompletionChunk<'_>>>(data)
+            else {
+                return false;
+            };
+            let Some(chunk) = chunk else {
+                return true;
+            };
+            if !emit_stream_error(
+                chunk.kind.as_deref(),
+                chunk.error,
+                chunk.response.as_ref().and_then(|r| r.error),
+                chunk.message.as_deref(),
+                data,
+                accumulator,
+                tx,
+            ) {
+                accumulator.ingest_chat_completion(chunk, tx);
+            }
+            true
+        },
+        OpenAiApiMode::Responses => {
+            let Ok(TolerantObject(event)) =
+                serde_json::from_str::<TolerantObject<ResponsesStreamEvent<'_>>>(data)
+            else {
+                return false;
+            };
+            let Some(event) = event else {
+                return true;
+            };
+            if !emit_stream_error(
+                event.kind.as_deref(),
+                event.error,
+                event.response.as_ref().and_then(|r| r.error),
+                event.message.as_deref(),
+                data,
+                accumulator,
+                tx,
+            ) {
+                accumulator.ingest_responses(event, tx);
+            }
+            true
+        },
     }
 }
 
 // ─── 辅助函数 ──────────────────────────────────────────────────────────
 
 fn emit_stream_error(
-    event: &serde_json::Value,
+    kind: Option<&str>,
+    error: Option<&RawValue>,
+    response_error: Option<&RawValue>,
+    message: Option<&str>,
+    raw_data: &str,
     accumulator: &mut StandardAccumulator,
     tx: &mpsc::UnboundedSender<LlmEvent>,
 ) -> bool {
-    if !is_stream_error_event(event) {
+    let is_error = is_present_raw(error)
+        || is_present_raw(response_error)
+        || matches!(kind, Some("error" | "response.failed"));
+    if !is_error {
         return false;
     }
 
+    let resolved = extract_raw_error_message(error)
+        .or_else(|| extract_raw_error_message(response_error))
+        .or_else(|| message.map(str::to_owned))
+        .or_else(|| error.and_then(decode_raw_json_str).map(Cow::into_owned))
+        .unwrap_or_else(|| raw_data.to_owned());
+
     accumulator.done.suppress();
-    send_event(
-        tx,
-        LlmEvent::Error {
-            message: stream_error_message(event).unwrap_or_else(|| event.to_string()),
-        },
-    );
+    send_event(tx, LlmEvent::Error { message: resolved });
     true
 }
 
-fn is_stream_error_event(event: &serde_json::Value) -> bool {
-    event.get("error").is_some_and(|value| !value.is_null())
-        || event
-            .pointer("/response/error")
-            .is_some_and(|value| !value.is_null())
-        || event.get("type").and_then(|value| value.as_str()) == Some("error")
-        || event.get("type").and_then(|value| value.as_str()) == Some("response.failed")
-}
-
-fn stream_error_message(event: &serde_json::Value) -> Option<String> {
-    event
-        .pointer("/error/message")
-        .or_else(|| event.pointer("/response/error/message"))
-        .or_else(|| event.get("message"))
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            event
-                .get("error")
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        })
-}
-
-fn json_argument_fragment(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(text) => Some(clean_json_fragment(text)),
-        other => serde_json::to_string(other).ok(),
+fn raw_argument_fragment(raw: &RawValue) -> Option<String> {
+    let text = raw.get().trim();
+    if text == "null" {
+        return None;
     }
-}
-
-fn extract_token_usage(event: &serde_json::Value) -> Option<LlmTokenUsage> {
-    let usage = event
-        .get("usage")
-        .or_else(|| event.pointer("/response/usage"))?;
-
-    let input_tokens = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(|v| v.as_u64());
-    let cached_input_tokens = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .and_then(|v| v.as_u64());
-    let output_tokens = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(|v| v.as_u64());
-    let reasoning_output_tokens = usage
-        .pointer("/completion_tokens_details/reasoning_tokens")
-        .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
-        .and_then(|v| v.as_u64());
-    let total_tokens = usage.get("total_tokens").and_then(|v| v.as_u64());
-
-    let usage = LlmTokenUsage {
-        input_tokens,
-        cached_input_tokens,
-        cache_creation_input_tokens: None,
-        input_accounting: Some(astrcode_core::llm::LlmInputTokenAccounting::Inclusive),
-        output_tokens,
-        reasoning_output_tokens,
-        total_tokens,
-        source: Some(LlmTokenUsageSource::ProviderUsage),
-    };
-    if token_usage_has_value(&usage) {
-        Some(usage)
-    } else {
-        None
+    if let Some(decoded) = decode_raw_json_str(raw) {
+        return Some(clean_json_fragment_cow(decoded).into_owned());
     }
+    // 兼容极少数直接返回 JSON 对象/数组作为 arguments 的代理，保持紧凑序列化。
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| serde_json::to_string(&value).ok())
 }
 
 #[cfg(test)]
@@ -728,6 +878,26 @@ mod fixture_tests {
 mod accumulator_tests {
     use super::*;
 
+    fn ingest_chat_json(
+        acc: &mut StandardAccumulator,
+        value: &serde_json::Value,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+    ) {
+        let raw = serde_json::to_string(value).unwrap();
+        let chunk: ChatCompletionChunk<'_> = serde_json::from_str(&raw).unwrap();
+        acc.ingest_chat_completion(chunk, tx);
+    }
+
+    fn ingest_responses_json(
+        acc: &mut StandardAccumulator,
+        value: &serde_json::Value,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+    ) {
+        let raw = serde_json::to_string(value).unwrap();
+        let event: ResponsesStreamEvent<'_> = serde_json::from_str(&raw).unwrap();
+        acc.ingest_responses(event, tx);
+    }
+
     fn drain_events(rx: &mut mpsc::UnboundedReceiver<LlmEvent>) -> Vec<LlmEvent> {
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -741,7 +911,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "usage": {
                     "prompt_tokens": 100,
@@ -817,14 +988,16 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.output_text.delta",
                 "delta": "ok"
             }),
             &tx,
         );
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.completed",
                 "response": {
@@ -870,7 +1043,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"tool_calls": [{
                     "index": 0,
@@ -880,7 +1054,8 @@ mod accumulator_tests {
             }),
             &tx,
         );
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"tool_calls": [{
                     "index": 0,
@@ -911,7 +1086,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"tool_calls": [{
                     "index": 0,
@@ -936,13 +1112,15 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"reasoning": "plan"}}]
             }),
             &tx,
         );
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"thinking": " more"}}]
             }),
@@ -964,25 +1142,29 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"reasoning": "The"}}]
             }),
             &tx,
         );
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"reasoning": "The user"}}]
             }),
             &tx,
         );
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"content": "说实话，"}}]
             }),
             &tx,
         );
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"content": "说实话，逗人开心"}}]
             }),
@@ -1013,7 +1195,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"tool_calls": [{
                     "index": 0,
@@ -1022,7 +1205,8 @@ mod accumulator_tests {
             }),
             &tx,
         );
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"tool_calls": [{
                     "index": 0,
@@ -1048,7 +1232,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_chat_completion(
+        ingest_chat_json(
+            &mut acc,
             &serde_json::json!({
                 "choices": [{"delta": {"function_call": {
                     "name": "glob",
@@ -1114,21 +1299,24 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.output_item.added",
                 "item": { "type": "function_call", "id": "i1", "call_id": "c1", "name": "r" }
             }),
             &tx,
         );
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.function_call_arguments.delta",
                 "item_id": "i1", "delta": "{\"path\""
             }),
             &tx,
         );
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.function_call_arguments.done",
                 "item_id": "i1", "arguments": "{\"path\":\"Cargo.toml\"}"
@@ -1151,14 +1339,16 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.output_item.added",
                 "item": { "type": "function_call", "id": "i1", "call_id": "c1", "name": "read" }
             }),
             &tx,
         );
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.function_call_arguments.done",
                 "item_id": "i1",
@@ -1166,7 +1356,11 @@ mod accumulator_tests {
             }),
             &tx,
         );
-        acc.ingest_responses(&serde_json::json!({"type": "response.completed"}), &tx);
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({"type": "response.completed"}),
+            &tx,
+        );
 
         let completed_count = drain_events(&mut rx)
             .into_iter()
@@ -1182,14 +1376,19 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.output_item.added",
                 "item": { "type": "function_call", "id": "i1", "call_id": "c1", "name": "read" }
             }),
             &tx,
         );
-        acc.ingest_responses(&serde_json::json!({"type": "response.completed"}), &tx);
+        ingest_responses_json(
+            &mut acc,
+            &serde_json::json!({"type": "response.completed"}),
+            &tx,
+        );
 
         let events = drain_events(&mut rx);
         assert!(events.iter().any(|event| {
@@ -1207,7 +1406,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.function_call_arguments.delta",
                 "item_id": "i1",
@@ -1215,7 +1415,8 @@ mod accumulator_tests {
             }),
             &tx,
         );
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.output_item.added",
                 "item": {
@@ -1267,7 +1468,8 @@ mod accumulator_tests {
     fn responses_done_without_deltas_still_emits_arguments() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.function_call_arguments.done",
                 "item_id": "i1", "name": "read", "arguments": "{\"path\":\"Cargo.toml\"}"
@@ -1290,7 +1492,8 @@ mod accumulator_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut acc = StandardAccumulator::default();
 
-        acc.ingest_responses(
+        ingest_responses_json(
+            &mut acc,
             &serde_json::json!({
                 "type": "response.function_call_arguments.done",
                 "item_id": "i1",
@@ -1327,11 +1530,152 @@ mod accumulator_tests {
         for payload in payloads {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let mut acc = StandardAccumulator::default();
-            acc.ingest_responses(&payload, &tx);
+            ingest_responses_json(&mut acc, &payload, &tx);
             assert!(
                 rx.try_recv().is_err(),
                 "missing item id must not emit synthetic event for {payload}"
             );
         }
+    }
+
+    #[test]
+    fn chat_chunk_borrows_unescaped_text_and_inlines_single_choice() {
+        let raw = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}],"usage":null}"#;
+        let chunk: ChatCompletionChunk<'_> = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            chunk.choices,
+            OneOrMany::One(ChatChoice {
+                delta: Some(ChatDelta {
+                    content: Some(Cow::Borrowed("hello")),
+                    ..
+                }),
+                finish_reason: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn typed_parser_handles_escaped_text_reasoning_details_control_chars_and_string_error() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+
+        // 1. 含转义与多段 reasoning_details 及 null 字段
+        process_sse_line(
+            r#"data: {"error":null,"choices":[{"delta":{"content":"line1\n\"line2\"","reasoning_details":[{"text":"step 1 "},{"text":"step 2"}],"tool_calls":null},"finish_reason":null}]}"#,
+            &mut acc,
+            OpenAiApiMode::ChatCompletions,
+            &tx,
+        );
+        // 2. 夹带控制字符的 SSE 行通过 clean_json_fragment 兜底恢复
+        process_sse_line(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\u{0007}ok\"}}]}",
+            &mut acc,
+            OpenAiApiMode::ChatCompletions,
+            &tx,
+        );
+        // 3. 字符串形态的 error 载荷仍正确上报为 Error 并封存 Done
+        process_sse_line(
+            r#"data: {"error":"bad gateway"}"#,
+            &mut acc,
+            OpenAiApiMode::ChatCompletions,
+            &tx,
+        );
+
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::ContentDelta { delta: d1 },
+                LlmEvent::ThinkingDelta { delta: r1 },
+                LlmEvent::ContentDelta { delta: d2 },
+                LlmEvent::Error { message },
+            ] if d1 == "line1\n\"line2\""
+                && r1 == "step 1 step 2"
+                && d2 == "ok"
+                && message == "bad gateway"
+        ));
+        assert!(acc.done_sent());
+    }
+
+    #[test]
+    fn typed_parser_tolerates_non_array_non_object_and_negative_int_proxy_quirks() {
+        // 1. 非数组/非对象字段与数组内非对象项不会拖垮内容帧与工具调用帧
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        process_sse_line(
+            r#"data: {"choices":[null,"bad",{"delta":{"content":"hello","reasoning_details":["raw",{"text":"plan"}],"tool_calls":[{"index":-1,"id":"call_1","function":{"name":"read","arguments":"{}"}}],"function_call":""}}],"usage":{"prompt_tokens":100,"prompt_tokens_details":[]}}"#,
+            &mut acc,
+            OpenAiApiMode::ChatCompletions,
+            &tx,
+        );
+        let events = drain_events(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LlmEvent::ContentDelta { delta } if delta == "hello"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LlmEvent::ThinkingDelta { delta } if delta == "plan"))
+        );
+        assert!(events.iter().any(
+            |e| matches!(e, LlmEvent::ToolCallStart { call_id, name, .. } if call_id == "call_1" && name == "read")
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LlmEvent::Usage { usage } if usage.input_tokens == Some(100)))
+        );
+
+        // 2. 错误帧附带异形 sibling 字段（非数组 choices / 字符串 response）仍正确封存 Done
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        process_sse_line(
+            r#"data: {"error":{"message":"upstream rate limited"},"choices":"not-an-array","response":"502 Bad Gateway"}"#,
+            &mut acc,
+            OpenAiApiMode::ChatCompletions,
+            &tx,
+        );
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [LlmEvent::Error { message }] if message == "upstream rate limited"
+        ));
+        assert!(acc.done_sent());
+
+        // 3. Responses response.completed 含负整数 token 及 response.failed 附带非对象 usage
+        //    仍正常处理
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        process_sse_line(
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":-1,"total_tokens":50}}}"#,
+            &mut acc,
+            OpenAiApiMode::Responses,
+            &tx,
+        );
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::Usage { usage },
+                LlmEvent::Done { finish_reason },
+            ] if usage.input_tokens == Some(50) && usage.output_tokens.is_none() && finish_reason == "stop"
+        ));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = StandardAccumulator::default();
+        process_sse_line(
+            r#"data: {"type":"response.failed","response":{"error":{"message":"rate limit"},"usage":"none"}}"#,
+            &mut acc,
+            OpenAiApiMode::Responses,
+            &tx,
+        );
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [LlmEvent::Error { message }] if message == "rate limit"
+        ));
+        assert!(acc.done_sent());
     }
 }

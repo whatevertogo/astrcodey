@@ -15,6 +15,7 @@ pub(crate) const DEFAULT_MAX_DELAY_MS: u64 = 30_000;
 /// 重试策略配置。
 ///
 /// 控制最大重试次数和基础退避延迟。
+#[derive(Clone, Copy)]
 pub(crate) struct RetryPolicy {
     /// 最大重试次数（HTTP 状态码触发）
     pub max_retries: u32,

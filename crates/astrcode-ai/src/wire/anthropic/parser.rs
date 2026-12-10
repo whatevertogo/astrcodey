@@ -5,12 +5,102 @@
 //! [`crate::common::DoneOnce`] 与 [`crate::common::TextDeltaAccumulator`]，
 //! 与 OpenAI parser 共享同一实现。
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use astrcode_core::llm::{LlmEvent, LlmTokenUsage, LlmTokenUsageSource, ThinkingBlock};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
-use crate::common::{DoneOnce, TextDeltaAccumulator, send_event, token_usage_has_value};
+use crate::common::{
+    DoneOnce, TextDeltaAccumulator, TolerantObject, deserialize_opt_cow, deserialize_opt_object,
+    deserialize_opt_u64, extract_raw_error_message, send_event, token_usage_has_value,
+};
+
+// ─── 借用 SSE 线缆 DTO（零 Value 树反序列化） ───────────────────────────
+
+#[derive(Default, Deserialize)]
+struct AnthropicSseEvent<'a> {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    index: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    message: Option<AnthropicMessageStart>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    content_block: Option<AnthropicContentBlockWire<'a>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_object")]
+    delta: Option<AnthropicDeltaWire<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    usage: Option<AnthropicUsageWire>,
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Default, Clone, Copy, Deserialize)]
+struct AnthropicMessageStart {
+    #[serde(default, deserialize_with = "deserialize_opt_object")]
+    usage: Option<AnthropicUsageWire>,
+}
+
+#[derive(Default, Clone, Copy, Deserialize)]
+struct AnthropicUsageWire {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    output_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicContentBlockWire<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow"
+    )]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    text: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    signature: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    data: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicDeltaWire<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow"
+    )]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    text: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    signature: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    partial_json: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    stop_reason: Option<Cow<'a, str>>,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct AnthropicStreamState {
@@ -44,13 +134,19 @@ impl AnthropicStreamState {
     }
 }
 
-/// 读取 content_block 事件的 `index` 字段；缺失视为协议违规，告警后由调用方跳过该事件。
-fn block_index(event: &serde_json::Value, what: &str) -> Option<u64> {
-    let index = event.get("index").and_then(|v| v.as_u64());
+/// 校验 content_block 事件的 `index` 字段；缺失视为协议违规，告警后由调用方跳过该事件。
+fn require_block_index(index: Option<u64>, what: &str) -> Option<u64> {
     if index.is_none() {
         tracing::warn!("Anthropic {what} event missing `index`; skipping event");
     }
     index
+}
+
+/// 若 `raw` 为非空 JSON 对象则直接返回其原始文本；空对象 `{}` 或非对象返回 `None`。
+fn non_empty_json_object(raw: &RawValue) -> Option<String> {
+    let trimmed = raw.get().trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    (!inner.trim().is_empty()).then(|| trimmed.to_owned())
 }
 
 #[derive(Debug)]
@@ -72,10 +168,10 @@ impl Default for BlockStreamState {
     }
 }
 
-fn emit_block_stream_delta(
+fn emit_block_stream_delta<'a>(
     state: &mut BlockStreamState,
     tx: &mpsc::UnboundedSender<LlmEvent>,
-    fragment: &str,
+    fragment: Cow<'a, str>,
     is_thinking: bool,
 ) -> bool {
     let accumulator = if is_thinking {
@@ -96,190 +192,186 @@ fn emit_block_stream_delta(
 
 fn handle_anthropic_event(
     event_type: &str,
-    event: &serde_json::Value,
+    event: AnthropicSseEvent<'_>,
     tx: &mpsc::UnboundedSender<LlmEvent>,
     state: &mut AnthropicStreamState,
 ) -> bool {
     match event_type {
         "message_start" => {
-            if let Some(usage) = event.pointer("/message/usage") {
+            if let Some(usage) = event.message.and_then(|message| message.usage) {
                 merge_anthropic_token_usage(&mut state.usage, usage);
             }
             true
         },
         "content_block_start" => {
-            if let Some(block) = event.get("content_block") {
-                match block.get("type").and_then(|v| v.as_str()) {
-                    Some("tool_use") => {
-                        let Some(call_id) = block.get("id").and_then(|v| v.as_str()) else {
-                            tracing::warn!(
-                                "Anthropic content_block_start tool_use missing `id`; skipping \
-                                 event"
-                            );
-                            return true;
-                        };
-                        let name = match block.get("name").and_then(|v| v.as_str()) {
-                            Some(name) => name,
-                            None => {
-                                tracing::warn!(
-                                    "Anthropic content_block_start tool_use missing `name`"
-                                );
-                                ""
+            let Some(block) = event.content_block else {
+                return true;
+            };
+            match block.kind.as_deref() {
+                Some("tool_use") => {
+                    let Some(call_id) = block.id else {
+                        tracing::warn!(
+                            "Anthropic content_block_start tool_use missing `id`; skipping event"
+                        );
+                        return true;
+                    };
+                    let name = match block.name {
+                        Some(name) => name.into_owned(),
+                        None => {
+                            tracing::warn!("Anthropic content_block_start tool_use missing `name`");
+                            String::new()
+                        },
+                    };
+                    let call_id = call_id.into_owned();
+                    if let Some(index) = event.index {
+                        state.index_to_call_id.insert(index, call_id.clone());
+                    }
+                    state.started_tool_call_ids.insert(call_id.clone());
+                    state.saw_tool_call = true;
+                    let initial_args = block
+                        .input
+                        .and_then(non_empty_json_object)
+                        .unwrap_or_default();
+                    send_event(
+                        tx,
+                        LlmEvent::ToolCallStart {
+                            call_id,
+                            name,
+                            arguments: initial_args,
+                        },
+                    )
+                },
+                Some("thinking") => {
+                    let Some(index) =
+                        require_block_index(event.index, "content_block_start thinking")
+                    else {
+                        return true;
+                    };
+                    let block_state = state
+                        .block_stream_state
+                        .entry(index)
+                        .insert_entry(BlockStreamState {
+                            is_thinking: true,
+                            ..BlockStreamState::default()
+                        })
+                        .into_mut();
+                    if let Some(signature) = block.signature {
+                        block_state.signature.push_str(&signature);
+                    }
+                    if let Some(thinking) = block.thinking {
+                        emit_block_stream_delta(block_state, tx, thinking, true)
+                    } else {
+                        true
+                    }
+                },
+                Some("redacted_thinking") => {
+                    let Some(data) = block.data.filter(|s| !s.is_empty()) else {
+                        tracing::warn!(
+                            "Anthropic content_block_start redacted_thinking missing or empty \
+                             `data`; skipping event"
+                        );
+                        return true;
+                    };
+                    send_event(
+                        tx,
+                        LlmEvent::ThinkingBlock {
+                            block: ThinkingBlock::RedactedThinking {
+                                data: data.into_owned(),
                             },
-                        };
-                        if let Some(index) = event.get("index").and_then(|v| v.as_u64()) {
-                            state.index_to_call_id.insert(index, call_id.to_string());
-                        }
-                        state.started_tool_call_ids.insert(call_id.to_string());
-                        state.saw_tool_call = true;
-                        let initial_args = block
-                            .get("input")
-                            .filter(|v| v.as_object().is_some_and(|obj| !obj.is_empty()))
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        send_event(
-                            tx,
-                            LlmEvent::ToolCallStart {
-                                call_id: call_id.to_string(),
-                                name: name.to_string(),
-                                arguments: initial_args,
-                            },
-                        )
-                    },
-                    Some("thinking") => {
-                        let Some(index) = block_index(event, "content_block_start thinking") else {
-                            return true;
-                        };
-                        let block_state = state
-                            .block_stream_state
-                            .entry(index)
-                            .insert_entry(BlockStreamState {
-                                is_thinking: true,
-                                ..BlockStreamState::default()
-                            })
-                            .into_mut();
-                        if let Some(signature) = block.get("signature").and_then(|v| v.as_str()) {
-                            block_state.signature.push_str(signature);
-                        }
-                        if let Some(thinking) = block.get("thinking").and_then(|v| v.as_str()) {
-                            emit_block_stream_delta(block_state, tx, thinking, true)
-                        } else {
-                            true
-                        }
-                    },
-                    Some("redacted_thinking") => {
-                        let Some(data) = block
-                            .get("data")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        else {
-                            tracing::warn!(
-                                "Anthropic content_block_start redacted_thinking missing or empty \
-                                 `data`; skipping event"
-                            );
-                            return true;
-                        };
-                        send_event(
-                            tx,
-                            LlmEvent::ThinkingBlock {
-                                block: ThinkingBlock::RedactedThinking {
-                                    data: data.to_string(),
-                                },
-                            },
-                        )
-                    },
-                    Some("text") => {
-                        let Some(index) = block_index(event, "content_block_start text") else {
-                            return true;
-                        };
-                        let block_state = state
-                            .block_stream_state
-                            .entry(index)
-                            .insert_entry(BlockStreamState::default())
-                            .into_mut();
-                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                            emit_block_stream_delta(block_state, tx, text, false)
-                        } else {
-                            true
-                        }
-                    },
-                    _ => true,
-                }
-            } else {
-                true
+                        },
+                    )
+                },
+                Some("text") => {
+                    let Some(index) = require_block_index(event.index, "content_block_start text")
+                    else {
+                        return true;
+                    };
+                    let block_state = state
+                        .block_stream_state
+                        .entry(index)
+                        .insert_entry(BlockStreamState::default())
+                        .into_mut();
+                    if let Some(text) = block.text {
+                        emit_block_stream_delta(block_state, tx, text, false)
+                    } else {
+                        true
+                    }
+                },
+                _ => true,
             }
         },
         "content_block_delta" => {
-            if let Some(delta) = event.get("delta") {
-                match delta.get("type").and_then(|v| v.as_str()) {
-                    Some("text_delta") => {
-                        let Some(index) = block_index(event, "content_block_delta text_delta")
-                        else {
-                            return true;
-                        };
-                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                            let block_state = state.block_stream_state.entry(index).or_default();
-                            emit_block_stream_delta(block_state, tx, text, false)
-                        } else {
-                            true
-                        }
-                    },
-                    Some("thinking_delta") => {
-                        let Some(index) = block_index(event, "content_block_delta thinking_delta")
-                        else {
-                            return true;
-                        };
-                        if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str()) {
-                            let block_state = state.block_stream_state.entry(index).or_default();
-                            block_state.is_thinking = true;
-                            emit_block_stream_delta(block_state, tx, thinking, true)
-                        } else {
-                            true
-                        }
-                    },
-                    Some("signature_delta") => {
-                        let Some(index) = block_index(event, "content_block_delta signature_delta")
-                        else {
-                            return true;
-                        };
-                        if let Some(signature) = delta.get("signature").and_then(|v| v.as_str()) {
-                            let block_state = state.block_stream_state.entry(index).or_default();
-                            block_state.is_thinking = true;
-                            block_state.signature.push_str(signature);
-                        }
+            let Some(delta) = event.delta else {
+                return true;
+            };
+            match delta.kind.as_deref() {
+                Some("text_delta") => {
+                    let Some(index) =
+                        require_block_index(event.index, "content_block_delta text_delta")
+                    else {
+                        return true;
+                    };
+                    if let Some(text) = delta.text {
+                        let block_state = state.block_stream_state.entry(index).or_default();
+                        emit_block_stream_delta(block_state, tx, text, false)
+                    } else {
                         true
-                    },
-                    Some("input_json_delta") => {
-                        let Some(index) =
-                            block_index(event, "content_block_delta input_json_delta")
-                        else {
-                            return true;
-                        };
-                        let call_id = state
-                            .index_to_call_id
-                            .get(&index)
-                            .cloned()
-                            .unwrap_or_else(|| index.to_string());
-                        if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str()) {
-                            send_event(
-                                tx,
-                                LlmEvent::ToolCallDelta {
-                                    call_id,
-                                    delta: partial.to_string(),
-                                },
-                            )
-                        } else {
-                            true
-                        }
-                    },
-                    _ => true,
-                }
-            } else {
-                true
+                    }
+                },
+                Some("thinking_delta") => {
+                    let Some(index) =
+                        require_block_index(event.index, "content_block_delta thinking_delta")
+                    else {
+                        return true;
+                    };
+                    if let Some(thinking) = delta.thinking {
+                        let block_state = state.block_stream_state.entry(index).or_default();
+                        block_state.is_thinking = true;
+                        emit_block_stream_delta(block_state, tx, thinking, true)
+                    } else {
+                        true
+                    }
+                },
+                Some("signature_delta") => {
+                    let Some(index) =
+                        require_block_index(event.index, "content_block_delta signature_delta")
+                    else {
+                        return true;
+                    };
+                    if let Some(signature) = delta.signature {
+                        let block_state = state.block_stream_state.entry(index).or_default();
+                        block_state.is_thinking = true;
+                        block_state.signature.push_str(&signature);
+                    }
+                    true
+                },
+                Some("input_json_delta") => {
+                    let Some(index) =
+                        require_block_index(event.index, "content_block_delta input_json_delta")
+                    else {
+                        return true;
+                    };
+                    let Some(partial) = delta.partial_json else {
+                        return true;
+                    };
+                    let call_id = state
+                        .index_to_call_id
+                        .get(&index)
+                        .cloned()
+                        .unwrap_or_else(|| index.to_string());
+                    send_event(
+                        tx,
+                        LlmEvent::ToolCallDelta {
+                            call_id,
+                            delta: partial.into_owned(),
+                        },
+                    )
+                },
+                _ => true,
             }
         },
         "content_block_stop" => {
-            let Some(index) = event.get("index").and_then(|v| v.as_u64()) else {
+            let Some(index) = event.index else {
                 tracing::warn!(
                     "Anthropic content_block_stop event missing `index`; tool call completion \
                      deferred to stream end"
@@ -301,27 +393,21 @@ fn handle_anthropic_event(
             {
                 return false;
             }
-            if let Some(call_id) = state.index_to_call_id.get(&index) {
-                state.started_tool_call_ids.remove(call_id);
-                return send_event(
-                    tx,
-                    LlmEvent::ToolCallArgumentsCompleted {
-                        call_id: call_id.clone(),
-                    },
-                );
+            if let Some(call_id) = state.index_to_call_id.remove(&index) {
+                state.started_tool_call_ids.remove(&call_id);
+                return send_event(tx, LlmEvent::ToolCallArgumentsCompleted { call_id });
             }
             true
         },
         "message_delta" => {
-            if let Some(usage) = event.get("usage") {
+            if let Some(usage) = event.usage {
                 merge_anthropic_token_usage(&mut state.usage, usage);
             }
-            if let Some(stop_reason) = event.pointer("/delta/stop_reason").and_then(|v| v.as_str())
-            {
+            if let Some(stop_reason) = event.delta.and_then(|delta| delta.stop_reason) {
                 if !emit_anthropic_token_usage(tx, state) {
                     return false;
                 }
-                state.sink.emit(tx, stop_reason)
+                state.sink.emit(tx, stop_reason.into_owned())
             } else {
                 true
             }
@@ -331,11 +417,8 @@ fn handle_anthropic_event(
             state.sink.suppress();
             state.started_tool_call_ids.clear();
             state.index_to_call_id.clear();
-            let message = event
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown Anthropic error")
-                .to_string();
+            let message = extract_raw_error_message(event.error)
+                .unwrap_or_else(|| "unknown Anthropic error".to_string());
             send_event(tx, LlmEvent::Error { message })
         },
         _ => {
@@ -345,17 +428,13 @@ fn handle_anthropic_event(
     }
 }
 
-fn merge_anthropic_token_usage(accumulated: &mut Option<LlmTokenUsage>, usage: &serde_json::Value) {
+fn merge_anthropic_token_usage(accumulated: &mut Option<LlmTokenUsage>, usage: AnthropicUsageWire) {
     let token_usage = LlmTokenUsage {
-        input_tokens: usage.get("input_tokens").and_then(|v| v.as_u64()),
-        cached_input_tokens: usage
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64()),
-        cache_creation_input_tokens: usage
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64()),
+        input_tokens: usage.input_tokens,
+        cached_input_tokens: usage.cache_read_input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
         input_accounting: Some(astrcode_core::llm::LlmInputTokenAccounting::Components),
-        output_tokens: usage.get("output_tokens").and_then(|v| v.as_u64()),
+        output_tokens: usage.output_tokens,
         reasoning_output_tokens: None,
         total_tokens: None,
         source: Some(LlmTokenUsageSource::ProviderUsage),
@@ -430,9 +509,9 @@ pub(crate) fn process_sse_line(
         return false;
     }
 
-    match serde_json::from_str::<serde_json::Value>(data) {
-        Ok(event) => {
-            if !handle_anthropic_event(current_event_type, &event, tx, state) {
+    match serde_json::from_str::<TolerantObject<AnthropicSseEvent<'_>>>(data) {
+        Ok(TolerantObject(event)) => {
+            if !handle_anthropic_event(current_event_type, event.unwrap_or_default(), tx, state) {
                 return false;
             }
         },
@@ -453,6 +532,17 @@ pub(crate) fn process_sse_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn handle_json(
+        event_type: &str,
+        value: &serde_json::Value,
+        tx: &mpsc::UnboundedSender<LlmEvent>,
+        state: &mut AnthropicStreamState,
+    ) -> bool {
+        let raw = serde_json::to_string(value).unwrap();
+        let parsed: AnthropicSseEvent<'_> = serde_json::from_str(&raw).unwrap();
+        handle_anthropic_event(event_type, parsed, tx, state)
+    }
 
     #[test]
     fn process_sse_line_resets_event_type_after_each_data_line() {
@@ -513,13 +603,8 @@ mod tests {
                 "output_tokens": 1
             }}
         });
-        assert!(handle_anthropic_event(
-            "message_start",
-            &start,
-            &tx,
-            &mut state,
-        ));
-        assert!(handle_anthropic_event(
+        assert!(handle_json("message_start", &start, &tx, &mut state));
+        assert!(handle_json(
             "message_delta",
             &serde_json::json!({
                 "usage": {"output_tokens": 10},
@@ -529,7 +614,7 @@ mod tests {
             &mut state,
         ));
         assert!(rx.try_recv().is_err());
-        assert!(handle_anthropic_event(
+        assert!(handle_json(
             "message_delta",
             &serde_json::json!({
                 "usage": {"output_tokens": 20},
@@ -567,23 +652,13 @@ mod tests {
             "index": 0,
             "content_block": {"type": "thinking", "thinking": "The"}
         });
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &start,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_start", &start, &tx, &mut state));
 
         let delta = serde_json::json!({
             "index": 0,
             "delta": {"type": "thinking_delta", "thinking": "The user"}
         });
-        assert!(handle_anthropic_event(
-            "content_block_delta",
-            &delta,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_delta", &delta, &tx, &mut state));
 
         let thinking: String = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|event| match event {
@@ -602,12 +677,7 @@ mod tests {
         let delta = serde_json::json!({
             "delta": {"type": "text_delta", "text": "hi"}
         });
-        assert!(handle_anthropic_event(
-            "content_block_delta",
-            &delta,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_delta", &delta, &tx, &mut state));
         assert!(rx.try_recv().is_err(), "缺 index 的增量不应落入默认块");
     }
 
@@ -620,12 +690,7 @@ mod tests {
             "index": 0,
             "content_block": {"type": "tool_use", "name": "read", "input": {}}
         });
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &start,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_start", &start, &tx, &mut state));
         assert!(rx.try_recv().is_err());
         assert!(state.started_tool_call_ids.is_empty());
         assert!(!state.has_started_tool_call());
@@ -640,12 +705,7 @@ mod tests {
             "index": 0,
             "content_block": {"type": "tool_use", "id": "call_1", "name": "read", "input": {}}
         });
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &start,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_start", &start, &tx, &mut state));
         assert!(rx.try_recv().is_ok(), "ToolCallStart 应已发送");
         assert!(state.has_started_tool_call());
 
@@ -667,19 +727,9 @@ mod tests {
             "index": 0,
             "content_block": {"type": "tool_use", "id": "call_1", "name": "read"}
         });
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &start,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_start", &start, &tx, &mut state));
         let stop = serde_json::json!({"index": 0});
-        assert!(handle_anthropic_event(
-            "content_block_stop",
-            &stop,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_stop", &stop, &tx, &mut state));
         let completed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter(|event| matches!(event, LlmEvent::ToolCallArgumentsCompleted { .. }))
             .collect();
@@ -703,18 +753,13 @@ mod tests {
             "index": 0,
             "content_block": {"type": "tool_use", "id": "call_err", "name": "read"}
         });
-        assert!(handle_anthropic_event(
-            "content_block_start",
-            &start,
-            &tx,
-            &mut state,
-        ));
+        assert!(handle_json("content_block_start", &start, &tx, &mut state));
         let err = serde_json::json!({"error": {"message": "overloaded"}});
-        assert!(handle_anthropic_event("error", &err, &tx, &mut state));
+        assert!(handle_json("error", &err, &tx, &mut state));
         assert!(state.sink.sent());
 
         assert!(state.emit_pending_tool_completions(&tx));
-        assert!(handle_anthropic_event(
+        assert!(handle_json(
             "message_stop",
             &serde_json::json!({}),
             &tx,
@@ -764,7 +809,7 @@ mod tests {
             ),
         ];
         for (kind, payload) in &frames {
-            assert!(handle_anthropic_event(kind, payload, &tx, &mut state));
+            assert!(handle_json(kind, payload, &tx, &mut state));
         }
 
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -795,5 +840,137 @@ mod tests {
             ]
         );
         assert_eq!(deltas, "Plan: inspectunsigned");
+    }
+
+    #[test]
+    fn typed_parser_handles_escaped_text_non_empty_input_and_non_object_error() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+        let mut ev = String::new();
+        let mut has_data = false;
+
+        let lines = [
+            "event: content_block_start",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello\n\"world\""}}"#,
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" \u4e2d\u6587"}}"#,
+            "event: content_block_start",
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_obj","name":"read","input":{"path":"a.rs"}}}"#,
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"extra\":\"x\"}"}}"#,
+            "event: error",
+            r#"data: {"type":"error","error":"string_error_shape"}"#,
+        ];
+        for line in lines {
+            assert!(process_sse_line(
+                line,
+                &tx,
+                &mut state,
+                &mut ev,
+                &mut has_data
+            ));
+        }
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::ContentDelta { delta: d1 },
+                LlmEvent::ContentDelta { delta: d2 },
+                LlmEvent::ToolCallStart { call_id, name, arguments },
+                LlmEvent::ToolCallDelta { call_id: d_call_id, delta: d_args },
+                LlmEvent::Error { message },
+            ] if d1 == "hello\n\"world\""
+                && d2 == " 中文"
+                && call_id == "call_obj"
+                && name == "read"
+                && arguments == r#"{"path":"a.rs"}"#
+                && d_call_id == "call_obj"
+                && d_args == r#"{"extra":"x"}"#
+                && message == "unknown Anthropic error"
+        ));
+    }
+
+    #[test]
+    fn typed_parser_tolerates_proxy_type_quirks_without_losing_errors_or_stop_reason() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+        let mut ev = String::new();
+        let mut has_data = false;
+
+        let lines = [
+            // 1. 非整数 index（-1）的 tool_use 仍发出 ToolCallStart
+            "event: content_block_start",
+            r#"data: {"type":"content_block_start","index":-1,"content_block":{"type":"tool_use","id":"call_neg","name":"read"}}"#,
+            // 2. 含浮点 output_tokens 的 message_delta 仍保留 stop_reason
+            "event: message_delta",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15.0}}"#,
+        ];
+        for line in lines {
+            assert!(process_sse_line(
+                line,
+                &tx,
+                &mut state,
+                &mut ev,
+                &mut has_data
+            ));
+        }
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                LlmEvent::ToolCallStart { call_id, name, .. },
+                LlmEvent::Done { finish_reason },
+            ] if call_id == "call_neg" && name == "read" && finish_reason == "tool_use"
+        ));
+
+        // 3. 带顶层字符串 message 及非对象 usage 的 error 帧必须上报 Error 并封存 Done
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+        assert!(process_sse_line(
+            "event: error",
+            &tx,
+            &mut state,
+            &mut ev,
+            &mut has_data
+        ));
+        assert!(process_sse_line(
+            r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"message":"Overloaded","usage":"none"}"#,
+            &tx,
+            &mut state,
+            &mut ev,
+            &mut has_data,
+        ));
+        assert!(state.sink.sent());
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [LlmEvent::Error { message }] if message == "Overloaded"
+        ));
+
+        // 4. 顶层非对象合法 JSON 的 error 帧同样封存 Done 并上报兜底错误
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = AnthropicStreamState::default();
+        assert!(process_sse_line(
+            "event: error",
+            &tx,
+            &mut state,
+            &mut ev,
+            &mut has_data
+        ));
+        assert!(process_sse_line(
+            r#"data: "overloaded""#,
+            &tx,
+            &mut state,
+            &mut ev,
+            &mut has_data,
+        ));
+        assert!(state.sink.sent());
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [LlmEvent::Error { message }] if message == "unknown Anthropic error"
+        ));
     }
 }

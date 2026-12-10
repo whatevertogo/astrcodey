@@ -4,7 +4,7 @@
 //! - [`SseLineReader`]：跨 TCP chunk 拼接完整的 SSE 行。
 //! - [`Utf8StreamDecoder`]：跨 chunk 处理多字节 UTF-8 边界和坏字节。
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Write as _};
 
 /// 流解码器内部缓冲上限（16 MiB）。
 const MAX_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -223,32 +223,48 @@ fn debug_utf8_bytes(bytes: &[u8], valid_up_to: usize, invalid_len: Option<usize>
         .map(|len| (valid_up_to + len + 8).min(bytes.len()))
         .unwrap_or(bytes.len().min(valid_up_to + 8));
 
-    bytes[start..end]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            if start + i == valid_up_to {
-                format!("[{b:02x}")
-            } else if invalid_len.is_some_and(|len| start + i == valid_up_to + len - 1) {
-                format!("{b:02x}]")
-            } else {
-                format!("{b:02x}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let slice = &bytes[start..end];
+    let mut out = String::with_capacity(slice.len() * 3 + 2);
+    for (i, b) in slice.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if start + i == valid_up_to {
+            let _ = write!(out, "[{b:02x}");
+        } else if invalid_len.is_some_and(|len| start + i == valid_up_to + len - 1) {
+            let _ = write!(out, "{b:02x}]");
+        } else {
+            let _ = write!(out, "{b:02x}");
+        }
+    }
+    out
 }
 
 /// 清理 JSON 片段，去除控制字符但保留所有可打印字符（包括 Unicode）。
-pub(crate) fn clean_json_fragment(fragment: &str) -> String {
-    // 工具参数增量几乎总是干净文本（刚从 JSON 字符串解码），仅少数兼容厂商夹带控制字符。
-    // 无控制字符时直接拷贝，避免逐字符 filter + collect 的二次分配。
-    if !fragment
+///
+/// 无控制字符时零分配返回借用切片。
+pub(crate) fn clean_json_fragment(fragment: &str) -> Cow<'_, str> {
+    if !has_disallowed_control_chars(fragment) {
+        return Cow::Borrowed(fragment);
+    }
+    Cow::Owned(strip_disallowed_control_chars(fragment))
+}
+
+/// 清理 `Cow<str>` 形式的 JSON 片段：无控制字符时原样返回（`Cow::Owned` 零拷贝透传）。
+pub(crate) fn clean_json_fragment_cow(fragment: Cow<'_, str>) -> Cow<'_, str> {
+    if !has_disallowed_control_chars(&fragment) {
+        return fragment;
+    }
+    Cow::Owned(strip_disallowed_control_chars(&fragment))
+}
+
+fn has_disallowed_control_chars(fragment: &str) -> bool {
+    fragment
         .chars()
         .any(|c| c.is_control() && !c.is_whitespace())
-    {
-        return fragment.to_owned();
-    }
+}
+
+fn strip_disallowed_control_chars(fragment: &str) -> String {
     fragment
         .chars()
         .filter(|&c| !c.is_control() || c.is_whitespace())

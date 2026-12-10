@@ -394,8 +394,7 @@ fn convert_messages<'a>(
                 }
             },
             LlmRole::User => {
-                let blocks = AnthropicMapper::map_user_blocks(msg, &call_ids);
-                push_user_blocks(&mut api_messages, blocks);
+                append_user_message(&mut api_messages, msg, &call_ids);
                 if is_durable {
                     durable_anchor = last_block_coord(&api_messages);
                 }
@@ -423,21 +422,24 @@ fn convert_messages<'a>(
     }
 }
 
-/// 将连续的 `user` 角色块（含合并的 `tool_result` 与后续 `user` 文本）并入同一条
-/// `role: "user"` 消息，保证符合 Anthropic 交替角色契约，同时不破坏内容块粒度断点。
-fn push_user_blocks<'a>(
+/// 将连续的 `user` 角色块（含合并的 `tool_result` 与后续 `user` 文本）直接并入尾部
+/// `role: "user"` 消息，避免为合并分支额外分配临时 `Vec`。
+fn append_user_message<'a>(
     api_messages: &mut Vec<AnthropicMessage<'a>>,
-    blocks: Vec<AnthropicContentBlock<'a>>,
+    message: &'a LlmMessage,
+    call_ids: &ProviderCallIdResolver<'a>,
 ) {
     if let Some(last) = api_messages.last_mut()
         && last.role == "user"
     {
-        last.content.extend(blocks);
+        AnthropicMapper::push_user_blocks(&mut last.content, message, call_ids);
         return;
     }
+    let mut content = Vec::with_capacity(message.content.len().max(1));
+    AnthropicMapper::push_user_blocks(&mut content, message, call_ids);
     api_messages.push(AnthropicMessage {
         role: "user",
-        content: blocks,
+        content,
     });
 }
 
@@ -466,45 +468,42 @@ fn last_block_coord(api_messages: &[AnthropicMessage<'_>]) -> Option<(usize, usi
 struct AnthropicMapper;
 
 impl AnthropicMapper {
-    fn map_user_blocks<'a>(
+    fn push_user_blocks<'a>(
+        target: &mut Vec<AnthropicContentBlock<'a>>,
         message: &'a LlmMessage,
         call_ids: &ProviderCallIdResolver<'a>,
-    ) -> Vec<AnthropicContentBlock<'a>> {
-        let mut content = message
-            .content
-            .iter()
-            .filter_map(|item| match item {
-                LlmContent::Text { text } => Some(Self::text(text)),
-                LlmContent::Image {
-                    source: astrcode_core::blob::InlineOrBlob::Inline(base64),
-                    media_type,
-                    ..
-                } => Some(Self::image(base64, media_type)),
-                LlmContent::Image {
-                    source: astrcode_core::blob::InlineOrBlob::Blob(blob),
-                    ..
-                }
-                | LlmContent::Attachment { blob, .. } => Some(AnthropicContentBlock::Text {
-                    text: AnthropicText::UnhydratedBlob(&blob.blob_id),
-                    cache_control: None,
-                }),
-                LlmContent::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                } => Some(Self::tool_result(
-                    call_ids.resolve_tool_result(tool_call_id),
-                    content,
-                    *is_error,
-                    &[],
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if content.is_empty() {
-            content.push(Self::empty());
+    ) {
+        let before = target.len();
+        target.extend(message.content.iter().filter_map(|item| match item {
+            LlmContent::Text { text } => Some(Self::text(text)),
+            LlmContent::Image {
+                source: astrcode_core::blob::InlineOrBlob::Inline(base64),
+                media_type,
+                ..
+            } => Some(Self::image(base64, media_type)),
+            LlmContent::Image {
+                source: astrcode_core::blob::InlineOrBlob::Blob(blob),
+                ..
+            }
+            | LlmContent::Attachment { blob, .. } => Some(AnthropicContentBlock::Text {
+                text: AnthropicText::UnhydratedBlob(&blob.blob_id),
+                cache_control: None,
+            }),
+            LlmContent::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } => Some(Self::tool_result(
+                call_ids.resolve_tool_result(tool_call_id),
+                content,
+                *is_error,
+                &[],
+            )),
+            _ => None,
+        }));
+        if target.len() == before {
+            target.push(Self::empty());
         }
-        content
     }
 
     fn map_assistant<'a>(
@@ -782,14 +781,16 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    fn map_user_blocks_json(message: &LlmMessage) -> serde_json::Value {
+        let mut blocks = Vec::new();
+        AnthropicMapper::push_user_blocks(&mut blocks, message, &ProviderCallIdResolver::new());
+        serde_json::to_value(blocks).unwrap()
+    }
+
     #[test]
     fn user_message_converts_text() {
         let msg = Arc::new(LlmMessage::user("hello"));
-        let blocks = serde_json::to_value(AnthropicMapper::map_user_blocks(
-            &msg,
-            &ProviderCallIdResolver::new(),
-        ))
-        .unwrap();
+        let blocks = map_user_blocks_json(&msg);
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[0]["text"], "hello");
 
@@ -806,11 +807,7 @@ mod tests {
             name: None,
             reasoning_content: None,
         };
-        let mapped = serde_json::to_value(AnthropicMapper::map_user_blocks(
-            &user_tool_result,
-            &ProviderCallIdResolver::new(),
-        ))
-        .unwrap();
+        let mapped = map_user_blocks_json(&user_tool_result);
         assert_eq!(mapped[0]["content"][0]["type"], "image");
     }
 
