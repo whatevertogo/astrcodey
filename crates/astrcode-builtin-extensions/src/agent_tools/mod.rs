@@ -317,16 +317,12 @@ impl ToolHandler for AgentToolHandler {
             })
             .await;
         if let Err(ref e) = submit {
-            if let Err(recycle_err) = session_control
-                .recycle(HostRecycleSessionRequest::new(&handle.session_id))
-                .await
-            {
-                tracing::warn!(
-                    child_session_id = %handle.session_id,
-                    error = %recycle_err,
-                    "failed to recycle child session after submit_turn error: {e}"
-                );
-            }
+            recycle_best_effort(
+                &session_control,
+                &handle.session_id,
+                &format!("after submit_turn error: {e}"),
+            )
+            .await;
             if let Some(wt) = &active_worktree {
                 wt.cleanup_best_effort(&ctx).await;
             }
@@ -346,130 +342,29 @@ impl ToolHandler for AgentToolHandler {
             HostSubmitTurnOutput::Completed { mut content } => {
                 // 同步路径：主子 turn 完成后立即回收 ephemeral 子 session（单次子会话完成后
                 // link 已处于 Completed 状态，不可再次 submit_turn）。
-                if let Err(e) = session_control
-                    .recycle(HostRecycleSessionRequest::new(&handle.session_id))
-                    .await
-                {
-                    tracing::warn!(
-                        child_session_id = %handle.session_id,
-                        error = %e,
-                        "failed to recycle ephemeral child session"
-                    );
-                }
+                recycle_best_effort(
+                    &session_control,
+                    &handle.session_id,
+                    "ephemeral child session",
+                )
+                .await;
 
-                let mut schema_validation_error: Option<String> = None;
-                if let Some(schema) = &parsed_output_schema {
-                    match schema::extract_and_validate_json(&content, schema) {
-                        Ok(valid) => {
-                            metadata.insert("structured_output".into(), valid);
-                        },
-                        Err(first_error) => {
-                            let repair_prompt =
-                                schema::build_repair_prompt(&content, &first_error, schema);
-                            // 派生一次性无工具修复子会话，保持单次子会话状态机不变式。
-                            match session_control
-                                .create_child(HostCreateSessionRequest {
-                                    name: format!("{}-schema-repair", matched.name),
-                                    system_prompt: Some(
-                                        "You reformat a previous assistant response into strict \
-                                         JSON matching the provided JSON Schema. Return ONLY \
-                                         valid JSON without prose or commentary."
-                                            .to_owned(),
-                                    ),
-                                    model_preference: repair_model_preference,
-                                    tool_selection: Some(SessionToolSelectionDto::no_tools()),
-                                    ephemeral: true,
-                                    fork_context: false,
-                                    working_dir: None,
-                                })
-                                .await
-                            {
-                                Ok(repair_handle) => {
-                                    let repair_result = session_control
-                                        .submit_turn(HostSubmitTurnRequest {
-                                            target_session_id: repair_handle.session_id.clone(),
-                                            user_prompt: repair_prompt,
-                                            wait_for_result: true,
-                                            notify_parent_on_complete: None,
-                                            recycle_on_complete: false,
-                                        })
-                                        .await;
-                                    if let Err(e) = session_control
-                                        .recycle(HostRecycleSessionRequest::new(
-                                            &repair_handle.session_id,
-                                        ))
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            child_session_id = %repair_handle.session_id,
-                                            error = %e,
-                                            "failed to recycle schema-repair child session"
-                                        );
-                                    }
-                                    match repair_result {
-                                        Ok(HostSubmitTurnOutput::Completed {
-                                            content: repaired,
-                                        }) => match schema::extract_and_validate_json(
-                                            &repaired, schema,
-                                        ) {
-                                            Ok(valid) => {
-                                                content = repaired;
-                                                metadata.insert("structured_output".into(), valid);
-                                            },
-                                            Err(second_error) => {
-                                                content = repaired;
-                                                schema_validation_error = Some(second_error);
-                                            },
-                                        },
-                                        Ok(HostSubmitTurnOutput::Backgrounded { .. }) => {
-                                            schema_validation_error = Some(first_error);
-                                        },
-                                        Err(error) => {
-                                            tracing::warn!(
-                                                child_session_id = %repair_handle.session_id,
-                                                %error,
-                                                "schema-repair turn failed"
-                                            );
-                                            schema_validation_error = Some(first_error);
-                                        },
-                                    }
-                                },
-                                Err(error) => {
-                                    tracing::warn!(
-                                        %error,
-                                        "failed to create schema-repair child session"
-                                    );
-                                    schema_validation_error = Some(first_error);
-                                },
-                            }
-                        },
-                    }
-                }
+                let schema_validation_error = if let Some(schema) = &parsed_output_schema {
+                    validate_or_repair_structured_output(
+                        &session_control,
+                        &matched.name,
+                        repair_model_preference,
+                        schema,
+                        &mut content,
+                        &mut metadata,
+                    )
+                    .await
+                } else {
+                    None
+                };
 
                 if let Some(wt) = active_worktree {
-                    match wt.finalize(&ctx).await {
-                        Ok(outcome) => {
-                            metadata
-                                .insert("worktree_path".into(), serde_json::json!(outcome.path));
-                            metadata.insert(
-                                "worktree_removed_clean".into(),
-                                serde_json::json!(outcome.removed_clean),
-                            );
-                            if !outcome.removed_clean {
-                                content.push_str(&format!(
-                                    "\n\n---\nWorktree retained with changes: {}\nStatus:\n{}",
-                                    outcome.path, outcome.status
-                                ));
-                                if !outcome.diff_stat.is_empty() {
-                                    content
-                                        .push_str(&format!("\nDiff stat:\n{}", outcome.diff_stat));
-                                }
-                            }
-                        },
-                        Err(error) => {
-                            tracing::warn!(%error, "failed to finalize subagent git worktree");
-                        },
-                    }
+                    finalize_worktree(wt, &ctx, &mut content, &mut metadata).await;
                 }
 
                 if let Some(error) = schema_validation_error {
@@ -514,6 +409,135 @@ impl ToolHandler for AgentToolHandler {
     }
 }
 
+
+// ─── Agent Execute 辅助 ───────────────────────────────────────────────
+
+async fn recycle_best_effort(
+    session_control: &astrcode_extension_sdk::host::SessionControlClient,
+    session_id: &str,
+    context: &str,
+) {
+    if let Err(error) = session_control
+        .recycle(HostRecycleSessionRequest::new(session_id))
+        .await
+    {
+        tracing::warn!(
+            child_session_id = %session_id,
+            %error,
+            "failed to recycle {context}"
+        );
+    }
+}
+
+async fn validate_or_repair_structured_output(
+    session_control: &astrcode_extension_sdk::host::SessionControlClient,
+    agent_name: &str,
+    repair_model_preference: Option<String>,
+    schema: &serde_json::Value,
+    content: &mut String,
+    metadata: &mut std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<String> {
+    let first_error = match schema::extract_and_validate_json(content, schema) {
+        Ok(valid) => {
+            metadata.insert("structured_output".into(), valid);
+            return None;
+        },
+        Err(error) => error,
+    };
+
+    let repair_prompt = schema::build_repair_prompt(content, &first_error, schema);
+    // 派生一次性无工具修复子会话，保持单次子会话状态机不变式。
+    let repair_handle = match session_control
+        .create_child(HostCreateSessionRequest {
+            name: format!("{agent_name}-schema-repair"),
+            system_prompt: Some(
+                "You reformat a previous assistant response into strict JSON matching the \
+                 provided JSON Schema. Return ONLY valid JSON without prose or commentary."
+                    .to_owned(),
+            ),
+            model_preference: repair_model_preference,
+            tool_selection: Some(SessionToolSelectionDto::no_tools()),
+            ephemeral: true,
+            fork_context: false,
+            working_dir: None,
+        })
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::warn!(%error, "failed to create schema-repair child session");
+            return Some(first_error);
+        },
+    };
+
+    let repair_result = session_control
+        .submit_turn(HostSubmitTurnRequest {
+            target_session_id: repair_handle.session_id.clone(),
+            user_prompt: repair_prompt,
+            wait_for_result: true,
+            notify_parent_on_complete: None,
+            recycle_on_complete: false,
+        })
+        .await;
+    recycle_best_effort(
+        session_control,
+        &repair_handle.session_id,
+        "schema-repair child session",
+    )
+    .await;
+
+    match repair_result {
+        Ok(HostSubmitTurnOutput::Completed { content: repaired }) => {
+            let outcome = schema::extract_and_validate_json(&repaired, schema);
+            *content = repaired;
+            match outcome {
+                Ok(valid) => {
+                    metadata.insert("structured_output".into(), valid);
+                    None
+                },
+                Err(second_error) => Some(second_error),
+            }
+        },
+        Ok(HostSubmitTurnOutput::Backgrounded { .. }) => Some(first_error),
+        Err(error) => {
+            tracing::warn!(
+                child_session_id = %repair_handle.session_id,
+                %error,
+                "schema-repair turn failed"
+            );
+            Some(first_error)
+        },
+    }
+}
+
+async fn finalize_worktree(
+    wt: worktree::SubagentWorktree,
+    ctx: &ToolContext,
+    content: &mut String,
+    metadata: &mut std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    match wt.finalize(ctx).await {
+        Ok(outcome) => {
+            metadata.insert("worktree_path".into(), serde_json::json!(outcome.path));
+            metadata.insert(
+                "worktree_removed_clean".into(),
+                serde_json::json!(outcome.removed_clean),
+            );
+            if !outcome.removed_clean {
+                content.push_str(&format!(
+                    "\n\n---\nWorktree retained with changes: {}\nStatus:\n{}",
+                    outcome.path, outcome.status
+                ));
+                if !outcome.diff_stat.is_empty() {
+                    content.push_str(&format!("\nDiff stat:\n{}", outcome.diff_stat));
+                }
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "failed to finalize subagent git worktree");
+        },
+    }
+}
 
 // ─── Prompt 贡献 ──────────────────────────────────────────────────────
 

@@ -166,6 +166,32 @@ fn build_timing_sample(
     }
 }
 
+struct TimingAccumulator {
+    wall_samples: Vec<f64>,
+    cpu_samples: Vec<f64>,
+}
+
+impl TimingAccumulator {
+    fn with_capacity(count: usize) -> Self {
+        Self {
+            wall_samples: Vec::with_capacity(count),
+            cpu_samples: Vec::with_capacity(count),
+        }
+    }
+
+    fn record(&mut self, started: Instant, cpu_before: Option<f64>) {
+        self.wall_samples
+            .push(started.elapsed().as_secs_f64() * 1_000.0);
+        if let (Some(before), Some(after)) = (cpu_before, process_cpu_ms()) {
+            self.cpu_samples.push((after - before).max(0.0));
+        }
+    }
+
+    fn finish(self, fallback_io_share: f64) -> TimingSample {
+        build_timing_sample(&self.wall_samples, &self.cpu_samples, fallback_io_share)
+    }
+}
+
 async fn measure_async<F, Fut>(
     attempts: usize,
     fallback_io_share: f64,
@@ -176,24 +202,14 @@ where
     Fut: Future<Output = Result<(), EvalError>>,
 {
     let count = attempts.max(1);
-    let mut wall_samples = Vec::with_capacity(count);
-    let mut cpu_samples = Vec::with_capacity(count);
+    let mut samples = TimingAccumulator::with_capacity(count);
     for attempt in 0..count {
         let cpu_before = process_cpu_ms();
         let started = Instant::now();
         run(attempt).await?;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-        let cpu_after = process_cpu_ms();
-        wall_samples.push(elapsed_ms);
-        if let (Some(before), Some(after)) = (cpu_before, cpu_after) {
-            cpu_samples.push((after - before).max(0.0));
-        }
+        samples.record(started, cpu_before);
     }
-    Ok(build_timing_sample(
-        &wall_samples,
-        &cpu_samples,
-        fallback_io_share,
-    ))
+    Ok(samples.finish(fallback_io_share))
 }
 
 fn measure_sync<F>(
@@ -205,24 +221,14 @@ where
     F: FnMut(usize) -> Result<(), EvalError>,
 {
     let count = attempts.max(1);
-    let mut wall_samples = Vec::with_capacity(count);
-    let mut cpu_samples = Vec::with_capacity(count);
+    let mut samples = TimingAccumulator::with_capacity(count);
     for attempt in 0..count {
         let cpu_before = process_cpu_ms();
         let started = Instant::now();
         run(attempt)?;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-        let cpu_after = process_cpu_ms();
-        wall_samples.push(elapsed_ms);
-        if let (Some(before), Some(after)) = (cpu_before, cpu_after) {
-            cpu_samples.push((after - before).max(0.0));
-        }
+        samples.record(started, cpu_before);
     }
-    Ok(build_timing_sample(
-        &wall_samples,
-        &cpu_samples,
-        fallback_io_share,
-    ))
+    Ok(samples.finish(fallback_io_share))
 }
 
 fn record_suite_peak_rss(recorder: &mut BenchRecorder, case: BenchmarkCase) {

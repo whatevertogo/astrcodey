@@ -1818,3 +1818,83 @@ async fn query_session_catalog_steady_state_skips_disk_scans_and_heals_after_ind
     assert_eq!(healed.summaries[0].session_id, s1);
     assert_eq!(reopened.catalog_reconcile_run_count(), 2);
 }
+
+#[tokio::test]
+async fn open_lanes_self_prune_and_duplicate_create_preserves_existing_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = FileSystemSessionRepository::with_projects_base(dir.path().into());
+    let sid = SessionId::new("dup-session");
+
+    repo.create_session(started_event_with(
+        &sid,
+        "/workspace",
+        "model-a",
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert!(repo.open_lanes.lock().is_empty());
+
+    let err = repo
+        .create_session(started_event_with(
+            &sid,
+            "/workspace",
+            "model-a",
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::AlreadyExists(ref id) if id == &sid));
+    assert!(repo.open_lanes.lock().is_empty());
+
+    let replayed = repo.replay_events(&sid).await.unwrap();
+    assert_eq!(replayed.len(), 1);
+}
+
+#[test]
+fn session_index_rejects_invalid_latest_cursor_instead_of_coercing_to_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = super::session_index::SessionIndex::new(dir.path());
+    let mut summary = astrcode_session_projection::SessionSummary {
+        session_id: SessionId::new("bad-cursor"),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        working_dir: "/workspace".into(),
+        model_id: "model-a".into(),
+        model_override: None,
+        parent_session_id: None,
+        phase: Phase::Idle,
+        latest_cursor: "not-a-number".into(),
+        first_user_message: None,
+        source_extension: None,
+    };
+    let stamp_file = dir.path().join("stamp.jsonl");
+    std::fs::write(&stamp_file, b"{}\n").unwrap();
+    let stamp = super::log_stamp::LogStamp::read(&stamp_file).unwrap();
+    let bad_entry = super::session_index::IndexedSessionUpsert {
+        summary: summary.clone(),
+        session_dir: dir.path().join("bad-cursor"),
+        settled: true,
+        stamp: stamp.clone(),
+        search_text: String::new(),
+    };
+    assert!(!index.upsert_session(&bad_entry));
+
+    summary.latest_cursor = "42".into();
+    let good_entry = super::session_index::IndexedSessionUpsert {
+        summary,
+        session_dir: dir.path().join("good-cursor"),
+        settled: true,
+        stamp,
+        search_text: String::new(),
+    };
+    index.upsert_batch(&[bad_entry, good_entry]);
+    let loaded = index.load_active_entries(false);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(
+        loaded[&SessionId::new("bad-cursor")].summary.latest_cursor,
+        "42"
+    );
+}

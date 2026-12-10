@@ -10,9 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use astrcode_core::hostpaths::sync_directory;
 use tempfile::NamedTempFile;
-
-use crate::durable_write::sync_directory;
 
 pub(crate) const ZSTD_EXTENSION: &str = "zst";
 pub(crate) const ZSTD_COMPRESSION_LEVEL: i32 = 3;

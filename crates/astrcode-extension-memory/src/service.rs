@@ -11,7 +11,7 @@ use astrcode_extension_sdk::{
     host::HostError,
     wire::WireErrorCode,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -59,6 +59,11 @@ fn parse_input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, HostErro
         .map_err(|e| HostError::new(WireErrorCode::InvalidInput, e.to_string()))
 }
 
+fn to_service_json(value: impl Serialize) -> Result<Value, HostError> {
+    serde_json::to_value(value)
+        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+}
+
 // ─── Legacy Compatible `memory.entries.list@1` ──────────────────────────
 
 pub(crate) struct MemoryListService {
@@ -97,13 +102,13 @@ impl ServiceHandler for MemoryListService {
         let args: LegacyListArgs = parse_input(input)?;
         let limit = args.limit.clamp(1, 50);
         let wd = working_dir.to_string_lossy().into_owned();
-        let eng = Arc::clone(&self.engine);
-        let entries = tokio::task::spawn_blocking(move || {
-            eng.list_memories_for_legacy_display(&wd, args.query.as_deref(), limit)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let entries = self
+            .engine
+            .run_blocking(move |eng| {
+                eng.list_memories_for_legacy_display(&wd, args.query.as_deref(), limit)
+            })
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "entries": entries }))
     }
 }
@@ -169,20 +174,19 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
         let caller_owned = caller.to_owned();
-        let (info, created) = tokio::task::spawn_blocking(move || {
-            db.ensure_namespace(
-                &req.namespace,
-                &caller_owned,
-                req.display_name.as_deref(),
-                req.trust_level,
-            )
-            .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let (info, created) = self
+            .engine
+            .with_db(move |db| {
+                db.ensure_namespace(
+                    &req.namespace,
+                    &caller_owned,
+                    req.display_name.as_deref(),
+                    req.trust_level,
+                )
+            })
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "namespace": info, "created": created }))
     }
 
@@ -211,22 +215,21 @@ impl MemoryInfraService {
         for extra in &req.overlay_scopes {
             self.authorize(caller, extra, AccessOp::Read)?;
         }
-        let db = self.engine.db().map_err(map_ext_err)?;
         let caller_owned = caller.to_owned();
-        let binding = tokio::task::spawn_blocking(move || {
-            db.bind_session(
-                &req.session_id,
-                &req.namespace,
-                &req.overlay_scopes,
-                &req.chat_kind,
-                &req.primary_subject,
-                &caller_owned,
-            )
-            .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let binding = self
+            .engine
+            .with_db(move |db| {
+                db.bind_session(
+                    &req.session_id,
+                    &req.namespace,
+                    &req.overlay_scopes,
+                    &req.chat_kind,
+                    &req.primary_subject,
+                    &caller_owned,
+                )
+            })
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "bound": true, "binding": binding }))
     }
 
@@ -265,37 +268,36 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let eng = Arc::clone(&self.engine);
-        let outcome = tokio::task::spawn_blocking(move || {
-            eng.upsert_memory(UpsertMemoryInput {
-                namespace: req.namespace,
-                kind: req.kind.unwrap_or(MemoryKind::Semantic),
-                domain: req
-                    .domain
-                    .as_deref()
-                    .map(MemoryDomain::parse_or_legacy)
-                    .unwrap_or(MemoryDomain::General),
-                subject_id: req.subject_id.unwrap_or_else(|| OWNER_NAMESPACE.to_owned()),
-                actor_id: req.actor_id,
-                memory_key: req.memory_key,
-                content: req.content,
-                importance: req.importance.unwrap_or(6),
-                confidence: req.confidence.unwrap_or(0.9),
-                source: MemorySource::Service,
-                soft_inferred: req.soft_inferred,
-                occurred_at: req.occurred_at,
-                raw_ref: req.raw_ref,
-                replaces: req.replaces,
-                entities: req.entities,
-                triples: req.triples,
+        let outcome = self
+            .engine
+            .run_blocking(move |eng| {
+                eng.upsert_memory(UpsertMemoryInput {
+                    namespace: req.namespace,
+                    kind: req.kind.unwrap_or(MemoryKind::Semantic),
+                    domain: req
+                        .domain
+                        .as_deref()
+                        .map(MemoryDomain::parse_or_legacy)
+                        .unwrap_or(MemoryDomain::General),
+                    subject_id: req.subject_id.unwrap_or_else(|| OWNER_NAMESPACE.to_owned()),
+                    actor_id: req.actor_id,
+                    memory_key: req.memory_key,
+                    content: req.content,
+                    importance: req.importance.unwrap_or(6),
+                    confidence: req.confidence.unwrap_or(0.9),
+                    source: MemorySource::Service,
+                    soft_inferred: req.soft_inferred,
+                    occurred_at: req.occurred_at,
+                    raw_ref: req.raw_ref,
+                    replaces: req.replaces,
+                    entities: req.entities,
+                    triples: req.triples,
+                })
             })
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+            .await
+            .map_err(map_ext_err)?;
         self.workers.request_vector_backfill();
-        serde_json::to_value(outcome)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        to_service_json(outcome)
     }
 
     async fn handle_record_delete(&self, caller: &str, input: Value) -> Result<Value, HostError> {
@@ -312,23 +314,18 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let eng = Arc::clone(&self.engine);
-        let (batch_id, deleted) = tokio::task::spawn_blocking(move || {
-            let res = db
-                .soft_delete_memories(
+        let (batch_id, deleted) = self
+            .engine
+            .run_blocking(move |eng| {
+                eng.delete_memories(
                     &req.namespace,
                     req.ids.as_deref(),
                     req.match_pattern.as_deref(),
                     req.hard_delete,
                 )
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(res)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+            })
+            .await
+            .map_err(map_ext_err)?;
         let deleted_ids: Vec<String> = deleted.into_iter().map(|r| r.id).collect();
         Ok(json!({
             "batchId": batch_id,
@@ -346,18 +343,11 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let eng = Arc::clone(&self.engine);
-        let restored = tokio::task::spawn_blocking(move || {
-            let ids = db
-                .restore_deletion_batch(&req.namespace, &req.batch_id)
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(ids)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let restored = self
+            .engine
+            .run_blocking(move |eng| eng.restore_batch(&req.namespace, &req.batch_id))
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "restoredIds": restored }))
     }
 
@@ -375,18 +365,11 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let eng = Arc::clone(&self.engine);
-        let updated = tokio::task::spawn_blocking(move || {
-            let rec = db
-                .set_memory_status(&req.namespace, &req.id, req.status)
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(rec)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let updated = self
+            .engine
+            .run_blocking(move |eng| eng.set_memory_status(&req.namespace, &req.id, req.status))
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "id": updated.id, "status": updated.status }))
     }
 
@@ -463,8 +446,7 @@ impl MemoryInfraService {
             )
             .await
             .map_err(map_ext_err)?;
-        serde_json::to_value(output)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        to_service_json(output)
     }
 
     async fn handle_raw_trace(&self, caller: &str, input: Value) -> Result<Value, HostError> {
@@ -528,16 +510,15 @@ impl MemoryInfraService {
             .max_chars
             .unwrap_or_else(|| self.engine.config().profile_budget_chars)
             .max(200);
-        let eng = Arc::clone(&self.engine);
-        let compiled = tokio::task::spawn_blocking(move || {
-            eng.compile_profile_sync(&req.namespace, &req.overlay_scopes, budget)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
-        serde_json::to_value(compiled)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        let compiled = self
+            .engine
+            .run_blocking(move |eng| {
+                eng.compile_profile_sync(&req.namespace, &req.overlay_scopes, budget)
+                    .map_err(db_err)
+            })
+            .await
+            .map_err(map_ext_err)?;
+        to_service_json(compiled)
     }
 
     async fn handle_profile_snapshots(
@@ -552,13 +533,11 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Read)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let snaps = tokio::task::spawn_blocking(move || {
-            db.list_profile_snapshots(&req.namespace).map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let snaps = self
+            .engine
+            .with_db(move |db| db.list_profile_snapshots(&req.namespace))
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "snapshots": snaps }))
     }
 
@@ -575,16 +554,12 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let rolled = tokio::task::spawn_blocking(move || {
-            db.rollback_profile_snapshot(&req.namespace, req.target_version)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
-        serde_json::to_value(rolled)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        let rolled = self
+            .engine
+            .with_db(move |db| db.rollback_profile_snapshot(&req.namespace, req.target_version))
+            .await
+            .map_err(map_ext_err)?;
+        to_service_json(rolled)
     }
 
     async fn handle_soul_get(&self, caller: &str, input: Value) -> Result<Value, HostError> {
@@ -595,10 +570,10 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Read)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let soul = tokio::task::spawn_blocking(move || db.get_soul(&req.namespace).map_err(db_err))
+        let soul = self
+            .engine
+            .with_db(move |db| db.get_soul(&req.namespace))
             .await
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
             .map_err(map_ext_err)?;
         Ok(json!({ "soul": soul }))
     }
@@ -614,22 +589,20 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
         let caller_owned = caller.to_owned();
-        let soul = tokio::task::spawn_blocking(move || {
-            db.update_soul(
-                &req.namespace,
-                &req.content,
-                &caller_owned,
-                req.expected_revision,
-            )
-            .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
-        serde_json::to_value(soul)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        let soul = self
+            .engine
+            .with_db(move |db| {
+                db.update_soul(
+                    &req.namespace,
+                    &req.content,
+                    &caller_owned,
+                    req.expected_revision,
+                )
+            })
+            .await
+            .map_err(map_ext_err)?;
+        to_service_json(soul)
     }
 
     async fn handle_memo_upsert(&self, caller: &str, input: Value) -> Result<Value, HostError> {
@@ -654,24 +627,22 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let memo = tokio::task::spawn_blocking(move || {
-            db.upsert_memo(
-                &req.namespace,
-                req.id.as_deref(),
-                &req.title,
-                &req.detail,
-                req.priority,
-                req.due_at.as_deref(),
-                req.raw_ref.as_ref(),
-            )
-            .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
-        serde_json::to_value(memo)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        let memo = self
+            .engine
+            .with_db(move |db| {
+                db.upsert_memo(
+                    &req.namespace,
+                    req.id.as_deref(),
+                    &req.title,
+                    &req.detail,
+                    req.priority,
+                    req.due_at.as_deref(),
+                    req.raw_ref.as_ref(),
+                )
+            })
+            .await
+            .map_err(map_ext_err)?;
+        to_service_json(memo)
     }
 
     async fn handle_memo_list(&self, caller: &str, input: Value) -> Result<Value, HostError> {
@@ -689,14 +660,11 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Read)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let memos = tokio::task::spawn_blocking(move || {
-            db.list_memos(&req.namespace, req.status, req.limit.clamp(1, 200))
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
+        let memos = self
+            .engine
+            .with_db(move |db| db.list_memos(&req.namespace, req.status, req.limit.clamp(1, 200)))
+            .await
+            .map_err(map_ext_err)?;
         Ok(json!({ "memos": memos }))
     }
 
@@ -710,16 +678,12 @@ impl MemoryInfraService {
         }
         let req: Req = parse_input(input)?;
         self.authorize(caller, &req.namespace, AccessOp::Write)?;
-        let db = self.engine.db().map_err(map_ext_err)?;
-        let memo = tokio::task::spawn_blocking(move || {
-            db.set_memo_status(&req.namespace, &req.id, req.status)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))?
-        .map_err(map_ext_err)?;
-        serde_json::to_value(memo)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        let memo = self
+            .engine
+            .with_db(move |db| db.set_memo_status(&req.namespace, &req.id, req.status))
+            .await
+            .map_err(map_ext_err)?;
+        to_service_json(memo)
     }
 
     async fn handle_consolidate_run(&self, caller: &str, input: Value) -> Result<Value, HostError> {
@@ -783,8 +747,7 @@ impl MemoryInfraService {
         };
 
         self.workers.request_vector_backfill();
-        serde_json::to_value(summary)
-            .map_err(|e| HostError::new(WireErrorCode::DispatchFailed, e.to_string()))
+        to_service_json(summary)
     }
 }
 

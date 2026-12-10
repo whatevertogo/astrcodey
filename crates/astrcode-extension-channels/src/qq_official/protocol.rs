@@ -73,6 +73,35 @@ pub(crate) fn decode_dispatch_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_envelope(
+    data: &Value,
+    instance_id: &str,
+    app_id: &str,
+    chat_kind: ChatKind,
+    chat_id: &str,
+    sender_id: &str,
+    self_id: Option<String>,
+    mentioned_bot: bool,
+    text: &str,
+) -> InboundEnvelope {
+    InboundEnvelope {
+        origin: ChannelOrigin::new(
+            ChannelPlatform::QqOfficial,
+            instance_id,
+            chat_kind,
+            chat_id.to_owned(),
+        ),
+        account_scope: account_scope(instance_id, app_id),
+        legacy_chat_key: None,
+        sender_id: sender_id.to_owned(),
+        message_id: non_empty_str(data.get("id")).map(str::to_owned),
+        self_id,
+        mentioned_bot,
+        text: text.to_owned(),
+    }
+}
+
 fn decode_c2c_event(
     data: &Value,
     instance_id: &str,
@@ -88,21 +117,17 @@ fn decode_c2c_event(
         return None;
     }
 
-    Some(InboundEnvelope {
-        origin: ChannelOrigin::new(
-            ChannelPlatform::QqOfficial,
-            instance_id,
-            ChatKind::Direct,
-            sender_id.to_owned(),
-        ),
-        account_scope: account_scope(instance_id, app_id),
-        legacy_chat_key: None,
-        sender_id: sender_id.to_owned(),
-        message_id: non_empty_str(data.get("id")).map(str::to_owned),
-        self_id: known_bot_id.map(str::to_owned),
-        mentioned_bot: false,
-        text: text.to_owned(),
-    })
+    Some(build_envelope(
+        data,
+        instance_id,
+        app_id,
+        ChatKind::Direct,
+        sender_id,
+        sender_id,
+        known_bot_id.map(str::to_owned),
+        false,
+        text,
+    ))
 }
 
 fn decode_group_event(
@@ -139,21 +164,17 @@ fn decode_group_event(
         .next()
         .or_else(|| known_bot_id.map(str::to_owned));
 
-    Some(InboundEnvelope {
-        origin: ChannelOrigin::new(
-            ChannelPlatform::QqOfficial,
-            instance_id,
-            ChatKind::Group,
-            group_openid.to_owned(),
-        ),
-        account_scope: account_scope(instance_id, app_id),
-        legacy_chat_key: None,
-        sender_id: sender_id.to_owned(),
-        message_id: non_empty_str(data.get("id")).map(str::to_owned),
+    Some(build_envelope(
+        data,
+        instance_id,
+        app_id,
+        ChatKind::Group,
+        group_openid,
+        sender_id,
         self_id,
         mentioned_bot,
-        text: trimmed.to_owned(),
-    })
+        trimmed,
+    ))
 }
 
 fn decode_guild_event(
@@ -191,21 +212,17 @@ fn decode_guild_event(
         .next()
         .or_else(|| known_bot_id.map(str::to_owned));
 
-    Some(InboundEnvelope {
-        origin: ChannelOrigin::new(
-            ChannelPlatform::QqOfficial,
-            instance_id,
-            ChatKind::GuildChannel,
-            channel_id.to_owned(),
-        ),
-        account_scope: account_scope(instance_id, app_id),
-        legacy_chat_key: None,
-        sender_id: sender_id.to_owned(),
-        message_id: non_empty_str(data.get("id")).map(str::to_owned),
+    Some(build_envelope(
+        data,
+        instance_id,
+        app_id,
+        ChatKind::GuildChannel,
+        channel_id,
+        sender_id,
         self_id,
         mentioned_bot,
-        text: trimmed.to_owned(),
-    })
+        trimmed,
+    ))
 }
 
 fn decode_guild_dm_event(
@@ -224,21 +241,17 @@ fn decode_guild_dm_event(
         return None;
     }
 
-    Some(InboundEnvelope {
-        origin: ChannelOrigin::new(
-            ChannelPlatform::QqOfficial,
-            instance_id,
-            ChatKind::GuildDirect,
-            guild_id.to_owned(),
-        ),
-        account_scope: account_scope(instance_id, app_id),
-        legacy_chat_key: None,
-        sender_id: sender_id.to_owned(),
-        message_id: non_empty_str(data.get("id")).map(str::to_owned),
-        self_id: known_bot_id.map(str::to_owned),
-        mentioned_bot: false,
-        text: text.to_owned(),
-    })
+    Some(build_envelope(
+        data,
+        instance_id,
+        app_id,
+        ChatKind::GuildDirect,
+        guild_id,
+        sender_id,
+        known_bot_id.map(str::to_owned),
+        false,
+        text,
+    ))
 }
 
 pub(crate) fn build_send_request(

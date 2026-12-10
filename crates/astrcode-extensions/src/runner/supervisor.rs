@@ -165,17 +165,40 @@ impl ExtensionSupervisor {
             .control
             .commands
             .send(SupervisorCommand::Finish { failure, completed });
-        let _ = tokio::time::timeout(Duration::from_secs(2), completion).await;
-        if let Some(task) = self.task.take()
-            && let Err(error) = task.await
-        {
-            tracing::warn!(%error, "extension supervisor task failed");
+        let timed_out = tokio::time::timeout(Duration::from_secs(2), completion)
+            .await
+            .is_err();
+        if let Some(mut task) = self.task.take() {
+            if timed_out {
+                tracing::warn!(
+                    "extension supervisor did not acknowledge finish within timeout; aborting"
+                );
+                task.abort();
+                let _ = task.await;
+            } else {
+                match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) if !error.is_cancelled() => {
+                        tracing::warn!(%error, "extension supervisor task failed");
+                    },
+                    Ok(Err(_)) => {},
+                    Err(_) => {
+                        tracing::warn!(
+                            "extension supervisor task did not exit after finish ack; aborting"
+                        );
+                        task.abort();
+                        let _ = task.await;
+                    },
+                }
+            }
         }
     }
 }
 
 impl Drop for ExtensionSupervisor {
     fn drop(&mut self) {
+        self.control.admission.draining.cancel();
+        self.control.admission.permits.close();
         if let Some(task) = self.task.take() {
             task.abort();
         }

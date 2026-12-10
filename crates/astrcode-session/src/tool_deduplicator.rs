@@ -9,12 +9,12 @@ use crate::tool_types::ToolExecutionOutcome;
 const MAX_REMINDER_ARGS_CHARS: usize = 200;
 
 /// 同 step 内 `check_same_step` 的判定结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SameStepCheck {
     /// 首次出现，正常执行。
     Primary,
-    /// 同 step 内重复，复用 Primary 的最终结果。
-    Duplicate,
+    /// 同 step 内重复，复用指定 Primary 的最终结果。
+    Duplicate { primary_call_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -28,16 +28,16 @@ struct CallKey {
     truncated: bool,
 }
 
-struct SameStepEntry {
-    primary_call_id: String,
+struct PrimaryRecord {
+    key: CallKey,
     has_duplicate: bool,
     outcome: Option<ToolExecutionOutcome>,
 }
 
 /// 防止模型对相同 `(toolName, args)` 陷入死循环。
 pub(crate) struct ToolCallDeduplicator {
-    same_step_entries: HashMap<CallKey, SameStepEntry>,
-    call_key_by_call_id: HashMap<String, CallKey>,
+    active_same_step_keys: HashMap<CallKey, String>,
+    primary_records: HashMap<String, PrimaryRecord>,
     step_call_keys: Vec<CallKey>,
     consecutive_key: Option<CallKey>,
     consecutive_count: u32,
@@ -52,8 +52,8 @@ impl Default for ToolCallDeduplicator {
 impl ToolCallDeduplicator {
     pub(crate) fn new() -> Self {
         Self {
-            same_step_entries: HashMap::new(),
-            call_key_by_call_id: HashMap::new(),
+            active_same_step_keys: HashMap::new(),
+            primary_records: HashMap::new(),
             step_call_keys: Vec::new(),
             consecutive_key: None,
             consecutive_count: 0,
@@ -62,9 +62,15 @@ impl ToolCallDeduplicator {
 
     /// 每个 agent step 开始时调用：清空同 step 状态。
     pub(crate) fn begin_step(&mut self) {
-        self.same_step_entries.clear();
-        self.call_key_by_call_id.clear();
+        self.active_same_step_keys.clear();
+        self.primary_records.clear();
         self.step_call_keys.clear();
+    }
+
+    /// 遇到串行/可能产生副作用的工具时清空活跃同 step 查找表，防止后续只读调用复用过时结果，
+    /// 同时保留此前已登记的 `primary_records` 以供该串行调用之前的重复调用正常结算。
+    pub(crate) fn break_same_step_cache(&mut self) {
+        self.active_same_step_keys.clear();
     }
 
     /// 对幂等并行工具做同 step 去重登记；返回是否应复用同 step 主调用结果。
@@ -75,24 +81,31 @@ impl ToolCallDeduplicator {
         args: &serde_json::Value,
     ) -> SameStepCheck {
         let key = make_call_key(tool_name, args);
-        // 保护已有 primary call_id 映射不被 provider 重复 call_id 覆盖。
-        self.call_key_by_call_id
-            .entry(call_id.to_string())
-            .or_insert_with(|| key.clone());
 
-        match self.same_step_entries.entry(key) {
+        match self.active_same_step_keys.entry(key.clone()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(SameStepEntry {
-                    primary_call_id: call_id.to_string(),
-                    has_duplicate: false,
-                    outcome: None,
-                });
+                entry.insert(call_id.to_string());
+                self.primary_records
+                    .entry(call_id.to_string())
+                    .or_insert_with(|| PrimaryRecord {
+                        key,
+                        has_duplicate: false,
+                        outcome: None,
+                    });
                 SameStepCheck::Primary
             },
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().has_duplicate = true;
-                tracing::debug!(call_id, tool_name, "same-step tool call deduplicated");
-                SameStepCheck::Duplicate
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let primary_call_id = entry.get().clone();
+                if let Some(record) = self.primary_records.get_mut(&primary_call_id) {
+                    record.has_duplicate = true;
+                }
+                tracing::debug!(
+                    call_id,
+                    primary_call_id,
+                    tool_name,
+                    "same-step tool call deduplicated"
+                );
+                SameStepCheck::Duplicate { primary_call_id }
             },
         }
     }
@@ -102,34 +115,32 @@ impl ToolCallDeduplicator {
         self.step_call_keys.push(make_call_key(tool_name, args));
     }
 
-    /// 在工具终态提交（含 PostToolUse 与大结果落盘）后调用：写入同 step 复用结果并记录跨 step
-    /// 统计。
-    pub(crate) fn finalize_outcome(&mut self, call_id: &str, outcome: &ToolExecutionOutcome) {
-        let Some(key) = self.call_key_by_call_id.get(call_id).cloned() else {
-            return;
+    /// 在工具终态提交（含 PostToolUse 与大结果落盘）后调用：若 `call_id` 曾登记为同 step Primary，
+    /// 写入复用结果、记录跨 step 统计并返回 `true`；否则返回 `false`。
+    pub(crate) fn finalize_outcome(
+        &mut self,
+        call_id: &str,
+        outcome: &ToolExecutionOutcome,
+    ) -> bool {
+        let Some(record) = self.primary_records.get_mut(call_id) else {
+            return false;
         };
 
-        if let Some(entry) = self.same_step_entries.get_mut(&key)
-            && entry.primary_call_id == call_id
-            && entry.has_duplicate
-        {
-            entry.outcome = Some(outcome.clone());
+        if record.has_duplicate {
+            record.outcome = Some(outcome.clone());
         }
 
-        self.step_call_keys.push(key);
+        self.step_call_keys.push(record.key.clone());
+        true
     }
 
     /// 同步取出同 step Primary 的最终结果（调用前并行批次已由 execute 阶段 flush 完成）。
-    pub(crate) fn same_step_outcome(&self, duplicate_call_id: &str) -> ToolExecutionOutcome {
-        let Some(key) = self.call_key_by_call_id.get(duplicate_call_id) else {
-            return deduplication_error("duplicate call was not registered in the current step");
-        };
-
-        let Some(entry) = self.same_step_entries.get(key) else {
+    pub(crate) fn same_step_outcome(&self, primary_call_id: &str) -> ToolExecutionOutcome {
+        let Some(record) = self.primary_records.get(primary_call_id) else {
             return deduplication_error("primary call is missing from the current step");
         };
 
-        entry
+        record
             .outcome
             .clone()
             .unwrap_or_else(|| deduplication_error("primary call did not produce a result"))
@@ -287,26 +298,58 @@ mod tests {
         );
         assert_eq!(
             dedup.check_same_step("duplicate", "Read", &args),
-            SameStepCheck::Duplicate
+            SameStepCheck::Duplicate {
+                primary_call_id: "primary".into(),
+            }
         );
 
-        dedup.finalize_outcome(
-            "primary",
-            &ToolExecutionOutcome::Completed(
-                crate::tool_types::ToolResultCommit::from_execution_result(
-                    ToolResult::success("file contents")
-                        .with_duration_ms(Some(12))
-                        .into(),
+        assert!(
+            dedup.finalize_outcome(
+                "primary",
+                &ToolExecutionOutcome::Completed(
+                    crate::tool_types::ToolResultCommit::from_execution_result(
+                        ToolResult::success("file contents")
+                            .with_duration_ms(Some(12))
+                            .into(),
+                    ),
                 ),
-            ),
+            )
         );
 
-        let ToolExecutionOutcome::Completed(duplicate) = dedup.same_step_outcome("duplicate")
-        else {
+        let ToolExecutionOutcome::Completed(duplicate) = dedup.same_step_outcome("primary") else {
             panic!("duplicate should reuse the completed result");
         };
         assert_eq!(duplicate.content, "file contents");
         assert_eq!(duplicate.duration_ms, Some(12));
+    }
+
+    #[test]
+    fn break_same_step_cache_invalidates_future_reads_without_dropping_prior_primary_records() {
+        let mut dedup = ToolCallDeduplicator::new();
+        dedup.begin_step();
+        let args = sample_args();
+
+        assert_eq!(
+            dedup.check_same_step("read-1", "Read", &args),
+            SameStepCheck::Primary
+        );
+        assert_eq!(
+            dedup.check_same_step("read-1-dup", "Read", &args),
+            SameStepCheck::Duplicate {
+                primary_call_id: "read-1".into(),
+            }
+        );
+        dedup.break_same_step_cache();
+        assert_eq!(
+            dedup.check_same_step("read-2", "Read", &args),
+            SameStepCheck::Primary
+        );
+
+        assert!(dedup.finalize_outcome("read-1", &completed("before write")));
+        let ToolExecutionOutcome::Completed(reused) = dedup.same_step_outcome("read-1") else {
+            panic!("prior primary should still serve its duplicate");
+        };
+        assert_eq!(reused.content, "before write");
     }
 
     #[test]
@@ -363,6 +406,6 @@ mod tests {
             panic!("missing duplicate state should fail");
         };
 
-        assert!(error.contains("was not registered"));
+        assert!(error.contains("primary call is missing"));
     }
 }

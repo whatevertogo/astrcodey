@@ -15,46 +15,6 @@ use astrcode_eval::{
 };
 use clap::{Parser, ValueEnum};
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BenchSuiteArg {
-    All,
-    SessionOpen,
-    SessionCorpus,
-    AgentContinuation,
-    TerminalIo,
-    BlobIo,
-    StreamReconnect,
-}
-
-impl From<BenchSuiteArg> for BenchSuiteSelection {
-    fn from(value: BenchSuiteArg) -> Self {
-        match value {
-            BenchSuiteArg::All => Self::All,
-            BenchSuiteArg::SessionOpen => Self::SessionOpen,
-            BenchSuiteArg::SessionCorpus => Self::SessionCorpus,
-            BenchSuiteArg::AgentContinuation => Self::AgentContinuation,
-            BenchSuiteArg::TerminalIo => Self::TerminalIo,
-            BenchSuiteArg::BlobIo => Self::BlobIo,
-            BenchSuiteArg::StreamReconnect => Self::StreamReconnect,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BenchScaleArg {
-    Standard,
-    Full,
-}
-
-impl From<BenchScaleArg> for BenchScale {
-    fn from(value: BenchScaleArg) -> Self {
-        match value {
-            BenchScaleArg::Standard => Self::Standard,
-            BenchScaleArg::Full => Self::Full,
-        }
-    }
-}
-
 #[derive(Clone, Debug, ValueEnum)]
 enum EvalOutputFormat {
     Json,
@@ -165,7 +125,7 @@ struct EvalCli {
     internal_bench: bool,
     /// 指定内部基准子套件（默认运行全部 6 个用户路径套件）。
     #[arg(long, value_enum, default_value = "all", requires = "internal_bench")]
-    bench_suite: BenchSuiteArg,
+    bench_suite: BenchSuiteSelection,
     /// 内部基准 `session-corpus` 语料规模：`standard`（120 会话快速门禁）或 `full`（1,000
     /// 会话完整分布）。
     #[arg(
@@ -174,7 +134,7 @@ struct EvalCli {
         default_value = "standard",
         requires = "internal_bench"
     )]
-    bench_scale: BenchScaleArg,
+    bench_scale: BenchScale,
     /// 内部基准产物输出目录（写入 `results.jsonl`、`environment.json` 与交互式 `report.html`）。
     #[arg(
         long,
@@ -271,8 +231,8 @@ async fn main() -> ExitCode {
     if cli.internal_bench {
         if let Some(worker_out) = cli.bench_worker_out {
             return match run_internal_bench_worker(
-                cli.bench_suite.into(),
-                cli.bench_scale.into(),
+                cli.bench_suite,
+                cli.bench_scale,
                 &worker_out,
                 cli.bench_fixture_root.as_deref(),
             )
@@ -287,8 +247,8 @@ async fn main() -> ExitCode {
         }
 
         let bench_config = InternalBenchConfig {
-            suite: cli.bench_suite.into(),
-            scale: cli.bench_scale.into(),
+            suite: cli.bench_suite,
+            scale: cli.bench_scale,
             report_dir: cli.bench_report_dir,
             enforce_budgets: cli.bench_enforce_budgets,
             isolated_workers: !cli.bench_in_process,

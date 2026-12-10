@@ -405,20 +405,14 @@ async fn committing_extension_generation_notifies_event_bus() {
     )
     .unwrap();
     let bus = Arc::new(crate::runtime_event_bus::RuntimeEventBus::new());
-    let changed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let changed_clone = Arc::clone(&changed);
-    bus.add_notification_listener(move |notification| {
-        if matches!(
-            notification,
-            crate::runtime_event_bus::RuntimeNotification::ExtensionRegistryChanged
-        ) {
-            changed_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
+    let mut rx = bus.subscribe_global_notifications();
     manager.bind_event_bus(&bus);
 
     manager.reload_extensions().await.unwrap();
-    assert_eq!(changed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(matches!(
+        rx.try_recv().unwrap().as_ref(),
+        crate::runtime_event_bus::RuntimeNotification::ExtensionRegistryChanged
+    ));
 
     assert!(runner.shutdown().await.is_empty());
 }

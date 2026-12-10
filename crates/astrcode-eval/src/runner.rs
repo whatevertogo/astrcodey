@@ -378,6 +378,22 @@ async fn append_checkpoint(
     .map_err(std::io::Error::other)?
 }
 
+struct TempWorkdirGuard {
+    path: std::path::PathBuf,
+    keep: bool,
+    case_id: String,
+}
+
+impl Drop for TempWorkdirGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            tracing::info!(case_id = %self.case_id, path = %self.path.display(), "keeping workdir");
+        } else {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 async fn run_single_case(
     case: &EvalCase,
     server_addr: &str,
@@ -391,7 +407,11 @@ async fn run_single_case(
 
     // Setup workspace
     let work_dir = match setup::setup_workspace(&case.setup, cases_dir).await {
-        Ok(dir) => dir,
+        Ok(dir) => TempWorkdirGuard {
+            path: dir,
+            keep: keep_workdir,
+            case_id: case_id.clone(),
+        },
         Err(e) => {
             return failed_eval_result(
                 case_id,
@@ -417,7 +437,10 @@ async fn run_single_case(
     };
 
     // Create session
-    let session_id = match client.create_session(&work_dir.display().to_string()).await {
+    let session_id = match client
+        .create_session(&work_dir.path.display().to_string())
+        .await
+    {
         Ok(id) => id,
         Err(e) => {
             return failed_eval_result(
@@ -456,18 +479,11 @@ async fn run_single_case(
 
     // Run judges
     let ctx = JudgeContext {
-        work_dir: &work_dir,
+        work_dir: &work_dir.path,
         metrics: &metrics,
     };
     let (verdicts, swe_bench_prediction) = judge::evaluate_judges(&case.judges, &ctx).await;
     let passed = verdicts.iter().all(|v| v.is_pass());
-
-    // Cleanup
-    if !keep_workdir {
-        let _ = std::fs::remove_dir_all(&work_dir);
-    } else {
-        tracing::info!(case_id = %case_id, path = %work_dir.display(), "keeping workdir");
-    }
 
     EvalResult {
         case_id,

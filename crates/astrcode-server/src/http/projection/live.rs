@@ -1,4 +1,4 @@
-//! 实时 EventPayload → ConversationDeltaDto 投影 + 控制态推算。
+//! 实时与历史重放 EventPayload → ConversationDeltaDto 投影 + 控制态推算。
 
 use astrcode_core::event::{
     AgentSessionOutcome, AssistantDelta, CustomEventData, DurableEventPayload, Event, EventPayload,
@@ -16,13 +16,33 @@ use super::blocks::{
     block_from_payload, streaming_assistant_block, tool_call_block, tool_settlement_delta,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectionMode {
+    Live,
+    Replay,
+}
+
 pub(in crate::http) fn event_to_deltas(
     event: &Event,
     has_messages: bool,
 ) -> Vec<ConversationDeltaDto> {
     match &event.payload {
-        EventPayload::Durable(payload) => durable_event_to_deltas(event, payload, has_messages),
+        EventPayload::Durable(payload) => {
+            durable_event_to_deltas(event, payload, has_messages, ProjectionMode::Live)
+        },
         EventPayload::Live(payload) => live_event_to_deltas(event, payload, has_messages),
+    }
+}
+
+pub(in crate::http) fn event_to_replay_deltas(
+    event: &Event,
+    has_messages: bool,
+) -> Vec<ConversationDeltaDto> {
+    match &event.payload {
+        EventPayload::Durable(payload) => {
+            durable_event_to_deltas(event, payload, has_messages, ProjectionMode::Replay)
+        },
+        EventPayload::Live(_) => Vec::new(),
     }
 }
 
@@ -30,7 +50,9 @@ fn durable_event_to_deltas(
     event: &Event,
     payload: &DurableEventPayload,
     has_messages: bool,
+    mode: ProjectionMode,
 ) -> Vec<ConversationDeltaDto> {
+    let is_live = mode == ProjectionMode::Live;
     match payload {
         DurableEventPayload::UserMessage { .. }
         | DurableEventPayload::ErrorOccurred { .. }
@@ -41,7 +63,13 @@ fn durable_event_to_deltas(
             .into_iter()
             .collect(),
         DurableEventPayload::AssistantMessage { .. } => block_from_payload(event)
-            .map(|block| ConversationDeltaDto::FinalizeBlock { block })
+            .map(|block| {
+                if is_live {
+                    ConversationDeltaDto::FinalizeBlock { block }
+                } else {
+                    ConversationDeltaDto::AppendBlock { block }
+                }
+            })
             .into_iter()
             .collect(),
         DurableEventPayload::ToolCallSettled {
@@ -49,18 +77,26 @@ fn durable_event_to_deltas(
             outcome,
             result,
         } => {
-            vec![
-                tool_settlement_delta(call_id, *outcome, result),
-                ConversationDeltaDto::UpdateControlState {
+            let mut deltas = vec![tool_settlement_delta(call_id, *outcome, result)];
+            if is_live {
+                deltas.push(ConversationDeltaDto::UpdateControlState {
                     control: control_from_event(event, has_messages),
-                },
-            ]
+                });
+            }
+            deltas
         },
         DurableEventPayload::TranscriptRewritten { .. } => {
             vec![ConversationDeltaDto::RehydrateRequired]
         },
+        DurableEventPayload::SessionForked { .. } if !is_live => {
+            vec![ConversationDeltaDto::RehydrateRequired]
+        },
         DurableEventPayload::TurnStarted => vec![ConversationDeltaDto::UpdateControlState {
-            control: control_from_event(event, has_messages),
+            control: if is_live {
+                control_from_event(event, has_messages)
+            } else {
+                control_from_phase(Phase::Thinking, has_messages)
+            },
         }],
         DurableEventPayload::TurnEnded { .. } => {
             let mut deltas = clear_transient_turn(event);
@@ -97,7 +133,7 @@ fn durable_event_to_deltas(
             task,
             tool_selection: _,
             tool_call_id,
-        } => vec![ConversationDeltaDto::AgentSessionUpdated {
+        } if is_live => vec![ConversationDeltaDto::AgentSessionUpdated {
             agent_session: AgentSessionUpdateDto::Spawned {
                 child_session_id: child_session_id.to_string(),
                 tool_call_id: tool_call_id.as_ref().map(ToString::to_string),
@@ -108,7 +144,7 @@ fn durable_event_to_deltas(
         DurableEventPayload::AgentSessionSettled {
             child_session_id,
             outcome: AgentSessionOutcome::Completed { summary },
-        } => vec![ConversationDeltaDto::AgentSessionUpdated {
+        } if is_live => vec![ConversationDeltaDto::AgentSessionUpdated {
             agent_session: AgentSessionUpdateDto::Completed {
                 child_session_id: child_session_id.to_string(),
                 final_session_id: child_session_id.to_string(),
@@ -118,14 +154,14 @@ fn durable_event_to_deltas(
         DurableEventPayload::AgentSessionSettled {
             child_session_id,
             outcome: AgentSessionOutcome::Failed { error },
-        } => vec![ConversationDeltaDto::AgentSessionUpdated {
+        } if is_live => vec![ConversationDeltaDto::AgentSessionUpdated {
             agent_session: AgentSessionUpdateDto::Failed {
                 child_session_id: child_session_id.to_string(),
                 final_session_id: child_session_id.to_string(),
                 error: error.clone(),
             },
         }],
-        DurableEventPayload::AgentSessionRecycled { child_session_id } => {
+        DurableEventPayload::AgentSessionRecycled { child_session_id } if is_live => {
             vec![ConversationDeltaDto::AgentSessionRemoved {
                 child_session_id: child_session_id.to_string(),
             }]
@@ -133,7 +169,7 @@ fn durable_event_to_deltas(
         DurableEventPayload::CustomEvent(extension_event) => {
             vec![custom_event_delta(extension_event)]
         },
-        // SystemPromptConfigured / TurnAbortedContext / SessionForked 无 live delta。
+        // 其余事件（以及 replay 下的子 Agent 血缘事件、live 下的 SessionForked）不产出 delta。
         _ => vec![],
     }
 }
@@ -780,5 +816,193 @@ mod tests {
             event_to_deltas(&rewrite, true).as_slice(),
             [ConversationDeltaDto::RehydrateRequired]
         ));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReplayExpectation {
+        AppendBlock,
+        ToolCallSettled,
+        Rehydrate,
+        ControlState,
+        Approval,
+        CustomEvent,
+        Empty,
+    }
+
+    /// 每个 `DurableEventPayload` 变体在重放中应产出的 delta 类别。
+    ///
+    /// 此 match **故意不写通配臂**：新增 `DurableEventPayload` 变体会让本函数编译
+    /// 失败，迫使作者显式归类其重放语义，从而堵住 `event_to_replay_deltas` 末尾
+    /// `Vec::new()` 兜底把新变体静默丢弃的缺口。
+    fn replay_expectation(payload: &DurableEventPayload) -> ReplayExpectation {
+        use DurableEventPayload::*;
+        match payload {
+            TranscriptRewritten { .. } | SessionForked { .. } => ReplayExpectation::Rehydrate,
+            TurnStarted | TurnEnded { .. } => ReplayExpectation::ControlState,
+            ToolApprovalRequested { .. } | ToolApprovalResolved { .. } => {
+                ReplayExpectation::Approval
+            },
+            CustomEvent(_) => ReplayExpectation::CustomEvent,
+            ToolCallSettled { .. } => ReplayExpectation::ToolCallSettled,
+            UserMessage { .. }
+            | AssistantMessage { .. }
+            | ErrorOccurred { .. }
+            | UserInputDiscarded { .. }
+            | RecapGenerated { .. }
+            | ToolCallRequested { .. } => ReplayExpectation::AppendBlock,
+            SessionStarted(_)
+            | ModelIdChanged { .. }
+            | SessionModelConfigured { .. }
+            | SessionToolsConfigured { .. }
+            | DeferredToolsActivated { .. }
+            | SystemPromptConfigured(_)
+            | StepStarted { .. }
+            | StepEnded { .. }
+            | TurnAbortedContext
+            | UserInputAccepted { .. }
+            | AssistantAttemptSettled { .. }
+            | TokenUsageRecorded { .. }
+            | AgentSessionSpawned { .. }
+            | AgentSessionSettled { .. }
+            | AgentSessionRecycled { .. } => ReplayExpectation::Empty,
+        }
+    }
+
+    #[test]
+    fn replay_routes_each_payload_category() {
+        use astrcode_core::{
+            compaction::CompactStrategy,
+            event::{CompactionDetails, DurableEvent, StoredEvent, TranscriptRewriteReason},
+            types::{SessionId, ToolCallId, new_message_id},
+        };
+
+        let session_id = SessionId::new("session-replay");
+        let cases: Vec<DurableEventPayload> = vec![
+            DurableEventPayload::TranscriptRewritten {
+                source_seq: 0,
+                source_fingerprint: "fingerprint".into(),
+                messages: Vec::new(),
+                reason: TranscriptRewriteReason::Compaction(CompactionDetails {
+                    trigger: "manual_command".into(),
+                    pre_tokens: 100,
+                    post_tokens: 20,
+                    summary: "summary".into(),
+                    transcript_path: None,
+                    strategy: CompactStrategy::Manual {
+                        keep_recent_turns: None,
+                    },
+                }),
+            },
+            DurableEventPayload::SessionForked {
+                input_token_anchor: None,
+                source_session_id: session_id.clone(),
+                source_cursor: "0".into(),
+                first_user_message: None,
+                messages: Vec::new(),
+            },
+            DurableEventPayload::TurnEnded {
+                reason: astrcode_core::event::TurnEndReason::Completed {
+                    finish_reason: astrcode_core::event::TurnCompletionReason::Stop,
+                },
+            },
+            DurableEventPayload::TurnStarted,
+            DurableEventPayload::ToolApprovalRequested {
+                call_id: ToolCallId::new("call-approval"),
+                tool_name: "shell".into(),
+                prompt: "Approve shell?".into(),
+                rule_key: Some("shell:pwd".into()),
+                source: astrcode_core::permission::ApprovalSource::Core,
+                arguments: serde_json::json!({"cmd": "pwd"}),
+            },
+            DurableEventPayload::ToolApprovalResolved {
+                call_id: ToolCallId::new("call-approval"),
+                decision: astrcode_core::permission::ApprovalDecision::AllowOnce,
+                detail: None,
+            },
+            DurableEventPayload::CustomEvent(astrcode_core::event::CustomEventData {
+                extension_id: "extension".into(),
+                event_type: "event".into(),
+                schema_version: 1,
+                audience: astrcode_core::event::CustomEventAudience::Session,
+                causation_id: None,
+                cascade_depth: 0,
+                payload: serde_json::json!(["scalar-compatible"]),
+            }),
+            DurableEventPayload::UserMessage {
+                message_id: new_message_id(),
+                text: "hello".into(),
+                attachments: Vec::new(),
+                accepted_seq: None,
+            },
+            DurableEventPayload::ToolCallRequested {
+                provider_call_id: "call-1".to_owned(),
+                call_id: ToolCallId::new("call-1"),
+                tool_name: "read".into(),
+                arguments: (serde_json::json!({"path": "README.md"})).to_string(),
+            },
+            DurableEventPayload::ToolCallSettled {
+                call_id: ToolCallId::new("call-1"),
+                outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                result: astrcode_core::tool::ToolResult::success("ok"),
+            },
+            DurableEventPayload::ModelIdChanged {
+                model_id: "model-b".into(),
+            },
+        ];
+
+        for (seq, payload) in cases.into_iter().enumerate() {
+            let expected = replay_expectation(&payload);
+            let event = Event::from(StoredEvent::new(
+                seq as u64,
+                DurableEvent::session(session_id.clone(), payload),
+            ));
+            let deltas = event_to_replay_deltas(&event, true);
+            match expected {
+                ReplayExpectation::AppendBlock => assert!(
+                    matches!(
+                        deltas.as_slice(),
+                        [ConversationDeltaDto::AppendBlock { .. }]
+                    ),
+                    "seq {seq}: expected AppendBlock, got {deltas:?}"
+                ),
+                ReplayExpectation::ToolCallSettled => assert!(
+                    matches!(
+                        deltas.as_slice(),
+                        [ConversationDeltaDto::ToolCallSettled { .. }]
+                    ),
+                    "seq {seq}: expected ToolCallSettled, got {deltas:?}"
+                ),
+                ReplayExpectation::Rehydrate => assert!(
+                    matches!(deltas.as_slice(), [ConversationDeltaDto::RehydrateRequired]),
+                    "seq {seq}: expected RehydrateRequired, got {deltas:?}"
+                ),
+                ReplayExpectation::ControlState => assert!(
+                    matches!(
+                        deltas.as_slice(),
+                        [ConversationDeltaDto::UpdateControlState { .. }]
+                    ),
+                    "seq {seq}: expected UpdateControlState, got {deltas:?}"
+                ),
+                ReplayExpectation::Approval => assert!(
+                    matches!(
+                        deltas.as_slice(),
+                        [ConversationDeltaDto::ToolApprovalRequested { .. }]
+                            | [ConversationDeltaDto::ToolApprovalResolved { .. }]
+                    ),
+                    "seq {seq}: expected approval delta, got {deltas:?}"
+                ),
+                ReplayExpectation::CustomEvent => assert!(
+                    matches!(
+                        deltas.as_slice(),
+                        [ConversationDeltaDto::CustomEvent { .. }]
+                    ),
+                    "seq {seq}: expected CustomEvent, got {deltas:?}"
+                ),
+                ReplayExpectation::Empty => assert!(
+                    deltas.is_empty(),
+                    "seq {seq}: expected no delta, got {deltas:?}"
+                ),
+            }
+        }
     }
 }

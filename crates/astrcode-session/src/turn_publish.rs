@@ -152,24 +152,10 @@ async fn durable_with_retry(
     publisher: &TurnEvents,
     payload: DurableEventPayload,
 ) -> Result<StoredEventReceipt, TurnError> {
-    let mut attempt = 0u32;
-    let mut payload = Some(payload);
-    loop {
-        attempt += 1;
-        let current = if attempt < DURABLE_PUBLISH_MAX_ATTEMPTS {
-            payload
-                .as_ref()
-                .expect("payload retained for retry")
-                .clone()
-        } else {
-            payload.take().expect("payload retained for final attempt")
-        };
-        match publisher.persist_durable(current).await {
+    for attempt in 1..DURABLE_PUBLISH_MAX_ATTEMPTS {
+        match publisher.persist_durable(payload.clone()).await {
             Ok(stored) => return Ok(stored),
-            Err(error)
-                if attempt < DURABLE_PUBLISH_MAX_ATTEMPTS
-                    && durable_publish_error_is_retryable(&error) =>
-            {
+            Err(error) if durable_publish_error_is_retryable(&error) => {
                 tracing::warn!(
                     error = %error,
                     attempt,
@@ -190,6 +176,18 @@ async fn durable_with_retry(
                 return Err(TurnEvents::durable_failed(publisher, error));
             },
         }
+    }
+
+    match publisher.persist_durable(payload).await {
+        Ok(stored) => Ok(stored),
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                attempt = DURABLE_PUBLISH_MAX_ATTEMPTS,
+                "turn event ingress durable publish failed"
+            );
+            Err(TurnEvents::durable_failed(publisher, error))
+        },
     }
 }
 
@@ -402,8 +400,8 @@ mod tests {
     use astrcode_core::{
         event::{CustomEventData, DurableEventPayload, EventPayload, LiveEventPayload},
         hooks::{
-            LifecycleEvent, PreToolUseAdmission, RuntimeLifecycleContext, RuntimePreToolUseContext,
-            runtime_pre_tool_use_context,
+            HookInput, LifecycleEvent, PreToolUseAdmission, PreToolUsePayload,
+            RuntimeLifecycleContext, RuntimePreToolUseContext,
         },
         runtime_ports::{RuntimePortError, TurnHooks},
         types::{new_session_id, new_turn_id},
@@ -778,13 +776,15 @@ mod tests {
         let ingress = TurnEventIngress::start(Arc::clone(&publisher), &mut tool_context.shared);
 
         let call = tool_context.shared.hook_call_context();
-        let ctx = runtime_pre_tool_use_context(
+        let ctx = HookInput::new(
             call,
-            "call-1".into(),
-            "any",
-            serde_json::json!({}),
-            tool_context.shared.approval_mode,
-            vec![],
+            PreToolUsePayload::new(
+                "call-1".into(),
+                "any",
+                serde_json::json!({}),
+                tool_context.shared.approval_mode,
+                vec![],
+            ),
         );
         runtime_services
             .pin_extension_view()

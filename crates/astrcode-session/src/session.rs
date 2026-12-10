@@ -7,7 +7,7 @@ use astrcode_core::{
     event::{
         DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload, PersistedSystemPrompt,
     },
-    hooks::{LifecycleEvent, runtime_lifecycle_context},
+    hooks::{HookInput, LifecycleEvent, LifecyclePayload},
     tool::{
         SessionToolSelection, ToolResultArtifactError, ToolResultArtifactReader,
         ToolResultArtifactSlice,
@@ -265,9 +265,9 @@ impl Session {
         metadata: serde_json::Value,
     ) -> Result<(), SessionError> {
         let model = self.read_model().await?;
-        let ctx = astrcode_core::hooks::runtime_lifecycle_context_with_metadata(
+        let ctx = HookInput::new(
             hook_call_context_for_read_model(self.id(), &model, self.session_store_dir().await?),
-            metadata,
+            LifecyclePayload::new(None).with_metadata(metadata),
         );
         self.runtime_services
             .pin_extension_view()
@@ -334,10 +334,9 @@ pub async fn emit_lifecycle_for_read_model(
     session_store_dir: Option<std::path::PathBuf>,
     event: LifecycleEvent,
 ) -> Result<(), SessionError> {
-    let ctx = runtime_lifecycle_context(
+    let ctx = HookInput::new(
         hook_call_context_for_read_model(session_id, model, session_store_dir),
-        None,
-        0,
+        LifecyclePayload::new(None),
     );
     runtime_services
         .pin_extension_view()

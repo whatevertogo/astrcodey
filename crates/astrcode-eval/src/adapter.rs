@@ -19,26 +19,12 @@ use crate::{
     case::{DEFAULT_TIMEOUT_SECS, EvalCase, JudgeConfig, NO_TIMEOUT_SECS, Setup},
 };
 
-/// 外部 benchmark 适配器。
-///
-/// 实现此 trait 可将任意格式的 benchmark 数据转换为 astrcode eval case。
-pub trait BenchmarkAdapter: Send + Sync {
-    /// 适配器名称。
-    fn name(&self) -> &str;
-
-    /// 从数据源目录加载并转换为 eval cases。
-    fn load_cases(&self, source: &Path) -> Result<Vec<EvalCase>, EvalError>;
-}
-
 /// SWE-bench 数据适配器：将 SWE 风格实例转换为 EvalCase。
 pub struct SweBenchAdapter;
 
-impl BenchmarkAdapter for SweBenchAdapter {
-    fn name(&self) -> &str {
-        "swe-bench"
-    }
-
-    fn load_cases(&self, source: &Path) -> Result<Vec<EvalCase>, EvalError> {
+impl SweBenchAdapter {
+    /// 从数据源目录或文件加载并转换为 eval cases。
+    pub fn load_cases(&self, source: &Path) -> Result<Vec<EvalCase>, EvalError> {
         let mut cases = Vec::new();
 
         let paths = collect_case_files(source)?;
@@ -56,9 +42,7 @@ impl BenchmarkAdapter for SweBenchAdapter {
         }
         Ok(cases)
     }
-}
 
-impl SweBenchAdapter {
     /// 从 SWE 数据源加载 case，支持本地路径和 http/https URL。
     pub async fn load_cases_from_source(&self, source: &str) -> Result<Vec<EvalCase>, EvalError> {
         if is_remote_source(source) {
@@ -293,14 +277,7 @@ fn map_records_to_cases(path: &Path, records: Vec<SweBenchRecord>) -> Vec<EvalCa
 }
 
 fn pick_test_command(test_command: Option<String>, test: Option<String>) -> Option<String> {
-    test_command.or(test).and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
+    non_empty_text(test_command.or(test))
 }
 
 fn non_empty_text(raw: Option<String>) -> Option<String> {

@@ -1,40 +1,27 @@
 //! Fork preparation and compensation before publishing the new session.
 
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::sync::Arc;
 
 use astrcode_core::{
     config::SessionModelOverride,
-    event::{ContextTokenAnchor, DurableEventPayload, PersistedSystemPrompt, SystemPromptSource},
+    event::{PersistedSystemPrompt, SystemPromptSource},
     llm::TranscriptMessage,
     tool::SessionToolSelection,
     types::{Cursor, SessionId},
 };
-use astrcode_extension_sdk::extension::LifecycleEvent;
-use astrcode_session::{Session, SessionCreateParams, SessionError};
-use futures_util::FutureExt;
+use astrcode_session::{ChildForkSeed, Session, SessionCreateParams, SessionError};
 
 use super::{SessionManager, SessionManagerError};
 
 struct ForkCreationInput {
-    source_id: SessionId,
     session_id: SessionId,
     working_dir: String,
     model_id: String,
     model_override: Option<SessionModelOverride>,
     tool_selection: SessionToolSelection,
     initial_system_prompt: PersistedSystemPrompt,
-    source_cursor: Cursor,
-    first_user_message: Option<String>,
-    messages: Vec<TranscriptMessage>,
-    activated_deferred_tools: Vec<String>,
-    input_token_anchor: Option<ContextTokenAnchor>,
+    seed: ChildForkSeed,
     source_extension: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-enum FailedForkCreationStage {
-    Persisted,
-    LifecycleStartFailed,
 }
 
 impl SessionManager {
@@ -103,7 +90,6 @@ impl SessionManager {
             };
 
         let input = ForkCreationInput {
-            source_id: source_id.clone(),
             session_id: astrcode_core::types::new_session_id(),
             working_dir: source_model.identity.working_dir.clone(),
             model_id: source_model.identity.model_id.clone(),
@@ -119,42 +105,27 @@ impl SessionManager {
                     SystemPromptSource::Inherited
                 },
             },
-            source_cursor: fork_cursor,
-            first_user_message,
-            activated_deferred_tools,
-            input_token_anchor,
-            messages: transcript_messages
-                .into_iter()
-                .map(|entry| TranscriptMessage {
-                    message: Arc::unwrap_or_clone(entry.message),
-                    origin: entry.origin,
-                })
-                .collect(),
+            seed: ChildForkSeed {
+                source_session_id: source_id.clone(),
+                source_cursor: fork_cursor,
+                first_user_message,
+                activated_deferred_tools,
+                input_token_anchor,
+                messages: transcript_messages
+                    .into_iter()
+                    .map(|entry| TranscriptMessage {
+                        message: Arc::unwrap_or_clone(entry.message),
+                        origin: entry.origin,
+                    })
+                    .collect(),
+            },
             source_extension: source_extension.map(str::to_owned),
         };
         let new_sid = input.session_id.clone();
-        let manager = self.clone();
-        let task = self.spawn_creation_task(async move {
-            match AssertUnwindSafe(manager.create_fork_transaction(input))
-                .catch_unwind()
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    manager
-                        .compensate_panicked_creation(&new_sid, "fork session")
-                        .await;
-                    Err(SessionManagerError::CreationTask(
-                        "fork session creation transaction panicked".into(),
-                    ))
-                },
-            }
-        })?;
-        task.await.map_err(|error| {
-            SessionManagerError::CreationTask(format!(
-                "fork session creation transaction stopped: {error}"
-            ))
-        })?
+        self.run_creation_transaction(new_sid, "fork session", move |manager, _| async move {
+            manager.create_fork_transaction(input).await
+        })
+        .await
     }
 
     async fn create_fork_transaction(
@@ -162,20 +133,16 @@ impl SessionManager {
         input: ForkCreationInput,
     ) -> Result<Session, SessionManagerError> {
         let ForkCreationInput {
-            source_id,
             session_id: new_sid,
             working_dir,
             model_id,
             model_override,
             tool_selection,
             initial_system_prompt,
-            source_cursor,
-            first_user_message,
-            messages,
-            activated_deferred_tools,
-            input_token_anchor,
+            seed,
             source_extension,
         } = input;
+        let source_id = seed.source_session_id.clone();
         let runtime = self.runtime_for(&new_sid);
         let creation = runtime.begin_creation();
         let publication = self
@@ -215,124 +182,20 @@ impl SessionManager {
             },
         };
 
-        if !activated_deferred_tools.is_empty()
-            && let Err(error) = session
-                .emit_durable(
-                    None,
-                    DurableEventPayload::DeferredToolsActivated {
-                        call_id: None,
-                        tool_names: activated_deferred_tools,
-                    },
-                )
-                .await
-        {
-            self.compensate_failed_fork_creation(
-                &source_id,
-                &session,
-                &error,
-                FailedForkCreationStage::Persisted,
-            )
-            .await;
-            return Err(error.into());
-        }
-
-        let referenced_blobs = astrcode_core::llm::collect_message_blob_ids(&messages);
-        if !referenced_blobs.is_empty()
-            && let Err(error) = self
-                .event_store
-                .copy_session_blobs(&source_id, &new_sid, &referenced_blobs)
-                .await
-        {
-            let session_error = SessionError::from(error);
-            self.compensate_failed_fork_creation(
-                &source_id,
-                &session,
-                &session_error,
-                FailedForkCreationStage::Persisted,
-            )
-            .await;
-            return Err(session_error.into());
-        }
-
-        if let Err(error) = session
-            .emit_durable(
-                None,
-                DurableEventPayload::SessionForked {
-                    source_session_id: source_id.clone(),
-                    source_cursor,
-                    first_user_message,
-                    messages,
-                    input_token_anchor,
-                },
-            )
-            .await
-        {
-            self.compensate_failed_fork_creation(
-                &source_id,
-                &session,
-                &error,
-                FailedForkCreationStage::Persisted,
-            )
-            .await;
-            return Err(error.into());
-        }
-
-        if let Err(error) = session
-            .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
-            .await
-        {
-            self.compensate_failed_fork_creation(
-                &source_id,
-                &session,
-                &error,
-                FailedForkCreationStage::LifecycleStartFailed,
-            )
-            .await;
-            return Err(error.into());
-        }
-
-        if let Err(error) = self.sync_durable_events_required(&new_sid).await {
-            if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
+        if let Err(error) = session.apply_fork_seed(seed).await {
+            if let Err(compensation_error) = self.discard_failed_creation(session.id()).await {
                 tracing::warn!(
                     source_session_id = %source_id,
-                    fork_session_id = %new_sid,
+                    fork_session_id = %session.id(),
                     error = %error,
                     compensation_error = %compensation_error,
                     "failed to fully compensate fork session creation"
                 );
             }
-            return Err(error);
+            return Err(error.into());
         }
 
-        creation.commit();
-        publication.commit();
-        Ok(session)
-    }
-
-    async fn compensate_failed_fork_creation(
-        &self,
-        source_session_id: &SessionId,
-        fork: &Session,
-        cause: &SessionError,
-        stage: FailedForkCreationStage,
-    ) {
-        let compensation_result = match stage {
-            FailedForkCreationStage::Persisted => self
-                .discard_failed_creation(fork.id())
-                .await
-                .map_err(|error| format!("discard fork session: {error}")),
-            FailedForkCreationStage::LifecycleStartFailed => {
-                self.discard_failed_lifecycle_start(fork).await
-            },
-        };
-        if let Err(compensation_error) = compensation_result {
-            tracing::warn!(
-                source_session_id = %source_session_id,
-                fork_session_id = %fork.id(),
-                error = %cause,
-                compensation_error = %compensation_error,
-                "failed to fully compensate fork session creation"
-            );
-        }
+        self.finalize_session_creation(session, creation, publication, "fork session")
+            .await
     }
 }

@@ -5,7 +5,6 @@
 
 mod commands;
 mod instance;
-mod paths;
 #[cfg(target_os = "macos")]
 mod startup;
 

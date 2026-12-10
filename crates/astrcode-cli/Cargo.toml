@@ -15,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 astrcode-server = { path = "../astrcode-server" }
 astrcode-runtime = { path = "../astrcode-runtime" }
-astrcode-context = { path = "../astrcode-context" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
 astrcode-core = { path = "../astrcode-core" }
 astrcode-infra = { path = "../astrcode-infra", features = ["log"] }
@@ -23,20 +22,14 @@ tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macr
 serde_json = { workspace = true }
 clap = { workspace = true }
 ratatui = { workspace = true }
-ratatui-crossterm = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
 futures-util = { workspace = true }
-jiff = { workspace = true }
 tracing = { workspace = true }
-parking_lot = { workspace = true }
 thiserror = { workspace = true }
 arboard = { workspace = true }
 image = { workspace = true }
 base64 = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }

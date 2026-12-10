@@ -14,7 +14,7 @@ use astrcode_context::prompt_engine::{
 use astrcode_core::{
     config::ModelSelection,
     event::{DurableEventPayload, SystemPromptSource, system_prompt_fingerprint},
-    hooks::{RuntimeHookCallContext, runtime_prompt_build_context},
+    hooks::{HookInput, PromptBuildPayload, RuntimeHookCallContext},
     runtime_ports::{
         PromptContributor, RuntimePortError, ToolCatalogMode, ToolCatalogProvider,
         ToolCatalogScope, TurnExtensionView,
@@ -285,7 +285,7 @@ async fn build_system_prompt(
         tools.push(snapshot.definition);
     }
 
-    let prompt_ctx = runtime_prompt_build_context(hook_call, tools.clone());
+    let prompt_ctx = HookInput::new(hook_call, PromptBuildPayload::new(tools.clone()));
     let contributions = prompt_contributor
         .collect_prompt_contributions(prompt_ctx)
         .await?;

@@ -1,6 +1,6 @@
 //! Telegram Bot HTTP API client, wire responses, and inbound message decoding.
 
-use std::{fmt::Write as _, time::Duration};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -81,14 +81,20 @@ impl HttpTelegramApi {
         body: &impl Serialize,
         request_timeout_secs: u64,
     ) -> Result<T, TelegramError> {
+        let scrub = |error: reqwest::Error| {
+            let msg = error.without_url().to_string();
+            TelegramError::Http(crate::status::sanitize_secret(&msg, bot_token))
+        };
         self.client
             .post(self.method_url(bot_token, method))
             .timeout(Duration::from_secs(request_timeout_secs.max(1)))
             .json(body)
             .send()
-            .await?
+            .await
+            .map_err(&scrub)?
             .json::<TelegramResponse<T>>()
-            .await?
+            .await
+            .map_err(&scrub)?
             .into_result()
     }
 }
@@ -109,7 +115,8 @@ impl TelegramApi for HttpTelegramApi {
         if let Some(offset) = offset {
             body["offset"] = json!(offset);
         }
-        self.post(bot_token, "getUpdates", &body, request_timeout_secs)
+        let effective_timeout = request_timeout_secs.max(timeout_secs.saturating_add(5));
+        self.post(bot_token, "getUpdates", &body, effective_timeout)
             .await
     }
 
@@ -186,8 +193,8 @@ impl TelegramApi for HttpTelegramApi {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TelegramError {
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
+    #[error("{0}")]
+    Http(String),
     #[error("{0}")]
     Api(String),
 }
@@ -252,11 +259,7 @@ pub(crate) struct TelegramBotCommand {
 
 pub(crate) fn telegram_bot_fingerprint(bot_token: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bot_token.as_bytes());
-    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
-    for byte in digest.as_ref() {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    astrcode_extension_sdk::types::encode_lower_hex(digest.as_ref())
 }
 
 pub(crate) fn inbound_message(

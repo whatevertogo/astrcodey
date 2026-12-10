@@ -530,10 +530,9 @@ fn scan_workspace_files(root: &Path) -> Vec<String> {
             }
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            if matches!(
-                name.as_ref(),
-                ".git" | "target" | "node_modules" | ".idea" | ".vscode" | "dist" | "build"
-            ) {
+            if astrcode_core::hostpaths::WORKSPACE_IGNORED_DIRECTORIES.contains(&name.as_ref())
+                || astrcode_core::hostpaths::is_sensitive_path_component(name.as_ref())
+            {
                 continue;
             }
             let path = entry.path();

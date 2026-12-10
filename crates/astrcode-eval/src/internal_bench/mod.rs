@@ -32,7 +32,7 @@ use crate::EvalError;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Which internal benchmark track(s) to execute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum BenchSuiteSelection {
     #[default]
     All,
@@ -78,7 +78,7 @@ impl BenchSuiteSelection {
 }
 
 /// Synthetic corpus scale preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum BenchScale {
     /// Fast local/CI scale (120 corpus sessions, capped per-session events).
     #[default]

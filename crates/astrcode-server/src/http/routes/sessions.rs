@@ -1,11 +1,8 @@
 //! Session 生命周期与对话快照路由。
 
 use astrcode_core::{
-    blob::validate_blob_id,
-    config::{SessionModelOverride, SessionModelTarget},
-    tool::SessionToolSelection,
-    types::SessionId,
-    user_input::UserInput,
+    blob::validate_blob_id, config::SessionModelTarget, tool::SessionToolSelection,
+    types::SessionId, user_input::UserInput,
 };
 use astrcode_protocol::{
     http::{
@@ -216,41 +213,14 @@ pub(in crate::http) async fn configure_session_model(
     Path(session_id): Path<String>,
     Json(request): Json<ConfigureSessionModelRequest>,
 ) -> Response {
-    let profile = request
-        .profile_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let model = request
-        .model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-
-    let target = if request.inherit_default {
-        if profile.is_some() || model.is_some() {
-            return bad_request_response(
-                "invalid_model_selection",
-                "inheritDefault cannot be combined with profileName or modelId",
-            );
-        }
-        SessionModelTarget::InheritDefault
-    } else {
-        match (profile, model) {
-            (Some(profile_name), Some(model_id)) => {
-                SessionModelTarget::Explicit(SessionModelOverride {
-                    profile_name: profile_name.to_owned(),
-                    model_id: model_id.to_owned(),
-                })
-            },
-            (None, Some(model_id)) => SessionModelTarget::Preference(model_id.to_owned()),
-            _ => {
-                return bad_request_response(
-                    "invalid_model_selection",
-                    "specify profileName + modelId, modelId, or inheritDefault = true",
-                );
-            },
-        }
+    let target = match SessionModelTarget::from_fields(
+        request.inherit_default,
+        request.profile_name.as_deref(),
+        request.model_id.as_deref(),
+        None,
+    ) {
+        Ok(target) => target,
+        Err(message) => return bad_request_response("invalid_model_selection", message),
     };
 
     let session_id = SessionId::from(session_id);

@@ -123,9 +123,7 @@ pub trait EventReader: Send + Sync {
         session_id: &SessionId,
         max_events: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let mut events = self.replay_events(session_id).await?;
-        events.truncate(max_events);
-        Ok(events)
+        self.replay_from_start_limited(session_id, max_events).await
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionId>, StorageError>;

@@ -141,11 +141,16 @@ impl AnthropicProvider {
         cache_policy: LlmCachePolicy,
         stream: bool,
     ) -> Result<bytes::Bytes, LlmError> {
+        let effective_deferred = if self.supports_native_deferred_tools() {
+            deferred_tools
+        } else {
+            &[]
+        };
         anthropic_wire::build_request_body(
             self.wire_config(max_output_tokens, cache_policy),
             messages,
             tools,
-            deferred_tools,
+            effective_deferred,
             stream,
         )
     }
@@ -188,15 +193,15 @@ impl LlmProvider for AnthropicProvider {
             max_output_tokens,
             cache_policy,
         } = request;
-        let tools = prepare_strict_tools(
+        let effective_deferred: &[ToolDefinition] = if self.supports_native_deferred_tools() {
+            &deferred_tools
+        } else {
+            &[]
+        };
+        let (tools, deferred_tools) = crate::strict_tools::prepare_anthropic_strict_tools_split(
             &tools,
+            effective_deferred,
             self.config.supports_strict_tool_use,
-            StrictToolProvider::Anthropic,
-        )?;
-        let deferred_tools = prepare_strict_tools(
-            &deferred_tools,
-            self.config.supports_strict_tool_use,
-            StrictToolProvider::Anthropic,
         )?;
         let request_body = self.build_request_body(
             &messages,
@@ -485,5 +490,60 @@ mod tests {
                 "{base_url} / {model_id}"
             );
         }
+    }
+
+    #[test]
+    fn anthropic_strict_budget_is_shared_across_eager_and_deferred_and_unsupported_omits_deferred()
+    {
+        let make_tool = |name: String| ToolDefinition {
+            name,
+            description: "desc".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "x": { "type": "string" } },
+                "required": ["x"],
+                "additionalProperties": false
+            }),
+            strict: true,
+            origin: astrcode_core::tool::ToolOrigin::Bundled,
+        };
+        let eager: Vec<_> = (0..15).map(|i| make_tool(format!("eager_{i}"))).collect();
+        let deferred: Vec<_> = (0..10)
+            .map(|i| make_tool(format!("deferred_{i}")))
+            .collect();
+
+        let (prepared_eager, prepared_deferred) =
+            crate::strict_tools::prepare_anthropic_strict_tools_split(&eager, &deferred, true)
+                .unwrap();
+        let eager_strict = prepared_eager.iter().filter(|t| t.strict).count();
+        let deferred_strict = prepared_deferred.iter().filter(|t| t.strict).count();
+        assert_eq!(eager_strict, 15);
+        assert_eq!(deferred_strict, 5);
+        assert_eq!(eager_strict + deferred_strict, 20);
+
+        let unsupported_provider = AnthropicProvider::new(
+            LlmClientConfig {
+                base_url: "https://proxy.example.com/v1".into(),
+                ..LlmClientConfig::default()
+            },
+            "claude-opus-4-6".into(),
+            4096,
+            200_000,
+        )
+        .unwrap();
+        let body = unsupported_provider
+            .build_request_body(
+                &[Arc::new(LlmMessage::user("hi"))],
+                &eager[..1],
+                &deferred[..1],
+                None,
+                LlmCachePolicy::FullConversation,
+                true,
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let serialized_tools = parsed["tools"].as_array().unwrap();
+        assert_eq!(serialized_tools.len(), 1);
+        assert!(serialized_tools[0].get("defer_loading").is_none());
     }
 }

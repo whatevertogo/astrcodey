@@ -21,7 +21,6 @@
 //! 而非依赖 crate root 的 glob re-export。
 
 pub mod blob;
-pub mod command;
 pub mod compaction;
 pub mod config;
 pub mod discovery;

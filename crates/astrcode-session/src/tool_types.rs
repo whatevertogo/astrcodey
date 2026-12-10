@@ -39,7 +39,9 @@ pub(crate) enum PreparedToolDisposition {
         error: String,
     },
     /// 同 step 内与先前调用相同 `(toolName, args)`，复用 Primary 的最终结果。
-    ReuseSameStep,
+    ReuseSameStep {
+        primary_call_id: String,
+    },
     /// 所有尚未被会话记忆消解的审批条件，按声明顺序逐项确认。
     AwaitApprovals(Vec<PreparedToolApproval>),
 }

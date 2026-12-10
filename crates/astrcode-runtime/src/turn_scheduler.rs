@@ -284,7 +284,15 @@ impl TurnScheduler {
 
         self.wait_for_task_admissions().await;
         self.request_all_turn_shutdowns();
-        tokio::time::sleep(std::time::Duration::from_millis(FORCE_KILL_GRACE_MS)).await;
+        if !self.registry.active_session_ids().is_empty() {
+            let grace_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(FORCE_KILL_GRACE_MS);
+            while !self.registry.active_session_ids().is_empty()
+                && tokio::time::Instant::now() < grace_deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(ABORT_WAIT_POLL_MS)).await;
+            }
+        }
         self.settle_all_active_turns_for_shutdown().await;
 
         self.child_sessions
@@ -306,6 +314,8 @@ impl TurnScheduler {
     }
 
     async fn settle_all_active_turns_for_shutdown(&self) {
+        const SHUTDOWN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_SETTLE_TIMEOUT;
         while !self.registry.active_session_ids().is_empty() {
             for session_id in self.registry.active_session_ids() {
                 let operation = self.delivery_gates.lock(&session_id).await;
@@ -319,6 +329,13 @@ impl TurnScheduler {
                 }
             }
             if !self.registry.active_session_ids().is_empty() {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::error!(
+                        remaining = self.registry.active_session_ids().len(),
+                        "timed out settling active turns during shutdown"
+                    );
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
@@ -729,6 +746,7 @@ impl TurnScheduler {
             };
 
             let mut retry_attempt = 0u32;
+            let mut shutdown_retries = 0u32;
             let mut retry_delay_ms = FINALIZATION_RETRY_INITIAL_MS;
             let next = loop {
                 match self
@@ -739,6 +757,21 @@ impl TurnScheduler {
                     Ok(FinishOutcome::Stale) => return,
                     Err(error) => {
                         retry_attempt += 1;
+                        if self.background_shutdown.is_cancelled() {
+                            shutdown_retries += 1;
+                            if shutdown_retries >= 5 {
+                                tracing::error!(
+                                    %session_id,
+                                    %turn_id,
+                                    %error,
+                                    "abandoning turn finalization retries during shutdown"
+                                );
+                                if let Some(tx) = watch.output_tx.take() {
+                                    let _ = tx.send(Err(error));
+                                }
+                                return;
+                            }
+                        }
                         if retry_attempt == 1 || retry_attempt.is_power_of_two() {
                             tracing::warn!(
                                 %session_id,
@@ -758,7 +791,15 @@ impl TurnScheduler {
                                 "turn finalization retry failed"
                             );
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms)).await;
+                        let sleep_ms = if self.background_shutdown.is_cancelled() {
+                            retry_delay_ms.min(100)
+                        } else {
+                            retry_delay_ms
+                        };
+                        tokio::select! {
+                            () = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {},
+                            () = self.background_shutdown.cancelled(), if !self.background_shutdown.is_cancelled() => {},
+                        }
                         retry_delay_ms =
                             (retry_delay_ms.saturating_mul(2)).min(FINALIZATION_RETRY_MAX_MS);
                     },

@@ -193,6 +193,79 @@ impl SessionManager {
         })
     }
 
+    pub(super) async fn run_creation_transaction<F, Fut>(
+        &self,
+        session_id: SessionId,
+        label: &'static str,
+        tx: F,
+    ) -> Result<Session, SessionManagerError>
+    where
+        F: FnOnce(SessionManager, SessionId) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Session, SessionManagerError>> + Send + 'static,
+    {
+        let manager = self.clone();
+        let task = self.spawn_creation_task(async move {
+            let sid = session_id.clone();
+            match AssertUnwindSafe(tx(manager.clone(), session_id))
+                .catch_unwind()
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    manager.compensate_panicked_creation(&sid, label).await;
+                    Err(SessionManagerError::CreationTask(format!(
+                        "{label} creation transaction panicked"
+                    )))
+                },
+            }
+        })?;
+        task.await.map_err(|error| {
+            SessionManagerError::CreationTask(format!(
+                "{label} creation transaction stopped: {error}"
+            ))
+        })?
+    }
+
+    pub(super) async fn finalize_session_creation(
+        &self,
+        session: Session,
+        creation: astrcode_session::SessionCreationGuard,
+        publication: astrcode_session::SessionEventPublicationGuard,
+        label: &'static str,
+    ) -> Result<Session, SessionManagerError> {
+        let sid = session.id().clone();
+        if let Err(error) = session
+            .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
+            .await
+        {
+            if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
+                tracing::warn!(
+                    session_id = %sid,
+                    error = %error,
+                    compensation_error = %compensation_error,
+                    "failed to fully compensate {label} creation"
+                );
+            }
+            return Err(error.into());
+        }
+
+        if let Err(error) = self.sync_durable_events_required(&sid).await {
+            if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
+                tracing::warn!(
+                    session_id = %sid,
+                    error = %error,
+                    compensation_error = %compensation_error,
+                    "failed to fully compensate {label} creation"
+                );
+            }
+            return Err(error);
+        }
+
+        creation.commit();
+        publication.commit();
+        Ok(session)
+    }
+
     pub(crate) fn owned_tasks(&self) -> &Arc<OwnedTaskSet> {
         &self.owned_tasks
     }
@@ -764,7 +837,7 @@ mod tests {
     use astrcode_core::{
         config::{EffectiveConfig, LlmSettings},
         event::{CustomEventData, DurableEvent, DurableEventPayload, Event, StoredEvent},
-        llm::{LlmError, LlmEvent, LlmProvider, ModelLimits},
+        llm::LlmProvider,
         runtime_ports::{NoopRuntimePorts, RuntimePortError, TurnHooks},
         tool::ToolResultArtifactSlice,
         types::ToolCallId,
@@ -788,37 +861,20 @@ mod tests {
         in_memory::InMemoryEventStore,
         testing::{fail_next_durable_sync, filesystem_session_repository},
     };
-    use tokio::sync::{Notify, Semaphore, mpsc};
+    use tokio::sync::{Notify, Semaphore};
 
     use super::*;
 
     const INJECTED_APPEND_ERROR: &str = "injected creation-link append failure";
-
-    struct UnusedLlm;
-
-    #[async_trait::async_trait]
-    impl LlmProvider for UnusedLlm {
-        async fn generate_request(
-            &self,
-            _request: astrcode_core::llm::LlmRequest,
-        ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            unreachable!("creation compensation tests do not run a turn")
-        }
-
-        fn model_limits(&self) -> ModelLimits {
-            ModelLimits {
-                max_input_tokens: 1024,
-                max_output_tokens: 1024,
-            }
-        }
-    }
 
     fn test_runtime_services() -> Arc<SessionRuntimeServices> {
         test_runtime_services_with_hooks(Arc::new(NoopRuntimePorts))
     }
 
     fn test_runtime_services_with_hooks(hooks: Arc<dyn TurnHooks>) -> Arc<SessionRuntimeServices> {
-        let llm: Arc<dyn LlmProvider> = Arc::new(UnusedLlm);
+        let llm: Arc<dyn LlmProvider> = Arc::new(astrcode_core::llm::testing::NeverLlm::new(
+            "creation compensation tests do not run a turn",
+        ));
         let mut llm_settings = LlmSettings::unconfigured();
         llm_settings.model_id = "mock-model".into();
         let noop = Arc::new(NoopRuntimePorts);
@@ -1529,12 +1585,7 @@ mod tests {
             Arc::clone(&root_services),
             vec![root_cleanup_port],
         );
-        let (root_events_tx, mut root_events) = mpsc::unbounded_channel();
-        root_manager
-            .event_bus()
-            .add_notification_listener(move |notification| {
-                let _ = root_events_tx.send(notification.clone());
-            });
+        let mut root_events = root_manager.event_bus().subscribe_all_notifications();
 
         let root_error = match root_manager.create(".").await {
             Ok(_) => panic!("root lifecycle start must fail"),

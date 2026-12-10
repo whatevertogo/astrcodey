@@ -243,6 +243,41 @@ impl Session {
         }
     }
 
+    /// 将 fork 种子（已激活 deferred tools、引用 blob 与 `SessionForked` 事件）写入当前新会话。
+    pub async fn apply_fork_seed(&self, seed: ChildForkSeed) -> Result<(), SessionError> {
+        if !seed.activated_deferred_tools.is_empty() {
+            self.emit_durable(
+                None,
+                DurableEventPayload::DeferredToolsActivated {
+                    call_id: None,
+                    tool_names: seed.activated_deferred_tools,
+                },
+            )
+            .await?;
+        }
+
+        let referenced_blobs = collect_message_blob_ids(&seed.messages);
+        if !referenced_blobs.is_empty() {
+            self.runtime
+                .store()
+                .copy_session_blobs(&seed.source_session_id, self.id(), &referenced_blobs)
+                .await?;
+        }
+
+        self.emit_durable(
+            None,
+            DurableEventPayload::SessionForked {
+                source_session_id: seed.source_session_id,
+                source_cursor: seed.source_cursor,
+                first_user_message: seed.first_user_message,
+                messages: seed.messages,
+                input_token_anchor: seed.input_token_anchor,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     /// 子会话 runtime 在 shared resource store 中的唯一实例。
     fn child_runtime(&self, child_sid: &SessionId) -> Arc<SessionRuntimeState> {
         let child_store = self.runtime.store().clone();
@@ -314,54 +349,12 @@ impl Session {
             },
         };
 
-        if let Some(seed) = fork_seed {
-            if !seed.activated_deferred_tools.is_empty()
-                && let Err(error) = child
-                    .emit_durable(
-                        None,
-                        DurableEventPayload::DeferredToolsActivated {
-                            call_id: None,
-                            tool_names: seed.activated_deferred_tools,
-                        },
-                    )
-                    .await
-            {
-                self.compensate_failed_child_creation(&child, &child_sid, &error, false)
-                    .await;
-                return Err(error);
-            }
-
-            let referenced_blobs = collect_message_blob_ids(&seed.messages);
-            if !referenced_blobs.is_empty()
-                && let Err(error) = self
-                    .runtime
-                    .store()
-                    .copy_session_blobs(&seed.source_session_id, &child_sid, &referenced_blobs)
-                    .await
-            {
-                let session_error = SessionError::from(error);
-                self.compensate_failed_child_creation(&child, &child_sid, &session_error, false)
-                    .await;
-                return Err(session_error);
-            }
-
-            if let Err(error) = child
-                .emit_durable(
-                    None,
-                    DurableEventPayload::SessionForked {
-                        source_session_id: seed.source_session_id,
-                        source_cursor: seed.source_cursor,
-                        first_user_message: seed.first_user_message,
-                        messages: seed.messages,
-                        input_token_anchor: seed.input_token_anchor,
-                    },
-                )
-                .await
-            {
-                self.compensate_failed_child_creation(&child, &child_sid, &error, false)
-                    .await;
-                return Err(error);
-            }
+        if let Some(seed) = fork_seed
+            && let Err(error) = child.apply_fork_seed(seed).await
+        {
+            self.compensate_failed_child_creation(&child, &child_sid, &error, false)
+                .await;
+            return Err(error);
         }
 
         // 父链接是 child 进入父投影的持久可见边界；初始化失败时不能留下 Running 链接。

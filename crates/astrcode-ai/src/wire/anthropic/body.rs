@@ -455,16 +455,7 @@ fn push_user_block<'a>(
     api_messages: &mut Vec<AnthropicMessage<'a>>,
     block: AnthropicContentBlock<'a>,
 ) {
-    if let Some(last) = api_messages.last_mut()
-        && last.role == "user"
-    {
-        last.content.push(block);
-        return;
-    }
-    api_messages.push(AnthropicMessage {
-        role: "user",
-        content: vec![block],
-    });
+    push_user_blocks(api_messages, vec![block]);
 }
 
 fn last_block_coord(api_messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {

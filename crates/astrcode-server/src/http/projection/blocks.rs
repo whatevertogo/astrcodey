@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use astrcode_context::is_synthetic_context_message;
 use astrcode_core::{
+    compaction::is_synthetic_context_message,
     event::{
         AssistantAttemptOutcome, DurableEventPayload, Event, EventPayload, LiveEventPayload,
         ToolCallOutcome, TranscriptRewriteReason,

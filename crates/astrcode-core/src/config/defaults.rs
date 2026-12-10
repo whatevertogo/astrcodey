@@ -13,10 +13,6 @@ pub use astrcode_infra::paths::{astrcode_dir, extension_data_dir, user_home_dir}
 
 /// 配置文件格式的默认版本号。
 pub const DEFAULT_VERSION: &str = "1";
-/// 默认激活的配置文件名称。
-pub const DEFAULT_ACTIVE_PROFILE: &str = "";
-/// 默认激活的模型标识。
-pub const DEFAULT_ACTIVE_MODEL: &str = "";
 
 // ── LLM 连接参数默认值 ─────────────────────────────────────────────────
 
@@ -72,19 +68,4 @@ pub const DEFAULT_AGENT_TOOL_MAX_PARALLEL_CALLS: usize = 5;
 /// serde 用：返回默认配置版本号。
 pub(crate) fn default_version() -> String {
     DEFAULT_VERSION.into()
-}
-
-/// serde 用：返回默认激活配置文件名。
-pub(crate) fn default_active_profile() -> String {
-    DEFAULT_ACTIVE_PROFILE.into()
-}
-
-/// serde 用：返回默认激活模型标识。
-pub(crate) fn default_active_model() -> String {
-    DEFAULT_ACTIVE_MODEL.into()
-}
-
-/// serde 用：返回内置的默认配置文件列表。
-pub(crate) fn default_profiles() -> Vec<super::raw::Profile> {
-    Vec::new()
 }

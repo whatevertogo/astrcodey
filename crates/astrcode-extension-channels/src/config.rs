@@ -2,10 +2,9 @@
 
 use astrcode_extension_sdk::{
     config::{
-        apply_optional_string_field, apply_optional_values, apply_secret_pair,
-        apply_string_list_field, apply_trimmed_string_field, apply_value_field,
-        mutate_object_section, non_empty_trimmed, redact_secret_in_object, resolve_secret_value,
-        take_object_map,
+        apply_optional_string_field, apply_secret_pair, apply_string_list_field,
+        apply_trimmed_string_field, merge_serializable_patch, mutate_object_section,
+        non_empty_trimmed, redact_secret_in_object, resolve_secret_value, take_object_map,
     },
     extension::{ExtensionConfig, ExtensionConfigUpdate, ExtensionError},
 };
@@ -15,47 +14,37 @@ use url::Url;
 
 use crate::EXTENSION_ID;
 
+const DEFAULT_INSTANCE_ID: &str = "default";
+const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
+const DEFAULT_WS_PATH: &str = "/ws";
+const DEFAULT_QQ_OFFICIAL_WEBHOOK_PATH: &str = "/qq/webhook";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ChannelsConfig {
-    #[serde(default)]
     pub(crate) telegram: TelegramChannelConfig,
-    #[serde(default)]
     pub(crate) qq: QqChannelConfig,
-    #[serde(default)]
     pub(crate) qq_official: QqOfficialChannelConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TelegramChannelConfig {
-    #[serde(default)]
     pub(crate) enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bot_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bot_token_env: Option<String>,
-    #[serde(default)]
     pub(crate) allowed_chat_ids: Vec<String>,
-    #[serde(default)]
     pub(crate) allowed_origins: Vec<String>,
-    #[serde(default)]
     pub(crate) allow_all_chats: bool,
-    #[serde(default = "default_true")]
     pub(crate) group_require_mention: bool,
-    #[serde(default)]
     pub(crate) wake_prefixes: Vec<String>,
-    #[serde(default)]
     pub(crate) register_commands: bool,
-    #[serde(default)]
     pub(crate) streaming: bool,
-    #[serde(default = "default_true")]
     pub(crate) send_typing: bool,
-    #[serde(default = "default_request_timeout_secs")]
     pub(crate) request_timeout_secs: u64,
-    #[serde(default = "default_poll_timeout_secs")]
     pub(crate) poll_timeout_secs: u64,
-    #[serde(default = "default_telegram_max_reply_chars")]
     pub(crate) max_reply_chars: usize,
 }
 
@@ -73,9 +62,9 @@ impl Default for TelegramChannelConfig {
             register_commands: false,
             streaming: false,
             send_typing: true,
-            request_timeout_secs: default_request_timeout_secs(),
-            poll_timeout_secs: default_poll_timeout_secs(),
-            max_reply_chars: default_telegram_max_reply_chars(),
+            request_timeout_secs: 30,
+            poll_timeout_secs: 25,
+            max_reply_chars: 3500,
         }
     }
 }
@@ -101,51 +90,32 @@ pub(crate) enum QqTransportMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct QqChannelConfig {
-    #[serde(default)]
     pub(crate) enabled: bool,
-    #[serde(default = "default_instance_id")]
     pub(crate) instance_id: String,
-    #[serde(default)]
     pub(crate) mode: QqTransportMode,
-    #[serde(default = "default_listen_host")]
     pub(crate) listen_host: String,
-    #[serde(default = "default_listen_port")]
     pub(crate) listen_port: u16,
-    #[serde(default = "default_ws_path")]
     pub(crate) ws_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ws_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) access_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) access_token_env: Option<String>,
-    #[serde(default)]
     pub(crate) allowed_user_ids: Vec<String>,
-    #[serde(default)]
     pub(crate) allowed_group_ids: Vec<String>,
-    #[serde(default)]
     pub(crate) allowed_origins: Vec<String>,
-    #[serde(default)]
     pub(crate) allow_all_private: bool,
-    #[serde(default)]
     pub(crate) allow_all_groups: bool,
-    #[serde(default = "default_true")]
     pub(crate) group_require_mention: bool,
-    #[serde(default)]
     pub(crate) wake_prefixes: Vec<String>,
-    #[serde(default = "default_true")]
     pub(crate) reply_with_quote: bool,
-    #[serde(default = "default_true")]
     pub(crate) reply_with_at_in_group: bool,
-    #[serde(default = "default_request_timeout_secs")]
     pub(crate) action_timeout_secs: u64,
-    #[serde(default = "default_reconnect_interval_secs")]
     pub(crate) reconnect_interval_secs: u64,
-    #[serde(default = "default_qq_max_reply_chars")]
     pub(crate) max_reply_chars: usize,
-    #[serde(default = "default_qq_chunk_delay_ms")]
     pub(crate) chunk_delay_ms: u64,
 }
 
@@ -153,11 +123,11 @@ impl Default for QqChannelConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            instance_id: default_instance_id(),
+            instance_id: DEFAULT_INSTANCE_ID.to_owned(),
             mode: QqTransportMode::default(),
-            listen_host: default_listen_host(),
-            listen_port: default_listen_port(),
-            ws_path: default_ws_path(),
+            listen_host: DEFAULT_LISTEN_HOST.to_owned(),
+            listen_port: 6199,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
             ws_url: None,
             access_token: None,
             access_token_env: None,
@@ -170,10 +140,10 @@ impl Default for QqChannelConfig {
             wake_prefixes: Vec::new(),
             reply_with_quote: true,
             reply_with_at_in_group: true,
-            action_timeout_secs: default_request_timeout_secs(),
-            reconnect_interval_secs: default_reconnect_interval_secs(),
-            max_reply_chars: default_qq_max_reply_chars(),
-            chunk_delay_ms: default_qq_chunk_delay_ms(),
+            action_timeout_secs: 30,
+            reconnect_interval_secs: 5,
+            max_reply_chars: 3000,
+            chunk_delay_ms: 600,
         }
     }
 }
@@ -201,63 +171,39 @@ pub(crate) enum QqOfficialTransportMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct QqOfficialChannelConfig {
-    #[serde(default)]
     pub(crate) enabled: bool,
-    #[serde(default = "default_instance_id")]
     pub(crate) instance_id: String,
-    #[serde(default)]
     pub(crate) mode: QqOfficialTransportMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) app_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) app_id_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) client_secret: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) client_secret_env: Option<String>,
-    #[serde(default)]
     pub(crate) sandbox: bool,
-    #[serde(default = "default_listen_host")]
     pub(crate) listen_host: String,
-    #[serde(default = "default_qq_official_listen_port")]
     pub(crate) listen_port: u16,
-    #[serde(default = "default_qq_official_webhook_path")]
     pub(crate) webhook_path: String,
-    #[serde(default = "default_true")]
     pub(crate) enable_group_c2c: bool,
-    #[serde(default = "default_true")]
     pub(crate) enable_public_guild: bool,
-    #[serde(default)]
     pub(crate) enable_private_guild: bool,
-    #[serde(default)]
     pub(crate) enable_guild_dm: bool,
-    #[serde(default)]
     pub(crate) allowed_user_ids: Vec<String>,
-    #[serde(default)]
     pub(crate) allowed_group_ids: Vec<String>,
-    #[serde(default)]
     pub(crate) allowed_channel_ids: Vec<String>,
-    #[serde(default)]
     pub(crate) allowed_origins: Vec<String>,
-    #[serde(default)]
     pub(crate) allow_all_private: bool,
-    #[serde(default)]
     pub(crate) allow_all_groups: bool,
-    #[serde(default)]
     pub(crate) allow_all_guilds: bool,
-    #[serde(default = "default_true")]
     pub(crate) group_require_mention: bool,
-    #[serde(default)]
     pub(crate) wake_prefixes: Vec<String>,
-    #[serde(default = "default_request_timeout_secs")]
     pub(crate) request_timeout_secs: u64,
-    #[serde(default = "default_reconnect_interval_secs")]
     pub(crate) reconnect_interval_secs: u64,
-    #[serde(default = "default_qq_official_max_reply_chars")]
     pub(crate) max_reply_chars: usize,
-    #[serde(default = "default_qq_chunk_delay_ms")]
     pub(crate) chunk_delay_ms: u64,
 }
 
@@ -265,16 +211,16 @@ impl Default for QqOfficialChannelConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            instance_id: default_instance_id(),
+            instance_id: DEFAULT_INSTANCE_ID.to_owned(),
             mode: QqOfficialTransportMode::default(),
             app_id: None,
             app_id_env: None,
             client_secret: None,
             client_secret_env: None,
             sandbox: false,
-            listen_host: default_listen_host(),
-            listen_port: default_qq_official_listen_port(),
-            webhook_path: default_qq_official_webhook_path(),
+            listen_host: DEFAULT_LISTEN_HOST.to_owned(),
+            listen_port: 6196,
+            webhook_path: DEFAULT_QQ_OFFICIAL_WEBHOOK_PATH.to_owned(),
             enable_group_c2c: true,
             enable_public_guild: true,
             enable_private_guild: false,
@@ -288,10 +234,10 @@ impl Default for QqOfficialChannelConfig {
             allow_all_guilds: false,
             group_require_mention: true,
             wake_prefixes: Vec::new(),
-            request_timeout_secs: default_request_timeout_secs(),
-            reconnect_interval_secs: default_reconnect_interval_secs(),
-            max_reply_chars: default_qq_official_max_reply_chars(),
-            chunk_delay_ms: default_qq_chunk_delay_ms(),
+            request_timeout_secs: 30,
+            reconnect_interval_secs: 5,
+            max_reply_chars: 2000,
+            chunk_delay_ms: 600,
         }
     }
 }
@@ -333,62 +279,6 @@ impl QqOfficialChannelConfig {
     }
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_request_timeout_secs() -> u64 {
-    30
-}
-
-const fn default_poll_timeout_secs() -> u64 {
-    25
-}
-
-const fn default_telegram_max_reply_chars() -> usize {
-    3500
-}
-
-fn default_instance_id() -> String {
-    "default".to_owned()
-}
-
-fn default_listen_host() -> String {
-    "127.0.0.1".to_owned()
-}
-
-const fn default_listen_port() -> u16 {
-    6199
-}
-
-fn default_ws_path() -> String {
-    "/ws".to_owned()
-}
-
-const fn default_reconnect_interval_secs() -> u64 {
-    5
-}
-
-const fn default_qq_max_reply_chars() -> usize {
-    3000
-}
-
-const fn default_qq_chunk_delay_ms() -> u64 {
-    600
-}
-
-const fn default_qq_official_listen_port() -> u16 {
-    6196
-}
-
-fn default_qq_official_webhook_path() -> String {
-    "/qq/webhook".to_owned()
-}
-
-const fn default_qq_official_max_reply_chars() -> usize {
-    2000
-}
-
 pub(crate) fn load_and_validate_config(
     config: &ExtensionConfig,
 ) -> Result<ChannelsConfig, ExtensionError> {
@@ -418,46 +308,77 @@ fn validate_telegram_config(cfg: &TelegramChannelConfig) -> Result<(), Extension
     Ok(())
 }
 
+fn validate_common_qq_fields(
+    prefix: &str,
+    instance_id: &str,
+    (path_field, path): (&str, &str),
+    max_reply_chars: usize,
+    (timeout_field, timeout_secs): (&str, u64),
+    reconnect_interval_secs: u64,
+) -> Result<(), ExtensionError> {
+    if !is_valid_instance_id(instance_id) {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.instanceId must be non-empty ASCII alphanumeric, '-' or '_'"
+        )));
+    }
+    if !path.starts_with('/') {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.{path_field} must start with '/'"
+        )));
+    }
+    if max_reply_chars == 0 {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.maxReplyChars must be greater than zero"
+        )));
+    }
+    if timeout_secs == 0 {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.{timeout_field} must be greater than zero"
+        )));
+    }
+    if reconnect_interval_secs == 0 {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.reconnectIntervalSecs must be greater than zero"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_listener_addr(
+    prefix: &str,
+    mode_label: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), ExtensionError> {
+    if host.trim().is_empty() {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.listenHost must not be empty in {mode_label} mode"
+        )));
+    }
+    if port == 0 {
+        return Err(invalid_channel_config(format!(
+            "{prefix}.listenPort must be greater than zero in {mode_label} mode"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_qq_config(cfg: &QqChannelConfig) -> Result<(), ExtensionError> {
-    if !is_valid_instance_id(&cfg.instance_id) {
-        return Err(invalid_channel_config(
-            "qq.instanceId must be non-empty ASCII alphanumeric, '-' or '_'",
-        ));
-    }
-    if !cfg.ws_path.starts_with('/') {
-        return Err(invalid_channel_config("qq.wsPath must start with '/'"));
-    }
-    if cfg.max_reply_chars == 0 {
-        return Err(invalid_channel_config(
-            "qq.maxReplyChars must be greater than zero",
-        ));
-    }
-    if cfg.action_timeout_secs == 0 {
-        return Err(invalid_channel_config(
-            "qq.actionTimeoutSecs must be greater than zero",
-        ));
-    }
-    if cfg.reconnect_interval_secs == 0 {
-        return Err(invalid_channel_config(
-            "qq.reconnectIntervalSecs must be greater than zero",
-        ));
-    }
+    validate_common_qq_fields(
+        "qq",
+        &cfg.instance_id,
+        ("wsPath", &cfg.ws_path),
+        cfg.max_reply_chars,
+        ("actionTimeoutSecs", cfg.action_timeout_secs),
+        cfg.reconnect_interval_secs,
+    )?;
     if !cfg.enabled {
         return Ok(());
     }
 
     match cfg.mode {
         QqTransportMode::ReverseWs => {
-            if cfg.listen_host.trim().is_empty() {
-                return Err(invalid_channel_config(
-                    "qq.listenHost must not be empty in reverseWs mode",
-                ));
-            }
-            if cfg.listen_port == 0 {
-                return Err(invalid_channel_config(
-                    "qq.listenPort must be greater than zero in reverseWs mode",
-                ));
-            }
+            validate_listener_addr("qq", "reverseWs", &cfg.listen_host, cfg.listen_port)?;
         },
         QqTransportMode::ForwardWs => {
             let raw_url = cfg
@@ -480,31 +401,14 @@ fn validate_qq_config(cfg: &QqChannelConfig) -> Result<(), ExtensionError> {
 }
 
 fn validate_qq_official_config(cfg: &QqOfficialChannelConfig) -> Result<(), ExtensionError> {
-    if !is_valid_instance_id(&cfg.instance_id) {
-        return Err(invalid_channel_config(
-            "qqOfficial.instanceId must be non-empty ASCII alphanumeric, '-' or '_'",
-        ));
-    }
-    if !cfg.webhook_path.starts_with('/') {
-        return Err(invalid_channel_config(
-            "qqOfficial.webhookPath must start with '/'",
-        ));
-    }
-    if cfg.max_reply_chars == 0 {
-        return Err(invalid_channel_config(
-            "qqOfficial.maxReplyChars must be greater than zero",
-        ));
-    }
-    if cfg.request_timeout_secs == 0 {
-        return Err(invalid_channel_config(
-            "qqOfficial.requestTimeoutSecs must be greater than zero",
-        ));
-    }
-    if cfg.reconnect_interval_secs == 0 {
-        return Err(invalid_channel_config(
-            "qqOfficial.reconnectIntervalSecs must be greater than zero",
-        ));
-    }
+    validate_common_qq_fields(
+        "qqOfficial",
+        &cfg.instance_id,
+        ("webhookPath", &cfg.webhook_path),
+        cfg.max_reply_chars,
+        ("requestTimeoutSecs", cfg.request_timeout_secs),
+        cfg.reconnect_interval_secs,
+    )?;
     if !cfg.enabled {
         return Ok(());
     }
@@ -525,16 +429,7 @@ fn validate_qq_official_config(cfg: &QqOfficialChannelConfig) -> Result<(), Exte
 
     match cfg.mode {
         QqOfficialTransportMode::Webhook => {
-            if cfg.listen_host.trim().is_empty() {
-                return Err(invalid_channel_config(
-                    "qqOfficial.listenHost must not be empty in webhook mode",
-                ));
-            }
-            if cfg.listen_port == 0 {
-                return Err(invalid_channel_config(
-                    "qqOfficial.listenPort must be greater than zero in webhook mode",
-                ));
-            }
+            validate_listener_addr("qqOfficial", "webhook", &cfg.listen_host, cfg.listen_port)?;
         },
         QqOfficialTransportMode::Websocket => {
             if cfg.intents_bitmask() == 0 {
@@ -634,164 +529,160 @@ fn configured_secret_env<'a>(inline: Option<&'a str>, env_var: Option<&'a str>) 
 // ── Extension Config Web API (view projection & partial patch) ──
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateChannelsConfigPatch {
-    #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
     telegram: Option<UpdateTelegramChannelPatch>,
-    #[serde(default)]
     qq: Option<UpdateQqChannelPatch>,
-    #[serde(default)]
     qq_official: Option<UpdateQqOfficialChannelPatch>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateTelegramChannelPatch {
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     bot_token: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_bot_token: bool,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     bot_token_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_chat_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_origins: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     allow_all_chats: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     group_require_mention: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     wake_prefixes: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     register_commands: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     streaming: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     send_typing: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_timeout_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     poll_timeout_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_reply_chars: Option<usize>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateQqChannelPatch {
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     instance_id: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<QqTransportMode>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     listen_host: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     listen_port: Option<u16>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     ws_path: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     ws_url: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     access_token: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_access_token: bool,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     access_token_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_user_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_group_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_origins: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     allow_all_private: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     allow_all_groups: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     group_require_mention: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     wake_prefixes: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     reply_with_quote: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     reply_with_at_in_group: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     action_timeout_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     reconnect_interval_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_reply_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     chunk_delay_ms: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateQqOfficialChannelPatch {
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     instance_id: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<QqOfficialTransportMode>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     app_id: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     app_id_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     client_secret: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_client_secret: bool,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     client_secret_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     sandbox: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     listen_host: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     listen_port: Option<u16>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     webhook_path: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enable_group_c2c: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enable_public_guild: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enable_private_guild: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     enable_guild_dm: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_user_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_group_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_channel_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     allowed_origins: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     allow_all_private: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     allow_all_groups: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     allow_all_guilds: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     group_require_mention: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     wake_prefixes: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_timeout_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     reconnect_interval_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_reply_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     chunk_delay_ms: Option<u64>,
 }
 
@@ -801,18 +692,18 @@ pub(crate) fn config_view(raw: &Value, enabled: bool) -> Value {
     } else {
         ChannelsConfig::deserialize(raw).unwrap_or_default()
     };
-    parsed.qq.instance_id = non_empty_or(&parsed.qq.instance_id, default_instance_id);
-    parsed.qq.listen_host = non_empty_or(&parsed.qq.listen_host, default_listen_host);
-    parsed.qq.ws_path = non_empty_or(&parsed.qq.ws_path, default_ws_path);
+    parsed.qq.instance_id = non_empty_or(&parsed.qq.instance_id, DEFAULT_INSTANCE_ID);
+    parsed.qq.listen_host = non_empty_or(&parsed.qq.listen_host, DEFAULT_LISTEN_HOST);
+    parsed.qq.ws_path = non_empty_or(&parsed.qq.ws_path, DEFAULT_WS_PATH);
     parsed.qq.ws_url = non_empty_trimmed(parsed.qq.ws_url.as_deref());
 
     parsed.qq_official.instance_id =
-        non_empty_or(&parsed.qq_official.instance_id, default_instance_id);
+        non_empty_or(&parsed.qq_official.instance_id, DEFAULT_INSTANCE_ID);
     parsed.qq_official.listen_host =
-        non_empty_or(&parsed.qq_official.listen_host, default_listen_host);
+        non_empty_or(&parsed.qq_official.listen_host, DEFAULT_LISTEN_HOST);
     parsed.qq_official.webhook_path = non_empty_or(
         &parsed.qq_official.webhook_path,
-        default_qq_official_webhook_path,
+        DEFAULT_QQ_OFFICIAL_WEBHOOK_PATH,
     );
     parsed.qq_official.app_id = non_empty_trimmed(parsed.qq_official.app_id.as_deref());
     parsed.qq_official.app_id_env = non_empty_trimmed(parsed.qq_official.app_id_env.as_deref());
@@ -856,7 +747,8 @@ pub(crate) fn apply_config_update(
         .map_err(|error| invalid_channel_config(error.to_string()))?;
 
     if request.telegram.is_some() || request.qq.is_some() || request.qq_official.is_some() {
-        let mut channels_obj = take_object_map(current);
+        let mut candidate = current.clone();
+        let mut channels_obj = take_object_map(&mut candidate);
 
         if let Some(telegram) = request.telegram {
             mutate_object_section(&mut channels_obj, "telegram", |section| {
@@ -874,7 +766,13 @@ pub(crate) fn apply_config_update(
             })?;
         }
 
-        *current = Value::Object(channels_obj);
+        let next_value = Value::Object(channels_obj);
+        let parsed = ChannelsConfig::deserialize(&next_value)
+            .map_err(|error| invalid_channel_config(error.to_string()))?;
+        validate_telegram_config(&parsed.telegram)?;
+        validate_qq_config(&parsed.qq)?;
+        validate_qq_official_config(&parsed.qq_official)?;
+        *current = next_value;
     }
 
     let effective_enabled = request.enabled.unwrap_or(currently_enabled);
@@ -898,14 +796,16 @@ pub(crate) fn apply_config_update(
     })
 }
 
-fn non_empty_or(value: &str, default: fn() -> String) -> String {
-    non_empty_trimmed(Some(value)).unwrap_or_else(default)
+fn non_empty_or(value: &str, default: &str) -> String {
+    non_empty_trimmed(Some(value)).unwrap_or_else(|| default.to_owned())
 }
 
 fn apply_telegram_patch(
     section: &mut Map<String, Value>,
     req: UpdateTelegramChannelPatch,
 ) -> Result<(), ExtensionError> {
+    merge_serializable_patch(section, &req)
+        .map_err(|error| invalid_channel_config(error.to_string()))?;
     apply_secret_pair(
         section,
         "botToken",
@@ -917,26 +817,6 @@ fn apply_telegram_patch(
     apply_string_list_field(section, "allowedChatIds", req.allowed_chat_ids);
     apply_string_list_field(section, "allowedOrigins", req.allowed_origins);
     apply_string_list_field(section, "wakePrefixes", req.wake_prefixes);
-    apply_optional_values(
-        section,
-        [
-            ("enabled", req.enabled.map(Into::into)),
-            ("allowAllChats", req.allow_all_chats.map(Into::into)),
-            (
-                "groupRequireMention",
-                req.group_require_mention.map(Into::into),
-            ),
-            ("registerCommands", req.register_commands.map(Into::into)),
-            ("streaming", req.streaming.map(Into::into)),
-            ("sendTyping", req.send_typing.map(Into::into)),
-            (
-                "requestTimeoutSecs",
-                req.request_timeout_secs.map(Into::into),
-            ),
-            ("pollTimeoutSecs", req.poll_timeout_secs.map(Into::into)),
-            ("maxReplyChars", req.max_reply_chars.map(Into::into)),
-        ],
-    );
     Ok(())
 }
 
@@ -944,8 +824,8 @@ fn apply_qq_patch(
     section: &mut Map<String, Value>,
     req: UpdateQqChannelPatch,
 ) -> Result<(), ExtensionError> {
-    apply_value_field(section, "mode", req.mode)
-        .map_err(|error| invalid_channel_config(format!("invalid qq mode: {error}")))?;
+    merge_serializable_patch(section, &req)
+        .map_err(|error| invalid_channel_config(error.to_string()))?;
     apply_trimmed_string_field(section, "instanceId", req.instance_id.as_deref());
     apply_trimmed_string_field(section, "listenHost", req.listen_host.as_deref());
     apply_trimmed_string_field(section, "wsPath", req.ws_path.as_deref());
@@ -962,31 +842,6 @@ fn apply_qq_patch(
     apply_string_list_field(section, "allowedGroupIds", req.allowed_group_ids);
     apply_string_list_field(section, "allowedOrigins", req.allowed_origins);
     apply_string_list_field(section, "wakePrefixes", req.wake_prefixes);
-    apply_optional_values(
-        section,
-        [
-            ("enabled", req.enabled.map(Into::into)),
-            ("listenPort", req.listen_port.map(Into::into)),
-            ("allowAllPrivate", req.allow_all_private.map(Into::into)),
-            ("allowAllGroups", req.allow_all_groups.map(Into::into)),
-            (
-                "groupRequireMention",
-                req.group_require_mention.map(Into::into),
-            ),
-            ("replyWithQuote", req.reply_with_quote.map(Into::into)),
-            (
-                "replyWithAtInGroup",
-                req.reply_with_at_in_group.map(Into::into),
-            ),
-            ("actionTimeoutSecs", req.action_timeout_secs.map(Into::into)),
-            (
-                "reconnectIntervalSecs",
-                req.reconnect_interval_secs.map(Into::into),
-            ),
-            ("maxReplyChars", req.max_reply_chars.map(Into::into)),
-            ("chunkDelayMs", req.chunk_delay_ms.map(Into::into)),
-        ],
-    );
     Ok(())
 }
 
@@ -994,8 +849,8 @@ fn apply_qq_official_patch(
     section: &mut Map<String, Value>,
     req: UpdateQqOfficialChannelPatch,
 ) -> Result<(), ExtensionError> {
-    apply_value_field(section, "mode", req.mode)
-        .map_err(|error| invalid_channel_config(format!("invalid qqOfficial mode: {error}")))?;
+    merge_serializable_patch(section, &req)
+        .map_err(|error| invalid_channel_config(error.to_string()))?;
     apply_trimmed_string_field(section, "instanceId", req.instance_id.as_deref());
     apply_optional_string_field(section, "appId", req.app_id.as_deref());
     apply_optional_string_field(section, "appIdEnv", req.app_id_env.as_deref());
@@ -1014,38 +869,6 @@ fn apply_qq_official_patch(
     apply_string_list_field(section, "allowedChannelIds", req.allowed_channel_ids);
     apply_string_list_field(section, "allowedOrigins", req.allowed_origins);
     apply_string_list_field(section, "wakePrefixes", req.wake_prefixes);
-    apply_optional_values(
-        section,
-        [
-            ("enabled", req.enabled.map(Into::into)),
-            ("sandbox", req.sandbox.map(Into::into)),
-            ("listenPort", req.listen_port.map(Into::into)),
-            ("enableGroupC2c", req.enable_group_c2c.map(Into::into)),
-            ("enablePublicGuild", req.enable_public_guild.map(Into::into)),
-            (
-                "enablePrivateGuild",
-                req.enable_private_guild.map(Into::into),
-            ),
-            ("enableGuildDm", req.enable_guild_dm.map(Into::into)),
-            ("allowAllPrivate", req.allow_all_private.map(Into::into)),
-            ("allowAllGroups", req.allow_all_groups.map(Into::into)),
-            ("allowAllGuilds", req.allow_all_guilds.map(Into::into)),
-            (
-                "groupRequireMention",
-                req.group_require_mention.map(Into::into),
-            ),
-            (
-                "requestTimeoutSecs",
-                req.request_timeout_secs.map(Into::into),
-            ),
-            (
-                "reconnectIntervalSecs",
-                req.reconnect_interval_secs.map(Into::into),
-            ),
-            ("maxReplyChars", req.max_reply_chars.map(Into::into)),
-            ("chunkDelayMs", req.chunk_delay_ms.map(Into::into)),
-        ],
-    );
     Ok(())
 }
 

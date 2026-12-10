@@ -2,10 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use astrcode_core::{
-    event::{DurableEventPayload, StoredEvent, ToolCallOutcome, TurnEndReason},
-    llm::LlmInputTokenAccounting,
-};
+use astrcode_core::event::{DurableEventPayload, StoredEvent, ToolCallOutcome, TurnEndReason};
 use serde::{Deserialize, Serialize};
 
 /// 从 session event log 自动提取的统计指标。
@@ -89,21 +86,9 @@ impl Metrics {
                 DurableEventPayload::TokenUsageRecorded { usage, .. } => {
                     let cached = usage.cached_input_tokens.unwrap_or(0);
                     let cache_creation = usage.cache_creation_input_tokens.unwrap_or(0);
-                    let component_accounting = matches!(
-                        usage.input_accounting,
-                        Some(LlmInputTokenAccounting::Components)
-                    ) || (usage.input_accounting.is_none()
-                        && usage.cache_creation_input_tokens.is_some());
-                    let total_input = if component_accounting {
-                        usage
-                            .input_tokens
-                            .unwrap_or(0)
-                            .saturating_add(cached)
-                            .saturating_add(cache_creation)
-                    } else {
-                        usage.input_tokens.unwrap_or(0)
-                    };
-                    metrics.input_tokens = metrics.input_tokens.saturating_add(total_input);
+                    metrics.input_tokens = metrics
+                        .input_tokens
+                        .saturating_add(usage.total_input_tokens());
                     metrics.output_tokens = metrics
                         .output_tokens
                         .saturating_add(usage.output_tokens.unwrap_or(0));

@@ -4,7 +4,6 @@
 //! sharing the server's live [`ServerApp`] with HTTP/SSE and Desktop UI clients.
 
 use std::{
-    future::Future,
     io,
     pin::Pin,
     sync::Arc,
@@ -21,8 +20,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::SplitStream};
+use futures_util::{SinkExt, Stream, StreamExt, stream::SplitStream};
 use tokio::sync::mpsc;
+use tokio_util::sync::PollSender;
 
 use super::HttpState;
 use crate::{bootstrap::ServerApp, http::error_response};
@@ -83,7 +83,9 @@ async fn serve_acp_websocket(socket: WebSocket, server_app: Arc<ServerApp>) {
     let shutdown_token = server_app.runtime().shutdown_token().clone();
 
     let acp_fut = async move {
-        let transport = Lines::new(ChannelLineSink::new(out_tx), WsLineStream(ws_rx));
+        let out_sink = PollSender::new(out_tx)
+            .sink_map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WebSocket writer closed"));
+        let transport = Lines::new(out_sink, WsLineStream(ws_rx));
         if let Err(error) = crate::acp::serve_acp_connection(server_app, transport).await {
             tracing::debug!(%error, "ACP WebSocket connection ended");
         }
@@ -109,92 +111,6 @@ async fn serve_acp_websocket(socket: WebSocket, server_app: Arc<ServerApp>) {
     };
 
     tokio::join!(acp_fut, writer_fut);
-}
-
-type ReserveFuture = Pin<
-    Box<dyn Future<Output = Result<mpsc::OwnedPermit<String>, mpsc::error::SendError<()>>> + Send>,
->;
-
-struct ChannelLineSink {
-    tx: Option<mpsc::Sender<String>>,
-    permit: Option<mpsc::OwnedPermit<String>>,
-    reserve_fut: Option<ReserveFuture>,
-}
-
-impl ChannelLineSink {
-    fn new(tx: mpsc::Sender<String>) -> Self {
-        Self {
-            tx: Some(tx),
-            permit: None,
-            reserve_fut: None,
-        }
-    }
-}
-
-impl Sink<String> for ChannelLineSink {
-    type Error = io::Error;
-
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.permit.is_some() {
-            return Poll::Ready(Ok(()));
-        }
-        if self.reserve_fut.is_none() {
-            let Some(tx) = self.tx.clone() else {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "WebSocket writer closed",
-                )));
-            };
-            self.reserve_fut = Some(Box::pin(tx.reserve_owned()));
-        }
-        let Some(fut) = self.reserve_fut.as_mut() else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "WebSocket writer closed",
-            )));
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(permit)) => {
-                self.reserve_fut = None;
-                self.permit = Some(permit);
-                Poll::Ready(Ok(()))
-            },
-            Poll::Ready(Err(_)) => {
-                self.reserve_fut = None;
-                self.tx = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "WebSocket writer closed",
-                )))
-            },
-        }
-    }
-
-    fn start_send(mut self: Pin<&mut Self>, item: String) -> Result<(), Self::Error> {
-        let Some(permit) = self.permit.take() else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "WebSocket writer not ready",
-            ));
-        };
-        permit.send(item);
-        Ok(())
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_close(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        self.permit = None;
-        self.reserve_fut = None;
-        self.tx = None;
-        Poll::Ready(Ok(()))
-    }
 }
 
 struct WsLineStream(SplitStream<WebSocket>);

@@ -439,13 +439,20 @@ impl S5rV3Session {
         self.initialized_peer.lock().take();
         self.handle.write().take();
         let driver_task = self.driver_task.lock().take();
-        if let Some(driver_task) = driver_task {
-            match tokio::time::timeout(Duration::from_secs(2), driver_task).await {
+        if let Some(mut driver_task) = driver_task {
+            match tokio::time::timeout(Duration::from_secs(2), &mut driver_task).await {
                 Ok(Ok(Err(error))) => tracing::debug!(%error, "S5R 3.0 peer driver stopped"),
                 Ok(Err(error)) if !error.is_cancelled() => {
                     tracing::warn!(%error, "S5R 3.0 peer driver task failed");
                 },
-                Err(_) => tracing::warn!("S5R 3.0 peer driver did not stop within reap timeout"),
+                Err(_) => {
+                    tracing::warn!(
+                        "S5R 3.0 peer driver did not stop within reap timeout; aborting driver \
+                         task"
+                    );
+                    driver_task.abort();
+                    let _ = driver_task.await;
+                },
                 _ => {},
             }
         }

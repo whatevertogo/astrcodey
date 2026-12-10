@@ -142,43 +142,50 @@ impl SessionCommandService {
         Ok(session_id)
     }
 
+    async fn try_dispatch_slash_command(
+        &self,
+        operation: &SessionOperationGuard,
+        text: &str,
+        transport: CommandTransport,
+    ) -> Result<Option<CommandDispatch>, HandlerError> {
+        let Some(command) = parse_slash_command(text).filter(ParsedSlashCommand::has_name) else {
+            return Ok(None);
+        };
+        match self
+            .dispatch_command_in_operation(operation, command, transport)
+            .await
+        {
+            Ok(dispatch) => Ok(Some(dispatch)),
+            // 未注册的斜杠命令按普通文本透传给模型；只有显式命令端点保留报错。
+            Err(HandlerError::UnknownCommand(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn submit_input(
         &self,
         session_id: SessionId,
         input: UserInput,
     ) -> Result<PromptSubmission, HandlerError> {
         let input = prepare_input(input).await?;
-
         let operation = self
             .scheduler()
             .begin_session_operation(&session_id)
             .await?;
-        if let Some(command) = parse_slash_command(&input.text).filter(ParsedSlashCommand::has_name)
+        if let Some(dispatch) = self
+            .try_dispatch_slash_command(&operation, &input.text, CommandTransport::NonInteractive)
+            .await?
         {
-            match self
-                .dispatch_command_in_operation(
-                    &operation,
-                    command,
-                    CommandTransport::NonInteractive,
-                )
+            return self
+                .finish_command_dispatch(operation, dispatch)
                 .await
-            {
-                Ok(dispatch) => {
-                    return self
-                        .finish_command_dispatch(operation, dispatch)
-                        .await
-                        .map(CommandInvocation::into_prompt_submission);
-                },
-                // 未注册的斜杠命令按普通文本透传给模型；只有显式命令端点保留报错。
-                Err(HandlerError::UnknownCommand(_)) => {},
-                Err(error) => return Err(error),
-            }
+                .map(CommandInvocation::into_prompt_submission);
         }
 
         self.scheduler()
             .deliver_input_in_operation(operation, input, InputDelivery::QueueIfRunningElseStart)
             .await
-            .map(delivery_to_submission)
+            .map(|outcome| delivery_to_invocation(outcome).into_prompt_submission())
             .map_err(HandlerError::from)
     }
 
@@ -190,23 +197,15 @@ impl SessionCommandService {
         input: UserInput,
     ) -> Result<CommandInvocation, HandlerError> {
         let input = prepare_input(input).await?;
-
         let operation = self
             .scheduler()
             .begin_session_operation(&session_id)
             .await?;
-        if let Some(command) = parse_slash_command(&input.text).filter(ParsedSlashCommand::has_name)
+        if let Some(dispatch) = self
+            .try_dispatch_slash_command(&operation, &input.text, CommandTransport::Interactive)
+            .await?
         {
-            match self
-                .dispatch_command_in_operation(&operation, command, CommandTransport::Interactive)
-                .await
-            {
-                Ok(dispatch) => {
-                    return self.finish_command_dispatch(operation, dispatch).await;
-                },
-                Err(HandlerError::UnknownCommand(_)) => {},
-                Err(error) => return Err(error),
-            }
+            return self.finish_command_dispatch(operation, dispatch).await;
         }
 
         let outcome = self
@@ -420,7 +419,7 @@ impl SessionCommandService {
         self.scheduler()
             .deliver_input(session_id, input, delivery)
             .await
-            .map(delivery_to_submission)
+            .map(|outcome| delivery_to_invocation(outcome).into_prompt_submission())
             .map_err(HandlerError::from)
     }
 
@@ -491,38 +490,33 @@ impl SessionCommandService {
             .await?;
 
         if input.attachments.is_empty()
-            && let Some(command) =
-                parse_slash_command(&input.text).filter(ParsedSlashCommand::has_name)
-        {
-            match self
-                .dispatch_command_in_operation(
+            && let Some(dispatch) = self
+                .try_dispatch_slash_command(
                     &operation,
-                    command,
+                    &input.text,
                     CommandTransport::NonInteractive,
                 )
-                .await
-            {
-                Ok(CommandDispatch::Completed(CommandInvocation::Display {
-                    content,
-                    is_error,
-                })) => {
+                .await?
+        {
+            match dispatch {
+                CommandDispatch::Completed(CommandInvocation::Display { content, is_error }) => {
                     return Ok(TrackedPromptSubmission::Handled {
                         message: content,
                         is_error,
                     });
                 },
-                Ok(CommandDispatch::Completed(CommandInvocation::Handled { message })) => {
+                CommandDispatch::Completed(CommandInvocation::Handled { message }) => {
                     return Ok(TrackedPromptSubmission::Handled {
                         message,
                         is_error: false,
                     });
                 },
-                Ok(CommandDispatch::Completed(CommandInvocation::Started { .. })) => {
+                CommandDispatch::Completed(CommandInvocation::Started { .. }) => {
                     return Err(HandlerError::InvalidRequest(
                         "command unexpectedly returned Started without turn payload".into(),
                     ));
                 },
-                Ok(CommandDispatch::StartTurn(command_input)) => {
+                CommandDispatch::StartTurn(command_input) => {
                     let (turn_id, completion) = self
                         .scheduler()
                         .start_tracked_with_completion_in_operation(operation, command_input)
@@ -532,9 +526,6 @@ impl SessionCommandService {
                         completion,
                     });
                 },
-                // 未注册的斜杠命令按普通文本透传给模型。
-                Err(HandlerError::UnknownCommand(_)) => {},
-                Err(error) => return Err(error),
             }
         }
 
@@ -988,18 +979,6 @@ async fn prepare_input(mut input: UserInput) -> Result<UserInput, HandlerError> 
         .map_err(|error| HandlerError::InvalidRequest(error.to_string()))?;
     normalize_image_attachments(&mut input.attachments).await;
     Ok(input)
-}
-
-fn delivery_to_submission(outcome: DeliveryOutcome) -> PromptSubmission {
-    match outcome {
-        DeliveryOutcome::Queued { .. } => PromptSubmission::Handled {
-            message: "queued for next turn".into(),
-        },
-        DeliveryOutcome::Started { turn_id } => PromptSubmission::Accepted { turn_id },
-        DeliveryOutcome::Injected { .. } => PromptSubmission::Handled {
-            message: "injected into active turn".into(),
-        },
-    }
 }
 
 fn delivery_to_invocation(outcome: DeliveryOutcome) -> CommandInvocation {

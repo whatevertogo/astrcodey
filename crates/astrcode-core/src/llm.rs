@@ -359,11 +359,6 @@ impl LlmMessage {
             .join(separator)
     }
 
-    /// 按给定分隔符拼接消息中的纯文本块，忽略图片和工具块。
-    pub fn joined_text(&self, separator: &str) -> String {
-        LlmContent::join_text(&self.content, separator)
-    }
-
     /// 判断该消息在去掉展示元数据后是否仍应发送给 provider。
     pub fn has_provider_visible_content(&self) -> bool {
         if self.content.iter().any(|content| match content {
@@ -839,6 +834,22 @@ impl ProviderInputTokenCount {
 }
 
 impl LlmTokenUsage {
+    /// Returns total input tokens across both inclusive and component accounting styles.
+    pub fn total_input_tokens(&self) -> u64 {
+        let base = self.input_tokens.unwrap_or_default();
+        let component_accounting = matches!(
+            self.input_accounting,
+            Some(LlmInputTokenAccounting::Components)
+        ) || (self.input_accounting.is_none()
+            && self.cache_creation_input_tokens.is_some());
+        if component_accounting {
+            base.saturating_add(self.cached_input_tokens.unwrap_or_default())
+                .saturating_add(self.cache_creation_input_tokens.unwrap_or_default())
+        } else {
+            base
+        }
+    }
+
     /// Returns billable non-cache-read input plus generated output.
     pub fn non_cached_tokens(&self) -> Option<u64> {
         let cached = self.cached_input_tokens.unwrap_or_default();
@@ -1129,7 +1140,9 @@ impl LlmError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::RateLimited { .. } | Self::Transport { .. } => true,
-            Self::ServerError { status, .. } => matches!(status, 408 | 500 | 502 | 503 | 504),
+            Self::ServerError { status, .. } => {
+                matches!(status, 408 | 500 | 502 | 503 | 504 | 529)
+            },
             _ => false,
         }
     }
@@ -1149,35 +1162,7 @@ pub enum PromptCacheRetention {
     TwentyFourHours,
 }
 
-/// OpenAI 兼容 API 的 provider 特有选项（prompt cache 等）。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct OpenAiProviderExtras {
-    /// 当前 provider 是否支持 OpenAI `prompt_cache_key`。
-    pub supports_prompt_cache_key: bool,
-    /// 当前 provider 是否支持流式 usage 统计。
-    pub supports_stream_usage: bool,
-    /// 可选的 OpenAI prompt cache retention。
-    pub prompt_cache_retention: Option<PromptCacheRetention>,
-}
-
-/// Anthropic Messages API 的 provider 特有选项。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AnthropicProviderExtras {
-    /// 可选的 Anthropic prompt cache TTL（`OneHour` 映射为 `ttl: "1h"`）。
-    pub prompt_cache_retention: Option<PromptCacheRetention>,
-}
-
-/// Provider 特有配置；通用字段留在 [`LlmClientConfig`]。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ProviderExtras {
-    #[default]
-    None,
-    OpenAi(OpenAiProviderExtras),
-    Anthropic(AnthropicProviderExtras),
-}
-
-/// LLM 客户端配置（跨 provider 通用字段 + [`ProviderExtras`]）。
+/// LLM 客户端配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmClientConfig {
     /// API 端点的基础 URL。
@@ -1196,8 +1181,15 @@ pub struct LlmClientConfig {
     pub retry_base_delay_ms: u64,
     /// 当前 profile 是否允许把工具的 strict 声明发送给 provider。
     pub supports_strict_tool_use: bool,
-    /// Provider 特有选项。
-    pub extras: ProviderExtras,
+    /// 当前 provider 是否支持 OpenAI `prompt_cache_key`。
+    #[serde(default)]
+    pub supports_prompt_cache_key: bool,
+    /// 当前 provider 是否支持流式 usage 统计。
+    #[serde(default)]
+    pub supports_stream_usage: bool,
+    /// 可选的 prompt cache retention / TTL。
+    #[serde(default)]
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
     /// 额外的 HTTP 请求头。
     pub extra_headers: std::collections::HashMap<String, String>,
     /// 标准化 thinking 配置。
@@ -1217,21 +1209,11 @@ impl LlmClientConfig {
     /// 两个结构都在本 crate，由本函数集中完成边界映射；调用方不再逐字段拷贝。
     /// `extra_headers` 目前无配置来源，保留为空。
     pub fn from_llm_settings(settings: &crate::config::LlmSettings) -> Self {
-        let extras = match settings.wire_format {
+        let is_openai = matches!(
+            settings.wire_format,
             crate::config::ProviderWireFormat::OpenAiChatCompletions
-            | crate::config::ProviderWireFormat::OpenAiResponses => {
-                ProviderExtras::OpenAi(OpenAiProviderExtras {
-                    supports_prompt_cache_key: settings.supports_prompt_cache_key,
-                    supports_stream_usage: settings.supports_stream_usage,
-                    prompt_cache_retention: settings.prompt_cache_retention,
-                })
-            },
-            crate::config::ProviderWireFormat::AnthropicMessages => {
-                ProviderExtras::Anthropic(AnthropicProviderExtras {
-                    prompt_cache_retention: settings.prompt_cache_retention,
-                })
-            },
-        };
+                | crate::config::ProviderWireFormat::OpenAiResponses
+        );
         Self {
             base_url: settings.base_url.clone(),
             api_key: settings.api_key.clone(),
@@ -1241,7 +1223,9 @@ impl LlmClientConfig {
             max_retries: settings.max_retries,
             retry_base_delay_ms: settings.retry_base_delay_ms,
             supports_strict_tool_use: settings.supports_strict_tool_use,
-            extras,
+            supports_prompt_cache_key: is_openai && settings.supports_prompt_cache_key,
+            supports_stream_usage: is_openai && settings.supports_stream_usage,
+            prompt_cache_retention: settings.prompt_cache_retention,
             extra_headers: std::collections::HashMap::new(),
             thinking: settings.thinking.clone(),
             thinking_capability: settings.thinking_capability.clone(),
@@ -1249,29 +1233,16 @@ impl LlmClientConfig {
         }
     }
 
-    fn openai_extras(&self) -> Option<&OpenAiProviderExtras> {
-        match &self.extras {
-            ProviderExtras::OpenAi(extras) => Some(extras),
-            ProviderExtras::None | ProviderExtras::Anthropic(_) => None,
-        }
-    }
-
     pub fn supports_prompt_cache_key(&self) -> bool {
-        self.openai_extras()
-            .is_some_and(|e| e.supports_prompt_cache_key)
+        self.supports_prompt_cache_key
     }
 
     pub fn supports_stream_usage(&self) -> bool {
-        self.openai_extras()
-            .is_some_and(|e| e.supports_stream_usage)
+        self.supports_stream_usage
     }
 
     pub fn prompt_cache_retention(&self) -> Option<PromptCacheRetention> {
-        match &self.extras {
-            ProviderExtras::OpenAi(extras) => extras.prompt_cache_retention,
-            ProviderExtras::Anthropic(extras) => extras.prompt_cache_retention,
-            ProviderExtras::None => None,
-        }
+        self.prompt_cache_retention
     }
 
     /// wire 请求中生效的 thinking 能力;未显式配置 thinking 时为 `None`,
@@ -1294,7 +1265,9 @@ impl Default for LlmClientConfig {
             max_retries: crate::config::defaults::DEFAULT_LLM_MAX_RETRIES,
             retry_base_delay_ms: crate::config::defaults::DEFAULT_LLM_RETRY_BASE_DELAY_MS,
             supports_strict_tool_use: false,
-            extras: ProviderExtras::None,
+            supports_prompt_cache_key: false,
+            supports_stream_usage: false,
+            prompt_cache_retention: None,
             extra_headers: std::collections::HashMap::new(),
             thinking: ThinkingConfig::default(),
             thinking_capability: None,
@@ -1494,23 +1467,6 @@ mod tests {
                 "usage: {usage:?}"
             );
         }
-    }
-
-    #[test]
-    fn joined_text_preserves_text_blocks_and_ignores_other_content() {
-        let mut message = LlmMessage::user("first");
-        message.content.extend([
-            LlmContent::Text {
-                text: String::new(),
-            },
-            LlmContent::image_base64("image", "image/png", None),
-            LlmContent::Text {
-                text: "last".into(),
-            },
-        ]);
-
-        assert_eq!(message.joined_text("|"), "first||last");
-        assert_eq!(message.content[2].as_text(), None);
     }
 
     #[test]
@@ -1895,8 +1851,8 @@ mod tests {
             .is_retryable()
         );
 
-        // ServerError 仅 408/500/502/503/504 可重试
-        for retryable in [408, 500, 502, 503, 504] {
+        // ServerError 仅 408/500/502/503/504/529 可重试
+        for retryable in [408, 500, 502, 503, 504, 529] {
             assert!(
                 LlmError::ServerError {
                     status: retryable,

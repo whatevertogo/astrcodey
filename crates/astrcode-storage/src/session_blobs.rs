@@ -6,16 +6,14 @@ use std::{
     path::Path,
 };
 
-use astrcode_core::blob::{
-    BLOB_ID_PREFIX, MAX_SESSION_BLOB_BYTES, SessionBlobRef, validate_blob_id,
+use astrcode_core::{
+    blob::{BLOB_ID_PREFIX, MAX_SESSION_BLOB_BYTES, SessionBlobRef, validate_blob_id},
+    hostpaths::{sync_directory, write_file_atomic_bytes},
 };
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::{
-    StorageError,
-    durable_write::{replace_durable_file, sync_directory},
-};
+use crate::StorageError;
 
 pub(crate) const SESSION_BLOBS_DIR: &str = "blobs";
 
@@ -51,7 +49,7 @@ pub(crate) fn write_session_blob_file(
             if meta.len() == byte_len && existing_blob_digest_matches(&path, &blob_id) {
                 return Ok(SessionBlobRef { blob_id, byte_len });
             }
-            replace_durable_file(&path, bytes)?;
+            write_file_atomic_bytes(&path, bytes)?;
             sync_blob_directories(dir)?;
             return Ok(SessionBlobRef { blob_id, byte_len });
         },
@@ -72,7 +70,7 @@ pub(crate) fn write_session_blob_file(
             drop(error.file);
             // Concurrent writer raced us: verify integrity, repair if corrupt, and sync dir.
             if !existing_blob_matches(&path, &blob_id, byte_len) {
-                replace_durable_file(&path, bytes)?;
+                write_file_atomic_bytes(&path, bytes)?;
             }
             sync_blob_directories(dir)?;
         },

@@ -20,10 +20,15 @@ use astrcode_core::{
 };
 use astrcode_session_projection::{SessionReadModel, SessionSummary};
 use parking_lot::Mutex;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 
 use super::{dir_scan::is_subagent_dir, log_stamp::LogStamp};
-use crate::SessionQuery;
+use crate::{
+    SessionQuery,
+    sqlite_wal::{
+        WalInitOptions, is_recoverable_sqlite_error, open_or_recreate_wal, remove_db_files,
+    },
+};
 
 const FILE_NAME: &str = ".astrcode-session-index.sqlite3";
 const SCHEMA_VERSION: i32 = 2;
@@ -427,7 +432,18 @@ impl SessionIndex {
             {
                 let mut stmt = tx.prepare_cached(UPSERT_SQL)?;
                 for entry in entries {
-                    execute_upsert(&mut stmt, entry)?;
+                    if let Err(error) = execute_upsert(&mut stmt, entry) {
+                        match error {
+                            rusqlite::Error::ToSqlConversionFailure(_) => {
+                                tracing::warn!(
+                                    session_id = %entry.summary.session_id,
+                                    error = %error,
+                                    "skipping invalid session index entry during batch upsert"
+                                );
+                            },
+                            other => return Err(other),
+                        }
+                    }
                 }
             }
             tx.commit()?;
@@ -678,7 +694,7 @@ impl SessionIndex {
             let conn = slot.as_mut()?;
             match op(conn) {
                 Ok(value) => return Some(value),
-                Err(error) if attempt == 0 && is_recoverable_corruption(&error) => {
+                Err(error) if attempt == 0 && is_recoverable_sqlite_error(&error) => {
                     tracing::warn!(
                         path = %self.db_path.display(),
                         op = op_name,
@@ -845,92 +861,28 @@ fn split_search_tokens(text: Option<&str>) -> (Option<String>, Vec<String>) {
 }
 
 fn open_or_recreate(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
-    match open_and_initialize(db_path) {
-        Ok(result) => Ok(result),
-        Err(error) if is_recoverable_corruption(&error) => {
-            tracing::warn!(
-                path = %db_path.display(),
-                %error,
-                "corrupted or incompatible session sqlite index detected on open; recreating"
-            );
-            remove_db_files(db_path);
-            let (conn, _) = open_and_initialize(db_path)?;
-            Ok((conn, true))
+    open_or_recreate_wal(
+        db_path,
+        WalInitOptions {
+            schema_version: SCHEMA_VERSION,
+            schema_sql: SCHEMA_SQL,
+            busy_timeout_ms: BUSY_TIMEOUT_MS,
+            configure_pragmas: "PRAGMA synchronous = NORMAL;
+                                PRAGMA temp_store = MEMORY;
+                                PRAGMA foreign_keys = OFF;",
+            ensure_wal_on_existing: false,
+            label: "session_index",
         },
-        Err(error) => Err(error),
-    }
-}
-
-fn open_and_initialize(db_path: &Path) -> rusqlite::Result<(Connection, bool)> {
-    if let Some(parent) = db_path.parent()
-        && !parent.exists()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let conn = open_configured_connection(db_path)?;
-    let current_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current_version == SCHEMA_VERSION {
-        // 已初始化的库会持久化 WAL 模式与完整表结构；跳过写锁 DDL/FTS 全表计数以保持冷打开低延迟。
-        // 若表结构被外部破坏，首次实际查询的 is_recoverable_corruption 分支会自动删除并重建。
-        return Ok((conn, false));
-    }
-
-    let conn = if current_version != 0 {
-        drop(conn);
-        remove_db_files(db_path);
-        open_configured_connection(db_path)?
-    } else {
-        conn
-    };
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-    let _: Option<i64> = conn
-        .query_row("SELECT 1 FROM sessions LIMIT 1", [], |row| row.get(0))
-        .optional()?;
-    let _: Option<i64> = conn
-        .query_row("SELECT 1 FROM sessions_fts LIMIT 1", [], |row| row.get(0))
-        .optional()?;
-    Ok((conn, true))
-}
-
-fn open_configured_connection(db_path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(db_path)?;
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    conn.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA foreign_keys = OFF;",
-    )?;
-    Ok(conn)
-}
-
-fn remove_db_files(db_path: &Path) {
-    let _ = std::fs::remove_file(db_path);
-    let mut wal = db_path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let _ = std::fs::remove_file(PathBuf::from(wal));
-    let mut shm = db_path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let _ = std::fs::remove_file(PathBuf::from(shm));
-}
-
-fn is_recoverable_corruption(error: &rusqlite::Error) -> bool {
-    match error {
-        rusqlite::Error::SqliteFailure(ffi_err, message) => {
-            matches!(
-                ffi_err.code,
-                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::SchemaChanged
-            ) || message.as_deref().is_some_and(|msg| {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("malformed")
-                    || lower.contains("not a database")
-                    || lower.contains("no such table")
-                    || lower.contains("no such column")
-            })
+        |conn| {
+            let _: Option<i64> = conn
+                .query_row("SELECT 1 FROM sessions LIMIT 1", [], |row| row.get(0))
+                .optional()?;
+            let _: Option<i64> = conn
+                .query_row("SELECT 1 FROM sessions_fts LIMIT 1", [], |row| row.get(0))
+                .optional()?;
+            Ok(())
         },
-        _ => false,
-    }
+    )
 }
 
 fn upsert_row(conn: &Connection, entry: &IndexedSessionUpsert) -> rusqlite::Result<()> {
@@ -942,11 +894,15 @@ fn execute_upsert(
     stmt: &mut rusqlite::Statement<'_>,
     entry: &IndexedSessionUpsert,
 ) -> rusqlite::Result<()> {
-    let Ok(log_stamp) = serde_json::to_string(&entry.stamp) else {
-        return Ok(());
-    };
-    let latest_cursor: u64 = entry.summary.latest_cursor.parse().unwrap_or(0);
-    let latest_cursor = i64::try_from(latest_cursor).unwrap_or(i64::MAX);
+    let log_stamp = serde_json::to_string(&entry.stamp)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let latest_cursor: u64 = entry
+        .summary
+        .latest_cursor
+        .parse()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let latest_cursor = i64::try_from(latest_cursor)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let (override_profile, override_id) = match entry.summary.model_override.as_ref() {
         Some(override_cfg) => (
             Some(override_cfg.profile_name.as_str()),

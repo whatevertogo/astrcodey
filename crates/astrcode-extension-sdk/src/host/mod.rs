@@ -1,3 +1,4 @@
+#[cfg(test)]
 mod client;
 mod domain_client;
 mod error;
@@ -6,12 +7,11 @@ mod workspace_patch;
 
 use std::{any::Any, sync::Arc};
 
-pub use client::{
+pub use domain_client::{
     ExtensionHttpClient, ModelClient, NetworkClient, ProcessClient, ServiceClient,
     SessionControlClient, SessionHistoryClient, SessionInspectClient, SessionStateClient,
     StorageClient, ToolResultClient, WorkspaceClient,
 };
-use domain_client::HostClientTransport;
 pub use error::HostError;
 pub use llm_mapping::llm_chat_request;
 use serde_json::Value;
@@ -198,9 +198,9 @@ impl ExtensionHost {
         Ok(NetworkClient::new(self.clone()))
     }
 
-    pub fn services(&self) -> Result<client::ServiceClient, HostError> {
+    pub fn services(&self) -> Result<ServiceClient, HostError> {
         self.inner.scope.preflight(HostOperation::ServiceInvoke)?;
-        Ok(client::ServiceClient::new(self.clone()))
+        Ok(ServiceClient::new(self.clone()))
     }
 
     pub fn extension_http(&self) -> Result<ExtensionHttpClient, HostError> {
@@ -210,7 +210,7 @@ impl ExtensionHost {
         Ok(ExtensionHttpClient::new(self.clone()))
     }
 
-    fn operation_available(&self, operation: HostOperation) -> Result<bool, HostError> {
+    pub(super) fn operation_available(&self, operation: HostOperation) -> Result<bool, HostError> {
         if let Some(required) = operation.required_capability() {
             self.inner
                 .scope
@@ -221,45 +221,36 @@ impl ExtensionHost {
             .preflight_context(operation.spec().context, operation.wire_name())?;
         Ok(self.inner.scope.is_operation_available(operation))
     }
-}
 
-#[async_trait::async_trait]
-impl HostClientTransport for ExtensionHost {
-    type Error = HostError;
-
-    async fn invoke(&self, operation: HostOperation, input: Value) -> Result<Value, Self::Error> {
+    pub(super) async fn invoke_raw(
+        &self,
+        operation: HostOperation,
+        input: Value,
+    ) -> Result<Value, HostError> {
         self.inner.scope.preflight(operation)?;
         self.inner.invoker.invoke(operation, input).await
     }
 
-    fn supports_typed(&self) -> bool {
+    pub(super) fn supports_typed(&self) -> bool {
         self.inner.invoker.supports_typed()
     }
 
-    async fn invoke_typed(
+    pub(super) async fn invoke_typed(
         &self,
         operation: HostOperation,
         input: Box<dyn Any + Send>,
-    ) -> Result<Box<dyn Any + Send>, Self::Error> {
+    ) -> Result<Box<dyn Any + Send>, HostError> {
         self.inner.scope.preflight(operation)?;
         self.inner.invoker.invoke_typed(operation, input).await
     }
 
-    async fn invoke_stream(
+    pub(super) async fn invoke_stream(
         &self,
         operation: HostOperation,
         input: Value,
-    ) -> Result<ModelStream, Self::Error> {
+    ) -> Result<ModelStream, HostError> {
         self.inner.scope.preflight(operation)?;
         self.inner.invoker.invoke_stream(operation, input).await
-    }
-
-    fn client_error(code: WireErrorCode, message: String) -> Self::Error {
-        HostError::new(code, message)
-    }
-
-    fn payload_error(error: crate::wire::protocol::ErrorPayload) -> Self::Error {
-        HostError::from(error)
     }
 }
 
@@ -272,22 +263,12 @@ pub mod internal {
     use serde_json::Value;
     use tokio_util::sync::CancellationToken;
 
+    pub use super::llm_mapping::{
+        llm_message_to_wire, llm_messages_from_wire, llm_messages_to_wire,
+    };
     use super::{
         ExtensionCapability, ExtensionHost, ExtensionHostInner, HostContextRequirement, HostError,
         HostOperation, ModelStream,
-    };
-    pub use super::{
-        domain_client::{
-            EventClient as TypedEventClient, ExtensionHttpClient as TypedExtensionHttpClient,
-            HostClientTransport, ModelClient as TypedModelClient,
-            NetworkClient as TypedNetworkClient, ProcessClient as TypedProcessClient,
-            ServiceClient as TypedServiceClient, SessionControlClient as TypedSessionControlClient,
-            SessionHistoryClient as TypedSessionHistoryClient,
-            SessionInspectClient as TypedSessionInspectClient,
-            SessionStateClient as TypedSessionStateClient, StorageClient as TypedStorageClient,
-            ToolResultClient as TypedToolResultClient, WorkspaceClient as TypedWorkspaceClient,
-        },
-        llm_mapping::{llm_message_to_wire, llm_messages_from_wire, llm_messages_to_wire},
     };
     use crate::wire::WireErrorCode;
     pub use crate::wire::{

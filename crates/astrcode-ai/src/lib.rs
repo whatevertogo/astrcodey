@@ -6,7 +6,6 @@
 
 mod common;
 mod models_list;
-mod provider_catalog;
 mod providers;
 mod retry;
 mod stream_decoder;
@@ -23,6 +22,11 @@ use astrcode_core::{
 pub use models_list::{RemoteModelInfo, fetch_remote_models};
 pub use strict_tools::{StrictToolProvider, prepare_strict_tools};
 
+use crate::{
+    providers::{anthropic::AnthropicProvider, openai::StandardProvider as OpenAiStandardProvider},
+    wire::openai::OpenAiApiMode,
+};
+
 /// 根据显式 wire format、连接配置和模型创建 LLM provider。
 pub fn create_provider(
     provider_kind: &str,
@@ -32,12 +36,32 @@ pub fn create_provider(
     max_tokens: u32,
     context_limit: usize,
 ) -> Result<Arc<dyn LlmProvider>, LlmError> {
-    provider_catalog::build_provider(
+    tracing::debug!(
         provider_kind,
-        wire_format,
-        config,
-        model_id,
-        max_tokens,
-        context_limit,
-    )
+        ?wire_format,
+        "resolved LLM provider wire format"
+    );
+    let provider: Arc<dyn LlmProvider> = match wire_format {
+        ProviderWireFormat::AnthropicMessages => Arc::new(AnthropicProvider::new(
+            config,
+            model_id,
+            max_tokens,
+            context_limit,
+        )?),
+        ProviderWireFormat::OpenAiChatCompletions => Arc::new(OpenAiStandardProvider::new(
+            config,
+            OpenAiApiMode::ChatCompletions,
+            model_id,
+            max_tokens,
+            context_limit,
+        )?),
+        ProviderWireFormat::OpenAiResponses => Arc::new(OpenAiStandardProvider::new(
+            config,
+            OpenAiApiMode::Responses,
+            model_id,
+            max_tokens,
+            context_limit,
+        )?),
+    };
+    Ok(provider)
 }

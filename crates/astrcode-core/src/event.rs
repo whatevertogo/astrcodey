@@ -11,8 +11,7 @@ pub use envelope::{
     StoredEvent, ToolOutputStream,
 };
 pub use fingerprint::{
-    CanonicalJson, Fnv1a64, stable_hash_hex, system_prompt_fingerprint,
-    transcript_prefix_fingerprint,
+    CanonicalJson, Fnv1a64, system_prompt_fingerprint, transcript_prefix_fingerprint,
 };
 pub use ingress::{EventDeliveryReceipt, EventPublisher, EventSendError, EventSender};
 pub use outcome::{

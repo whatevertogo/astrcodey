@@ -5,11 +5,9 @@ use std::sync::Arc;
 use astrcode_core::{
     config::ModelSelection,
     hooks::{
-        ExchangeSummary, LifecycleEvent, LlmErrorSummary, ProviderRequestId,
-        RuntimeHookCallContext, RuntimeLifecycleContext, RuntimeProviderContext,
-        RuntimeProviderRequestErrorContext, runtime_lifecycle_context,
-        runtime_lifecycle_context_with_metadata, runtime_provider_context,
-        runtime_provider_request_error_context,
+        ExchangeSummary, HookInput, LifecycleEvent, LifecyclePayload, LlmErrorSummary,
+        ProviderPayload, ProviderRequestErrorPayload, ProviderRequestId, RuntimeHookCallContext,
+        RuntimeLifecycleContext, RuntimeProviderContext, RuntimeProviderRequestErrorContext,
     },
     llm::{ConfiguredModelInfo, LlmMessage, LlmProvider},
     runtime_ports::{RuntimePortError, TurnHooks},
@@ -67,7 +65,7 @@ impl SharedTurnContext {
 
     /// 构造扩展 lifecycle hook 的 ctx（携带当前 turn 取消令牌）。
     pub(crate) fn lifecycle_ctx(&self) -> RuntimeLifecycleContext {
-        runtime_lifecycle_context(self.hook_call_context(), None, 0)
+        HookInput::new(self.hook_call_context(), LifecyclePayload::new(None))
     }
 
     /// 构造带结构化元数据的 lifecycle hook ctx。
@@ -75,20 +73,29 @@ impl SharedTurnContext {
         &self,
         metadata: serde_json::Value,
     ) -> RuntimeLifecycleContext {
-        runtime_lifecycle_context_with_metadata(self.hook_call_context(), metadata)
+        HookInput::new(
+            self.hook_call_context(),
+            LifecyclePayload::new(None).with_metadata(metadata),
+        )
     }
 
     /// 构造终态清理用 lifecycle hook ctx（使用独立未取消的 token，避免 abort/turn 结束
     /// 立刻取消 `TurnAborted` / `TurnEnd` / `StepEnd` 及后台 `NonBlocking` hook）。
     pub(crate) fn cleanup_lifecycle_ctx(&self) -> RuntimeLifecycleContext {
-        runtime_lifecycle_context(self.cleanup_hook_call_context(), None, 0)
+        HookInput::new(
+            self.cleanup_hook_call_context(),
+            LifecyclePayload::new(None),
+        )
     }
 
     pub(crate) fn cleanup_lifecycle_ctx_with_metadata(
         &self,
         metadata: serde_json::Value,
     ) -> RuntimeLifecycleContext {
-        runtime_lifecycle_context_with_metadata(self.cleanup_hook_call_context(), metadata)
+        HookInput::new(
+            self.cleanup_hook_call_context(),
+            LifecyclePayload::new(None).with_metadata(metadata),
+        )
     }
 
     /// 构造带当轮消息摘要的终态 lifecycle hook ctx（用于正常完成的 TurnEnd）。
@@ -97,13 +104,12 @@ impl SharedTurnContext {
         user_message: String,
         assistant_message: String,
     ) -> RuntimeLifecycleContext {
-        runtime_lifecycle_context(
+        HookInput::new(
             self.cleanup_hook_call_context(),
-            Some(ExchangeSummary {
+            LifecyclePayload::new(Some(ExchangeSummary {
                 user_message,
                 assistant_message,
-            }),
-            0,
+            })),
         )
     }
 
@@ -139,10 +145,9 @@ impl SharedTurnContext {
         messages: Vec<Arc<LlmMessage>>,
         effective_model: ModelSelection,
     ) -> RuntimeProviderContext {
-        runtime_provider_context(
+        HookInput::new(
             self.hook_call_context().with_model(effective_model),
-            request_id,
-            messages,
+            ProviderPayload::new(request_id, messages),
         )
     }
 
@@ -154,13 +159,12 @@ impl SharedTurnContext {
         candidate_models: Vec<ConfiguredModelInfo>,
         max_output_tokens: Option<usize>,
     ) -> RuntimeProviderContext {
-        runtime_provider_context(self.hook_call_context(), request_id, messages).map_payload(
-            |payload| {
-                payload
-                    .with_tools(tools)
-                    .with_candidate_models(candidate_models)
-                    .with_max_output_tokens(max_output_tokens)
-            },
+        HookInput::new(
+            self.hook_call_context(),
+            ProviderPayload::new(request_id, messages)
+                .with_tools(tools)
+                .with_candidate_models(candidate_models)
+                .with_max_output_tokens(max_output_tokens),
         )
     }
 
@@ -175,14 +179,16 @@ impl SharedTurnContext {
         candidate_models: Vec<ConfiguredModelInfo>,
         effective_model: ModelSelection,
     ) -> RuntimeProviderRequestErrorContext {
-        let mut ctx = runtime_provider_request_error_context(
+        let mut ctx = HookInput::new(
             self.hook_call_context(),
-            request_id,
-            attempt,
-            error,
-            messages,
-            tools,
-            candidate_models,
+            ProviderRequestErrorPayload::new(
+                request_id,
+                attempt,
+                error,
+                messages,
+                tools,
+                candidate_models,
+            ),
         );
         ctx.replace_model(effective_model);
         ctx

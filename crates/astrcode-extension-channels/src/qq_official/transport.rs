@@ -35,10 +35,7 @@ use crate::{
     EXTENSION_ID,
     config::QqOfficialChannelConfig,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
-    status::{
-        ChannelHealthStateDto, ChannelStatusTracker, bind_tcp_listener_with_retry,
-        format_host_port, sanitize_secret,
-    },
+    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
 };
 
 const DEDUP_TTL_SECS: u64 = 60;
@@ -93,47 +90,20 @@ struct WebhookState {
 }
 
 pub(crate) async fn run_webhook(ctx: QqOfficialDispatchContext, shutdown: CancellationToken) {
-    let bind_addr = format_host_port(&ctx.cfg.listen_host, ctx.cfg.listen_port);
-    let listener = match bind_tcp_listener_with_retry(
-        &ctx.cfg.listen_host,
-        ctx.cfg.listen_port,
-        ctx.cfg.reconnect_interval_secs,
-        &shutdown,
-        |error| {
-            ctx.status
-                .set_qq_official_state(ChannelHealthStateDto::Reconnecting);
-            ctx.status
-                .set_qq_official_error(Some(format!("bind {bind_addr}: {error}")));
-            tracing::warn!(
-                extension_id = EXTENSION_ID,
-                bind_addr = %bind_addr,
-                error = %error,
-                "qq official webhook bind address in use; retrying"
-            );
-        },
-    )
-    .await
-    {
-        Ok(listener) => listener,
-        Err(error) => {
-            if !shutdown.is_cancelled() {
-                ctx.status
-                    .set_qq_official_state(ChannelHealthStateDto::Error);
-                ctx.status
-                    .set_qq_official_error(Some(format!("bind {bind_addr}: {error}")));
-                tracing::error!(
-                    extension_id = EXTENSION_ID,
-                    bind_addr = %bind_addr,
-                    error = %error,
-                    "qq official webhook bind failed"
-                );
-            }
-            return;
-        },
+    let Some((listener, bind_addr)) = ctx
+        .status
+        .bind_channel_listener(
+            crate::origin::ChannelPlatform::QqOfficial,
+            "qq official webhook",
+            &ctx.cfg.listen_host,
+            ctx.cfg.listen_port,
+            ctx.cfg.reconnect_interval_secs,
+            &shutdown,
+        )
+        .await
+    else {
+        return;
     };
-    ctx.status
-        .set_qq_official_state(ChannelHealthStateDto::Listening);
-    ctx.status.set_qq_official_error(None);
     tracing::info!(
         extension_id = EXTENSION_ID,
         bind_addr = %bind_addr,
@@ -142,10 +112,11 @@ pub(crate) async fn run_webhook(ctx: QqOfficialDispatchContext, shutdown: Cancel
         "qq official webhook server listening"
     );
     if let Err(error) = run_webhook_with_listener(listener, ctx.clone(), shutdown).await {
-        ctx.status
-            .set_qq_official_state(ChannelHealthStateDto::Error);
-        ctx.status
-            .set_qq_official_error(Some(format!("webhook server: {error}")));
+        ctx.status.set_state_and_error(
+            crate::origin::ChannelPlatform::QqOfficial,
+            ChannelHealthStateDto::Error,
+            Some(format!("webhook server: {error}")),
+        );
         tracing::error!(
             extension_id = EXTENSION_ID,
             error = %error,
@@ -280,9 +251,11 @@ pub(crate) async fn run_websocket(ctx: QqOfficialDispatchContext, shutdown: Canc
             Ok(url) => url,
             Err(error) => {
                 let safe_error = sanitize_secret(&error.to_string(), &ctx.client_secret);
-                ctx.status
-                    .set_qq_official_state(ChannelHealthStateDto::Reconnecting);
-                ctx.status.set_qq_official_error(Some(safe_error.clone()));
+                ctx.status.set_state_and_error(
+                    crate::origin::ChannelPlatform::QqOfficial,
+                    ChannelHealthStateDto::Reconnecting,
+                    Some(safe_error.clone()),
+                );
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
                     error = %safe_error,
@@ -297,15 +270,19 @@ pub(crate) async fn run_websocket(ctx: QqOfficialDispatchContext, shutdown: Canc
 
         match run_websocket_once(&ctx, &ws_url, &mut resume, &shutdown).await {
             Ok(()) if !shutdown.is_cancelled() => {
-                ctx.status
-                    .set_qq_official_state(ChannelHealthStateDto::Reconnecting);
+                ctx.status.set_state(
+                    crate::origin::ChannelPlatform::QqOfficial,
+                    ChannelHealthStateDto::Reconnecting,
+                );
             },
             Ok(()) => {},
             Err(error) => {
                 let safe_error = sanitize_secret(&error, &ctx.client_secret);
-                ctx.status
-                    .set_qq_official_state(ChannelHealthStateDto::Reconnecting);
-                ctx.status.set_qq_official_error(Some(safe_error.clone()));
+                ctx.status.set_state_and_error(
+                    crate::origin::ChannelPlatform::QqOfficial,
+                    ChannelHealthStateDto::Reconnecting,
+                    Some(safe_error.clone()),
+                );
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
                     ws_url = %ws_url,
@@ -509,9 +486,11 @@ fn handle_gateway_text(
                         *ctx.bot_id.lock() = Some(user_id.to_owned());
                         ctx.status.set_qq_official_bot_id(user_id.to_owned());
                     }
-                    ctx.status
-                        .set_qq_official_state(ChannelHealthStateDto::Connected);
-                    ctx.status.set_qq_official_error(None);
+                    ctx.status.set_state_and_error(
+                        crate::origin::ChannelPlatform::QqOfficial,
+                        ChannelHealthStateDto::Connected,
+                        None,
+                    );
                     tracing::info!(
                         extension_id = EXTENSION_ID,
                         session_id = ?resume.session_id,
@@ -519,9 +498,11 @@ fn handle_gateway_text(
                     );
                 },
                 "RESUMED" => {
-                    ctx.status
-                        .set_qq_official_state(ChannelHealthStateDto::Connected);
-                    ctx.status.set_qq_official_error(None);
+                    ctx.status.set_state_and_error(
+                        crate::origin::ChannelPlatform::QqOfficial,
+                        ChannelHealthStateDto::Connected,
+                        None,
+                    );
                     tracing::info!(extension_id = EXTENSION_ID, "qq official gateway resumed");
                 },
                 _ => dispatch_event(event_type, &payload.d, ctx),

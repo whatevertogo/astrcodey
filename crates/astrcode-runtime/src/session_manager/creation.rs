@@ -1,15 +1,13 @@
 //! Root session creation and initial model selection.
 
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::sync::Arc;
 
 use astrcode_core::{
     config::SessionModelOverride,
     tool::{CreateRootSessionRequest, SessionToolSelection},
     types::SessionId,
 };
-use astrcode_extension_sdk::extension::LifecycleEvent;
 use astrcode_session::{Session, SessionCreateParams, SessionError};
-use futures_util::FutureExt;
 
 use super::{SessionManager, SessionManagerError};
 
@@ -69,38 +67,22 @@ impl SessionManager {
         model_override: Option<SessionModelOverride>,
         extra_system_prompt: Option<String>,
     ) -> Result<Session, SessionManagerError> {
-        let manager = self.clone();
         let working_dir = working_dir.to_owned();
         let tool_selection = tool_selection.cloned();
-        let task = self.spawn_creation_task(async move {
-            let sid = astrcode_core::types::new_session_id();
-            match AssertUnwindSafe(manager.create_root_transaction(
-                sid.clone(),
-                working_dir,
-                tool_selection,
-                source_extension,
-                model_override,
-                extra_system_prompt,
-            ))
-            .catch_unwind()
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    manager
-                        .compensate_panicked_creation(&sid, "root session")
-                        .await;
-                    Err(SessionManagerError::CreationTask(
-                        "root session creation transaction panicked".into(),
-                    ))
-                },
-            }
-        })?;
-        task.await.map_err(|error| {
-            SessionManagerError::CreationTask(format!(
-                "root session creation transaction stopped: {error}"
-            ))
-        })?
+        let sid = astrcode_core::types::new_session_id();
+        self.run_creation_transaction(sid, "root session", move |manager, sid| async move {
+            manager
+                .create_root_transaction(
+                    sid,
+                    working_dir,
+                    tool_selection,
+                    source_extension,
+                    model_override,
+                    extra_system_prompt,
+                )
+                .await
+        })
+        .await
     }
 
     async fn create_root_transaction(
@@ -154,35 +136,7 @@ impl SessionManager {
             },
         };
 
-        if let Err(error) = session
-            .ensure_lifecycle_initialized(LifecycleEvent::SessionStart)
+        self.finalize_session_creation(session, creation, publication, "root session")
             .await
-        {
-            if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
-                tracing::warn!(
-                    session_id = %sid,
-                    error = %error,
-                    compensation_error = %compensation_error,
-                    "failed to fully compensate root session creation"
-                );
-            }
-            return Err(error.into());
-        }
-
-        if let Err(error) = self.sync_durable_events_required(&sid).await {
-            if let Err(compensation_error) = self.discard_failed_lifecycle_start(&session).await {
-                tracing::warn!(
-                    session_id = %sid,
-                    error = %error,
-                    compensation_error = %compensation_error,
-                    "failed to fully compensate root session creation"
-                );
-            }
-            return Err(error);
-        }
-
-        creation.commit();
-        publication.commit();
-        Ok(session)
     }
 }

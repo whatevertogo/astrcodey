@@ -202,30 +202,30 @@ pub fn resolve_model_limits(
     model: &ModelConfig,
     remote_hints: Option<ModelLimitHints>,
 ) -> ResolvedModelLimits {
-    let (context_limit, context_limit_source) = if let Some(value) = model.context_limit {
-        (value, ModelLimitSource::Explicit)
-    } else if let Some(value) = remote_hints
-        .and_then(|hints| hints.context_limit)
-        .filter(|&value| value > 0)
-    {
-        (value, ModelLimitSource::Remote)
-    } else {
-        (
-            defaults::DEFAULT_LLM_CONTEXT_LIMIT,
-            ModelLimitSource::Default,
-        )
-    };
+    fn pick<T: Copy + PartialOrd + From<u8>>(
+        explicit: Option<T>,
+        remote: Option<T>,
+        default: T,
+    ) -> (T, ModelLimitSource) {
+        if let Some(value) = explicit {
+            (value, ModelLimitSource::Explicit)
+        } else if let Some(value) = remote.filter(|&v| v > T::from(0)) {
+            (value, ModelLimitSource::Remote)
+        } else {
+            (default, ModelLimitSource::Default)
+        }
+    }
 
-    let (max_tokens, max_tokens_source) = if let Some(value) = model.max_tokens {
-        (value, ModelLimitSource::Explicit)
-    } else if let Some(value) = remote_hints
-        .and_then(|hints| hints.max_tokens)
-        .filter(|&value| value > 0)
-    {
-        (value, ModelLimitSource::Remote)
-    } else {
-        (defaults::DEFAULT_LLM_MAX_TOKENS, ModelLimitSource::Default)
-    };
+    let (context_limit, context_limit_source) = pick(
+        model.context_limit,
+        remote_hints.and_then(|hints| hints.context_limit),
+        defaults::DEFAULT_LLM_CONTEXT_LIMIT,
+    );
+    let (max_tokens, max_tokens_source) = pick(
+        model.max_tokens,
+        remote_hints.and_then(|hints| hints.max_tokens),
+        defaults::DEFAULT_LLM_MAX_TOKENS,
+    );
 
     ResolvedModelLimits {
         context_limit,

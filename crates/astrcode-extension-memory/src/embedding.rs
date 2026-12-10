@@ -17,10 +17,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, Deserializer, MapAccess, SeqAccess, Visitor},
-};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -1188,7 +1185,11 @@ impl CsrRadixTokenizer {
         let byte_fallback = (flags & 1) != 0;
         let expected_sha = &raw[24..56];
         let payload_len = u64::from_le_bytes(raw[56..64].try_into().unwrap_or([0; 8]));
-        if payload_len as usize + 64 != raw.len() {
+        let expected_payload = raw
+            .len()
+            .checked_sub(64)
+            .and_then(|n| u64::try_from(n).ok());
+        if expected_payload != Some(payload_len) {
             return Err(EmbeddingError::InvalidAsset(
                 "tokenizer cache length mismatch".into(),
             ));
@@ -1202,14 +1203,25 @@ impl CsrRadixTokenizer {
 
         let mut cursor = 64usize;
         let read_u32 = |c: &mut usize| -> Result<u32, EmbeddingError> {
-            if *c + 4 > raw.len() {
-                return Err(EmbeddingError::InvalidAsset(
-                    "truncated tokenizer cache".into(),
-                ));
-            }
+            let end = c
+                .checked_add(4)
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| EmbeddingError::InvalidAsset("truncated tokenizer cache".into()))?;
             let v = u32::from_le_bytes([raw[*c], raw[*c + 1], raw[*c + 2], raw[*c + 3]]);
-            *c += 4;
+            *c = end;
             Ok(v)
+        };
+        let require_bytes = |c: usize,
+                             count: usize,
+                             elem_size: usize,
+                             msg: &str|
+         -> Result<usize, EmbeddingError> {
+            let needed = count
+                .checked_mul(elem_size)
+                .ok_or_else(|| EmbeddingError::InvalidAsset(msg.into()))?;
+            c.checked_add(needed)
+                .filter(|&end| end <= raw.len())
+                .ok_or_else(|| EmbeddingError::InvalidAsset(msg.into()))
         };
 
         let node_count = read_u32(&mut cursor)? as usize;
@@ -1218,11 +1230,9 @@ impl CsrRadixTokenizer {
         let vocab_size = read_u32(&mut cursor)? as usize;
         let added_count = read_u32(&mut cursor)? as usize;
 
+        require_bytes(cursor, node_count, CSR_NODE_BYTES, "truncated CSR nodes")?;
         let mut nodes = Vec::with_capacity(node_count);
         for _ in 0..node_count {
-            if cursor + CSR_NODE_BYTES > raw.len() {
-                return Err(EmbeddingError::InvalidAsset("truncated CSR nodes".into()));
-            }
             let child_start =
                 u32::from_le_bytes(raw[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
             let child_count =
@@ -1242,48 +1252,87 @@ impl CsrRadixTokenizer {
             });
         }
 
-        if cursor + edge_count > raw.len() {
-            return Err(EmbeddingError::InvalidAsset("truncated edge bytes".into()));
-        }
-        let edge_bytes = raw[cursor..cursor + edge_count].to_vec();
-        cursor += edge_count;
+        let edge_bytes_end = require_bytes(cursor, edge_count, 1, "truncated edge bytes")?;
+        let edge_bytes = raw[cursor..edge_bytes_end].to_vec();
+        cursor = edge_bytes_end;
 
+        require_bytes(cursor, edge_count, 4, "truncated edge targets")?;
         let mut edge_targets = Vec::with_capacity(edge_count);
         for _ in 0..edge_count {
             edge_targets.push(read_u32(&mut cursor)?);
         }
 
-        if cursor + suffix_len > raw.len() {
-            return Err(EmbeddingError::InvalidAsset("truncated suffix pool".into()));
-        }
-        let suffix_pool = raw[cursor..cursor + suffix_len].to_vec();
-        cursor += suffix_len;
+        let suffix_end = require_bytes(cursor, suffix_len, 1, "truncated suffix pool")?;
+        let suffix_pool = raw[cursor..suffix_end].to_vec();
+        cursor = suffix_end;
 
+        require_bytes(cursor, vocab_size, 8, "truncated score table")?;
         let mut scores = Vec::with_capacity(vocab_size);
         for _ in 0..vocab_size {
-            if cursor + 8 > raw.len() {
-                return Err(EmbeddingError::InvalidAsset("truncated score table".into()));
-            }
             let f = f64::from_le_bytes(raw[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
             cursor += 8;
             scores.push(f);
         }
 
+        require_bytes(cursor, 256, 4, "truncated byte token table")?;
         let mut byte_token_ids = [NO_TOKEN; 256];
         for slot in &mut byte_token_ids {
             *slot = read_u32(&mut cursor)?;
         }
 
+        // Each added token consumes at least 8 bytes (tid + slen).
+        require_bytes(cursor, added_count, 8, "truncated added token table")?;
         let mut added_tokens = Vec::with_capacity(added_count);
         for _ in 0..added_count {
             let tid = read_u32(&mut cursor)?;
             let slen = read_u32(&mut cursor)? as usize;
-            if cursor + slen > raw.len() {
-                return Err(EmbeddingError::InvalidAsset("truncated added token".into()));
-            }
-            let s = String::from_utf8_lossy(&raw[cursor..cursor + slen]).into_owned();
-            cursor += slen;
+            let token_end = require_bytes(cursor, slen, 1, "truncated added token")?;
+            let s = String::from_utf8_lossy(&raw[cursor..token_end]).into_owned();
+            cursor = token_end;
             added_tokens.push((s, tid));
+        }
+
+        // Validate all CSR graph indices and sorted edge slices before trusting the cache.
+        if nodes.is_empty() {
+            return Err(EmbeddingError::InvalidAsset(
+                "tokenizer cache contains zero CSR nodes".into(),
+            ));
+        }
+        for node in &nodes {
+            let s_end = (node.suffix_offset as usize)
+                .checked_add(node.suffix_len as usize)
+                .ok_or_else(|| {
+                    EmbeddingError::InvalidAsset("CSR node suffix range overflow".into())
+                })?;
+            if s_end > suffix_pool.len() {
+                return Err(EmbeddingError::InvalidAsset(
+                    "CSR node suffix range exceeds suffix pool".into(),
+                ));
+            }
+            let c_start = node.child_start as usize;
+            let c_end = c_start
+                .checked_add(node.child_count as usize)
+                .ok_or_else(|| {
+                    EmbeddingError::InvalidAsset("CSR node child range overflow".into())
+                })?;
+            if c_end > edge_bytes.len() || c_end > edge_targets.len() {
+                return Err(EmbeddingError::InvalidAsset(
+                    "CSR node child range exceeds edge table".into(),
+                ));
+            }
+            let edges = &edge_bytes[c_start..c_end];
+            if edges.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(EmbeddingError::InvalidAsset(
+                    "CSR node child edge bytes are not strictly sorted".into(),
+                ));
+            }
+        }
+        for &target in &edge_targets {
+            if (target as usize) >= nodes.len() {
+                return Err(EmbeddingError::InvalidAsset(
+                    "CSR edge target exceeds node count".into(),
+                ));
+            }
         }
 
         Ok(Self {
@@ -1456,12 +1505,18 @@ impl CsrRadixTokenizer {
         let mut pos = 0usize;
 
         loop {
-            let node = self.nodes[node_idx];
+            let Some(&node) = self.nodes.get(node_idx) else {
+                return;
+            };
             if node.suffix_len > 0 {
                 let s_start = node.suffix_offset as usize;
-                let s_end = s_start + (node.suffix_len as usize);
-                let suffix = &self.suffix_pool[s_start..s_end];
-                if slice.len() < pos + suffix.len() || &slice[pos..pos + suffix.len()] != suffix {
+                let Some(s_end) = s_start.checked_add(node.suffix_len as usize) else {
+                    return;
+                };
+                let Some(suffix) = self.suffix_pool.get(s_start..s_end) else {
+                    return;
+                };
+                if slice.get(pos..pos.saturating_add(suffix.len())) != Some(suffix) {
                     return;
                 }
                 pos += suffix.len();
@@ -1474,11 +1529,18 @@ impl CsrRadixTokenizer {
             }
             let target_byte = slice[pos];
             let c_start = node.child_start as usize;
-            let c_end = c_start + (node.child_count as usize);
-            let edges = &self.edge_bytes[c_start..c_end];
+            let Some(c_end) = c_start.checked_add(node.child_count as usize) else {
+                return;
+            };
+            let Some(edges) = self.edge_bytes.get(c_start..c_end) else {
+                return;
+            };
             match edges.binary_search(&target_byte) {
                 Ok(rel) => {
-                    node_idx = self.edge_targets[c_start + rel] as usize;
+                    let Some(&next_idx) = self.edge_targets.get(c_start + rel) else {
+                        return;
+                    };
+                    node_idx = next_idx as usize;
                     pos += 1;
                 },
                 Err(_) => return,
@@ -1531,10 +1593,19 @@ pub(crate) fn build_csr_tokenizer_from_json(
     output_cache_path: &Path,
 ) -> Result<(), EmbeddingError> {
     let reader = BufReader::new(File::open(tokenizer_json_path)?);
-    let mut de = serde_json::Deserializer::from_reader(reader);
-    let parsed = de
-        .deserialize_map(StreamingTokenizerVisitor)
+    let raw: RawTokenizerJson = serde_json::from_reader(reader)
         .map_err(|e| EmbeddingError::InvalidAsset(format!("stream parse tokenizer.json: {e}")))?;
+    let parsed = ParsedTokenizerStream {
+        unk_id: raw.model.unk_id.unwrap_or(0),
+        byte_fallback: raw.model.byte_fallback.unwrap_or(false),
+        vocab: raw.model.vocab,
+        added_tokens: raw
+            .added_tokens
+            .into_iter()
+            .filter(|item| item.special && !item.content.is_empty())
+            .map(|item| (item.content, item.id))
+            .collect(),
+    };
 
     if parsed.vocab.is_empty() {
         return Err(EmbeddingError::InvalidAsset(
@@ -1752,146 +1823,30 @@ struct ParsedTokenizerStream {
     added_tokens: Vec<(String, u32)>,
 }
 
-struct StreamingTokenizerVisitor;
-
-impl<'de> Visitor<'de> for StreamingTokenizerVisitor {
-    type Value = ParsedTokenizerStream;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HuggingFace tokenizer.json root object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut unk_id = 0_u32;
-        let mut byte_fallback = false;
-        let mut vocab = Vec::new();
-        let mut added_tokens = Vec::new();
-
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "model" => {
-                    let model = map.next_value_seed(StreamingModelSeed)?;
-                    unk_id = model.unk_id;
-                    byte_fallback = model.byte_fallback;
-                    vocab = model.vocab;
-                },
-                "added_tokens" => {
-                    added_tokens = map.next_value_seed(StreamingAddedTokensSeed)?;
-                },
-                _ => {
-                    let _: de::IgnoredAny = map.next_value()?;
-                },
-            }
-        }
-        Ok(ParsedTokenizerStream {
-            unk_id,
-            byte_fallback,
-            vocab,
-            added_tokens,
-        })
-    }
+#[derive(Default, Deserialize)]
+struct RawTokenizerJson {
+    #[serde(default)]
+    model: RawModelSection,
+    #[serde(default)]
+    added_tokens: Vec<RawAddedToken>,
 }
 
-struct StreamingModelSeed;
-struct ParsedModelSection {
-    unk_id: u32,
-    byte_fallback: bool,
+#[derive(Default, Deserialize)]
+struct RawModelSection {
+    #[serde(default)]
+    unk_id: Option<u32>,
+    #[serde(default)]
+    byte_fallback: Option<bool>,
+    #[serde(default)]
     vocab: Vec<(String, f64)>,
 }
 
-impl<'de> de::DeserializeSeed<'de> for StreamingModelSeed {
-    type Value = ParsedModelSection;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for StreamingModelSeed {
-    type Value = ParsedModelSection;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("tokenizer.json model object")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut unk_id = 0_u32;
-        let mut byte_fallback = false;
-        let mut vocab = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "unk_id" => {
-                    if let Some(id) = map.next_value::<Option<u32>>()? {
-                        unk_id = id;
-                    }
-                },
-                "byte_fallback" => {
-                    byte_fallback = map.next_value::<bool>().unwrap_or(false);
-                },
-                "vocab" => {
-                    vocab = map.next_value_seed(StreamingVocabSeed)?;
-                },
-                _ => {
-                    let _: de::IgnoredAny = map.next_value()?;
-                },
-            }
-        }
-        Ok(ParsedModelSection {
-            unk_id,
-            byte_fallback,
-            vocab,
-        })
-    }
-}
-
-struct StreamingVocabSeed;
-impl<'de> de::DeserializeSeed<'de> for StreamingVocabSeed {
-    type Value = Vec<(String, f64)>;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for StreamingVocabSeed {
-    type Value = Vec<(String, f64)>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("unigram vocab array of [piece, score]")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some((piece, score)) = seq.next_element::<(String, f64)>()? {
-            out.push((piece, score));
-        }
-        Ok(out)
-    }
-}
-
-struct StreamingAddedTokensSeed;
-impl<'de> de::DeserializeSeed<'de> for StreamingAddedTokensSeed {
-    type Value = Vec<(String, u32)>;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for StreamingAddedTokensSeed {
-    type Value = Vec<(String, u32)>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("added_tokens array")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        #[derive(Deserialize)]
-        struct Entry {
-            id: u32,
-            content: String,
-            #[serde(default)]
-            special: bool,
-        }
-        let mut out = Vec::new();
-        while let Some(item) = seq.next_element::<Entry>()? {
-            if item.special && !item.content.is_empty() {
-                out.push((item.content, item.id));
-            }
-        }
-        Ok(out)
-    }
+#[derive(Deserialize)]
+struct RawAddedToken {
+    id: u32,
+    content: String,
+    #[serde(default)]
+    special: bool,
 }
 
 // ─── Shared Math & Integrity Helpers ────────────────────────────────────

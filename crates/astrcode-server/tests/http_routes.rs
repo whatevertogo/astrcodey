@@ -1,15 +1,18 @@
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
-use astrcode_context::ContextSettings;
 use astrcode_core::{
     config::{
-        EffectiveConfig, ExtensionSettings, LlmSettings, ProviderAuthScheme, ProviderWireFormat,
+        ContextSettings, EffectiveConfig, ExtensionSettings, LlmSettings, ProviderAuthScheme,
+        ProviderWireFormat,
     },
     event::{
         CustomEventData, DurableEvent, DurableEventPayload, LiveEvent, LiveEventPayload,
         StoredEvent,
     },
-    llm::{LlmContent, LlmError, LlmEvent, LlmProvider, ModelLimits, testing::ScriptedLlm},
+    llm::{
+        LlmContent, LlmEvent, LlmProvider,
+        testing::{PendingLlm, ScriptedLlm},
+    },
     message_attachment::MAX_ATTACHMENT_CONTENT_BYTES,
     tool::{SessionToolSelection, ToolResult, ToolResultArtifactSlice},
     types::{Cursor, SessionId, new_message_id, new_turn_id},
@@ -61,7 +64,6 @@ use axum::{
 };
 use base64::Engine as _;
 use http_body_util::BodyExt;
-use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 fn router(runtime: Arc<ServerRuntime>) -> Router {
@@ -152,22 +154,6 @@ fn immediate_llm() -> ScriptedLlm {
             finish_reason: "stop".into(),
         },
     ])
-}
-
-struct PendingLlm;
-
-#[async_trait::async_trait]
-impl LlmProvider for PendingLlm {
-    async fn generate_request(
-        &self,
-        _request: astrcode_core::llm::LlmRequest,
-    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-        std::future::pending().await
-    }
-
-    fn model_limits(&self) -> ModelLimits {
-        ModelLimits::testing(1024)
-    }
 }
 
 fn summary_llm() -> ScriptedLlm {

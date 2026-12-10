@@ -88,28 +88,40 @@ impl ContainerGuard {
         }
     }
 
+    fn cleanup_commands(&self) -> Vec<(&'static str, Vec<&str>)> {
+        let mut commands = Vec::with_capacity(self.names.len() + 2);
+        for name in self.names.iter().rev() {
+            commands.push((
+                "failed to remove SWE-bench container",
+                vec!["rm", "--force", name.as_str()],
+            ));
+        }
+        commands.push((
+            "failed to disconnect provider gateway",
+            vec![
+                "network",
+                "disconnect",
+                self.network_name.as_str(),
+                self.provider_gateway_container.as_str(),
+            ],
+        ));
+        commands.push((
+            "failed to remove case network",
+            vec!["network", "rm", self.network_name.as_str()],
+        ));
+        commands
+    }
+
     pub(super) async fn remove(&mut self) {
         let mut removed_all = true;
-        for name in self.names.iter().rev() {
-            if let Err(error) = docker_checked(["rm", "--force", name]).await {
+        for (message, args) in self.cleanup_commands() {
+            if let Err(error) = docker_output(&args)
+                .await
+                .and_then(|o| stdout(&o).map(|_| ()))
+            {
                 removed_all = false;
-                tracing::warn!(%error, %name, "failed to remove SWE-bench container");
+                tracing::warn!(%error, ?args, "{message}");
             }
-        }
-        if let Err(error) = docker_checked([
-            "network",
-            "disconnect",
-            &self.network_name,
-            &self.provider_gateway_container,
-        ])
-        .await
-        {
-            removed_all = false;
-            tracing::warn!(%error, network = %self.network_name, "failed to disconnect provider gateway");
-        }
-        if let Err(error) = docker_checked(["network", "rm", &self.network_name]).await {
-            removed_all = false;
-            tracing::warn!(%error, network = %self.network_name, "failed to remove case network");
         }
         self.removed = removed_all;
     }
@@ -118,31 +130,14 @@ impl ContainerGuard {
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
         if !self.removed {
-            for name in self.names.iter().rev() {
+            for (_, args) in self.cleanup_commands() {
                 let _ = std::process::Command::new("docker")
-                    .args(["rm", "--force", name])
+                    .args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
             }
-            let _ = std::process::Command::new("docker")
-                .args([
-                    "network",
-                    "disconnect",
-                    &self.network_name,
-                    &self.provider_gateway_container,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = std::process::Command::new("docker")
-                .args(["network", "rm", &self.network_name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
         }
     }
 }

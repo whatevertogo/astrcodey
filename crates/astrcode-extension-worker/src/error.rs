@@ -49,7 +49,7 @@ pub(crate) fn extension_error_to_payload(error: ExtensionError) -> ErrorPayload 
             ErrorPayload::new(WireErrorCode::Cancelled, "operation cancelled")
         },
         ExtensionError::Draining { extension_id } => ErrorPayload::new(
-            WireErrorCode::HostNotReady,
+            WireErrorCode::ExtensionDraining,
             format!("extension {extension_id} is draining"),
         ),
         ExtensionError::Blocked { reason } => {
@@ -82,4 +82,17 @@ pub(crate) fn serialize_error(context: &str, error: impl std::fmt::Display) -> E
         WireErrorCode::SerializationFailed,
         format!("serialize {context}: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draining_error_maps_to_extension_draining_wire_code() {
+        let payload = extension_error_to_payload(ExtensionError::Draining {
+            extension_id: "demo".into(),
+        });
+        assert_eq!(payload.code_enum(), Some(WireErrorCode::ExtensionDraining));
+    }
 }

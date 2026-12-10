@@ -230,7 +230,7 @@ pub(super) fn compute_etag(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     let digest = Sha256::digest(bytes);
-    hex_digest(&digest)
+    astrcode_core::types::encode_lower_hex(&digest)
 }
 
 /// Compute SHA-256 etag of a regular file via bounded streaming reads without loading the whole
@@ -260,16 +260,7 @@ pub(super) fn compute_file_etag_bounded(
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hex_digest(&hasher.finalize()))
-}
-
-fn hex_digest(digest: &[u8]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    Ok(astrcode_core::types::encode_lower_hex(&hasher.finalize()))
 }
 
 #[cfg(test)]

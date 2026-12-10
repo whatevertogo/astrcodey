@@ -63,8 +63,8 @@ pub(in crate::http) struct PageBudget {
     pub(in crate::http) max_bytes: usize,
 }
 
-pub(in crate::http) struct ConversationTimelinePage {
-    pub(in crate::http) items: Vec<ConversationBlockDto>,
+pub(in crate::http) struct ConversationTimelinePage<T = ConversationBlockDto> {
+    pub(in crate::http) items: Vec<T>,
     pub(in crate::http) older_cursor: Option<TimelineCursor>,
     pub(in crate::http) has_older: bool,
 }
@@ -76,11 +76,7 @@ pub(in crate::http) enum TimelineBlockJson {
     Parsed(ConversationBlockDto),
 }
 
-pub(in crate::http) struct ConversationTimelineRawPage {
-    pub(in crate::http) items: Vec<TimelineBlockJson>,
-    pub(in crate::http) older_cursor: Option<TimelineCursor>,
-    pub(in crate::http) has_older: bool,
-}
+pub(in crate::http) type ConversationTimelineRawPage = ConversationTimelinePage<TimelineBlockJson>;
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::http) enum ConversationTimelineError {
@@ -339,9 +335,9 @@ impl EventLogConversationTimeline {
     }
 }
 
-struct TimelineEntry {
+struct TimelineEntry<T = ConversationBlockDto> {
     position: TimelinePosition,
-    block: ConversationBlockDto,
+    block: T,
     encoded_bytes: usize,
     raw_attachments: Option<Vec<MessageAttachment>>,
 }

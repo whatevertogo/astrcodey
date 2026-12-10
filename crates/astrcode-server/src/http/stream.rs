@@ -8,7 +8,7 @@
 mod child_sessions;
 mod replay;
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use astrcode_core::{
     event::{DurableEventPayload, Event, EventPayload, Phase},
@@ -35,7 +35,8 @@ use uuid::Uuid;
 use super::{
     HttpState,
     projection::{
-        blocks::hydrate_event_for_http, live::event_to_deltas, replay::event_to_replay_deltas,
+        blocks::hydrate_event_for_http,
+        live::{event_to_deltas, event_to_replay_deltas},
     },
     session_read_error_response,
 };
@@ -143,25 +144,17 @@ pub(in crate::http) async fn session_stream(
     };
     let has_messages = snapshot.has_messages();
     let agent_sessions = &snapshot.agent_sessions;
-    let child_sessions: HashMap<SessionId, SessionId> = agent_sessions
+    let child_sessions: Vec<SessionId> = agent_sessions
         .iter()
         .filter(|link| link.status == AgentSessionStatus::Running)
-        .map(|link| {
-            (
-                link.child_session_id.clone(),
-                link.final_session_id
-                    .clone()
-                    .unwrap_or_else(|| link.child_session_id.clone()),
-            )
-        })
+        .map(|link| link.child_session_id.clone())
         .collect();
-    let last_child_phase = agent_sessions
+    let last_child_phase = child_sessions
         .iter()
-        .filter(|link| link.status == AgentSessionStatus::Running)
-        .map(|link| (link.child_session_id.clone(), Phase::Thinking))
+        .map(|id| (id.clone(), Phase::Thinking))
         .collect();
     drop(snapshot);
-    let child_session_tracker = ChildSessionTracker::new(child_sessions.clone(), last_child_phase);
+    let child_session_tracker = ChildSessionTracker::new(&child_sessions, last_child_phase);
 
     let event_bus = Arc::clone(http_state.app.event_bus());
     event_bus.register_conversation_children(&session_id, &child_sessions);
@@ -581,7 +574,7 @@ fn sse_event<T: serde::Serialize>(value: &T) -> SseEvent {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
 
     use astrcode_core::event::{LiveEvent, LiveEventPayload};
     use axum::body::to_bytes;
@@ -606,7 +599,7 @@ mod tests {
             pending: VecDeque::new(),
             has_messages: false,
             drained: replay_max_seq.is_none(),
-            child_sessions: ChildSessionTracker::new(HashMap::new(), HashMap::new()),
+            child_sessions: ChildSessionTracker::new(&[], std::collections::HashMap::new()),
             cursor: CachedCursor::new(replay_max_seq.unwrap_or(0)),
         }
     }

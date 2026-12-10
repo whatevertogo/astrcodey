@@ -25,14 +25,11 @@ use parking_lot::Mutex;
 
 #[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
 use self::db::FILE_NAME;
-use self::db::{
-    ConfirmedSessionHead, DbOpError, QueryPageResult, RawTimelineEntry, SqliteTimelineDb,
-};
+use self::db::{ConfirmedSessionHead, DbOpError, QueryPageResult, SqliteTimelineDb};
 use super::{
     ConversationTimelineError, ConversationTimelinePage, ConversationTimelineRawPage,
     ConversationTimelineReader, EVENT_CHUNK, EventLogConversationTimeline, PageBudget,
-    TimelineBlockJson, TimelineCursor, TimelineEntry, TimelinePosition,
-    hydrate_attachments_to_dtos, hydrate_timeline_entries,
+    TimelineBlockJson, TimelineCursor, TimelineEntry, hydrate_attachments_to_dtos,
 };
 
 /// 基于 SQLite WAL 的物化 [`ConversationTimelineReader`] 实现。
@@ -317,12 +314,17 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
                     head,
                     move |db, sid, head| db.query_page_if_current(sid, head, before_pos, budget),
                     |entries, dropped_items, align_to_turn_start| {
-                        finalize_timeline_page(
+                        finalize_page(
                             session_id,
                             self.events.as_ref(),
                             entries,
                             dropped_items,
                             align_to_turn_start,
+                            |block| matches!(block, ConversationBlockDto::User { .. }),
+                            |block| match block {
+                                ConversationBlockDto::User { attachments, .. } => Some(attachments),
+                                _ => None,
+                            },
                         )
                     },
                 )
@@ -349,12 +351,20 @@ impl ConversationTimelineReader for SqliteConversationTimeline {
                         db.query_raw_page_if_current(sid, head, before_pos, budget)
                     },
                     |entries, dropped_items, align_to_turn_start| {
-                        finalize_raw_timeline_page(
+                        finalize_page(
                             session_id,
                             self.events.as_ref(),
                             entries,
                             dropped_items,
                             align_to_turn_start,
+                            is_user_block_json,
+                            |block| match block {
+                                TimelineBlockJson::Parsed(ConversationBlockDto::User {
+                                    attachments,
+                                    ..
+                                }) => Some(attachments),
+                                _ => None,
+                            },
                         )
                     },
                 )
@@ -389,15 +399,24 @@ fn is_user_block_json(block: &TimelineBlockJson) -> bool {
     }
 }
 
-fn align_turn_and_cursor<T>(
-    entries: &mut Vec<T>,
+async fn finalize_page<T>(
+    session_id: &SessionId,
+    store: &dyn astrcode_storage::SessionBlobStore,
+    mut entries: Vec<TimelineEntry<T>>,
     dropped_items: bool,
     align_to_turn_start: bool,
     is_user: impl Fn(&T) -> bool,
-    position: impl Fn(&T) -> TimelinePosition,
-) -> (Option<TimelineCursor>, bool) {
+    mut user_attachments_mut: impl FnMut(
+        &mut T,
+    ) -> Option<
+        &mut Vec<astrcode_protocol::http::PromptAttachmentDto>,
+    >,
+) -> ConversationTimelinePage<T> {
     let turn_start = if align_to_turn_start {
-        entries.iter().position(is_user).filter(|index| *index > 0)
+        entries
+            .iter()
+            .position(|entry| is_user(&entry.block))
+            .filter(|index| *index > 0)
     } else {
         None
     };
@@ -409,56 +428,16 @@ fn align_turn_and_cursor<T>(
         .then(|| {
             entries
                 .first()
-                .map(|entry| TimelineCursor::from_position(position(entry)))
+                .map(|entry| TimelineCursor::from_position(entry.position))
         })
         .flatten();
-    (older_cursor, has_older)
-}
-
-async fn finalize_raw_timeline_page(
-    session_id: &SessionId,
-    store: &dyn astrcode_storage::SessionBlobStore,
-    mut entries: Vec<RawTimelineEntry>,
-    dropped_items: bool,
-    align_to_turn_start: bool,
-) -> ConversationTimelineRawPage {
-    let (older_cursor, has_older) = align_turn_and_cursor(
-        &mut entries,
-        dropped_items,
-        align_to_turn_start,
-        |entry| is_user_block_json(&entry.block),
-        |entry| entry.position,
-    );
     for entry in &mut entries {
         if let Some(raw) = entry.raw_attachments.take()
-            && let TimelineBlockJson::Parsed(ConversationBlockDto::User { attachments, .. }) =
-                &mut entry.block
+            && let Some(attachments) = user_attachments_mut(&mut entry.block)
         {
             *attachments = hydrate_attachments_to_dtos(session_id, store, &raw).await;
         }
     }
-    ConversationTimelineRawPage {
-        items: entries.into_iter().map(|entry| entry.block).collect(),
-        older_cursor,
-        has_older,
-    }
-}
-
-async fn finalize_timeline_page(
-    session_id: &SessionId,
-    store: &dyn astrcode_storage::SessionBlobStore,
-    mut entries: Vec<TimelineEntry>,
-    dropped_items: bool,
-    align_to_turn_start: bool,
-) -> ConversationTimelinePage {
-    let (older_cursor, has_older) = align_turn_and_cursor(
-        &mut entries,
-        dropped_items,
-        align_to_turn_start,
-        |entry| matches!(entry.block, ConversationBlockDto::User { .. }),
-        |entry| entry.position,
-    );
-    hydrate_timeline_entries(session_id, store, &mut entries).await;
     ConversationTimelinePage {
         items: entries.into_iter().map(|entry| entry.block).collect(),
         older_cursor,

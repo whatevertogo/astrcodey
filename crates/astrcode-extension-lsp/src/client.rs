@@ -415,11 +415,13 @@ async fn send_request_and_wait(
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        while let Some(message) = state
-            .buffer
-            .pop_message()
-            .map_err(ExtensionError::Internal)?
-        {
+        while let Some(message) = match state.buffer.pop_message() {
+            Ok(message) => message,
+            Err(error) => {
+                state.reset();
+                return Err(ExtensionError::Internal(error));
+            },
+        } {
             if let Some(outcome) =
                 handle_incoming_message(ctx, state, process_id, request_id, message).await?
             {
@@ -434,15 +436,25 @@ async fn send_request_and_wait(
         }
         let remaining = deadline.saturating_duration_since(now).as_millis();
         let wait_ms = remaining
+            .max(1)
             .min(u128::from(POLL_SLICE_MS))
             .min(u128::from(HOST_PROCESS_MAX_WAIT_MS)) as u64;
-        if !read_into_buffer(ctx, state, process_id, wait_ms).await? {
+        let still_running = match read_into_buffer(ctx, state, process_id, wait_ms).await {
+            Ok(running) => running,
+            Err(error) => {
+                state.reset();
+                return Err(error);
+            },
+        };
+        if !still_running {
             // Drain any final buffered frames before declaring unexpected exit.
-            while let Some(message) = state
-                .buffer
-                .pop_message()
-                .map_err(ExtensionError::Internal)?
-            {
+            while let Some(message) = match state.buffer.pop_message() {
+                Ok(message) => message,
+                Err(error) => {
+                    state.reset();
+                    return Err(ExtensionError::Internal(error));
+                },
+            } {
                 if let Some(outcome) =
                     handle_incoming_message(ctx, state, process_id, request_id, message).await?
                 {

@@ -12,9 +12,9 @@ use astrcode_extension_sdk::{
         CompactTrigger, ExtensionCall, ExtensionCapability, ExtensionHttpMethod,
         ExtensionHttpRequest, ProviderRequestId, Registrar,
         internal::{
-            RuntimeHookCallContext, author_provider_settlement_context, extension_config,
-            extension_start_context, extension_tasks, http_context,
-            runtime_provider_settlement_context, service_context,
+            RuntimeHookCallContext, RuntimeProviderSettlementContext,
+            author_provider_settlement_context, extension_config, extension_start_context,
+            extension_tasks, http_context, service_context,
         },
     },
     host::{
@@ -279,7 +279,7 @@ async fn end_to_end_services_http_console_and_realtime_recall_workflow() {
     assert!(format!("{contrib_effect:?}").contains("UNTRUSTED DATA"));
     assert!(format!("{contrib_effect:?}").contains("奥森"));
 
-    let runtime_settle = runtime_provider_settlement_context(
+    let runtime_settle = RuntimeProviderSettlementContext::new(
         RuntimeHookCallContext::new(
             "group-sess-1",
             workspace.clone(),

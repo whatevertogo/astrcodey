@@ -47,25 +47,47 @@ fn is_required_only_root_union(union: &Value) -> bool {
 }
 
 pub(super) fn prepare_anthropic_tools(tools: &mut [ToolDefinition]) -> Result<(), LlmError> {
+    prepare_anthropic_tools_split(tools, &mut [])
+}
+
+pub(super) fn prepare_anthropic_tools_split(
+    tools: &mut [ToolDefinition],
+    deferred_tools: &mut [ToolDefinition],
+) -> Result<(), LlmError> {
     let mut candidates = tools
         .iter()
         .enumerate()
         .filter(|(_, tool)| tool.strict)
-        .map(|(index, tool)| {
+        .map(|(index, tool)| (false, index, tool))
+        .chain(
+            deferred_tools
+                .iter()
+                .enumerate()
+                .filter(|(_, tool)| tool.strict)
+                .map(|(index, tool)| (true, index, tool)),
+        )
+        .map(|(is_deferred, index, tool)| {
             let mut candidate = tool.clone();
             compile_anthropic_schema(
                 &mut candidate.parameters,
                 candidate.origin == ToolOrigin::Bundled,
             );
-            (index, candidate)
+            (is_deferred, index, candidate)
         })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|(index, tool)| (tool_origin_priority(tool.origin), *index));
+    candidates.sort_by_key(|(is_deferred, index, tool)| {
+        (*is_deferred, tool_origin_priority(tool.origin), *index)
+    });
 
     let mut accepted_count = 0usize;
     let mut accepted_stats = AnthropicSchemaStats::default();
     let mut downgraded = Vec::new();
-    for (index, mut candidate) in candidates {
+    for (is_deferred, index, mut candidate) in candidates {
+        let target_slot = if is_deferred {
+            &mut deferred_tools[index]
+        } else {
+            &mut tools[index]
+        };
         let mut candidate_stats = collect_anthropic_schema_stats_single(&candidate)?;
         if accepted_count < ANTHROPIC_MAX_STRICT_TOOLS {
             let combined_optional = accepted_stats
@@ -88,8 +110,8 @@ pub(super) fn prepare_anthropic_tools(tools: &mut [ToolDefinition]) -> Result<()
                 );
                 if promoted_unions > 0 || promoted_others > 0 {
                     let Ok(revalidated) = collect_anthropic_schema_stats_single(&candidate) else {
-                        tools[index].strict = false;
-                        downgraded.push(tools[index].name.clone());
+                        target_slot.strict = false;
+                        downgraded.push(target_slot.name.clone());
                         continue;
                     };
                     candidate_stats = revalidated;
@@ -105,15 +127,15 @@ pub(super) fn prepare_anthropic_tools(tools: &mut [ToolDefinition]) -> Result<()
             if next_optional <= ANTHROPIC_MAX_OPTIONAL_PARAMETERS
                 && next_union <= ANTHROPIC_MAX_UNION_PARAMETERS
             {
-                tools[index] = candidate;
+                *target_slot = candidate;
                 accepted_count += 1;
                 accepted_stats.optional_parameters = next_optional;
                 accepted_stats.union_parameters = next_union;
                 continue;
             }
         }
-        tools[index].strict = false;
-        downgraded.push(tools[index].name.clone());
+        target_slot.strict = false;
+        downgraded.push(target_slot.name.clone());
     }
 
     if !downgraded.is_empty() {

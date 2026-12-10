@@ -3,14 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use astrcode_extension_sdk::{
-    config::resolve_secret_value,
+    config::{non_empty_trimmed, resolve_secret_value},
     extension::{
         ExtensionError, ExtensionHttpHandler, ExtensionHttpMethod, ExtensionHttpResponse,
         HttpContext,
     },
 };
 use parking_lot::Mutex as ParkingMutex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio_tungstenite::{
     connect_async,
@@ -68,27 +68,16 @@ enum TestChannelKind {
 #[serde(rename_all = "camelCase")]
 struct ChannelTestRequest {
     channel: TestChannelKind,
-    #[serde(default)]
     bot_token: Option<String>,
-    #[serde(default)]
     bot_token_env: Option<String>,
-    #[serde(default)]
     mode: Option<String>,
-    #[serde(default)]
     ws_url: Option<String>,
-    #[serde(default)]
     access_token: Option<String>,
-    #[serde(default)]
     access_token_env: Option<String>,
-    #[serde(default)]
     app_id: Option<String>,
-    #[serde(default)]
     app_id_env: Option<String>,
-    #[serde(default)]
     client_secret: Option<String>,
-    #[serde(default)]
     client_secret_env: Option<String>,
-    #[serde(default)]
     sandbox: Option<bool>,
 }
 
@@ -100,6 +89,17 @@ pub(crate) struct ChannelTestResponse {
     pub(crate) message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) details: Option<Value>,
+}
+
+impl ChannelTestResponse {
+    fn err(channel: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            channel,
+            message: message.into(),
+            details: None,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -213,19 +213,21 @@ async fn handle_test(
             ) else {
                 return json_response(
                     200,
-                    ChannelTestResponse {
-                        ok: false,
-                        channel: "telegram",
-                        message: "telegram botToken or botTokenEnv is missing or unset".to_owned(),
-                        details: None,
-                    },
+                    ChannelTestResponse::err(
+                        "telegram",
+                        "telegram botToken or botTokenEnv is missing or unset",
+                    ),
                 );
             };
             let api = HttpTelegramApi::new();
             test_telegram_connection(&api, &token, TEST_HTTP_TIMEOUT_SECS).await
         },
         TestChannelKind::Qq => {
-            let mode = match parse_qq_test_mode(req.mode.as_deref()) {
+            let mode = match parse_test_mode::<QqTransportMode>(
+                req.mode.as_deref(),
+                "qq",
+                "reverseWs or forwardWs",
+            ) {
                 Ok(override_mode) => override_mode.unwrap_or(rt.config.qq.mode),
                 Err(message) => {
                     return Ok(ExtensionHttpResponse::error(400, "invalid_input", message));
@@ -234,7 +236,11 @@ async fn handle_test(
             test_qq_connection(&req, rt, mode).await
         },
         TestChannelKind::QqOfficial => {
-            let mode = match parse_qq_official_test_mode(req.mode.as_deref()) {
+            let mode = match parse_test_mode::<QqOfficialTransportMode>(
+                req.mode.as_deref(),
+                "qqOfficial",
+                "webhook or websocket",
+            ) {
                 Ok(override_mode) => override_mode.unwrap_or(rt.config.qq_official.mode),
                 Err(message) => {
                     return Ok(ExtensionHttpResponse::error(400, "invalid_input", message));
@@ -249,12 +255,10 @@ async fn handle_test(
             ) else {
                 return json_response(
                     200,
-                    ChannelTestResponse {
-                        ok: false,
-                        channel: "qqOfficial",
-                        message: "qqOfficial appId or appIdEnv is missing or unset".to_owned(),
-                        details: None,
-                    },
+                    ChannelTestResponse::err(
+                        "qqOfficial",
+                        "qqOfficial appId or appIdEnv is missing or unset",
+                    ),
                 );
             };
             let Some(client_secret) = resolve_test_secret(
@@ -265,13 +269,10 @@ async fn handle_test(
             ) else {
                 return json_response(
                     200,
-                    ChannelTestResponse {
-                        ok: false,
-                        channel: "qqOfficial",
-                        message: "qqOfficial clientSecret or clientSecretEnv is missing or unset"
-                            .to_owned(),
-                        details: None,
-                    },
+                    ChannelTestResponse::err(
+                        "qqOfficial",
+                        "qqOfficial clientSecret or clientSecretEnv is missing or unset",
+                    ),
                 );
             };
             let api = HttpQqOfficialApi::new(
@@ -305,15 +306,13 @@ pub(crate) async fn test_telegram_connection(
                 details: Some(json!({ "botUsername": username })),
             }
         },
-        Err(error) => ChannelTestResponse {
-            ok: false,
-            channel: "telegram",
-            message: format!(
+        Err(error) => ChannelTestResponse::err(
+            "telegram",
+            format!(
                 "telegram getMe failed: {}",
                 sanitize_secret(&error.to_string(), token)
             ),
-            details: None,
-        },
+        ),
     }
 }
 
@@ -327,15 +326,13 @@ pub(crate) async fn test_qq_official_connection(
     let token = match api.access_token().await {
         Ok(token) => token,
         Err(error) => {
-            return ChannelTestResponse {
-                ok: false,
-                channel: "qqOfficial",
-                message: format!(
+            return ChannelTestResponse::err(
+                "qqOfficial",
+                format!(
                     "qqOfficial authentication failed: {}",
                     sanitize_secret(&error.to_string(), client_secret)
                 ),
-                details: None,
-            };
+            );
         },
     };
 
@@ -396,7 +393,7 @@ async fn test_qq_connection(
                         snapshot.qq.active_connections
                     ),
                 )
-            } else if snapshot.qq.state == ChannelHealthStateDto::Listening {
+            } else if snapshot.qq.metrics.state == ChannelHealthStateDto::Listening {
                 (
                     false,
                     format!(
@@ -414,34 +411,18 @@ async fn test_qq_connection(
                 details: Some(json!({
                     "mode": "reverseWs",
                     "endpoint": snapshot.qq.endpoint,
-                    "state": snapshot.qq.state,
+                    "state": snapshot.qq.metrics.state,
                     "activeConnections": snapshot.qq.active_connections,
                     "connectedSelfIds": snapshot.qq.connected_self_ids,
-                    "lastError": snapshot.qq.last_error,
+                    "lastError": snapshot.qq.metrics.last_error,
                 })),
             }
         },
         QqTransportMode::ForwardWs => {
-            let ws_url = req
-                .ws_url
-                .as_deref()
-                .and_then(trimmed_non_empty)
-                .map(str::to_owned)
-                .or_else(|| {
-                    rt.config
-                        .qq
-                        .ws_url
-                        .as_deref()
-                        .and_then(trimmed_non_empty)
-                        .map(str::to_owned)
-                });
+            let ws_url = non_empty_trimmed(req.ws_url.as_deref())
+                .or_else(|| non_empty_trimmed(rt.config.qq.ws_url.as_deref()));
             let Some(ws_url) = ws_url else {
-                return ChannelTestResponse {
-                    ok: false,
-                    channel: "qq",
-                    message: "qq wsUrl is required in forwardWs mode".to_owned(),
-                    details: None,
-                };
+                return ChannelTestResponse::err("qq", "qq wsUrl is required in forwardWs mode");
             };
             let access_token = resolve_test_secret(
                 req.access_token.as_deref(),
@@ -461,31 +442,19 @@ pub(crate) async fn test_qq_forward_ws(
     let parsed = match Url::parse(ws_url) {
         Ok(url) if matches!(url.scheme(), "ws" | "wss") && url.host_str().is_some() => url,
         Ok(_) => {
-            return ChannelTestResponse {
-                ok: false,
-                channel: "qq",
-                message: "qq wsUrl must use ws:// or wss:// and include a host".to_owned(),
-                details: None,
-            };
+            return ChannelTestResponse::err(
+                "qq",
+                "qq wsUrl must use ws:// or wss:// and include a host",
+            );
         },
         Err(error) => {
-            return ChannelTestResponse {
-                ok: false,
-                channel: "qq",
-                message: format!("invalid qq wsUrl: {error}"),
-                details: None,
-            };
+            return ChannelTestResponse::err("qq", format!("invalid qq wsUrl: {error}"));
         },
     };
     let uri: Uri = match parsed.as_str().parse() {
         Ok(uri) => uri,
         Err(error) => {
-            return ChannelTestResponse {
-                ok: false,
-                channel: "qq",
-                message: format!("invalid qq wsUrl: {error}"),
-                details: None,
-            };
+            return ChannelTestResponse::err("qq", format!("invalid qq wsUrl: {error}"));
         },
     };
 
@@ -543,46 +512,20 @@ fn resolve_test_secret(
     saved_inline: Option<&str>,
     saved_env: Option<&str>,
 ) -> Option<String> {
-    let effective_inline = match inline_override {
-        Some(raw) => trimmed_non_empty(raw),
-        None => saved_inline.and_then(trimmed_non_empty),
-    };
-    let effective_env = match env_override {
-        Some(raw) => trimmed_non_empty(raw),
-        None => saved_env.and_then(trimmed_non_empty),
-    };
-    resolve_secret_value(effective_inline, effective_env)
+    let effective_inline = non_empty_trimmed(inline_override.or(saved_inline));
+    let effective_env = non_empty_trimmed(env_override.or(saved_env));
+    resolve_secret_value(effective_inline.as_deref(), effective_env.as_deref())
 }
 
-fn trimmed_non_empty(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
-}
-
-fn parse_qq_test_mode(raw: Option<&str>) -> Result<Option<QqTransportMode>, String> {
-    let Some(raw) = raw.and_then(trimmed_non_empty) else {
-        return Ok(None);
-    };
-    match raw {
-        "reverseWs" => Ok(Some(QqTransportMode::ReverseWs)),
-        "forwardWs" => Ok(Some(QqTransportMode::ForwardWs)),
-        _ => Err(format!(
-            "unsupported qq mode `{raw}`; expected reverseWs or forwardWs"
-        )),
-    }
-}
-
-fn parse_qq_official_test_mode(
+fn parse_test_mode<T: DeserializeOwned>(
     raw: Option<&str>,
-) -> Result<Option<QqOfficialTransportMode>, String> {
-    let Some(raw) = raw.and_then(trimmed_non_empty) else {
+    channel: &str,
+    expected: &str,
+) -> Result<Option<T>, String> {
+    let Some(raw) = non_empty_trimmed(raw) else {
         return Ok(None);
     };
-    match raw {
-        "webhook" => Ok(Some(QqOfficialTransportMode::Webhook)),
-        "websocket" => Ok(Some(QqOfficialTransportMode::Websocket)),
-        _ => Err(format!(
-            "unsupported qqOfficial mode `{raw}`; expected webhook or websocket"
-        )),
-    }
+    serde_json::from_value(Value::String(raw.clone()))
+        .map(Some)
+        .map_err(|_| format!("unsupported {channel} mode `{raw}`; expected {expected}"))
 }

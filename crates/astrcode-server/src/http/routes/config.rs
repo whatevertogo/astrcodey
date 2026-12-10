@@ -284,17 +284,13 @@ fn apply_model_options_update(
 
     let next_max_tokens = if request.clear_max_tokens {
         None
-    } else if request.max_tokens.is_some() {
-        request.max_tokens
     } else {
-        model.max_tokens
+        request.max_tokens.or(model.max_tokens)
     };
     let next_context_limit = if request.clear_context_limit {
         None
-    } else if request.context_limit.is_some() {
-        request.context_limit
     } else {
-        model.context_limit
+        request.context_limit.or(model.context_limit)
     };
 
     let any_limit_or_flag_specified = request.max_tokens.is_some()
@@ -610,11 +606,13 @@ pub(in crate::http) async fn upsert_profile_route(
             capabilities,
         };
 
-        if let Some(idx) = existing_idx {
+        let profile_idx = if let Some(idx) = existing_idx {
             candidate.profiles[idx] = next_profile;
+            idx
         } else {
             candidate.profiles.push(next_profile);
-        }
+            candidate.profiles.len() - 1
+        };
 
         if let Some(orig) = original_name.as_deref()
             && orig != name
@@ -625,19 +623,10 @@ pub(in crate::http) async fn upsert_profile_route(
 
         // 若当前被编辑的 profile 是正在使用的全局默认模型来源，确保引用仍然有效。
         if candidate.active_profile == name {
-            let active_still_exists = candidate
-                .profiles
-                .iter()
-                .find(|p| p.name == name)
-                .is_some_and(|p| p.models.iter().any(|m| m.id == candidate.active_model));
+            let saved_models = &candidate.profiles[profile_idx].models;
+            let active_still_exists = saved_models.iter().any(|m| m.id == candidate.active_model);
             if !active_still_exists {
-                if let Some(first_model) = candidate
-                    .profiles
-                    .iter()
-                    .find(|p| p.name == name)
-                    .and_then(|p| p.models.first())
-                    .map(|m| m.id.clone())
-                {
+                if let Some(first_model) = saved_models.first().map(|m| m.id.clone()) {
                     candidate.active_model = first_model;
                 } else if let Some((fallback_p, fallback_m)) =
                     first_profile_model(&candidate.profiles)
@@ -652,11 +641,10 @@ pub(in crate::http) async fn upsert_profile_route(
         }
 
         if let Some(target_model) = activate_model_id {
-            let has_target = candidate
-                .profiles
+            let has_target = candidate.profiles[profile_idx]
+                .models
                 .iter()
-                .find(|p| p.name == name)
-                .is_some_and(|p| p.models.iter().any(|m| m.id == target_model));
+                .any(|m| m.id == target_model);
             if !has_target {
                 return Ok((
                     name,

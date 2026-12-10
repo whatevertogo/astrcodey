@@ -255,7 +255,6 @@ name = "astrcode-cli"
 version = "0.4.1"
 dependencies = [
  "arboard",
- "astrcode-context",
  "astrcode-core",
  "astrcode-infra",
  "astrcode-runtime",
@@ -266,11 +265,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "image",
- "jiff",
- "libc",
- "parking_lot",
  "ratatui",
- "ratatui-crossterm",
  "serde_json",
  "thiserror 2.0.19",
  "tokio",
@@ -433,7 +428,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -644,9 +638,7 @@ name = "astrcode-server"
 version = "0.4.1"
 dependencies = [
  "agent-client-protocol",
- "astrcode-builtin-extensions",
  "astrcode-bundled-extensions",
- "astrcode-context",
  "astrcode-core",
  "astrcode-extension-sdk",
  "astrcode-extensions",

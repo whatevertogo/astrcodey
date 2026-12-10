@@ -217,7 +217,7 @@ mod tests {
         config::{
             EffectiveConfig, ExtensionSettings, LlmSettings, ProviderAuthScheme, ProviderWireFormat,
         },
-        llm::{LlmError, LlmEvent, LlmProvider, ModelLimits},
+        llm::LlmProvider,
     };
     use astrcode_extensions::runner::ExtensionRunner;
     use astrcode_session::SessionCreateParams;
@@ -226,27 +226,8 @@ mod tests {
 
     use super::*;
 
-    struct NeverLlm;
-
-    #[async_trait::async_trait]
-    impl LlmProvider for NeverLlm {
-        async fn generate_request(
-            &self,
-            _request: astrcode_core::llm::LlmRequest,
-        ) -> Result<tokio::sync::mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-            std::future::pending().await
-        }
-
-        fn model_limits(&self) -> ModelLimits {
-            ModelLimits {
-                max_input_tokens: 1024,
-                max_output_tokens: 1024,
-            }
-        }
-    }
-
     fn test_runtime_services() -> Arc<astrcode_session::SessionRuntimeServices> {
-        let llm: Arc<dyn LlmProvider> = Arc::new(NeverLlm);
+        let llm: Arc<dyn LlmProvider> = Arc::new(astrcode_core::llm::testing::PendingLlm);
         let extension_runner = Arc::new(ExtensionRunner::new(std::time::Duration::from_secs(1)));
         let effective = EffectiveConfig {
             llm: LlmSettings {

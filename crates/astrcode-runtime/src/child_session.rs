@@ -408,6 +408,8 @@ impl ChildSessionCoordinator {
     }
 
     pub(crate) async fn drain_completion_guards_for_shutdown(&self, scheduler: &TurnScheduler) {
+        const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         loop {
             let parent_ids: Vec<_> = {
                 let by_parent = self.by_parent.lock();
@@ -418,6 +420,10 @@ impl ChildSessionCoordinator {
             };
             for parent_id in parent_ids {
                 self.drain_completed(scheduler, &parent_id).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::error!("timed out draining child completion guards during shutdown");
+                return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

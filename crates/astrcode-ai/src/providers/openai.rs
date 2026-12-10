@@ -191,16 +191,13 @@ mod tests {
         thinking: ThinkingConfig,
         thinking_capability: Option<astrcode_core::llm::thinking::ThinkingCapability>,
     ) -> StandardProvider {
-        use astrcode_core::llm::{OpenAiProviderExtras, ProviderExtras};
         let config = LlmClientConfig {
             base_url: "https://api.test/v1".into(),
             api_key: "sk-test".into(),
-            extras: ProviderExtras::OpenAi(OpenAiProviderExtras {
-                supports_prompt_cache_key: supports_cache_key,
-                supports_stream_usage: true,
-                prompt_cache_retention: supports_cache_key
-                    .then_some(PromptCacheRetention::TwentyFourHours),
-            }),
+            supports_prompt_cache_key: supports_cache_key,
+            supports_stream_usage: true,
+            prompt_cache_retention: supports_cache_key
+                .then_some(PromptCacheRetention::TwentyFourHours),
             thinking_configured: thinking_capability.is_some(),
             thinking,
             thinking_capability,

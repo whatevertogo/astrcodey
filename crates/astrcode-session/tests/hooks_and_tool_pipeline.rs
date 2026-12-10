@@ -570,6 +570,190 @@ async fn parallel_panic_isolation_large_dedup_artifact_and_sequential_no_dedup()
     );
 }
 
+#[tokio::test]
+async fn sequential_panic_isolation_intervening_mutation_cache_break_and_rejected_primary_dedup() {
+    struct BlockOnceHook;
+
+    #[async_trait::async_trait]
+    impl TurnHooks for BlockOnceHook {
+        async fn emit_pre_tool_use(
+            &self,
+            ctx: astrcode_core::hooks::RuntimePreToolUseContext,
+        ) -> Result<astrcode_core::hooks::PreToolUseAdmission, RuntimePortError> {
+            if ctx.tool_name() == "blocked_parallel" {
+                return Ok(astrcode_core::hooks::PreToolUseAdmission::Block {
+                    reason: "policy-denied".into(),
+                });
+            }
+            Ok(astrcode_core::hooks::PreToolUseAdmission::Allow)
+        }
+    }
+
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let seq_calls = Arc::new(AtomicUsize::new(0));
+    let panic_seq_calls = Arc::new(AtomicUsize::new(0));
+
+    let read_tool: Arc<dyn Tool> = Arc::new(PlannedEchoTool {
+        name: "read_parallel",
+        mode: ExecutionMode::Parallel,
+        plan_resources: Vec::new(),
+        calls: Arc::clone(&read_calls),
+        payload: "fresh-read".into(),
+        panic_message: None,
+        gate: None,
+    });
+    let blocked_tool: Arc<dyn Tool> = Arc::new(PlannedEchoTool {
+        name: "blocked_parallel",
+        mode: ExecutionMode::Parallel,
+        plan_resources: Vec::new(),
+        calls: Arc::new(AtomicUsize::new(0)),
+        payload: "never".into(),
+        panic_message: None,
+        gate: None,
+    });
+    let write_tool: Arc<dyn Tool> = Arc::new(PlannedEchoTool {
+        name: "write_seq",
+        mode: ExecutionMode::Sequential,
+        plan_resources: Vec::new(),
+        calls: Arc::clone(&seq_calls),
+        payload: "written".into(),
+        panic_message: None,
+        gate: None,
+    });
+    let panic_seq_tool: Arc<dyn Tool> = Arc::new(PlannedEchoTool {
+        name: "panic_seq",
+        mode: ExecutionMode::Sequential,
+        plan_resources: Vec::new(),
+        calls: Arc::clone(&panic_seq_calls),
+        payload: String::new(),
+        panic_message: Some("boom in sequential worker"),
+        gate: None,
+    });
+
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        vec![
+            // Primary downgraded to Sequential by PreToolUse Block + same-step duplicate.
+            LlmEvent::ToolCallStart {
+                call_id: "b1".into(),
+                name: "blocked_parallel".into(),
+                arguments: r#"{"k":1}"#.into(),
+            },
+            LlmEvent::ToolCallStart {
+                call_id: "b2".into(),
+                name: "blocked_parallel".into(),
+                arguments: r#"{"k":1}"#.into(),
+            },
+            // Read -> Write -> Read must NOT reuse stale pre-write read.
+            LlmEvent::ToolCallStart {
+                call_id: "r1".into(),
+                name: "read_parallel".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            LlmEvent::ToolCallStart {
+                call_id: "w1".into(),
+                name: "write_seq".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            LlmEvent::ToolCallStart {
+                call_id: "r2".into(),
+                name: "read_parallel".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            // Sequential tool panic must settle as Failed without unwinding the turn.
+            LlmEvent::ToolCallStart {
+                call_id: "ps1".into(),
+                name: "panic_seq".into(),
+                arguments: "{}".into(),
+            },
+            LlmEvent::Done {
+                finish_reason: "tool_calls".into(),
+            },
+        ],
+        vec![
+            LlmEvent::ContentDelta {
+                delta: "done".into(),
+            },
+            LlmEvent::Done {
+                finish_reason: "stop".into(),
+            },
+        ],
+    ]));
+
+    let harness = TestSessionBuilder::new(llm)
+        .context(ContextSettings {
+            auto_compact_enabled: false,
+            ..Default::default()
+        })
+        .tool_catalog(Arc::new(StaticCatalog(vec![
+            read_tool,
+            blocked_tool,
+            write_tool,
+            panic_seq_tool,
+        ])))
+        .turn_hooks(Arc::new(BlockOnceHook))
+        .build()
+        .await;
+
+    let result = harness
+        .submit("run edge cases".into(), new_turn_id(), None)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .expect("turn must not unwind on sequential tool panic");
+    assert!(result.output.is_ok(), "{:?}", result.output);
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        2,
+        "intervening sequential write must break same-step read dedup cache"
+    );
+    assert_eq!(seq_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(panic_seq_calls.load(Ordering::SeqCst), 1);
+
+    let events = harness.store.replay_events(harness.id()).await.unwrap();
+    let provider_ids: std::collections::HashMap<String, String> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DurableEventPayload::ToolCallRequested {
+                call_id,
+                provider_call_id,
+                ..
+            } => Some((call_id.to_string(), provider_call_id.clone())),
+            _ => None,
+        })
+        .collect();
+    let settled: std::collections::HashMap<String, (ToolCallOutcome, ToolResult)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DurableEventPayload::ToolCallSettled {
+                call_id,
+                outcome,
+                result,
+            } => provider_ids
+                .get(call_id.as_str())
+                .map(|provider_id| (provider_id.clone(), (*outcome, result.clone()))),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(settled["b1"].0, ToolCallOutcome::Failed);
+    assert_eq!(settled["b2"].0, ToolCallOutcome::Failed);
+    assert!(
+        settled["b2"].1.content.contains("policy-denied"),
+        "duplicate of rejected primary must receive primary's rejection, got {:?}",
+        settled["b2"].1.content
+    );
+    assert_eq!(settled["ps1"].0, ToolCallOutcome::Failed);
+    assert!(
+        settled["ps1"]
+            .1
+            .content
+            .contains("boom in sequential worker"),
+        "sequential panic must settle with panic message, got {:?}",
+        settled["ps1"].1.content
+    );
+}
+
 // ── Test 3: Hook ordering, abort cleanup token, ProviderRetry & SubagentSpawned ──
 
 type RecordedStepEvent = (

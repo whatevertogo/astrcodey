@@ -299,11 +299,6 @@ pub fn read_json_state<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::
     }
 }
 
-/// Atomically write a state file as pretty JSON (uses [`write_file_atomic`] internally).
-pub fn write_json_state<T: serde::Serialize>(path: &Path, state: &T) -> std::io::Result<()> {
-    with_state_file_lock(path, || write_json_state_unlocked(path, state))
-}
-
 /// Atomically read, update, and replace one JSON state file under its sibling lock file.
 fn update_json_state<T, R>(
     path: &Path,
@@ -332,7 +327,7 @@ where
         .map_err(|err| io::Error::other(format!("state task failed: {err}")))?
 }
 
-/// Non-blocking async counterpart to [`write_json_state`].
+/// Non-blocking async atomic JSON state write under its sibling lock file.
 pub async fn write_json_state_async<T>(path: impl Into<PathBuf>, value: &T) -> io::Result<()>
 where
     T: Serialize + Sync,

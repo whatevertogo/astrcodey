@@ -12,7 +12,7 @@ use astrcode_extension_sdk::{
         Extension, ExtensionCall, ExtensionCapability, ExtensionError, HookMode, HookResult,
         LifecycleContext, LifecycleEvent, LifecycleHandler, Registrar, ToolContext, ToolHandler,
         ToolPlanContext,
-        internal::{RuntimeHookCallContext, runtime_lifecycle_context},
+        internal::{HookInput, LifecyclePayload, RuntimeHookCallContext},
     },
     tool::{ToolDefinition, ToolOrigin, ToolPlan, ToolResult},
 };
@@ -211,7 +211,10 @@ async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
         .into_iter()
         .find(|tool| tool.definition().name == "turnModelBindingProbe")
         .unwrap();
-    let old_hook = runtime_lifecycle_context(runtime_hook_call(Arc::clone(&old_provider)), None, 0);
+    let old_hook = HookInput::new(
+        runtime_hook_call(Arc::clone(&old_provider)),
+        LifecyclePayload::new(None),
+    );
     let old_tool = tool_context(Arc::clone(&old_provider));
 
     live_provider.publish(Arc::clone(&new_provider));
@@ -232,7 +235,10 @@ async fn hooks_and_tools_keep_their_turn_models_after_live_publication() {
         .await
         .emit_lifecycle(
             LifecycleEvent::TurnStart,
-            runtime_lifecycle_context(runtime_hook_call(Arc::clone(&new_provider)), None, 0),
+            HookInput::new(
+                runtime_hook_call(Arc::clone(&new_provider)),
+                LifecyclePayload::new(None),
+            ),
         )
         .await
         .unwrap();

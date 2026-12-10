@@ -48,22 +48,36 @@ impl SidecarState {
         }
     }
 
-    pub fn shutdown_blocking(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let port = guard.port;
-        let pid = guard.pid.take();
-        let child = guard.child.take();
-        guard.port = 0;
-        drop(guard);
+    /// Takes `(port, pid, child)` and resets state when `expected_pid` is `None` or matches
+    /// `inner.pid`. Always drops the lock before callers terminate the process.
+    fn take_if_matching(
+        &self,
+        expected_pid: Option<u32>,
+    ) -> (i32, Option<u32>, Option<CommandChild>) {
+        let mut inner = lock_inner(self);
+        if let Some(expected) = expected_pid
+            && inner.pid != Some(expected)
+        {
+            return (0, None, None);
+        }
+        let port = std::mem::replace(&mut inner.port, 0);
+        (port, inner.pid.take(), inner.child.take())
+    }
 
+    pub fn shutdown_blocking(&self) {
+        let (port, pid, child) = self.take_if_matching(None);
         if port > 0 {
             post_shutdown_blocking(port as u16);
         }
-        if let Some(child) = child {
-            let _ = child.kill();
-        }
-        kill_process_tree(pid);
+        terminate_sidecar(child, pid);
     }
+}
+
+fn terminate_sidecar(child: Option<CommandChild>, pid: Option<u32>) {
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
+    kill_process_tree(pid);
 }
 
 fn lock_inner(state: &SidecarState) -> std::sync::MutexGuard<'_, Inner> {
@@ -127,15 +141,8 @@ pub async fn start_server(
             port: existing_port,
         });
     }
-    let (stale_child, stale_pid) = {
-        let mut inner = lock_inner(&state);
-        inner.port = 0;
-        (inner.child.take(), inner.pid.take())
-    };
-    if let Some(child) = stale_child {
-        let _ = child.kill();
-    }
-    kill_process_tree(stale_pid);
+    let (_, stale_pid, stale_child) = state.take_if_matching(None);
+    terminate_sidecar(stale_child, stale_pid);
 
     let port = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .and_then(|listener| listener.local_addr())
@@ -169,24 +176,17 @@ pub async fn start_server(
                 CommandEvent::Stderr(line) => {
                     tracing::info!("[sidecar stderr] {}", String::from_utf8_lossy(&line));
                 },
-                CommandEvent::Terminated(status) => {
-                    tracing::warn!("[sidecar] exited with status: {status:?}");
-                    let mut inner = lock_inner(&sidecar_state);
-                    if inner.pid == Some(expected_pid) {
-                        inner.port = 0;
-                        inner.pid = None;
-                        inner.child.take();
+                CommandEvent::Terminated(_) | CommandEvent::Error(_) => {
+                    match event {
+                        CommandEvent::Terminated(status) => {
+                            tracing::warn!("[sidecar] exited with status: {status:?}");
+                        },
+                        CommandEvent::Error(err) => {
+                            tracing::error!("[sidecar error] {err}");
+                        },
+                        _ => {},
                     }
-                    break;
-                },
-                CommandEvent::Error(err) => {
-                    tracing::error!("[sidecar error] {err}");
-                    let mut inner = lock_inner(&sidecar_state);
-                    if inner.pid == Some(expected_pid) {
-                        inner.port = 0;
-                        inner.pid = None;
-                        inner.child.take();
-                    }
+                    let _ = sidecar_state.take_if_matching(Some(expected_pid));
                     break;
                 },
                 _ => {},
@@ -209,20 +209,8 @@ pub async fn start_server(
         }
     }
 
-    {
-        let mut inner = lock_inner(&state);
-        let child = (inner.pid == Some(expected_pid))
-            .then(|| inner.child.take())
-            .flatten();
-        if inner.pid == Some(expected_pid) {
-            inner.pid = None;
-            inner.port = 0;
-        }
-        if let Some(child) = child {
-            let _ = child.kill();
-        }
-    }
-    kill_process_tree(Some(expected_pid));
+    let (_, pid, child) = state.take_if_matching(Some(expected_pid));
+    terminate_sidecar(child, pid.or(Some(expected_pid)));
 
     Err("Server did not become ready within 10s".to_string())
 }
@@ -255,21 +243,10 @@ pub async fn stop_server(state: State<'_, Arc<SidecarState>>) -> Result<(), Stri
     }
 
     // Force kill if the targeted instance is still running
-    let (child, pid) = {
-        let mut inner = lock_inner(&state);
-        if inner.pid == target_pid {
-            let child = inner.child.take();
-            let pid = inner.pid.take();
-            inner.port = 0;
-            (child, pid)
-        } else {
-            (None, None)
-        }
-    };
-    if let Some(child) = child {
-        let _ = child.kill();
+    if let Some(expected_pid) = target_pid {
+        let (_, pid, child) = state.take_if_matching(Some(expected_pid));
+        terminate_sidecar(child, pid);
     }
-    kill_process_tree(pid);
     Ok(())
 }
 

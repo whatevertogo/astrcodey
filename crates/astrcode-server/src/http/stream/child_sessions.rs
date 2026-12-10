@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use astrcode_core::{
     event::{DurableEventPayload, Event, Phase},
@@ -9,23 +9,16 @@ use astrcode_runtime::runtime_event_bus::{AgentSessionProgressView, agent_sessio
 
 use crate::protocol_mapping::agent_session_progress_to_dto;
 
-/// Tracks the initial child session shown by the parent and its current compacted leaf.
+/// Tracks active child sessions for the parent conversation and deduplicates progress deltas.
 pub(super) struct ChildSessionTracker {
-    initial_by_leaf: HashMap<SessionId, SessionId>,
+    active_children: HashSet<SessionId>,
     last_progress: HashMap<SessionId, AgentSessionProgressView>,
 }
 
 impl ChildSessionTracker {
-    pub(super) fn new(
-        leaf_by_initial: HashMap<SessionId, SessionId>,
-        last_phase: HashMap<SessionId, Phase>,
-    ) -> Self {
-        let initial_by_leaf = leaf_by_initial
-            .iter()
-            .map(|(initial, leaf)| (leaf.clone(), initial.clone()))
-            .collect();
+    pub(super) fn new(children: &[SessionId], last_phase: HashMap<SessionId, Phase>) -> Self {
         Self {
-            initial_by_leaf,
+            active_children: children.iter().cloned().collect(),
             last_progress: last_phase
                 .into_iter()
                 .map(|(session_id, phase)| {
@@ -49,8 +42,7 @@ impl ChildSessionTracker {
             DurableEventPayload::AgentSessionSpawned {
                 child_session_id, ..
             } => {
-                self.initial_by_leaf
-                    .insert(child_session_id.clone(), child_session_id.clone());
+                self.active_children.insert(child_session_id.clone());
                 self.last_progress.insert(
                     child_session_id.clone(),
                     AgentSessionProgressView {
@@ -63,8 +55,7 @@ impl ChildSessionTracker {
                 child_session_id, ..
             }
             | DurableEventPayload::AgentSessionRecycled { child_session_id } => {
-                self.initial_by_leaf
-                    .retain(|_, initial| initial != child_session_id);
+                self.active_children.remove(child_session_id);
                 self.last_progress.remove(child_session_id);
             },
             _ => {},
@@ -72,20 +63,22 @@ impl ChildSessionTracker {
     }
 
     pub(super) fn is_tracked_event(&self, event: &Event) -> bool {
-        self.initial_by_leaf.contains_key(&event.session_id)
+        self.active_children.contains(&event.session_id)
     }
 
     pub(super) fn project_event(&mut self, event: &Event) -> Option<ConversationDeltaDto> {
-        let initial_child_id = self.initial_by_leaf.get(&event.session_id)?.clone();
+        if !self.active_children.contains(&event.session_id) {
+            return None;
+        }
         let progress = agent_session_progress(&event.payload)?;
-        if self.last_progress.get(&initial_child_id) == Some(&progress) {
+        if self.last_progress.get(&event.session_id) == Some(&progress) {
             return None;
         }
         self.last_progress
-            .insert(initial_child_id.clone(), progress.clone());
+            .insert(event.session_id.clone(), progress.clone());
 
         Some(ConversationDeltaDto::AgentSessionUpdated {
-            agent_session: agent_session_progress_to_dto(&initial_child_id, progress),
+            agent_session: agent_session_progress_to_dto(&event.session_id, progress),
         })
     }
 }
@@ -108,7 +101,7 @@ mod tests {
     fn tracks_phase_and_deduplicates_progress() {
         let initial = SessionId::from("child-initial");
         let mut tracker = ChildSessionTracker::new(
-            HashMap::from([(initial.clone(), initial.clone())]),
+            std::slice::from_ref(&initial),
             HashMap::from([(initial.clone(), Phase::Thinking)]),
         );
 

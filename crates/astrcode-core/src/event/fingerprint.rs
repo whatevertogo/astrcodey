@@ -96,20 +96,7 @@ impl Serialize for CanonicalJson<'_> {
     }
 }
 
-/// 稳定的十六进制段哈希：对每段逐字节做 FNV-1a（64 位），段间插入 `0xff` 分隔。
-///
-/// 手写 FNV-1a 而非 `DefaultHasher`：哈希结果进入持久化指纹与 prompt cache key
-/// 等跨边界契约，必须跨进程、跨构建稳定；`DefaultHasher` 不保证跨版本稳定。
-pub fn stable_hash_hex(parts: &[&str]) -> String {
-    let mut hasher = Fnv1a64::new();
-    for part in parts {
-        hasher.update_str(part);
-        hasher.finish_segment();
-    }
-    hasher.finish_hex()
-}
-
-/// 初始提示词的持久化指纹；与 `stable_hash_hex` 不同，不追加段分隔符。
+/// 初始提示词的持久化指纹（FNV-1a 64 位，不追加段分隔符）。
 pub fn system_prompt_fingerprint(system_prompt: &str) -> String {
     let mut hasher = Fnv1a64::new();
     hasher.update_str(system_prompt);
@@ -234,10 +221,6 @@ mod tests {
             ("你好\nworld", "7858d9cc2cce0321"),
         ] {
             assert_eq!(system_prompt_fingerprint(prompt), expected);
-            assert_ne!(
-                system_prompt_fingerprint(prompt),
-                stable_hash_hex(&[prompt])
-            );
         }
     }
 

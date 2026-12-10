@@ -27,16 +27,16 @@ pub struct Config {
     #[serde(default = "super::defaults::default_version")]
     pub version: String,
     /// 当前激活的配置文件名称。
-    #[serde(default = "super::defaults::default_active_profile")]
+    #[serde(default)]
     pub active_profile: String,
     /// 当前激活的模型标识。
-    #[serde(default = "super::defaults::default_active_model")]
+    #[serde(default)]
     pub active_model: String,
     /// 运行时配置段（超时、重试等）。
     #[serde(default)]
     pub runtime: RuntimeSection,
     /// 可用的 LLM 配置文件列表。
-    #[serde(default = "super::defaults::default_profiles")]
+    #[serde(default)]
     pub profiles: Vec<Profile>,
     /// 扩展专有配置。key 为扩展 id（如 `"astrcode-coding"`），value 为任意 JSON。
     ///
@@ -58,10 +58,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: super::defaults::default_version(),
-            active_profile: super::defaults::default_active_profile(),
-            active_model: super::defaults::default_active_model(),
+            active_profile: String::new(),
+            active_model: String::new(),
             runtime: RuntimeSection::default(),
-            profiles: super::defaults::default_profiles(),
+            profiles: Vec::new(),
             extensions: None,
             permissions: None,
         }
@@ -258,6 +258,14 @@ pub struct SessionModelOverride {
     pub model_id: String,
 }
 
+/// 解析 `"profile/model"` 形式的显式模型选择器，拒绝空 profile 或空 model。
+pub fn parse_profile_model_spec(raw: &str) -> Option<(&str, &str)> {
+    let (profile, model) = raw.split_once('/')?;
+    let profile = profile.trim();
+    let model = model.trim();
+    (!profile.is_empty() && !model.is_empty()).then_some((profile, model))
+}
+
 /// 更新会话模型绑定时的目标语义。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionModelTarget {
@@ -267,6 +275,44 @@ pub enum SessionModelTarget {
     Explicit(SessionModelOverride),
     /// 按偏好字符串解析（支持 `"profile/model"` 或无歧义的 `"model_id"`）。
     Preference(String),
+}
+
+impl SessionModelTarget {
+    /// 从结构化请求字段构造会话模型目标（统一 HTTP / Host RPC 校验语义）。
+    pub fn from_fields(
+        inherit_default: bool,
+        profile_name: Option<&str>,
+        model_id: Option<&str>,
+        model_preference: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        fn trim_non_empty(v: Option<&str>) -> Option<&str> {
+            v.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let profile = trim_non_empty(profile_name);
+        let model = trim_non_empty(model_id);
+        let preference = trim_non_empty(model_preference);
+
+        if inherit_default {
+            if profile.is_some() || model.is_some() || preference.is_some() {
+                return Err(
+                    "inheritDefault cannot be combined with explicit model selection fields",
+                );
+            }
+            return Ok(Self::InheritDefault);
+        }
+
+        match (profile, model, preference) {
+            (Some(profile_name), Some(model_id), None) => {
+                Ok(Self::Explicit(SessionModelOverride {
+                    profile_name: profile_name.to_owned(),
+                    model_id: model_id.to_owned(),
+                }))
+            },
+            (None, None, Some(pref)) => Ok(Self::Preference(pref.to_owned())),
+            (None, Some(model_id), None) => Ok(Self::Preference(model_id.to_owned())),
+            _ => Err("specify profileName + modelId, modelId, or inheritDefault = true"),
+        }
+    }
 }
 
 /// 模型选择信息，描述当前选择的完整模型上下文。

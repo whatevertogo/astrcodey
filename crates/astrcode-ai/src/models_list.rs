@@ -84,7 +84,7 @@ pub async fn fetch_remote_models(
         req = req.header(key.as_str(), value.as_str());
     }
 
-    let response = req
+    let mut response = req
         .send()
         .await
         .map_err(|error| transport_error("fetch models", &endpoint, error))?;
@@ -97,14 +97,31 @@ pub async fn fetch_remote_models(
         return Err(classify_error(status.as_u16(), retry_after_ms, truncated));
     }
 
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| transport_error("read models response", &endpoint, error))?;
-    if body.len() > MAX_MODELS_LIST_BYTES {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_MODELS_LIST_BYTES as u64)
+    {
         return Err(LlmError::stream_parse(format!(
             "models response exceeds {MAX_MODELS_LIST_BYTES} bytes"
         )));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(MAX_MODELS_LIST_BYTES))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| transport_error("read models response", &endpoint, error))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_MODELS_LIST_BYTES {
+            return Err(LlmError::stream_parse(format!(
+                "models response exceeds {MAX_MODELS_LIST_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
     }
 
     let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
@@ -284,12 +301,7 @@ fn extract_max_output_tokens(obj: &serde_json::Map<String, serde_json::Value>) -
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use astrcode_core::{
-        config::ProviderAuthScheme,
-        llm::{ProviderExtras, thinking::ThinkingConfig},
-    };
+    use astrcode_core::config::ProviderAuthScheme;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -306,12 +318,7 @@ mod tests {
             read_timeout_secs: 5,
             max_retries: 0,
             retry_base_delay_ms: 0,
-            supports_strict_tool_use: false,
-            extras: ProviderExtras::None,
-            extra_headers: HashMap::new(),
-            thinking: ThinkingConfig::default(),
-            thinking_capability: None,
-            thinking_configured: false,
+            ..LlmClientConfig::default()
         }
     }
 
@@ -511,6 +518,31 @@ mod tests {
             Some("Claude Sonnet 4.6")
         );
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_models_rejects_oversized_response_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let declared_len = MAX_MODELS_LIST_BYTES + 1;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                 {declared_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = test_client_config(format!("http://{addr}/v1"), ProviderAuthScheme::Bearer);
+        let err = fetch_remote_models(ProviderWireFormat::OpenAiChatCompletions, &cfg)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("models response exceeds"));
         server.await.unwrap();
     }
 }

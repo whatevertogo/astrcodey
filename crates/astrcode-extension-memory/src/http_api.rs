@@ -89,10 +89,7 @@ impl ExtensionHttpHandler for MemoryHttpHandler {
 
 impl MemoryHttpHandler {
     async fn handle_overview(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let db = self.engine.db()?;
-        let stats = tokio::task::spawn_blocking(move || db.overview_stats().map_err(db_err))
-            .await
-            .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let stats = self.engine.with_db(|db| db.overview_stats()).await?;
         let (embed_status, indexed, total) = self.engine.embedding_status()?;
         let backfill_running = self
             .engine
@@ -146,10 +143,7 @@ impl MemoryHttpHandler {
     }
 
     async fn handle_list_namespaces(&self) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let db = self.engine.db()?;
-        let namespaces = tokio::task::spawn_blocking(move || db.list_namespaces().map_err(db_err))
-            .await
-            .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let namespaces = self.engine.with_db(|db| db.list_namespaces()).await?;
         ok_json(json!({ "namespaces": namespaces }))
     }
 
@@ -171,18 +165,17 @@ impl MemoryHttpHandler {
         if let Err(msg) = validate_namespace(&req.namespace) {
             return bad_request(msg);
         }
-        let db = self.engine.db()?;
-        let (info, created) = tokio::task::spawn_blocking(move || {
-            db.ensure_namespace(
-                &req.namespace,
-                crate::config::EXTENSION_ID,
-                req.display_name.as_deref(),
-                None,
-            )
-            .map_err(db_err)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let (info, created) = self
+            .engine
+            .with_db(move |db| {
+                db.ensure_namespace(
+                    &req.namespace,
+                    crate::config::EXTENSION_ID,
+                    req.display_name.as_deref(),
+                    None,
+                )
+            })
+            .await?;
         ok_json(json!({ "namespace": info, "created": created }))
     }
 
@@ -190,10 +183,7 @@ impl MemoryHttpHandler {
         &self,
         query: &HashMap<String, String>,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let ns = query
-            .get("namespace")
-            .cloned()
-            .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
+        let ns = query_namespace(query);
         let kind = query.get("kind").and_then(|s| MemoryKind::parse(s));
         let status = query.get("status").and_then(|s| MemoryStatus::parse(s));
         let include_invalid = query
@@ -205,13 +195,10 @@ impl MemoryHttpHandler {
             .unwrap_or(100)
             .clamp(1, 500);
 
-        let db = self.engine.db()?;
-        let records = tokio::task::spawn_blocking(move || {
-            db.list_memories(&ns, kind, status, include_invalid, limit)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let records = self
+            .engine
+            .with_db(move |db| db.list_memories(&ns, kind, status, include_invalid, limit))
+            .await?;
         ok_json(json!({ "records": records }))
     }
 
@@ -236,40 +223,37 @@ impl MemoryHttpHandler {
             #[serde(default)]
             entities: Vec<String>,
         }
-        fn default_owner() -> String {
-            OWNER_NAMESPACE.to_owned()
-        }
         let req: Req = match serde_json::from_value(body) {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let eng = Arc::clone(&self.engine);
-        let outcome = tokio::task::spawn_blocking(move || {
-            eng.upsert_memory(UpsertMemoryInput {
-                namespace: req.namespace,
-                kind: req.kind.unwrap_or(MemoryKind::Semantic),
-                domain: req
-                    .domain
-                    .as_deref()
-                    .map(MemoryDomain::parse_or_legacy)
-                    .unwrap_or(MemoryDomain::General),
-                subject_id: OWNER_NAMESPACE.to_owned(),
-                actor_id: None,
-                memory_key: req.memory_key,
-                content: req.content,
-                importance: req.importance.unwrap_or(7),
-                confidence: 1.0,
-                source: MemorySource::Manual,
-                soft_inferred: false,
-                occurred_at: None,
-                raw_ref: None,
-                replaces: None,
-                entities: req.entities,
-                triples: Vec::new(),
+        let outcome = self
+            .engine
+            .run_blocking(move |eng| {
+                eng.upsert_memory(UpsertMemoryInput {
+                    namespace: req.namespace,
+                    kind: req.kind.unwrap_or(MemoryKind::Semantic),
+                    domain: req
+                        .domain
+                        .as_deref()
+                        .map(MemoryDomain::parse_or_legacy)
+                        .unwrap_or(MemoryDomain::General),
+                    subject_id: OWNER_NAMESPACE.to_owned(),
+                    actor_id: None,
+                    memory_key: req.memory_key,
+                    content: req.content,
+                    importance: req.importance.unwrap_or(7),
+                    confidence: 1.0,
+                    source: MemorySource::Manual,
+                    soft_inferred: false,
+                    occurred_at: None,
+                    raw_ref: None,
+                    replaces: None,
+                    entities: req.entities,
+                    triples: Vec::new(),
+                })
             })
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+            .await?;
         self.workers.request_vector_backfill();
         ok_json(serde_json::to_value(outcome).unwrap_or_default())
     }
@@ -293,24 +277,19 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let eng = Arc::clone(&self.engine);
-        let updated = tokio::task::spawn_blocking(move || {
-            let domain = req.domain.as_deref().map(MemoryDomain::parse_or_legacy);
-            let rec = db
-                .update_memory_content(
+        let updated = self
+            .engine
+            .run_blocking(move |eng| {
+                let domain = req.domain.as_deref().map(MemoryDomain::parse_or_legacy);
+                eng.update_memory_content(
                     &req.namespace,
                     &req.id,
                     &req.content,
                     domain,
                     req.importance,
                 )
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(rec)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+            })
+            .await?;
         self.workers.request_vector_backfill();
         ok_json(json!({ "record": updated }))
     }
@@ -334,22 +313,17 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let eng = Arc::clone(&self.engine);
-        let (batch_id, deleted) = tokio::task::spawn_blocking(move || {
-            let res = db
-                .soft_delete_memories(
+        let (batch_id, deleted) = self
+            .engine
+            .run_blocking(move |eng| {
+                eng.delete_memories(
                     &req.namespace,
                     req.ids.as_deref(),
                     req.match_pattern.as_deref(),
                     req.hard_delete,
                 )
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(res)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+            })
+            .await?;
         ok_json(json!({
             "batchId": batch_id,
             "deletedCount": deleted.len(),
@@ -370,17 +344,10 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let eng = Arc::clone(&self.engine);
-        let restored = tokio::task::spawn_blocking(move || {
-            let ids = db
-                .restore_deletion_batch(&req.namespace, &req.batch_id)
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(ids)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let restored = self
+            .engine
+            .run_blocking(move |eng| eng.restore_batch(&req.namespace, &req.batch_id))
+            .await?;
         ok_json(json!({ "restoredIds": restored }))
     }
 
@@ -399,17 +366,10 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let eng = Arc::clone(&self.engine);
-        let updated = tokio::task::spawn_blocking(move || {
-            let rec = db
-                .set_memory_status(&req.namespace, &req.id, req.status)
-                .map_err(db_err)?;
-            eng.index_cache().invalidate(&req.namespace);
-            Ok::<_, ExtensionError>(rec)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let updated = self
+            .engine
+            .run_blocking(move |eng| eng.set_memory_status(&req.namespace, &req.id, req.status))
+            .await?;
         if updated.status == MemoryStatus::Usable {
             self.workers.request_vector_backfill();
         }
@@ -420,15 +380,11 @@ impl MemoryHttpHandler {
         &self,
         query: &HashMap<String, String>,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let ns = query
-            .get("namespace")
-            .cloned()
-            .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
-        let db = self.engine.db()?;
-        let batches =
-            tokio::task::spawn_blocking(move || db.list_deletion_batches(&ns).map_err(db_err))
-                .await
-                .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let ns = query_namespace(query);
+        let batches = self
+            .engine
+            .with_db(move |db| db.list_deletion_batches(&ns))
+            .await?;
         ok_json(json!({ "batches": batches }))
     }
 
@@ -436,14 +392,8 @@ impl MemoryHttpHandler {
         &self,
         query: &HashMap<String, String>,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let ns = query
-            .get("namespace")
-            .cloned()
-            .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
-        let db = self.engine.db()?;
-        let soul = tokio::task::spawn_blocking(move || db.get_soul(&ns).map_err(db_err))
-            .await
-            .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let ns = query_namespace(query);
+        let soul = self.engine.with_db(move |db| db.get_soul(&ns)).await?;
         ok_json(json!({ "soul": soul }))
     }
 
@@ -455,20 +405,14 @@ impl MemoryHttpHandler {
             namespace: String,
             content: String,
         }
-        fn default_owner() -> String {
-            OWNER_NAMESPACE.to_owned()
-        }
         let req: Req = match serde_json::from_value(body) {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let soul = tokio::task::spawn_blocking(move || {
-            db.update_soul(&req.namespace, &req.content, "webui", None)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let soul = self
+            .engine
+            .with_db(move |db| db.update_soul(&req.namespace, &req.content, "webui", None))
+            .await?;
         ok_json(json!({ "soul": soul }))
     }
 
@@ -476,20 +420,17 @@ impl MemoryHttpHandler {
         &self,
         query: &HashMap<String, String>,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let ns = query
-            .get("namespace")
-            .cloned()
-            .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
-        let eng = Arc::clone(&self.engine);
+        let ns = query_namespace(query);
         let budget = self.engine.config().profile_budget_chars;
-        let (compiled, snapshots) = tokio::task::spawn_blocking(move || {
-            let db = eng.db()?;
-            let compiled = eng.compile_profile_sync(&ns, &[], budget).map_err(db_err)?;
-            let snaps = db.list_profile_snapshots(&ns).map_err(db_err)?;
-            Ok::<_, ExtensionError>((compiled, snaps))
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let (compiled, snapshots) = self
+            .engine
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                let compiled = eng.compile_profile_sync(&ns, &[], budget).map_err(db_err)?;
+                let snaps = db.list_profile_snapshots(&ns).map_err(db_err)?;
+                Ok((compiled, snaps))
+            })
+            .await?;
         ok_json(json!({
             "compiled": compiled,
             "snapshots": snapshots,
@@ -507,9 +448,6 @@ impl MemoryHttpHandler {
             namespace: String,
             #[serde(default = "default_use_llm")]
             use_llm: bool,
-        }
-        fn default_owner() -> String {
-            OWNER_NAMESPACE.to_owned()
         }
         const fn default_use_llm() -> bool {
             true
@@ -549,13 +487,10 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let snap = tokio::task::spawn_blocking(move || {
-            db.rollback_profile_snapshot(&req.namespace, req.target_version)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let snap = self
+            .engine
+            .with_db(move |db| db.rollback_profile_snapshot(&req.namespace, req.target_version))
+            .await?;
         ok_json(json!({ "snapshot": snap }))
     }
 
@@ -563,16 +498,12 @@ impl MemoryHttpHandler {
         &self,
         query: &HashMap<String, String>,
     ) -> Result<ExtensionHttpResponse, ExtensionError> {
-        let ns = query
-            .get("namespace")
-            .cloned()
-            .unwrap_or_else(|| OWNER_NAMESPACE.to_owned());
+        let ns = query_namespace(query);
         let status = query.get("status").and_then(|s| MemoStatus::parse(s));
-        let db = self.engine.db()?;
-        let memos =
-            tokio::task::spawn_blocking(move || db.list_memos(&ns, status, 100).map_err(db_err))
-                .await
-                .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let memos = self
+            .engine
+            .with_db(move |db| db.list_memos(&ns, status, 100))
+            .await?;
         ok_json(json!({ "memos": memos }))
     }
 
@@ -595,9 +526,6 @@ impl MemoryHttpHandler {
             #[serde(default)]
             due_at: Option<String>,
         }
-        fn default_owner() -> String {
-            OWNER_NAMESPACE.to_owned()
-        }
         const fn default_prio() -> u8 {
             5
         }
@@ -605,21 +533,20 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let memo = tokio::task::spawn_blocking(move || {
-            db.upsert_memo(
-                &req.namespace,
-                req.id.as_deref(),
-                &req.title,
-                &req.detail,
-                req.priority,
-                req.due_at.as_deref(),
-                None,
-            )
-            .map_err(db_err)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let memo = self
+            .engine
+            .with_db(move |db| {
+                db.upsert_memo(
+                    &req.namespace,
+                    req.id.as_deref(),
+                    &req.title,
+                    &req.detail,
+                    req.priority,
+                    req.due_at.as_deref(),
+                    None,
+                )
+            })
+            .await?;
         ok_json(json!({ "memo": memo }))
     }
 
@@ -638,13 +565,10 @@ impl MemoryHttpHandler {
             Ok(r) => r,
             Err(e) => return bad_request(e.to_string()),
         };
-        let db = self.engine.db()?;
-        let memo = tokio::task::spawn_blocking(move || {
-            db.set_memo_status(&req.namespace, &req.id, req.status)
-                .map_err(db_err)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let memo = self
+            .engine
+            .with_db(move |db| db.set_memo_status(&req.namespace, &req.id, req.status))
+            .await?;
         ok_json(json!({ "memo": memo }))
     }
 
@@ -885,16 +809,27 @@ impl MemoryHttpHandler {
             .get("namespace")
             .filter(|s| !s.trim().is_empty() && *s != "all")
             .cloned();
-        let db = self.engine.db()?;
         let fmt_owned = format.to_owned();
-        let content = tokio::task::spawn_blocking(move || match fmt_owned.as_str() {
-            "jsonl" => db.export_jsonl(ns.as_deref()).map_err(db_err),
-            _ => db.export_markdown(ns.as_deref()).map_err(db_err),
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let content = self
+            .engine
+            .with_db(move |db| match fmt_owned.as_str() {
+                "jsonl" => db.export_jsonl(ns.as_deref()),
+                _ => db.export_markdown(ns.as_deref()),
+            })
+            .await?;
         ok_json(json!({ "format": format, "content": content }))
     }
+}
+
+fn default_owner() -> String {
+    OWNER_NAMESPACE.to_owned()
+}
+
+fn query_namespace(query: &HashMap<String, String>) -> String {
+    query
+        .get("namespace")
+        .cloned()
+        .unwrap_or_else(default_owner)
 }
 
 fn ok_json(payload: Value) -> Result<ExtensionHttpResponse, ExtensionError> {

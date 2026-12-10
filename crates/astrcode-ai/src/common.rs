@@ -411,25 +411,20 @@ impl HttpPostRequest {
                 },
                 Err(error) => {
                     transport_retry_attempt += 1;
-                    if self.retry.should_retry_transport(transport_retry_attempt) {
-                        let delay = self.retry.delay(transport_retry_attempt);
-                        if let Some(events) = events {
-                            send_retrying_event(
-                                events,
-                                None,
-                                transport_retry_attempt,
-                                self.retry.max_transport_retries,
-                                delay,
-                            );
-                        }
-                        retry_reported = true;
-                        tracing::warn!(
-                            "LLM request failed with transport error (attempt \
-                             {transport_retry_attempt}/{}), retrying after {}ms: {error}",
+                    if self
+                        .wait_before_retry(
+                            events,
+                            None,
+                            transport_retry_attempt,
                             self.retry.max_transport_retries,
-                            delay.as_millis(),
-                        );
-                        tokio::time::sleep(delay).await;
+                            self.retry.should_retry_transport(transport_retry_attempt),
+                            self.retry.delay(transport_retry_attempt),
+                            &mut retry_reported,
+                            "LLM request failed with transport error",
+                            &error,
+                        )
+                        .await
+                    {
                         continue;
                     }
                     return Err(error);
@@ -450,30 +445,25 @@ impl HttpPostRequest {
                                 || replay_safe.load(Ordering::SeqCst))
                         {
                             transport_retry_attempt += 1;
-                            if !self.retry.should_retry_transport(transport_retry_attempt) {
-                                return Err(error);
-                            }
-                            let delay = self.retry.delay(transport_retry_attempt);
-                            if let Some(events) = events {
-                                send_retrying_event(
+                            if self
+                                .wait_before_retry(
                                     events,
                                     None,
                                     transport_retry_attempt,
                                     self.retry.max_transport_retries,
-                                    delay,
-                                );
+                                    self.retry.should_retry_transport(transport_retry_attempt),
+                                    self.retry.delay(transport_retry_attempt),
+                                    &mut retry_reported,
+                                    "LLM stream read failed with transport error",
+                                    message,
+                                )
+                                .await
+                            {
+                                started.store(false, Ordering::SeqCst);
+                                replay_safe.store(true, Ordering::SeqCst);
+                                continue;
                             }
-                            retry_reported = true;
-                            tracing::warn!(
-                                "LLM stream read failed with transport error (attempt \
-                                 {transport_retry_attempt}/{}), retrying after {}ms: {message}",
-                                self.retry.max_transport_retries,
-                                delay.as_millis(),
-                            );
-                            started.store(false, Ordering::SeqCst);
-                            replay_safe.store(true, Ordering::SeqCst);
-                            tokio::time::sleep(delay).await;
-                            continue;
+                            return Err(error);
                         }
                         return Err(error);
                     },
@@ -481,34 +471,56 @@ impl HttpPostRequest {
             }
 
             let retry_after_ms = parse_retry_after_ms(response.headers());
+            let text = read_http_error_body(response, &self.endpoint).await;
+            let error = classify_error(status.as_u16(), retry_after_ms, &text);
             http_retry_attempt += 1;
-            if http_retry_attempt <= self.retry.max_retries
-                && retry_classification(status.as_u16()).is_retryable()
-            {
-                let delay = self.retry.http_delay(http_retry_attempt, retry_after_ms);
-                if let Some(events) = events {
-                    send_retrying_event(
-                        events,
-                        Some(status.as_u16()),
-                        http_retry_attempt,
-                        self.retry.max_retries,
-                        delay,
-                    );
-                }
-                retry_reported = true;
-                tracing::warn!(
-                    "LLM request failed with {status}, retrying (attempt {http_retry_attempt}/{}) \
-                     after {}ms",
+            if self
+                .wait_before_retry(
+                    events,
+                    Some(status.as_u16()),
+                    http_retry_attempt,
                     self.retry.max_retries,
-                    delay.as_millis()
-                );
-                tokio::time::sleep(delay).await;
+                    http_retry_attempt <= self.retry.max_retries && error.is_retryable(),
+                    self.retry.http_delay(http_retry_attempt, retry_after_ms),
+                    &mut retry_reported,
+                    "LLM request failed with HTTP status",
+                    &status,
+                )
+                .await
+            {
                 continue;
             }
 
-            let text = read_http_error_body(response, &self.endpoint).await;
-            return Err(classify_error(status.as_u16(), retry_after_ms, &text));
+            return Err(error);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_before_retry(
+        &self,
+        events: Option<&mpsc::UnboundedSender<LlmEvent>>,
+        status_code: Option<u16>,
+        attempt: u32,
+        max_attempts: u32,
+        should_retry: bool,
+        delay: Duration,
+        retry_reported: &mut bool,
+        context: &str,
+        detail: &(dyn std::fmt::Display + Sync),
+    ) -> bool {
+        if !should_retry {
+            return false;
+        }
+        if let Some(events) = events {
+            send_retrying_event(events, status_code, attempt, max_attempts, delay);
+        }
+        *retry_reported = true;
+        tracing::warn!(
+            "{context} (attempt {attempt}/{max_attempts}), retrying after {}ms: {detail}",
+            delay.as_millis(),
+        );
+        tokio::time::sleep(delay).await;
+        true
     }
 
     async fn send_once(&self) -> Result<reqwest::Response, LlmError> {
@@ -526,27 +538,7 @@ impl HttpPostRequest {
     }
 }
 
-/// 仅按状态码做重试决策用的预分类；完整分类（读取响应体之后）见 [`classify_error`]。
-///
-/// 可重试性由 [`LlmError::is_retryable`] 单一来源决定。429 的配额类细分需要响应体，
-/// 重试决策时一律按 `RateLimited` 处理。
-fn retry_classification(status: u16) -> LlmError {
-    match status {
-        429 => LlmError::RateLimited {
-            status,
-            retry_after_ms: None,
-            message: String::new(),
-        },
-        status if (500..600).contains(&status) || status == 408 => LlmError::ServerError {
-            status,
-            message: String::new(),
-        },
-        _ => LlmError::ClientError {
-            status,
-            message: String::new(),
-        },
-    }
-}
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 fn send_retrying_event(
     events: &mpsc::UnboundedSender<LlmEvent>,
@@ -566,19 +558,34 @@ fn send_retrying_event(
     );
 }
 
-/// 读取非 2xx 响应体；传输失败时记录并返回空串（仍附带 HTTP 状态码）。
-pub(crate) async fn read_http_error_body(response: reqwest::Response, endpoint: &str) -> String {
-    match response.text().await {
-        Ok(text) => text,
-        Err(error) => {
-            tracing::warn!(
-                endpoint = %redacted_endpoint(endpoint),
-                error = %error,
-                "failed to read LLM error response body"
-            );
-            String::new()
-        },
+/// 读取非 2xx 响应体（有上限防止异常大错误体 OOM）；传输失败时记录并返回已读内容或空串。
+pub(crate) async fn read_http_error_body(
+    mut response: reqwest::Response,
+    endpoint: &str,
+) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX_HTTP_ERROR_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_HTTP_ERROR_BODY_BYTES - bytes.len();
+                let take = chunk.len().min(remaining);
+                bytes.extend_from_slice(&chunk[..take]);
+                if chunk.len() >= remaining {
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    endpoint = %redacted_endpoint(endpoint),
+                    error = %error,
+                    "failed to read LLM error response body"
+                );
+                return String::new();
+            },
+        }
     }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 // ─── SSE 字节流解析 ─────────────────────────────────────────────────────
@@ -1347,5 +1354,57 @@ mod tests {
         drop(rx_cancel);
         let finished = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
         assert!(finished.is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_429_quota_exceeded_does_not_retry_and_529_retries() {
+        let quota_body = r#"{"error":{"code":"insufficient_quota","message":"quota exceeded"}}"#;
+        let quota_resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: \
+             {}\r\nConnection: close\r\n\r\n{}",
+            quota_body.len(),
+            quota_body
+        );
+        let (addr, requests) = spawn_test_server(move |_| quota_resp.as_bytes().to_vec()).await;
+        let stream_started = AtomicBool::new(false);
+        let stream_replay_safe = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = test_request(addr);
+        let err = req
+            .run(
+                &stream_started,
+                &stream_replay_safe,
+                &tx,
+                |_response| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::QuotaExceeded { .. }));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let (addr_529, requests_529) = spawn_test_server(|attempt| {
+            if attempt == 1 {
+                b"HTTP/1.1 529 Overloaded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+        let stream_started = AtomicBool::new(false);
+        let stream_replay_safe = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut req_529 = test_request(addr_529);
+        req_529.retry.max_delay_ms = 5;
+        let ok = req_529
+            .run(
+                &stream_started,
+                &stream_replay_safe,
+                &tx,
+                |_response| async { Ok(()) },
+            )
+            .await;
+        assert!(ok.is_ok());
+        assert_eq!(requests_529.load(Ordering::SeqCst), 2);
     }
 }

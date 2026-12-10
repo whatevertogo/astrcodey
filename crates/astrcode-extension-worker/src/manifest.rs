@@ -263,101 +263,84 @@ fn compile_hooks(
     out: &mut Vec<ManifestHook>,
 ) -> Result<HashMap<String, CompiledHook>, ErrorPayload> {
     let mut hooks = HashMap::new();
+    let mut add = |event: ManifestHookEvent,
+                   event_name: &str,
+                   mode: HookMode,
+                   options: ManifestHookOptions,
+                   priority: i32,
+                   target: Option<&ToolHookTarget>,
+                   compiled: CompiledHook|
+     -> Result<(), ErrorPayload> {
+        let manifest_hook = build_manifest_hook(event, mode, options, priority, target)?;
+        insert_compiled_hook(&mut hooks, out, event_name, manifest_hook, compiled)
+    };
+    let no_opts = ManifestHookOptions::default;
 
     for reg in registrations.tool_input_transforms() {
-        let event_name = LifecycleEvent::ToolInputTransform.as_str();
-        let manifest_hook = build_manifest_hook(
-            LifecycleEvent::ToolInputTransform.into(),
+        let event = LifecycleEvent::ToolInputTransform;
+        add(
+            event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             reg.priority,
             Some(&reg.target),
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event_name,
-            manifest_hook,
             CompiledHook::ToolInputTransform(Arc::clone(&reg.handler)),
         )?;
     }
-
     for reg in registrations.pre_tool_use() {
-        let event_name = LifecycleEvent::PreToolUse.as_str();
-        let manifest_hook = build_manifest_hook(
-            LifecycleEvent::PreToolUse.into(),
+        let event = LifecycleEvent::PreToolUse;
+        add(
+            event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             reg.priority,
             Some(&reg.target),
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event_name,
-            manifest_hook,
             CompiledHook::PreToolUse(Arc::clone(&reg.handler)),
         )?;
     }
-
     for reg in registrations.post_tool_use() {
-        let event_name = LifecycleEvent::PostToolUse.as_str();
-        let manifest_hook = build_manifest_hook(
-            LifecycleEvent::PostToolUse.into(),
+        let event = LifecycleEvent::PostToolUse;
+        add(
+            event.clone().into(),
+            event.as_str(),
             reg.mode,
-            ManifestHookOptions::default(),
+            no_opts(),
             reg.priority,
             Some(&reg.target),
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event_name,
-            manifest_hook,
             CompiledHook::PostToolUse(Arc::clone(&reg.handler)),
         )?;
     }
-
     for (mode, priority, handler) in registrations.before_provider_request() {
-        let lifecycle = LifecycleEvent::BeforeProviderRequest;
-        let manifest_hook = build_manifest_hook(
-            lifecycle.clone().into(),
+        let event = LifecycleEvent::BeforeProviderRequest;
+        add(
+            event.clone().into(),
+            event.as_str(),
             *mode,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            lifecycle.as_str(),
-            manifest_hook,
             CompiledHook::BeforeProviderRequest(Arc::clone(handler)),
         )?;
     }
-
     for (priority, handler) in registrations.after_provider_response() {
-        let lifecycle = LifecycleEvent::AfterProviderResponse;
-        let manifest_hook = build_manifest_hook(
-            lifecycle.clone().into(),
+        let event = LifecycleEvent::AfterProviderResponse;
+        add(
+            event.clone().into(),
+            event.as_str(),
             HookMode::Advisory,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            lifecycle.as_str(),
-            manifest_hook,
             CompiledHook::AfterProviderResponse(Arc::clone(handler)),
         )?;
     }
-
     for reg in registrations.provider_request_error() {
         let event = LifecycleEvent::ProviderRequestError;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
             ManifestHookOptions {
                 max_per_turn: None,
@@ -365,140 +348,92 @@ fn compile_hooks(
             },
             reg.priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::ProviderRequestError(Arc::clone(&reg.handler)),
         )?;
     }
-
     for (priority, handler) in registrations.provider_contributions() {
         let event = LifecycleEvent::ProviderContribution;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::ProviderContribution(Arc::clone(handler)),
         )?;
     }
-
     for (priority, handler) in registrations.prompt_build() {
         let event = LifecycleEvent::PromptBuild;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::PromptBuild(Arc::clone(handler)),
         )?;
     }
-
     for (priority, handler) in registrations.pre_compact() {
         let event = astrcode_extension_sdk::extension::CompactEvent::PreCompact;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::PreCompact(Arc::clone(handler)),
         )?;
     }
-
     for (priority, handler) in registrations.post_compact() {
         let event = astrcode_extension_sdk::extension::CompactEvent::PostCompact;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::PostCompact(Arc::clone(handler)),
         )?;
     }
-
     for reg in registrations.continue_after_stop() {
         let event = LifecycleEvent::ContinueAfterStop;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
             ManifestHookOptions {
                 max_per_turn: Some(reg.options.max_per_turn),
-                ..ManifestHookOptions::default()
+                ..no_opts()
             },
             reg.priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::ContinueAfterStop(Arc::clone(&reg.handler)),
         )?;
     }
-
     for reg in registrations.user_message_envelope() {
         let event = LifecycleEvent::UserMessageEnvelope;
-        let manifest_hook = build_manifest_hook(
+        add(
             event.clone().into(),
+            event.as_str(),
             HookMode::Blocking,
-            ManifestHookOptions::default(),
+            no_opts(),
             reg.priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::UserMessageEnvelope(Arc::clone(&reg.handler)),
         )?;
     }
-
     for (event, mode, priority, handler) in registrations.lifecycle() {
-        let manifest_hook = build_manifest_hook(
+        add(
             event.clone().into(),
+            event.as_str(),
             *mode,
-            ManifestHookOptions::default(),
+            no_opts(),
             *priority,
             None,
-        )?;
-        insert_compiled_hook(
-            &mut hooks,
-            out,
-            event.as_str(),
-            manifest_hook,
             CompiledHook::Lifecycle(Arc::clone(handler)),
         )?;
     }

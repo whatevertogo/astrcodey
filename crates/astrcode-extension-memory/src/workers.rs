@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
 };
 
 use astrcode_extension_sdk::{
@@ -73,7 +73,7 @@ impl JobQueue {
 pub(crate) struct MemoryWorkers {
     consolidation_queue: Arc<JobQueue>,
     backfill_notify: Arc<Notify>,
-    tasks: OnceLock<ExtensionTasks>,
+    tasks: RwLock<Option<ExtensionTasks>>,
 }
 
 impl MemoryWorkers {
@@ -84,7 +84,7 @@ impl MemoryWorkers {
         host: ExtensionHost,
         config: Arc<RwLock<MemoryConfig>>,
     ) -> Result<(), ExtensionError> {
-        let _ = self.tasks.set(tasks.clone());
+        *self.tasks.write() = Some(tasks.clone());
         let cons_tasks = tasks.clone();
         let cons_queue = Arc::clone(&self.consolidation_queue);
         let cons_engine = Arc::clone(&engine);
@@ -109,6 +109,10 @@ impl MemoryWorkers {
         });
 
         Ok(())
+    }
+
+    pub(crate) fn stop(&self) {
+        *self.tasks.write() = None;
     }
 
     pub(crate) fn request_session_consolidation(
@@ -146,7 +150,7 @@ impl MemoryWorkers {
         let Some(control) = hub.try_start_download() else {
             return Ok(false);
         };
-        let Some(tasks) = self.tasks.get().cloned() else {
+        let Some(tasks) = self.tasks.read().clone() else {
             hub.finish_download_slot();
             return Err(ExtensionError::Internal(
                 "memory extension workers are not started".into(),

@@ -104,43 +104,6 @@ enum OpenAiResponsesImagePart<'a> {
     InputImage { image_url: DataUri<'a> },
 }
 
-/// OpenAI Responses `function_call_output.output`（支持 input_text + input_image 数组）。
-pub(crate) enum OpenAiResponsesToolResultOutput<'a> {
-    Text(&'a str),
-    Image {
-        base64: Cow<'a, str>,
-        media_type: Cow<'a, str>,
-    },
-}
-
-impl Serialize for OpenAiResponsesToolResultOutput<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text(text) => serializer.serialize_str(text),
-            Self::Image { base64, media_type } => {
-                let parts = [
-                    OpenAiResponsesImagePart::InputText {
-                        text: "Read image file.",
-                    },
-                    OpenAiResponsesImagePart::InputImage {
-                        image_url: DataUri { media_type, base64 },
-                    },
-                ];
-                parts.serialize(serializer)
-            },
-        }
-    }
-}
-
-pub(crate) fn openai_responses_tool_result_output(
-    content: &str,
-) -> OpenAiResponsesToolResultOutput<'_> {
-    match ReadToolInlinePayload::parse_image_borrowed(content) {
-        Some((base64, media_type)) => OpenAiResponsesToolResultOutput::Image { base64, media_type },
-        None => OpenAiResponsesToolResultOutput::Text(content),
-    }
-}
-
 #[derive(Serialize)]
 struct OpenAiChatImageUrl<'a> {
     url: DataUri<'a>,
@@ -155,8 +118,7 @@ enum OpenAiChatImagePart<'a> {
     ImageUrl { image_url: OpenAiChatImageUrl<'a> },
 }
 
-/// OpenAI Chat Completions `role: tool` 的 content（支持 text + image_url 数组）。
-pub(crate) enum OpenAiChatToolResultContent<'a> {
+enum OpenAiToolResultPayload<'a> {
     Text(&'a str),
     Image {
         base64: Cow<'a, str>,
@@ -164,32 +126,65 @@ pub(crate) enum OpenAiChatToolResultContent<'a> {
     },
 }
 
+impl<'a> OpenAiToolResultPayload<'a> {
+    fn from_content(content: &'a str) -> Self {
+        match ReadToolInlinePayload::parse_image_borrowed(content) {
+            Some((base64, media_type)) => Self::Image { base64, media_type },
+            None => Self::Text(content),
+        }
+    }
+}
+
+/// OpenAI Responses `function_call_output.output`（支持 input_text + input_image 数组）。
+pub(crate) struct OpenAiResponsesToolResultOutput<'a>(OpenAiToolResultPayload<'a>);
+
+impl Serialize for OpenAiResponsesToolResultOutput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            OpenAiToolResultPayload::Text(text) => serializer.serialize_str(text),
+            OpenAiToolResultPayload::Image { base64, media_type } => [
+                OpenAiResponsesImagePart::InputText {
+                    text: "Read image file.",
+                },
+                OpenAiResponsesImagePart::InputImage {
+                    image_url: DataUri { media_type, base64 },
+                },
+            ]
+            .serialize(serializer),
+        }
+    }
+}
+
+pub(crate) fn openai_responses_tool_result_output(
+    content: &str,
+) -> OpenAiResponsesToolResultOutput<'_> {
+    OpenAiResponsesToolResultOutput(OpenAiToolResultPayload::from_content(content))
+}
+
+/// OpenAI Chat Completions `role: tool` 的 content（支持 text + image_url 数组）。
+pub(crate) struct OpenAiChatToolResultContent<'a>(OpenAiToolResultPayload<'a>);
+
 impl Serialize for OpenAiChatToolResultContent<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text(text) => serializer.serialize_str(text),
-            Self::Image { base64, media_type } => {
-                let parts = [
-                    OpenAiChatImagePart::Text {
-                        text: "Read image file.",
+        match &self.0 {
+            OpenAiToolResultPayload::Text(text) => serializer.serialize_str(text),
+            OpenAiToolResultPayload::Image { base64, media_type } => [
+                OpenAiChatImagePart::Text {
+                    text: "Read image file.",
+                },
+                OpenAiChatImagePart::ImageUrl {
+                    image_url: OpenAiChatImageUrl {
+                        url: DataUri { media_type, base64 },
                     },
-                    OpenAiChatImagePart::ImageUrl {
-                        image_url: OpenAiChatImageUrl {
-                            url: DataUri { media_type, base64 },
-                        },
-                    },
-                ];
-                parts.serialize(serializer)
-            },
+                },
+            ]
+            .serialize(serializer),
         }
     }
 }
 
 pub(crate) fn openai_chat_tool_result_content(content: &str) -> OpenAiChatToolResultContent<'_> {
-    match ReadToolInlinePayload::parse_image_borrowed(content) {
-        Some((base64, media_type)) => OpenAiChatToolResultContent::Image { base64, media_type },
-        None => OpenAiChatToolResultContent::Text(content),
-    }
+    OpenAiChatToolResultContent(OpenAiToolResultPayload::from_content(content))
 }
 
 #[cfg(test)]

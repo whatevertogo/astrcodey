@@ -12,8 +12,12 @@ use astrcode_core::{
     types::{SessionId, ToolCallId},
 };
 use astrcode_protocol::http::{ConversationBlockDto, ToolCallStatusDto};
+pub(super) use astrcode_storage::sqlite_wal::remove_db_files;
+use astrcode_storage::sqlite_wal::{
+    WalInitOptions, is_recoverable_sqlite_error, open_or_recreate_wal, open_read_only_wal,
+};
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::value::RawValue;
 
 use super::super::{
@@ -32,6 +36,16 @@ const TIMELINE_SCHEMA_VERSION: i32 = 2;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const EVENT_ITEM_INDEX: i64 = -1;
 const MAX_IDLE_READERS: usize = 8;
+
+macro_rules! timeline_items_sql {
+    ($rest:literal) => {
+        concat!(
+            "SELECT event_seq, item_index, encoded_bytes, block_json, raw_attachments_json FROM \
+             timeline_items ",
+            $rest
+        )
+    };
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS timeline_sessions (
@@ -122,12 +136,6 @@ enum SqlOpError {
     NeedsFullResync,
     Encode(serde_json::Error),
     Sqlite(rusqlite::Error),
-}
-
-pub(super) struct RawTimelineEntry {
-    pub(super) position: TimelinePosition,
-    pub(super) block: TimelineBlockJson,
-    pub(super) raw_attachments: Option<Vec<MessageAttachment>>,
 }
 
 pub(super) enum QueryPageResult<T = TimelineEntry> {
@@ -246,23 +254,16 @@ impl SqliteTimelineDb {
         self.reset_database();
     }
 
-    fn with_writer<T>(
+    fn run_with_retry<T>(
         &self,
         op_name: &'static str,
-        mut op: impl FnMut(&mut Connection) -> Result<T, SqlOpError>,
+        access_kind: &'static str,
+        mut run_once: impl FnMut(u8) -> Option<Result<T, SqlOpError>>,
     ) -> Result<T, DbOpError> {
         for attempt in 0..2 {
             self.ensure_initialized(op_name)?;
-            let outcome = {
-                let state = self.lifecycle.read();
-                if !state.initialized {
-                    continue;
-                }
-                let mut slot = self.writer.lock();
-                let Some(conn) = slot.as_mut() else {
-                    continue;
-                };
-                op(conn)
+            let Some(outcome) = run_once(attempt) else {
+                continue;
             };
             match outcome {
                 Ok(value) => return Ok(value),
@@ -274,7 +275,7 @@ impl SqliteTimelineDb {
                 },
                 Err(SqlOpError::Encode(error)) => return Err(DbOpError::Encode(error)),
                 Err(SqlOpError::Sqlite(error))
-                    if attempt == 0 && is_recoverable_sqlite_error(&error) =>
+                    if attempt == 0 && is_recoverable_timeline_error(&error) =>
                 {
                     self.rebuild_after_corruption(op_name, &error);
                 },
@@ -283,13 +284,29 @@ impl SqliteTimelineDb {
                         target_db = %self.label(),
                         op = op_name,
                         %error,
-                        "conversation timeline sqlite write failed; falling back to JSONL"
+                        "conversation timeline sqlite {access_kind} failed; falling back to JSONL"
                     );
                     return Err(DbOpError::Unavailable);
                 },
             }
         }
         Err(DbOpError::Unavailable)
+    }
+
+    fn with_writer<T>(
+        &self,
+        op_name: &'static str,
+        mut op: impl FnMut(&mut Connection) -> Result<T, SqlOpError>,
+    ) -> Result<T, DbOpError> {
+        self.run_with_retry(op_name, "write", |_| {
+            let state = self.lifecycle.read();
+            if !state.initialized {
+                return None;
+            }
+            let mut slot = self.writer.lock();
+            let conn = slot.as_mut()?;
+            Some(op(conn))
+        })
     }
 
     fn with_reader<T>(
@@ -300,69 +317,27 @@ impl SqliteTimelineDb {
         let Some(db_path) = self.file_path() else {
             return self.with_writer(op_name, op);
         };
-
-        for attempt in 0..2 {
-            self.ensure_initialized(op_name)?;
-            let outcome = {
-                let state = self.lifecycle.read();
-                if !state.initialized {
-                    continue;
-                }
-                let mut conn = match self.readers.lock().pop() {
-                    Some(conn) => conn,
-                    None => match open_read_only_file(db_path) {
-                        Ok(conn) => conn,
-                        Err(error) if attempt == 0 && is_recoverable_sqlite_error(&error) => {
-                            drop(state);
-                            self.rebuild_after_corruption(op_name, &error);
-                            continue;
-                        },
-                        Err(error) => {
-                            tracing::warn!(
-                                target_db = %self.label(),
-                                op = op_name,
-                                %error,
-                                "conversation timeline sqlite reader unavailable; falling back to JSONL"
-                            );
-                            return Err(DbOpError::Unavailable);
-                        },
-                    },
-                };
-                let result = op(&mut conn);
-                if !matches!(result, Err(SqlOpError::Sqlite(_))) {
-                    let mut pool = self.readers.lock();
-                    if pool.len() < MAX_IDLE_READERS {
-                        pool.push(conn);
-                    }
-                }
-                result
-            };
-            match outcome {
-                Ok(value) => return Ok(value),
-                Err(SqlOpError::MissingToolDeclaration) => {
-                    return Err(DbOpError::MissingToolDeclaration);
-                },
-                Err(SqlOpError::NeedsFullResync) => {
-                    return Err(DbOpError::NeedsFullResync);
-                },
-                Err(SqlOpError::Encode(error)) => return Err(DbOpError::Encode(error)),
-                Err(SqlOpError::Sqlite(error))
-                    if attempt == 0 && is_recoverable_sqlite_error(&error) =>
-                {
-                    self.rebuild_after_corruption(op_name, &error);
-                },
-                Err(SqlOpError::Sqlite(error)) => {
-                    tracing::warn!(
-                        target_db = %self.label(),
-                        op = op_name,
-                        %error,
-                        "conversation timeline sqlite read failed; falling back to JSONL"
-                    );
-                    return Err(DbOpError::Unavailable);
-                },
+        self.run_with_retry(op_name, "read", |_| {
+            let state = self.lifecycle.read();
+            if !state.initialized {
+                return None;
             }
-        }
-        Err(DbOpError::Unavailable)
+            let mut conn = match self.readers.lock().pop() {
+                Some(conn) => conn,
+                None => match open_read_only_wal(db_path, BUSY_TIMEOUT_MS) {
+                    Ok(conn) => conn,
+                    Err(error) => return Some(Err(SqlOpError::Sqlite(error))),
+                },
+            };
+            let result = op(&mut conn);
+            if !matches!(result, Err(SqlOpError::Sqlite(_))) {
+                let mut pool = self.readers.lock();
+                if pool.len() < MAX_IDLE_READERS {
+                    pool.push(conn);
+                }
+            }
+            Some(result)
+        })
     }
 
     pub(super) fn session_state(
@@ -478,7 +453,7 @@ impl SqliteTimelineDb {
         head: &ConfirmedSessionHead,
         before: Option<TimelinePosition>,
         budget: PageBudget,
-    ) -> Result<QueryPageResult<RawTimelineEntry>, DbOpError> {
+    ) -> Result<QueryPageResult<TimelineEntry<TimelineBlockJson>>, DbOpError> {
         self.query_page_with(
             "query raw timeline page",
             session_id,
@@ -534,14 +509,11 @@ impl SqliteTimelineDb {
                         return Ok(QueryPageResult::InvalidCursor);
                     }
                     let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT event_seq, item_index, encoded_bytes, block_json,
-                                    raw_attachments_json
-                             FROM timeline_items
-                             WHERE session_id = ?1 AND event_seq = ?2
+                        .prepare_cached(timeline_items_sql!(
+                            "WHERE session_id = ?1 AND event_seq = ?2
                                AND item_index >= 0 AND item_index < ?3
-                             ORDER BY item_index DESC",
-                        )
+                             ORDER BY item_index DESC"
+                        ))
                         .map_err(SqlOpError::Sqlite)?;
                     let rows = stmt
                         .query(params![session_id.as_str(), seq_i64, idx_i64])
@@ -556,13 +528,10 @@ impl SqliteTimelineDb {
                 Some(TimelinePosition::Event(before_seq)) => {
                     let seq_i64 = i64::try_from(before_seq).unwrap_or(i64::MAX);
                     let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT event_seq, item_index, encoded_bytes, block_json,
-                                    raw_attachments_json
-                             FROM timeline_items
-                             WHERE session_id = ?1 AND event_seq < ?2
-                             ORDER BY event_seq DESC, item_index DESC",
-                        )
+                        .prepare_cached(timeline_items_sql!(
+                            "WHERE session_id = ?1 AND event_seq < ?2
+                             ORDER BY event_seq DESC, item_index DESC"
+                        ))
                         .map_err(SqlOpError::Sqlite)?;
                     let rows = stmt
                         .query(params![session_id.as_str(), seq_i64])
@@ -576,13 +545,10 @@ impl SqliteTimelineDb {
                 },
                 None => {
                     let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT event_seq, item_index, encoded_bytes, block_json,
-                                    raw_attachments_json
-                             FROM timeline_items
-                             WHERE session_id = ?1
-                             ORDER BY event_seq DESC, item_index DESC",
-                        )
+                        .prepare_cached(timeline_items_sql!(
+                            "WHERE session_id = ?1
+                             ORDER BY event_seq DESC, item_index DESC"
+                        ))
                         .map_err(SqlOpError::Sqlite)?;
                     let rows = stmt
                         .query(params![session_id.as_str()])
@@ -944,8 +910,8 @@ fn collect_bounded_rows(
 fn collect_bounded_raw_rows(
     rows: rusqlite::Rows<'_>,
     budget: PageBudget,
-) -> Result<(Vec<RawTimelineEntry>, bool), SqlOpError> {
-    collect_bounded_rows_with(rows, budget, |row, position, _| {
+) -> Result<(Vec<TimelineEntry<TimelineBlockJson>>, bool), SqlOpError> {
+    collect_bounded_rows_with(rows, budget, |row, position, encoded_bytes| {
         let (block, raw_attachments) = match row_opt_str(row, 4)? {
             None => {
                 let block_json: String = row.get(3).map_err(SqlOpError::Sqlite)?;
@@ -960,9 +926,10 @@ fn collect_bounded_raw_rows(
                 (TimelineBlockJson::Parsed(block), Some(raw_attachments))
             },
         };
-        Ok(RawTimelineEntry {
+        Ok(TimelineEntry {
             position,
             block,
+            encoded_bytes,
             raw_attachments,
         })
     })
@@ -973,109 +940,42 @@ fn open_or_recreate(target: &DbTarget) -> rusqlite::Result<Connection> {
         #[cfg(any(test, feature = "testing"))]
         DbTarget::InMemory => {
             let conn = Connection::open_in_memory()?;
-            configure_writer_connection(&conn, false)?;
+            conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
+            conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
             conn.execute_batch(SCHEMA_SQL)?;
             conn.execute_batch(&format!("PRAGMA user_version = {TIMELINE_SCHEMA_VERSION};"))?;
             Ok(conn)
         },
-        DbTarget::File(db_path) => match open_and_initialize_file(db_path) {
-            Ok(conn) => Ok(conn),
-            Err(error) if is_recoverable_sqlite_error(&error) => {
-                tracing::warn!(
-                    path = %db_path.display(),
-                    %error,
-                    "corrupted or incompatible conversation timeline sqlite detected on open; recreating"
-                );
-                remove_db_files(db_path);
-                open_and_initialize_file(db_path)
+        DbTarget::File(db_path) => open_or_recreate_wal(
+            db_path,
+            WalInitOptions {
+                schema_version: TIMELINE_SCHEMA_VERSION,
+                schema_sql: SCHEMA_SQL,
+                busy_timeout_ms: BUSY_TIMEOUT_MS,
+                configure_pragmas: "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+                ensure_wal_on_existing: true,
+                label: "conversation_timeline",
             },
-            Err(error) => Err(error),
-        },
+            |conn| {
+                let _: Option<i64> = conn
+                    .query_row("SELECT 1 FROM timeline_sessions LIMIT 1", [], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                let _: Option<i64> = conn
+                    .query_row("SELECT 1 FROM timeline_items LIMIT 1", [], |row| row.get(0))
+                    .optional()?;
+                Ok(())
+            },
+        )
+        .map(|(conn, _)| conn),
     }
 }
 
-fn open_and_initialize_file(db_path: &Path) -> rusqlite::Result<Connection> {
-    if let Some(parent) = db_path.parent()
-        && !parent.exists()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let conn = Connection::open(db_path)?;
-    configure_writer_connection(&conn, true)?;
-    let current_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current_version == TIMELINE_SCHEMA_VERSION {
-        // 确保重新打开既有库时仍处于 WAL 模式，供并发只读连接使用。
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        return Ok(conn);
-    }
-    let conn = if current_version != 0 {
-        drop(conn);
-        remove_db_files(db_path);
-        let fresh = Connection::open(db_path)?;
-        configure_writer_connection(&fresh, true)?;
-        fresh
-    } else {
-        conn
-    };
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    conn.execute_batch(&format!("PRAGMA user_version = {TIMELINE_SCHEMA_VERSION};"))?;
-    let _: Option<i64> = conn
-        .query_row("SELECT 1 FROM timeline_sessions LIMIT 1", [], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    let _: Option<i64> = conn
-        .query_row("SELECT 1 FROM timeline_items LIMIT 1", [], |row| row.get(0))
-        .optional()?;
-    Ok(conn)
-}
-
-fn open_read_only_file(db_path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")?;
-    Ok(conn)
-}
-
-fn configure_writer_connection(conn: &Connection, file_backed: bool) -> rusqlite::Result<()> {
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    if file_backed {
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;")?;
-    } else {
-        conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
-    }
-    Ok(())
-}
-
-fn is_recoverable_sqlite_error(error: &rusqlite::Error) -> bool {
-    match error {
-        rusqlite::Error::SqliteFailure(ffi_err, message) => {
-            matches!(
-                ffi_err.code,
-                ErrorCode::DatabaseCorrupt
-                    | ErrorCode::NotADatabase
-                    | ErrorCode::SchemaChanged
-                    | ErrorCode::CannotOpen
-            ) || message.as_deref().is_some_and(|text| {
-                let lower = text.to_ascii_lowercase();
-                lower.contains("malformed")
-                    || lower.contains("no such table")
-                    || lower.contains("no such column")
-            })
-        },
-        _ => false,
-    }
-}
-
-pub(super) fn remove_db_files(db_path: &Path) {
-    let _ = std::fs::remove_file(db_path);
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = db_path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(sidecar));
-    }
+fn is_recoverable_timeline_error(error: &rusqlite::Error) -> bool {
+    is_recoverable_sqlite_error(error)
+        || matches!(
+            error,
+            rusqlite::Error::SqliteFailure(ffi_err, _) if ffi_err.code == ErrorCode::CannotOpen
+        )
 }

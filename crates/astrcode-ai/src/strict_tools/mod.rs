@@ -13,7 +13,7 @@ mod validate;
 use std::borrow::Cow;
 
 use astrcode_core::{llm::LlmError, tool::ToolDefinition};
-use compile::{compile_openai_tool_schema, prepare_anthropic_tools};
+use compile::{compile_openai_tool_schema, prepare_anthropic_tools, prepare_anthropic_tools_split};
 use validate::validate_strict_tools;
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +51,30 @@ pub fn prepare_strict_tools<'a>(
         },
     }
     Ok(Cow::Owned(owned))
+}
+
+pub(crate) type PreparedToolPair<'a> = (Cow<'a, [ToolDefinition]>, Cow<'a, [ToolDefinition]>);
+
+/// Compile eager and deferred Anthropic tools against a single shared per-request strict budget.
+pub(crate) fn prepare_anthropic_strict_tools_split<'a>(
+    tools: &'a [ToolDefinition],
+    deferred_tools: &'a [ToolDefinition],
+    supports_strict_tool_use: bool,
+) -> Result<PreparedToolPair<'a>, LlmError> {
+    if !supports_strict_tool_use
+        || (!tools.iter().any(|tool| tool.strict) && !deferred_tools.iter().any(|tool| tool.strict))
+    {
+        return Ok((Cow::Borrowed(tools), Cow::Borrowed(deferred_tools)));
+    }
+    if deferred_tools.is_empty() {
+        let prepared = prepare_strict_tools(tools, true, StrictToolProvider::Anthropic)?;
+        return Ok((prepared, Cow::Borrowed(deferred_tools)));
+    }
+
+    let mut owned_tools = tools.to_vec();
+    let mut owned_deferred = deferred_tools.to_vec();
+    prepare_anthropic_tools_split(&mut owned_tools, &mut owned_deferred)?;
+    Ok((Cow::Owned(owned_tools), Cow::Owned(owned_deferred)))
 }
 
 #[cfg(test)]

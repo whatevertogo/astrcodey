@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use astrcode_core::{
     event::TurnCompletionReason,
-    hooks::{PreToolUseAdmission, runtime_pre_tool_use_context},
+    hooks::{HookInput, PreToolUseAdmission, PreToolUsePayload},
     permission::{ApprovalMode, ApprovalSource},
     tool::{ExecutionMode, ToolDefinition, ToolPlanningContext, access::ToolPlan},
 };
@@ -36,40 +36,31 @@ impl ToolCalls {
             // 副作用工具静默写入半截内容。
             match serde_json::from_str(&tc.arguments) {
                 Ok(arguments) => arguments,
-                Err(error) => return Ok(reject_truncated_tool_call(tc, index, &error)),
+                Err(error) => return Ok(reject_unparseable_tool_call(tc, index, true, &error)),
             }
         } else {
             match parse_and_repair_executable_json(&tc.arguments, &tc.name) {
                 Ok(arguments) => arguments,
-                Err(error) => return Ok(reject_malformed_tool_call(tc, index, &error)),
+                Err(error) => return Ok(reject_unparseable_tool_call(tc, index, false, &error)),
             }
         };
 
         if !tool_is_visible(tools, &tc.name) {
             let guidance =
                 unavailable_tool_guidance(&tc.name, tools, self.tool_registry.contains(&tc.name));
-            return Ok(PreparedToolInvocation {
-                index,
-                call_id: tc.call_id.clone(),
-                provider_call_id: tc.provider_call_id.clone(),
-                name: tc.name.clone(),
-                tool_input: args,
-                raw_arguments: tc.arguments.clone(),
-                plan: ToolPlan::default(),
-                mode: ExecutionMode::Sequential,
-                discovery_gate: None,
-                disposition: PreparedToolDisposition::Rejected { error: guidance },
-            });
+            return Ok(reject_prepared_tool_call(tc, index, args, guidance));
         }
 
         let call = self.turn.shared.hook_call_context();
-        let transform_ctx = runtime_pre_tool_use_context(
+        let transform_ctx = HookInput::new(
             call.clone(),
-            tc.call_id.clone().into(),
-            tc.name.clone(),
-            args,
-            self.turn.shared.approval_mode,
-            Arc::clone(tools),
+            PreToolUsePayload::new(
+                tc.call_id.clone().into(),
+                tc.name.clone(),
+                args,
+                self.turn.shared.approval_mode,
+                Arc::clone(tools),
+            ),
         );
         let mut approvals = Vec::new();
         let mut tool_input = self
@@ -87,15 +78,20 @@ impl ToolCalls {
             disposition = PreparedToolDisposition::Rejected {
                 error: format!("failed to normalize final tool arguments: {error}"),
             };
-        } else if declared_mode == ExecutionMode::Parallel
-            && deduplicator.check_same_step(&tc.call_id, &tc.name, &tool_input)
-                == SameStepCheck::Duplicate
+        } else if declared_mode != ExecutionMode::Parallel {
+            deduplicator.break_same_step_cache();
+        }
+
+        if matches!(disposition, PreparedToolDisposition::Execute)
+            && declared_mode == ExecutionMode::Parallel
+            && let SameStepCheck::Duplicate { primary_call_id } =
+                deduplicator.check_same_step(&tc.call_id, &tc.name, &tool_input)
         {
             // 同 step 仅对幂等并行只读工具复用 Primary 结果，且跳过重复 PreToolUse / plan / 审批，
             // 保证 PreToolUse 与 PostToolUse 严格成对，也不误跳有副作用的串行工具（shell/write
             // 等）。
-            disposition = PreparedToolDisposition::ReuseSameStep;
-        } else {
+            disposition = PreparedToolDisposition::ReuseSameStep { primary_call_id };
+        } else if matches!(disposition, PreparedToolDisposition::Execute) {
             match self
                 .tool_registry
                 .plan(
@@ -121,15 +117,17 @@ impl ToolCalls {
             }
 
             if matches!(disposition, PreparedToolDisposition::Execute) {
-                let admission_ctx = runtime_pre_tool_use_context(
+                let admission_ctx = HookInput::new(
                     call,
-                    tc.call_id.clone().into(),
-                    tc.name.clone(),
-                    tool_input.clone(),
-                    self.turn.shared.approval_mode,
-                    Arc::clone(tools),
-                )
-                .map_payload(|payload| payload.with_planned_resources(plan.resources().to_vec()));
+                    PreToolUsePayload::new(
+                        tc.call_id.clone().into(),
+                        tc.name.clone(),
+                        tool_input.clone(),
+                        self.turn.shared.approval_mode,
+                        Arc::clone(tools),
+                    )
+                    .with_planned_resources(plan.resources().to_vec()),
+                );
                 match self
                     .extension_runner
                     .emit_pre_tool_use(admission_ctx)
@@ -181,7 +179,7 @@ impl ToolCalls {
         let mode = match &disposition {
             PreparedToolDisposition::Execute => declared_mode,
             PreparedToolDisposition::Rejected { .. }
-            | PreparedToolDisposition::ReuseSameStep
+            | PreparedToolDisposition::ReuseSameStep { .. }
             | PreparedToolDisposition::AwaitApprovals(_) => ExecutionMode::Sequential,
         };
 
@@ -329,54 +327,53 @@ fn tool_planning_context(
     .with_turn_id(turn.turn_id.clone())
 }
 
-fn reject_truncated_tool_call(
+fn reject_unparseable_tool_call(
     tool_call: &StreamedToolCall,
     index: usize,
+    truncated: bool,
     error: &serde_json::Error,
 ) -> PreparedToolInvocation {
-    let message = format!(
-        "tool call arguments were truncated because the model hit the output token limit \
-         (finish_reason=length; parse error: {error}). `{}` was NOT executed. Retry with smaller \
-         arguments or split the change into smaller edits",
-        tool_call.name
-    );
-    PreparedToolInvocation {
+    let message = if truncated {
+        format!(
+            "tool call arguments were truncated because the model hit the output token limit \
+             (finish_reason=length; parse error: {error}). `{}` was NOT executed. Retry with \
+             smaller arguments or split the change into smaller edits",
+            tool_call.name
+        )
+    } else {
+        format!(
+            "tool call arguments are invalid JSON: {error}. Generate a new `{}` call with valid \
+             JSON matching its schema",
+            tool_call.name
+        )
+    };
+    // `Value::String` keeps the provider output serializable and exact in
+    // ToolCallRequested instead of disguising a parse failure as `{}`.
+    reject_prepared_tool_call(
+        tool_call,
         index,
-        call_id: tool_call.call_id.clone(),
-        provider_call_id: tool_call.provider_call_id.clone(),
-        name: tool_call.name.clone(),
-        tool_input: serde_json::Value::String(tool_call.arguments.clone()),
-        raw_arguments: tool_call.arguments.clone(),
-        plan: ToolPlan::default(),
-        mode: ExecutionMode::Sequential,
-        discovery_gate: None,
-        disposition: PreparedToolDisposition::Rejected { error: message },
-    }
+        serde_json::Value::String(tool_call.arguments.clone()),
+        message,
+    )
 }
 
-fn reject_malformed_tool_call(
+fn reject_prepared_tool_call(
     tool_call: &StreamedToolCall,
     index: usize,
-    error: &serde_json::Error,
+    tool_input: serde_json::Value,
+    error: String,
 ) -> PreparedToolInvocation {
-    let message = format!(
-        "tool call arguments are invalid JSON: {error}. Generate a new `{}` call with valid JSON \
-         matching its schema",
-        tool_call.name
-    );
     PreparedToolInvocation {
         index,
         call_id: tool_call.call_id.clone(),
         provider_call_id: tool_call.provider_call_id.clone(),
         name: tool_call.name.clone(),
-        // `Value::String` keeps the provider output serializable and exact in
-        // ToolCallRequested instead of disguising a parse failure as `{}`.
-        tool_input: serde_json::Value::String(tool_call.arguments.clone()),
+        tool_input,
         raw_arguments: tool_call.arguments.clone(),
         plan: ToolPlan::default(),
         mode: ExecutionMode::Sequential,
         discovery_gate: None,
-        disposition: PreparedToolDisposition::Rejected { error: message },
+        disposition: PreparedToolDisposition::Rejected { error },
     }
 }
 
@@ -510,7 +507,7 @@ mod tests {
         let error = serde_json::from_str::<serde_json::Value>(raw)
             .expect_err("fixture should be malformed JSON");
 
-        let prepared = reject_malformed_tool_call(&tool_call, 3, &error);
+        let prepared = reject_unparseable_tool_call(&tool_call, 3, false, &error);
 
         assert_eq!(prepared.index, 3);
         assert_eq!(prepared.tool_input, serde_json::Value::String(raw.into()));

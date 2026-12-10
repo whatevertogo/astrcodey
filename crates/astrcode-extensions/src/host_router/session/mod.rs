@@ -7,7 +7,7 @@ mod root;
 use std::sync::Arc;
 
 use astrcode_core::{
-    config::{SessionModelOverride, SessionModelTarget},
+    config::SessionModelTarget,
     event::Phase,
     llm::TranscriptMessageOrigin,
     tool::{
@@ -263,46 +263,13 @@ fn required_session_ops_arc(
 fn map_configure_model_target(
     request: &HostConfigureSessionModelRequest,
 ) -> Result<SessionModelTarget, ErrorPayload> {
-    let profile = request
-        .profile_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let model = request
-        .model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let preference = request
-        .model_preference
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-
-    if request.inherit_default {
-        if profile.is_some() || model.is_some() || preference.is_some() {
-            return Err(ErrorPayload::new(
-                WireErrorCode::InvalidInput,
-                "inherit_default cannot be combined with explicit model selection fields",
-            ));
-        }
-        return Ok(SessionModelTarget::InheritDefault);
-    }
-
-    match (profile, model, preference) {
-        (Some(profile_name), Some(model_id), None) => {
-            Ok(SessionModelTarget::Explicit(SessionModelOverride {
-                profile_name: profile_name.to_owned(),
-                model_id: model_id.to_owned(),
-            }))
-        },
-        (None, None, Some(pref)) => Ok(SessionModelTarget::Preference(pref.to_owned())),
-        (None, Some(model_id), None) => Ok(SessionModelTarget::Preference(model_id.to_owned())),
-        _ => Err(ErrorPayload::new(
-            WireErrorCode::InvalidInput,
-            "specify profile_name + model_id, model_preference, or inherit_default = true",
-        )),
-    }
+    SessionModelTarget::from_fields(
+        request.inherit_default,
+        request.profile_name.as_deref(),
+        request.model_id.as_deref(),
+        request.model_preference.as_deref(),
+    )
+    .map_err(|message| ErrorPayload::new(WireErrorCode::InvalidInput, message))
 }
 
 fn map_tool_selection(

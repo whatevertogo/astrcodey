@@ -17,7 +17,7 @@ use transport::{QqOfficialDispatchContext, run_webhook, run_websocket};
 use crate::{
     EXTENSION_ID,
     config::{QqOfficialChannelConfig, QqOfficialTransportMode},
-    origin::ReplyTarget,
+    origin::{ChannelPlatform, ReplyTarget},
     router::{AccessPolicy, ChannelRouter, ChannelSink},
     status::{ChannelHealthStateDto, ChannelStatusTracker},
 };
@@ -68,8 +68,11 @@ pub(crate) async fn run_qq_official(
     let app_id = match cfg.resolve_app_id() {
         Ok(id) => id,
         Err(error) => {
-            status.set_qq_official_state(ChannelHealthStateDto::Error);
-            status.set_qq_official_error(Some(error.to_string()));
+            status.set_state_and_error(
+                ChannelPlatform::QqOfficial,
+                ChannelHealthStateDto::Error,
+                Some(error.to_string()),
+            );
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 error = %error,
@@ -81,8 +84,11 @@ pub(crate) async fn run_qq_official(
     let client_secret = match cfg.resolve_client_secret() {
         Ok(secret) => secret,
         Err(error) => {
-            status.set_qq_official_state(ChannelHealthStateDto::Error);
-            status.set_qq_official_error(Some(error.to_string()));
+            status.set_state_and_error(
+                ChannelPlatform::QqOfficial,
+                ChannelHealthStateDto::Error,
+                Some(error.to_string()),
+            );
             tracing::warn!(
                 extension_id = EXTENSION_ID,
                 error = %error,

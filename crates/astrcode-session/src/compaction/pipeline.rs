@@ -7,7 +7,7 @@ use astrcode_context::{
     ContextSnapshot,
     compaction::{
         CompactLlmRequest, LlmCompactAttempt, append_compact_retained_context,
-        can_compact_messages, compact_messages_deterministic, compact_messages_with_fallback,
+        compact_messages_deterministic, compact_messages_with_fallback, micro_compact_cutoff,
     },
 };
 use astrcode_core::{
@@ -15,8 +15,8 @@ use astrcode_core::{
     config::ModelSelection,
     event::LiveEventPayload,
     hooks::{
-        CompactContributions, PreCompactResult, RuntimeHookCallContext,
-        runtime_post_compact_context, runtime_pre_compact_context,
+        CompactContributions, HookInput, PostCompactPayload, PreCompactPayload, PreCompactResult,
+        RuntimeHookCallContext,
     },
     llm::{self, LlmError, LlmMessage, LlmProvider, LlmRequest},
     runtime_ports::RuntimePortError,
@@ -177,7 +177,8 @@ impl CompactionPipeline<'_> {
             .keep_recent_turns_override
             .or_else(|| self.strategy.keep_recent_turns())
             .or(self.context_settings.compact_keep_recent_turns);
-        if !can_compact_messages(source_snapshot.messages(), keep_recent_turns) {
+        let Some(keep_start) = micro_compact_cutoff(source_snapshot.messages(), keep_recent_turns)
+        else {
             let reason = if source_snapshot.messages().is_empty() {
                 CompactSkipReason::Empty
             } else {
@@ -186,7 +187,7 @@ impl CompactionPipeline<'_> {
             return CompactionPipelineOutcome::Skipped {
                 message: format!("compact skipped: {reason:?}"),
             };
-        }
+        };
 
         let transcript_path = if let Some((model_id, working_dir)) = snapshot_identity {
             match self
@@ -222,16 +223,19 @@ impl CompactionPipeline<'_> {
             custom_instructions: contributions.instructions,
         };
         // compact 的摘要输入、durable rewrite 均为按值契约,compaction 路径一次性 deref clone。
-        // 若 session 已有 sticky micro-compact watermark，对 compact 前缀应用同一确定性剪枝，
-        // 保持与主对话完全一致的前缀字节，最大化 provider KV cache 命中。
+        // 若 session 已有 sticky micro-compact watermark，只对 compact 前缀（不超过 `keep_start`）
+        // 应用同一确定性剪枝：既最大化 provider KV cache 命中，又确保 `retained_messages` 保持
+        // `source_snapshot` 精确后缀以通过 `persist_compaction` 校验。
         let pruned_messages = self
             .session
             .runtime()
             .micro_compact_watermark()
-            .map(|watermark| {
+            .map(|watermark| watermark.min(keep_start))
+            .filter(|&clamped| clamped > 0)
+            .map(|clamped| {
                 astrcode_context::compaction::prune_tool_results_before(
                     source_snapshot.messages(),
-                    watermark,
+                    clamped,
                     &astrcode_context::compaction::ToolResultPrunePolicy::default(),
                 )
                 .messages
@@ -469,11 +473,9 @@ async fn collect_compact_contributions(
     retained_file_limit: usize,
 ) -> Result<PreCompactOutcome, RuntimePortError> {
     let result = extension_runner
-        .collect_pre_compact(runtime_pre_compact_context(
+        .collect_pre_compact(HookInput::new(
             call,
-            trigger,
-            source_messages,
-            retained_file_limit,
+            PreCompactPayload::new(trigger, source_messages, retained_file_limit),
         ))
         .await?;
     Ok(match result {
@@ -499,13 +501,15 @@ async fn dispatch_post_compact(
     compaction: &CompactResult,
 ) -> Result<(), RuntimePortError> {
     extension_runner
-        .notify_post_compact(runtime_post_compact_context(
+        .notify_post_compact(HookInput::new(
             call,
-            trigger,
-            message_count,
-            compaction.pre_tokens,
-            compaction.post_tokens,
-            compaction.summary.clone(),
+            PostCompactPayload::new(
+                trigger,
+                message_count,
+                compaction.pre_tokens,
+                compaction.post_tokens,
+                compaction.summary.clone(),
+            ),
         ))
         .await
 }

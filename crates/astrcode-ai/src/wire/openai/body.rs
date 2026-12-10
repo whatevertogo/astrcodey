@@ -20,8 +20,8 @@ use serde::Serialize;
 use super::{
     OpenAiApiMode,
     serialization::{
-        ChatMessage, ChatToolsWire, ResponsesInputItem, ResponsesToolsWire, SystemInstructions,
-        chat_message_wire, prompt_cache_retention_wire_value, push_responses_input_items,
+        ChatMessage, OpenAiToolsWire, ResponsesInputItem, SystemInstructions, chat_message_wire,
+        prompt_cache_retention_wire_value, push_responses_input_items,
     },
 };
 
@@ -94,7 +94,7 @@ struct ChatRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<ChatToolsWire<'a>>,
+    tools: Option<OpenAiToolsWire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,7 +119,7 @@ struct ResponsesRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<ResponsesToolsWire<'a>>,
+    tools: Option<OpenAiToolsWire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,7 +175,8 @@ fn build_chat_request_body(
         stream_options: config.supports_stream_usage.then_some(StreamOptions {
             include_usage: true,
         }),
-        tools: (!tools.is_empty()).then_some(ChatToolsWire {
+        tools: (!tools.is_empty()).then_some(OpenAiToolsWire {
+            api_mode: OpenAiApiMode::ChatCompletions,
             tools,
             supports_strict_tool_use: config.supports_strict_tool_use,
             canonical: false,
@@ -245,7 +246,8 @@ fn build_responses_wire_body<'a>(
         max_output_tokens: streaming.then_some(config.max_output_tokens),
         stream: streaming.then_some(true),
         parallel_tool_calls: (streaming && !tools.is_empty()).then_some(true),
-        tools: (!tools.is_empty()).then_some(ResponsesToolsWire {
+        tools: (!tools.is_empty()).then_some(OpenAiToolsWire {
+            api_mode: OpenAiApiMode::Responses,
             tools,
             supports_strict_tool_use: config.supports_strict_tool_use,
             canonical: false,
@@ -316,24 +318,13 @@ fn prompt_cache_key(
     if tools.is_empty() {
         hasher.update_str("[]");
     } else {
-        match config.api_mode {
-            OpenAiApiMode::ChatCompletions => {
-                let canonical = ChatToolsWire {
-                    tools,
-                    supports_strict_tool_use: config.supports_strict_tool_use,
-                    canonical: true,
-                };
-                let _ = serde_json::to_writer(&mut hasher, &canonical);
-            },
-            OpenAiApiMode::Responses => {
-                let canonical = ResponsesToolsWire {
-                    tools,
-                    supports_strict_tool_use: config.supports_strict_tool_use,
-                    canonical: true,
-                };
-                let _ = serde_json::to_writer(&mut hasher, &canonical);
-            },
-        }
+        let canonical = OpenAiToolsWire {
+            api_mode: config.api_mode,
+            tools,
+            supports_strict_tool_use: config.supports_strict_tool_use,
+            canonical: true,
+        };
+        let _ = serde_json::to_writer(&mut hasher, &canonical);
     }
     hasher.finish_segment();
 

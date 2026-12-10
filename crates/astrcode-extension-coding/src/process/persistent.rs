@@ -183,6 +183,10 @@ pub(super) struct PersistentShellPool {
 
 struct PersistentShellState {
     process_id: Option<String>,
+    /// True between writing a command and observing its clean sentinel completion.
+    /// If a call future is cancelled mid-command, the next call kills and discards the shell
+    /// instead of reading stale/interleaved output.
+    in_flight: bool,
 }
 
 pub(super) struct PersistentRunRequest<'a> {
@@ -209,6 +213,7 @@ impl PersistentShellPool {
         Arc::clone(guard.entry(key).or_insert_with(|| {
             Arc::new(tokio::sync::Mutex::new(PersistentShellState {
                 process_id: None,
+                in_flight: false,
             }))
         }))
     }
@@ -231,11 +236,12 @@ impl PersistentShellPool {
         let mut state = entry.lock().await;
         let process = context.host().process()?;
 
-        if request.reset_session
+        if (request.reset_session || state.in_flight)
             && let Some(old_id) = state.process_id.take()
         {
             let _ = process.kill(HostProcessTargetRequest { id: old_id }).await;
         }
+        state.in_flight = false;
 
         // Reuse existing running shell process or start a fresh session-scoped one.
         let mut started_fresh = false;
@@ -277,8 +283,10 @@ impl PersistentShellPool {
         let sentinel_marker = format!("{SENTINEL_PREFIX}{token}__:");
         let wrapped =
             wrap_command_with_sentinel(request.shell.family, &command_with_cwd, &sentinel_marker);
+        state.in_flight = true;
         if let Err(error) = process.write(process_id.clone(), wrapped).await {
             state.process_id = None;
+            state.in_flight = false;
             let _ = process
                 .kill(HostProcessTargetRequest { id: process_id })
                 .await;
@@ -306,10 +314,12 @@ impl PersistentShellPool {
                     })
                     .await;
                 state.process_id = None;
+                state.in_flight = false;
                 break PersistentOutcome::TimedOut;
             }
             let remaining_ms = deadline.saturating_duration_since(now).as_millis();
             let wait_ms = remaining_ms
+                .max(1)
                 .min(u128::from(POLL_SLICE_MS))
                 .min(u128::from(HOST_PROCESS_MAX_WAIT_MS)) as u64;
             let chunk = match process
@@ -321,7 +331,11 @@ impl PersistentShellPool {
             {
                 Ok(chunk) => chunk,
                 Err(error) => {
+                    let _ = process
+                        .kill(HostProcessTargetRequest { id: process_id })
+                        .await;
                     state.process_id = None;
+                    state.in_flight = false;
                     return Err(error.into());
                 },
             };
@@ -331,11 +345,13 @@ impl PersistentShellPool {
             if !chunk.combined.is_empty() {
                 bounded.push(&chunk.combined);
                 if let Some(exit_code) = sentinel_detector.push(&chunk.combined) {
+                    state.in_flight = false;
                     break PersistentOutcome::Completed { exit_code };
                 }
             }
             if !chunk.state.is_running() {
                 state.process_id = None;
+                state.in_flight = false;
                 break PersistentOutcome::Exited {
                     status: chunk.state.status(),
                 };
@@ -494,15 +510,19 @@ fn prepend_cd(family: ShellFamily, cwd: &str, command: &str) -> String {
     match family {
         ShellFamily::Posix | ShellFamily::Wsl => {
             let escaped = cwd.replace('\'', "'\\''");
-            format!("cd -- '{escaped}' &&\n{command}")
+            format!("if cd -- '{escaped}'; then\n{command}\nfi")
         },
         ShellFamily::PowerShell => {
             let escaped = cwd.replace('\'', "''");
-            format!("Set-Location -LiteralPath '{escaped}'\n{command}")
+            format!(
+                "$__astrcode_cd_ok = $true\ntry {{ Set-Location -LiteralPath '{escaped}' \
+                 -ErrorAction Stop }} catch {{ Write-Error $_; $__astrcode_cd_ok = $false; \
+                 $global:LASTEXITCODE = 1 }}\nif ($__astrcode_cd_ok) {{\n{command}\n}}"
+            )
         },
         ShellFamily::Cmd => {
             let escaped = cwd.replace('"', "\"\"");
-            format!("cd /d \"{escaped}\" && {command}")
+            format!("cd /d \"{escaped}\"\nif not errorlevel 1 (\n{command}\n)")
         },
     }
 }

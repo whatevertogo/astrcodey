@@ -32,7 +32,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -161,8 +161,8 @@ pub struct FileSystemSessionRepository {
     /// 冷会话摘要内存缓存:按会话 ID 缓存目录、日志印记与摘要,避免列表重复查询。
     cold_summaries: RwLock<HashMap<SessionId, ColdSummaryEntry>>,
     /// 冷打开与删除/回收按会话串行，避免重复磁盘恢复或删除窗口期重开目录。
-    /// 条目按本会话数有界,不主动回收。
-    open_lanes: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// 使用 `Weak` 槽位并在最后一个 `SessionLifecycleLane` drop 时自回收，避免长寿命进程无界增长。
+    open_lanes: Arc<Mutex<HashMap<SessionId, Weak<SessionLifecycleLane>>>>,
     /// 可重建的 SQLite WAL 会话索引层。
     index: Arc<SessionIndex>,
     /// `query_session_catalog()` 的全量磁盘对账状态。
@@ -176,6 +176,36 @@ pub struct FileSystemSessionRepository {
     started_at: Instant,
     /// 所有项目目录的父目录：`~/.astrcode/projects/`
     projects_base: PathBuf,
+}
+
+pub(super) struct SessionLifecycleLane {
+    session_id: SessionId,
+    mutex: tokio::sync::Mutex<()>,
+    lanes: Arc<Mutex<HashMap<SessionId, Weak<SessionLifecycleLane>>>>,
+}
+
+impl SessionLifecycleLane {
+    pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().await
+    }
+
+    pub(super) fn try_lock(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.mutex.try_lock()
+    }
+}
+
+impl Drop for SessionLifecycleLane {
+    fn drop(&mut self) {
+        let mut lanes = self.lanes.lock();
+        if lanes
+            .get(&self.session_id)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            lanes.remove(&self.session_id);
+        }
+    }
 }
 
 /// 会话的内部元数据，持有事件日志。
@@ -400,7 +430,7 @@ impl FileSystemSessionRepository {
             owner: Arc::new(()),
             sessions: RwLock::new(HashMap::new()),
             cold_summaries: RwLock::new(HashMap::new()),
-            open_lanes: Mutex::new(HashMap::new()),
+            open_lanes: Arc::new(Mutex::new(HashMap::new())),
             index,
             catalog_sync: RwLock::new(CatalogSyncState::default()),
             #[cfg(test)]
@@ -523,12 +553,18 @@ impl FileSystemSessionRepository {
     pub(super) fn session_lifecycle_lane(
         &self,
         session_id: &SessionId,
-    ) -> Arc<tokio::sync::Mutex<()>> {
-        self.open_lanes
-            .lock()
-            .entry(session_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+    ) -> Arc<SessionLifecycleLane> {
+        let mut lanes = self.open_lanes.lock();
+        if let Some(existing) = lanes.get(session_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lane = Arc::new(SessionLifecycleLane {
+            session_id: session_id.clone(),
+            mutex: tokio::sync::Mutex::new(()),
+            lanes: Arc::clone(&self.open_lanes),
+        });
+        lanes.insert(session_id.clone(), Arc::downgrade(&lane));
+        lane
     }
 
     /// 获取或打开会话元数据。

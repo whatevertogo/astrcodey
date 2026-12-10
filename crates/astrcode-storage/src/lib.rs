@@ -11,6 +11,7 @@ mod event_log;
 pub mod in_memory;
 pub(crate) mod session_blobs;
 pub mod session_repo;
+pub mod sqlite_wal;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub(crate) mod tool_artifacts;

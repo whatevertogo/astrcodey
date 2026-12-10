@@ -6,7 +6,6 @@
 mod adapter;
 pub mod case;
 mod client;
-mod git;
 pub mod internal_bench;
 pub mod judge;
 pub mod metrics;
@@ -17,7 +16,7 @@ mod swebench_instance;
 
 use std::path::PathBuf;
 
-pub use adapter::{BenchmarkAdapter, SweBenchAdapter};
+pub use adapter::SweBenchAdapter;
 pub use report::EvalReport;
 pub use runner::EvalRunner;
 

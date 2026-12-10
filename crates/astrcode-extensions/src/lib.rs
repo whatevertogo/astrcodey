@@ -9,7 +9,6 @@ pub mod loader;
 mod process_supervision;
 pub mod runner;
 pub(crate) mod s5r_ext;
-mod s5r_handler;
 #[cfg(feature = "testing")]
 pub mod testing;
 

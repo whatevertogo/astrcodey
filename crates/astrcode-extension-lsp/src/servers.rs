@@ -185,7 +185,14 @@ pub(crate) fn binary_on_path(command: &str) -> bool {
 
 /// Converts a local absolute path into an RFC 8089 `file://` URI accepted by LSP servers.
 pub(crate) fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw_str = path.to_string_lossy();
+    let raw = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(verbatim) = raw_str.strip_prefix(r"\\?\") {
+        verbatim.replace('\\', "/")
+    } else {
+        raw_str.replace('\\', "/")
+    };
     let normalized = if raw.starts_with('/') {
         raw
     } else {
@@ -224,9 +231,15 @@ pub(crate) fn uri_to_display_path(uri: &str, workspace_root: &Path) -> String {
         return rel.to_string_lossy().replace('\\', "/");
     }
     // Fallback case-insensitive Windows drive prefix strip.
-    let ws_norm = workspace_root.to_string_lossy().replace('\\', "/");
+    let ws_norm = workspace_root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned();
     let path_norm = path_str.replace('\\', "/");
-    if path_norm.len() > ws_norm.len()
+    if !ws_norm.is_empty()
+        && path_norm.len() > ws_norm.len()
+        && path_norm.is_char_boundary(ws_norm.len())
         && path_norm[..ws_norm.len()].eq_ignore_ascii_case(&ws_norm)
         && path_norm.as_bytes().get(ws_norm.len()) == Some(&b'/')
     {
@@ -289,5 +302,12 @@ mod tests {
             uri_to_display_path(&posix_uri, Path::new("/tmp/my repo")),
             "lib.rs"
         );
+
+        let verbatim_uri = path_to_file_uri(Path::new(r"\\?\C:\repo\src\lib.rs"));
+        assert_eq!(verbatim_uri, "file:///C:/repo/src/lib.rs");
+
+        // Multi-byte UTF-8 paths must never panic when ws_norm.len() lands mid-character.
+        let cjk_uri = path_to_file_uri(Path::new("/中文目录/文件.rs"));
+        assert!(!uri_to_display_path(&cjk_uri, Path::new("/ab")).is_empty());
     }
 }

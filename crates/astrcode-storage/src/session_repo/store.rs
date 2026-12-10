@@ -2,7 +2,7 @@
 
 use std::{io::Write as _, path::Path, sync::Arc};
 
-use astrcode_core::{time::format_rfc3339, types::SessionId};
+use astrcode_core::{hostpaths::sync_directory, time::format_rfc3339, types::SessionId};
 use jiff::Timestamp;
 use serde::Serialize;
 use uuid::Uuid;
@@ -16,7 +16,7 @@ use crate::{
     CompactSnapshotInput, EventConsumerCheckpointOutcome, EventConsumerCheckpointReset,
     EventConsumerFailureOutcome, EventConsumerState, SessionEventJournal, SessionStore,
     StorageError,
-    durable_write::{spawn_blocking_storage, sync_directory},
+    durable_write::spawn_blocking_storage,
     event_consumer::validate_quarantine_after,
     event_log::MAX_DECOMPRESSED_RECYCLED_LOG_BYTES,
     zstd_file::{

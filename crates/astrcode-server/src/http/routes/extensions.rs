@@ -7,20 +7,16 @@ use std::{
 
 use astrcode_core::types::SessionId;
 use astrcode_extension_sdk::extension::{
-    Extension, ExtensionConfigUpdate, ExtensionError, ExtensionHttpAccess, ExtensionHttpMethod,
-    ExtensionHttpRequest, validate_workbench_asset,
+    Extension, ExtensionConfigUpdate, ExtensionError, ExtensionHttpMethod, ExtensionHttpRequest,
+    validate_workbench_asset,
 };
-use astrcode_extensions::runner::{
-    ExtensionHttpDispatchResult, ExtensionHttpSessionScope, ExtensionStageDiagnostics,
-    ExtensionStageStatus,
-};
+use astrcode_extensions::runner::{ExtensionHttpDispatchResult, ExtensionHttpSessionScope};
 use astrcode_protocol::{
     http::{
-        ExtensionDeclarationDto, ExtensionDiagnosticsDto, ExtensionHttpRouteDto,
-        ExtensionListResponseDto, ExtensionReloadResponseDto, ExtensionStageDiagnosticsDto,
-        ExtensionStateDto, SetExtensionEnabledRequest, SetExtensionEnabledResponseDto,
+        ExtensionListResponseDto, ExtensionReloadResponseDto, ExtensionStateDto,
+        SetExtensionEnabledRequest, SetExtensionEnabledResponseDto,
     },
-    wire::{ExtensionSourceDto, ExtensionStageStatusDto},
+    wire::ExtensionSourceDto,
 };
 use axum::{
     Json,
@@ -38,11 +34,7 @@ use super::{
     },
     config_update_error_response, reload_extension_registry, update_config,
 };
-use crate::protocol_mapping::{
-    custom_event_declaration_to_dto, custom_event_subscription_to_dto, extension_capability_to_dto,
-    extension_http_method_to_dto, keybinding_to_dto, slash_command_to_dto,
-    transport_feature_to_dto, workbench_view_to_dto,
-};
+use crate::protocol_mapping::{extension_declaration_to_dto, extension_diagnostics_to_dto};
 
 fn build_workbench_csp(extension_id: &str, headers: &HeaderMap) -> String {
     let mut origins = vec![
@@ -615,157 +607,14 @@ async fn collect_extensions(state: &HttpState) -> Vec<ExtensionStateDto> {
                 declaration: declarations
                     .get(&extension_id)
                     .cloned()
-                    .map(extension_declaration_dto),
+                    .map(extension_declaration_to_dto),
                 diagnostics: diagnostics
                     .get(&extension_id)
                     .cloned()
-                    .map(extension_diagnostics_dto),
+                    .map(extension_diagnostics_to_dto),
                 extension_id,
                 source,
             }
         })
         .collect()
-}
-
-fn extension_declaration_dto(
-    declaration: astrcode_extensions::runner::ExtensionDeclarationSnapshot,
-) -> ExtensionDeclarationDto {
-    let id = declaration.id.clone();
-    ExtensionDeclarationDto {
-        services: declaration
-            .services
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        dependencies: declaration
-            .dependencies
-            .iter()
-            .map(|d| astrcode_protocol::http::ExtensionServiceDependencyDto {
-                service: d.service.to_string(),
-                kind: match d.kind {
-                    astrcode_extension_sdk::extension::DependencyKind::Required => {
-                        astrcode_protocol::http::ExtensionDependencyKindDto::Required
-                    },
-                    astrcode_extension_sdk::extension::DependencyKind::Optional => {
-                        astrcode_protocol::http::ExtensionDependencyKindDto::Optional
-                    },
-                },
-            })
-            .collect(),
-        service_permissions: declaration
-            .service_permissions
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        blocked_reasons: declaration
-            .blocked_reasons
-            .into_iter()
-            .map(service_block_to_dto)
-            .collect(),
-        id: declaration.id,
-        capabilities: declaration
-            .capabilities
-            .into_iter()
-            .map(extension_capability_to_dto)
-            .collect(),
-        required_transport_features: declaration
-            .required_transport_features
-            .into_iter()
-            .map(transport_feature_to_dto)
-            .collect(),
-        tools: declaration.tools.into_iter().map(Into::into).collect(),
-        dynamic_tools: declaration.dynamic_tools,
-        commands: declaration
-            .commands
-            .into_iter()
-            .map(|command| slash_command_to_dto(&id, command))
-            .collect(),
-        dynamic_commands: declaration.dynamic_commands,
-        keybindings: declaration
-            .keybindings
-            .into_iter()
-            .map(keybinding_to_dto)
-            .collect(),
-        custom_events: declaration
-            .custom_events
-            .into_iter()
-            .map(custom_event_declaration_to_dto)
-            .collect(),
-        custom_event_subscriptions: declaration
-            .custom_event_subscriptions
-            .into_iter()
-            .map(custom_event_subscription_to_dto)
-            .collect(),
-        http_routes: declaration
-            .http_routes
-            .into_iter()
-            .map(extension_http_route_dto)
-            .collect(),
-        workbench_views: declaration
-            .workbench_views
-            .into_iter()
-            .map(workbench_view_to_dto)
-            .collect(),
-    }
-}
-
-fn extension_http_route_dto(
-    route: astrcode_extension_sdk::extension::ExtensionHttpRoute,
-) -> ExtensionHttpRouteDto {
-    ExtensionHttpRouteDto {
-        method: extension_http_method_to_dto(route.method),
-        path: route.path,
-        authenticated: route.access == ExtensionHttpAccess::Authenticated,
-        description: route.description,
-        max_body_bytes: route.max_body_bytes,
-    }
-}
-
-fn extension_diagnostics_dto(
-    diagnostics: astrcode_extensions::runner::ExtensionDiagnostics,
-) -> ExtensionDiagnosticsDto {
-    ExtensionDiagnosticsDto {
-        load: extension_stage_diagnostics_dto(diagnostics.load),
-        register: extension_stage_diagnostics_dto(diagnostics.register),
-        start: extension_stage_diagnostics_dto(diagnostics.start),
-        hook_calls: diagnostics.hook_calls,
-        hook_timeouts: diagnostics.hook_timeouts,
-        last_hook: diagnostics.last_hook,
-        last_duration_ms: diagnostics.last_duration_ms,
-        last_error: diagnostics.last_error,
-    }
-}
-
-fn extension_stage_diagnostics_dto(
-    diagnostics: ExtensionStageDiagnostics,
-) -> ExtensionStageDiagnosticsDto {
-    ExtensionStageDiagnosticsDto {
-        status: match diagnostics.status {
-            ExtensionStageStatus::Unknown => ExtensionStageStatusDto::Unknown,
-            ExtensionStageStatus::Running => ExtensionStageStatusDto::Running,
-            ExtensionStageStatus::Succeeded => ExtensionStageStatusDto::Succeeded,
-            ExtensionStageStatus::Failed => ExtensionStageStatusDto::Failed,
-            ExtensionStageStatus::Skipped => ExtensionStageStatusDto::Skipped,
-        },
-        duration_ms: diagnostics.duration_ms,
-        error: diagnostics.error,
-    }
-}
-
-fn service_block_to_dto(
-    reason: astrcode_extensions::runner::ServiceBlockReason,
-) -> astrcode_protocol::http::ExtensionServiceBlockDto {
-    use astrcode_extensions::runner::ServiceBlockReason as Reason;
-    use astrcode_protocol::http::ExtensionServiceBlockDto as Dto;
-    match reason {
-        Reason::MissingService { service } => Dto::MissingService {
-            service: service.to_string(),
-        },
-        Reason::ProviderConflict { service, providers } => Dto::ProviderConflict {
-            service: service.to_string(),
-            providers,
-        },
-        Reason::DependencyCycle { members } => Dto::DependencyCycle { members },
-        Reason::DependencyBlocked { provider } => Dto::DependencyBlocked { provider },
-    }
 }

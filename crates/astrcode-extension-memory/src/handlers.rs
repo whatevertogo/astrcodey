@@ -235,43 +235,43 @@ impl ToolHandler for MemorySaveHandler {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
 
-        let eng = Arc::clone(&self.engine);
         let content_for_emit = args.content.clone();
         let category_for_emit = args.category.clone();
         let target_ns_c = target_ns.clone();
 
-        let (similar, outcome) = tokio::task::spawn_blocking(move || {
-            let db = eng.db()?;
-            if !has_slot_or_replace {
-                let similar = db
-                    .find_similar_contents(&target_ns_c, &args.content)
-                    .map_err(db_err)?;
-                if !similar.is_empty() {
-                    return Ok((Some(similar), None));
+        let (similar, outcome) = self
+            .engine
+            .run_blocking(move |eng| {
+                let db = eng.db()?;
+                if !has_slot_or_replace {
+                    let similar = db
+                        .find_similar_contents(&target_ns_c, &args.content)
+                        .map_err(db_err)?;
+                    if !similar.is_empty() {
+                        return Ok((Some(similar), None));
+                    }
                 }
-            }
-            let res = eng.upsert_memory(UpsertMemoryInput {
-                namespace: target_ns_c,
-                kind,
-                domain,
-                subject_id,
-                actor_id: None,
-                memory_key: args.memory_key,
-                content: args.content,
-                importance: args.importance.unwrap_or(7),
-                confidence: 1.0,
-                source: MemorySource::Manual,
-                soft_inferred: false,
-                occurred_at: None,
-                raw_ref: None,
-                replaces: args.replace_match,
-                entities: args.entities,
-                triples: Vec::new(),
-            })?;
-            Ok::<_, ExtensionError>((None, Some(res)))
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+                let res = eng.upsert_memory(UpsertMemoryInput {
+                    namespace: target_ns_c,
+                    kind,
+                    domain,
+                    subject_id,
+                    actor_id: None,
+                    memory_key: args.memory_key,
+                    content: args.content,
+                    importance: args.importance.unwrap_or(7),
+                    confidence: 1.0,
+                    source: MemorySource::Manual,
+                    soft_inferred: false,
+                    occurred_at: None,
+                    raw_ref: None,
+                    replaces: args.replace_match,
+                    entities: args.entities,
+                    triples: Vec::new(),
+                })?;
+                Ok((None, Some(res)))
+            })
+            .await?;
 
         if let Some(similar) = similar {
             return Ok(ToolResult::success(format!(
@@ -343,18 +343,10 @@ impl ToolHandler for MemoryDeleteHandler {
         let args: DeleteArgs = ctx.arguments()?;
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
         let session_id = ctx.session_id().to_string();
-        let (primary_ns, overlays, _) = self
+        let scopes = self
             .engine
-            .resolve_session_scopes(Some(&session_id), Some(&working_dir))?;
+            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
 
-        let mut scopes = vec![primary_ns];
-        for o in overlays {
-            if !scopes.contains(&o) {
-                scopes.push(o);
-            }
-        }
-
-        let eng = Arc::clone(&self.engine);
         let id_opt = args.id.filter(|s| !s.trim().is_empty());
         let pat_opt = args.match_pattern.filter(|s| !s.trim().is_empty());
         if id_opt.is_none() && pat_opt.is_none() {
@@ -367,20 +359,18 @@ impl ToolHandler for MemoryDeleteHandler {
             .clone()
             .or_else(|| id_opt.clone())
             .unwrap_or_default();
-        let (batches, removed_lines) = tokio::task::spawn_blocking(move || {
-            let db = eng.db()?;
-            let mut batches = Vec::new();
-            let mut lines = Vec::new();
-            for ns in &scopes {
-                let id_slice = id_opt.as_ref().map(|id| vec![id.clone()]);
-                let (batch, deleted) = db
-                    .soft_delete_memories(ns, id_slice.as_deref(), pat_opt.as_deref(), false)
-                    .map_err(db_err)?;
-                if let Some(b) = batch {
-                    batches.push(format!("{ns}:{b}"));
-                }
-                if !deleted.is_empty() {
-                    eng.index_cache().invalidate(ns);
+        let (batches, removed_lines) = self
+            .engine
+            .run_blocking(move |eng| {
+                let mut batches = Vec::new();
+                let mut lines = Vec::new();
+                for ns in &scopes {
+                    let id_slice = id_opt.as_ref().map(|id| vec![id.clone()]);
+                    let (batch, deleted) =
+                        eng.delete_memories(ns, id_slice.as_deref(), pat_opt.as_deref(), false)?;
+                    if let Some(b) = batch {
+                        batches.push(format!("{ns}:{b}"));
+                    }
                     for r in deleted {
                         lines.push(format!(
                             "[{}|{}] {} (id:{})",
@@ -391,11 +381,9 @@ impl ToolHandler for MemoryDeleteHandler {
                         ));
                     }
                 }
-            }
-            Ok::<_, ExtensionError>((batches, lines))
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+                Ok((batches, lines))
+            })
+            .await?;
 
         if !removed_lines.is_empty() {
             let payload = json!({
@@ -454,21 +442,24 @@ impl ToolHandler for MemorySearchHandler {
         let session_id = ctx.session_id().to_string();
         let limit = args.limit.clamp(1, MAX_SEARCH_LIMIT);
 
-        let (primary_ns, overlays, _) = self
+        let allowed = self
             .engine
-            .resolve_session_scopes(Some(&session_id), Some(&working_dir))?;
+            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
         let scopes = match args.scope.as_deref().map(str::trim) {
-            Some("owner") => vec![OWNER_NAMESPACE.to_owned()],
-            Some("project") => vec![project_namespace(&working_dir)],
-            Some(custom) if !custom.is_empty() && custom != "all" => vec![custom.to_owned()],
-            _ => {
-                let mut all = vec![primary_ns];
-                for o in overlays {
-                    if !all.contains(&o) {
-                        all.push(o);
-                    }
+            None | Some("") | Some("all") => allowed,
+            Some(requested) => {
+                let target = match requested {
+                    "owner" => OWNER_NAMESPACE.to_owned(),
+                    "project" => project_namespace(&working_dir),
+                    custom => custom.to_owned(),
+                };
+                if !allowed.contains(&target) {
+                    return Err(ExtensionError::invalid_input(
+                        format!("memory scope '{requested}' is not allowed for this session"),
+                        None,
+                    ));
                 }
-                all
+                vec![target]
             },
         };
 
@@ -514,30 +505,29 @@ impl ToolHandler for MemorySearchHandler {
             .into());
         }
 
-        let eng = Arc::clone(&self.engine);
-        let lines = tokio::task::spawn_blocking(move || {
-            let db = eng.db()?;
-            let mut out = Vec::new();
-            for ns in scopes {
-                let recs = db.load_recallable_memories(&ns).map_err(db_err)?;
-                for r in recs {
-                    out.push(format!(
-                        "- [{}|{}|{}] {} (id:{})",
-                        r.namespace,
-                        r.kind.as_str(),
-                        r.domain.as_str(),
-                        r.content,
-                        r.id
-                    ));
-                    if out.len() >= limit {
-                        return Ok::<_, ExtensionError>(out);
+        let lines = self
+            .engine
+            .with_db(move |db| {
+                let mut out = Vec::new();
+                for ns in scopes {
+                    let recs = db.load_recallable_memories(&ns)?;
+                    for r in recs {
+                        out.push(format!(
+                            "- [{}|{}|{}] {} (id:{})",
+                            r.namespace,
+                            r.kind.as_str(),
+                            r.domain.as_str(),
+                            r.content,
+                            r.id
+                        ));
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
                     }
                 }
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+                Ok(out)
+            })
+            .await?;
 
         if lines.is_empty() {
             Ok(ToolResult::success("No memories found.".to_owned()).into())
@@ -578,10 +568,17 @@ impl ToolHandler for MemoryTraceRawHandler {
         ctx: ToolContext,
     ) -> Result<astrcode_extension_sdk::tool::ToolExecutionResult, ExtensionError> {
         let args: TraceRawArgs = ctx.arguments()?;
-        let db = self.engine.db()?;
-        let rec = db
-            .get_memory(&args.memory_id)
-            .map_err(db_err)?
+        let working_dir = ctx.working_dir().to_string_lossy().into_owned();
+        let session_id = ctx.session_id().to_string();
+        let allowed = self
+            .engine
+            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
+        let memory_id = args.memory_id.clone();
+        let rec = self
+            .engine
+            .with_db(move |db| db.get_memory(&memory_id))
+            .await?
+            .filter(|rec| allowed.contains(&rec.namespace))
             .ok_or_else(|| {
                 ExtensionError::invalid_input(
                     format!("memory '{}' not found", args.memory_id),
@@ -786,15 +783,15 @@ pub(crate) struct MemoryPromptBuildHandler {
 #[async_trait::async_trait]
 impl PromptBuildHandler for MemoryPromptBuildHandler {
     async fn handle(&self, ctx: PromptBuildContext) -> Result<PromptContributions, ExtensionError> {
-        let engine = Arc::clone(&self.engine);
         let session_id = ctx.session_id().to_string();
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
 
-        let compiled = tokio::task::spawn_blocking(move || {
-            engine.compile_frozen_session_profile(&session_id, Some(&working_dir))
-        })
-        .await
-        .map_err(|e| ExtensionError::Internal(e.to_string()))??;
+        let compiled = self
+            .engine
+            .run_blocking(move |engine| {
+                engine.compile_frozen_session_profile(&session_id, Some(&working_dir))
+            })
+            .await?;
 
         let body = prompts::resident_memory_prompt(&compiled.prompt_text);
         Ok(PromptContributions {
@@ -830,15 +827,9 @@ impl ProviderContributionHandler for MemoryRealtimeRecallProvider {
 
         let session_id = ctx.session_id().to_string();
         let working_dir = ctx.working_dir().to_string_lossy().into_owned();
-        let (primary_ns, overlays, _) = self
+        let scopes = self
             .engine
-            .resolve_session_scopes(Some(&session_id), Some(&working_dir))?;
-        let mut scopes = vec![primary_ns];
-        for o in overlays {
-            if !scopes.contains(&o) {
-                scopes.push(o);
-            }
-        }
+            .resolve_deduped_scopes(Some(&session_id), Some(&working_dir))?;
 
         let max_items = cfg
             .auto_recall_max_items

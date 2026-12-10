@@ -460,6 +460,8 @@ impl ExtensionTasks {
     ) -> bool {
         loop {
             let notified = self.completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.has_tasks(kind) {
                 return true;
             }

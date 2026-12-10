@@ -170,9 +170,9 @@ impl MemoryDb {
             Some(s) => TrustLevel::parse(&s).ok_or_else(|| {
                 MemoryDbError::CorruptData(format!("invalid trust_level '{s}' for {namespace}"))
             }),
-            None => Ok(validate_namespace(namespace)
+            None => validate_namespace(namespace)
                 .map(NamespaceKind::default_trust)
-                .unwrap_or(TrustLevel::Trusted)),
+                .map_err(MemoryDbError::InvalidInput),
         }
     }
 
@@ -1725,15 +1725,7 @@ fn sanitize_memory_content(content: &str) -> String {
 }
 
 fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    astrcode_extension_sdk::types::encode_lower_hex(&Sha256::digest(input.as_bytes()))
 }
 
 fn evidence_from_raw(raw_ref: Option<&RawRef>, today: &str) -> EvidenceRef {
@@ -2278,12 +2270,32 @@ fn query_namespace(conn: &Connection, namespace: &str) -> DbResult<Option<Namesp
 fn map_namespace_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NamespaceInfo> {
     let kind_raw: String = row.get(1)?;
     let trust_raw: String = row.get(4)?;
+    let kind = NamespaceKind::parse(&kind_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid namespace kind '{kind_raw}'"),
+            )),
+        )
+    })?;
+    let trust_level = TrustLevel::parse(&trust_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid trust_level '{trust_raw}'"),
+            )),
+        )
+    })?;
     Ok(NamespaceInfo {
         namespace: row.get(0)?,
-        kind: NamespaceKind::parse(&kind_raw).unwrap_or(NamespaceKind::Custom),
+        kind,
         owner_extension: row.get(2)?,
         display_name: row.get(3)?,
-        trust_level: TrustLevel::parse(&trust_raw).unwrap_or(TrustLevel::Trusted),
+        trust_level,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
     })
@@ -2315,12 +2327,22 @@ fn map_memo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoItem> {
         }),
         _ => None,
     };
+    let status = MemoStatus::parse(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid memo status '{status_raw}'"),
+            )),
+        )
+    })?;
     Ok(MemoItem {
         id: row.get(0)?,
         namespace: row.get(1)?,
         title: row.get(2)?,
         detail: row.get(3)?,
-        status: MemoStatus::parse(&status_raw).unwrap_or(MemoStatus::Open),
+        status,
         priority: row.get::<_, i64>(5)?.clamp(1, 10) as u8,
         due_at: row.get(6)?,
         raw_ref,
@@ -2338,7 +2360,7 @@ fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn le_bytes_to_f32_vec(bytes: &[u8], dims: usize) -> Option<Vec<f32>> {
-    if bytes.len() != dims * 4 {
+    if dims.checked_mul(4) != Some(bytes.len()) {
         return None;
     }
     let mut out = Vec::with_capacity(dims);

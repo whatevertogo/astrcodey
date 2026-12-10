@@ -22,7 +22,6 @@ astrcode-protocol = { path = "../astrcode-protocol" }
 astrcode-runtime = { path = "../astrcode-runtime" }
 astrcode-storage = { path = "../astrcode-storage" }
 astrcode-session-projection = { path = "../astrcode-session-projection" }
-astrcode-context = { path = "../astrcode-context" }
 astrcode-session = { path = "../astrcode-session" }
 astrcode-extensions = { path = "../astrcode-extensions" }
 astrcode-extension-sdk = { path = "../astrcode-extension-sdk" }
@@ -43,7 +42,6 @@ tokio-util = { workspace = true, features = ["compat"] }
 tower-http = { workspace = true }
 uuid = { workspace = true }
 agent-client-protocol = { workspace = true }
-tempfile = { workspace = true }
 
 [[test]]
 name = "http_routes"
@@ -54,7 +52,7 @@ http-body-util = { workspace = true }
 image = { workspace = true, features = ["jpeg", "webp", "gif"] }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true }
-astrcode-builtin-extensions = { path = "../astrcode-builtin-extensions", default-features = false, features = ["skill"] }
+tempfile = { workspace = true }
 astrcode-runtime = { path = "../astrcode-runtime", features = ["testing"] }
 astrcode-storage = { path = "../astrcode-storage", features = ["testing"] }
 astrcode-extensions = { path = "../astrcode-extensions", features = ["testing"] }

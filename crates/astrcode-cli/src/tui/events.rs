@@ -1,7 +1,7 @@
 //! Pure runtime notification reducer: maps `RuntimeStreamEvent` onto `AppState`.
 
-use astrcode_context::is_compact_summary_message;
 use astrcode_core::{
+    compaction::is_compact_summary_message,
     event::{
         AgentSessionOutcome, AssistantDelta, CompactionOutcome, CustomEventData,
         DurableEventPayload, Event, EventPayload, LiveEventPayload, ToolCallOutcome, TurnEndReason,

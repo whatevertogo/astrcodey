@@ -6,13 +6,12 @@ use std::{
     path::{Component, Path},
 };
 
-use astrcode_core::tool::ToolResultArtifactSlice;
+use astrcode_core::{hostpaths::sync_directory, tool::ToolResultArtifactSlice};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::{
     ToolResultArtifactInput, ToolResultArtifactRef,
-    durable_write::sync_directory,
     zstd_file::{ZSTD_COMPRESSION_LEVEL, is_zstd_path, open_zstd_reader},
 };
 

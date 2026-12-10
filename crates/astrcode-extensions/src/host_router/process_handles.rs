@@ -448,6 +448,8 @@ impl ProcessHandleStore {
         }
         if wait_ms > 0 {
             let notified = entry.output_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !entry.has_unread_output_or_stopped() {
                 let wait = tokio::time::sleep(Duration::from_millis(wait_ms));
                 tokio::pin!(wait);
@@ -460,12 +462,12 @@ impl ProcessHandleStore {
                             }
                             return Err(ErrorPayload::new(WireErrorCode::Cancelled, "process read cancelled"));
                         },
-                        () = notified => {},
+                        () = &mut notified => {},
                         () = &mut wait => {},
                     }
                 } else {
                     tokio::select! {
-                        () = notified => {},
+                        () = &mut notified => {},
                         () = &mut wait => {},
                     }
                 }
@@ -699,7 +701,14 @@ async fn run_pipe_process(
                         .ok()
                         .and_then(|status| status.code())
                         .or(status);
-                    readers.await;
+                    if tokio::time::timeout(TERMINATION_GRACE, &mut readers)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            "timed out draining process pipe readers after termination"
+                        );
+                    }
                     stdin.lock().await.take();
                     entry.finish(status, termination);
                     return;
@@ -725,7 +734,12 @@ async fn run_pipe_process(
                 .await
                 .ok()
                 .and_then(|status| status.code());
-            readers.await;
+            if tokio::time::timeout(TERMINATION_GRACE, &mut readers)
+                .await
+                .is_err()
+            {
+                tracing::warn!("timed out draining process pipe readers after termination");
+            }
             (status, termination)
         },
     };

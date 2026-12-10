@@ -62,16 +62,10 @@ fn validate_openai_tool(tool: &ToolDefinition) -> Result<(), LlmError> {
     validate_openai_schema(
         tool,
         &tool.parameters,
+        &tool.parameters,
         &mut path,
         0,
         &mut OpenAiSchemaStats::default(),
-    )?;
-    validate_local_refs(
-        tool,
-        &tool.parameters,
-        &tool.parameters,
-        &mut path,
-        "OpenAI",
     )
 }
 
@@ -82,8 +76,22 @@ struct OpenAiSchemaStats {
     enum_values: usize,
 }
 
+const OPENAI_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "unevaluatedProperties",
+    "propertyNames",
+    "dependentRequired",
+    "dependentSchemas",
+    "allOf",
+    "oneOf",
+    "if",
+    "then",
+    "else",
+    "not",
+];
+
 fn validate_openai_schema<'a>(
     tool: &ToolDefinition,
+    root: &'a Value,
     schema: &'a Value,
     path: &mut SchemaPath<'a>,
     parent_object_depth: usize,
@@ -98,51 +106,10 @@ fn validate_openai_schema<'a>(
         ));
     };
 
-    for keyword in [
-        "unevaluatedProperties",
-        "propertyNames",
-        "dependentRequired",
-        "dependentSchemas",
-        "allOf",
-        "oneOf",
-        "if",
-        "then",
-        "else",
-        "not",
-    ] {
-        if object.contains_key(keyword) {
-            return Err(schema_error(
-                tool,
-                path,
-                &[PathPart::Key(keyword)],
-                &format!("OpenAI strict tool schemas do not support `{keyword}`"),
-            ));
-        }
-    }
-
+    validate_forbidden_keywords(tool, object, path, OPENAI_FORBIDDEN_KEYWORDS, "OpenAI")?;
     validate_strict_schema_type(tool, object, path, "OpenAI")?;
     validate_schema_map_keywords(tool, object, path, "OpenAI")?;
-    if let Some(any_of) = object.get("anyOf") {
-        match any_of {
-            Value::Array(branches) if !branches.is_empty() => {},
-            Value::Array(_) => {
-                return Err(schema_error(
-                    tool,
-                    path,
-                    &[PathPart::Key("anyOf")],
-                    "OpenAI strict `anyOf` must contain at least one schema",
-                ));
-            },
-            _ => {
-                return Err(schema_error(
-                    tool,
-                    path,
-                    &[PathPart::Key("anyOf")],
-                    "OpenAI strict `anyOf` must be an array",
-                ));
-            },
-        }
-    }
+    validate_non_empty_schema_array(tool, object, path, "anyOf", "OpenAI")?;
 
     let object_depth = if is_object_schema_object(object) {
         let object_depth = parent_object_depth + 1;
@@ -157,14 +124,7 @@ fn validate_openai_schema<'a>(
                 ),
             ));
         }
-        if object.get("additionalProperties") != Some(&Value::Bool(false)) {
-            return Err(schema_error(
-                tool,
-                path,
-                &[PathPart::Key("additionalProperties")],
-                "OpenAI strict object schemas must set `additionalProperties` to false",
-            ));
-        }
+        validate_object_additional_properties_false(tool, object, path, "OpenAI")?;
 
         let properties = schema_properties(tool, object, path)?;
         stats.object_properties = stats.object_properties.saturating_add(properties.len());
@@ -199,16 +159,7 @@ fn validate_openai_schema<'a>(
                 ));
             }
         }
-        for name in required {
-            if !properties.contains_key(name) {
-                return Err(schema_error(
-                    tool,
-                    path,
-                    &[PathPart::Key("required")],
-                    &format!("`required` references unknown property `{name}`"),
-                ));
-            }
-        }
+        validate_required_in_properties(tool, &required, properties, path)?;
         object_depth
     } else {
         parent_object_depth
@@ -272,9 +223,10 @@ fn validate_openai_schema<'a>(
             &[PathPart::Key("const")],
         )?;
     }
+    validate_node_local_ref(tool, root, object, path, "OpenAI")?;
 
     visit_child_schemas(object, path, |child, child_path| {
-        validate_openai_schema(tool, child, child_path, object_depth, stats)
+        validate_openai_schema(tool, root, child, child_path, object_depth, stats)
     })
 }
 
@@ -361,6 +313,34 @@ fn validate_anthropic_tools(strict_tools: &[&ToolDefinition]) -> Result<(), LlmE
     Ok(())
 }
 
+const ANTHROPIC_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "prefixItems",
+    "additionalItems",
+    "unevaluatedItems",
+    "patternProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+    "dependentRequired",
+    "dependentSchemas",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+];
+
 pub(super) fn collect_anthropic_schema_stats_single(
     tool: &ToolDefinition,
 ) -> Result<AnthropicSchemaStats, LlmError> {
@@ -379,13 +359,6 @@ pub(super) fn collect_anthropic_schema_stats_single(
         &tool.parameters,
         &mut path,
         &mut stats,
-    )?;
-    validate_local_refs(
-        tool,
-        &tool.parameters,
-        &tool.parameters,
-        &mut path,
-        "Anthropic",
     )?;
     detect_recursive_refs(tool, &tool.parameters)?;
     Ok(stats)
@@ -410,65 +383,15 @@ fn validate_anthropic_schema<'a>(
     validate_strict_schema_type(tool, object, path, "Anthropic")?;
     validate_schema_map_keywords(tool, object, path, "Anthropic")?;
     for keyword in ["anyOf", "allOf"] {
-        if let Some(value) = object.get(keyword) {
-            match value {
-                Value::Array(branches) if !branches.is_empty() => {},
-                Value::Array(_) => {
-                    return Err(schema_error(
-                        tool,
-                        path,
-                        &[PathPart::Key(keyword)],
-                        &format!("Anthropic strict `{keyword}` must contain at least one schema"),
-                    ));
-                },
-                _ => {
-                    return Err(schema_error(
-                        tool,
-                        path,
-                        &[PathPart::Key(keyword)],
-                        &format!("Anthropic strict `{keyword}` must be an array"),
-                    ));
-                },
-            }
-        }
+        validate_non_empty_schema_array(tool, object, path, keyword, "Anthropic")?;
     }
-
-    for keyword in [
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-        "minLength",
-        "maxLength",
-        "maxItems",
-        "uniqueItems",
-        "contains",
-        "minContains",
-        "maxContains",
-        "prefixItems",
-        "additionalItems",
-        "unevaluatedItems",
-        "patternProperties",
-        "propertyNames",
-        "unevaluatedProperties",
-        "dependentRequired",
-        "dependentSchemas",
-        "oneOf",
-        "not",
-        "if",
-        "then",
-        "else",
-    ] {
-        if object.contains_key(keyword) {
-            return Err(schema_error(
-                tool,
-                path,
-                &[PathPart::Key(keyword)],
-                &format!("Anthropic strict tool schemas do not support `{keyword}`"),
-            ));
-        }
-    }
+    validate_forbidden_keywords(
+        tool,
+        object,
+        path,
+        ANTHROPIC_FORBIDDEN_KEYWORDS,
+        "Anthropic",
+    )?;
 
     if let Some(min_items) = object.get("minItems")
         && !matches!(min_items.as_u64(), Some(0 | 1))
@@ -495,26 +418,10 @@ fn validate_anthropic_schema<'a>(
     }
 
     if is_object_schema_object(object) {
-        if object.get("additionalProperties") != Some(&Value::Bool(false)) {
-            return Err(schema_error(
-                tool,
-                path,
-                &[PathPart::Key("additionalProperties")],
-                "Anthropic strict object schemas must set `additionalProperties` to false",
-            ));
-        }
+        validate_object_additional_properties_false(tool, object, path, "Anthropic")?;
         let properties = schema_properties(tool, object, path)?;
         let required = required_property_names(tool, object, path)?;
-        for name in &required {
-            if !properties.contains_key(*name) {
-                return Err(schema_error(
-                    tool,
-                    path,
-                    &[PathPart::Key("required")],
-                    &format!("`required` references unknown property `{name}`"),
-                ));
-            }
-        }
+        validate_required_in_properties(tool, &required, properties, path)?;
         for (name, property_schema) in properties {
             if !required.contains(name.as_str()) {
                 stats.optional_parameters += 1;
@@ -536,6 +443,7 @@ fn validate_anthropic_schema<'a>(
             "Anthropic strict tool schemas do not support `allOf` combined with `$ref`",
         ));
     }
+    validate_node_local_ref(tool, root, object, path, "Anthropic")?;
 
     visit_child_schemas(object, path, |child, child_path| {
         validate_anthropic_schema(tool, root, child, child_path, stats)
@@ -657,56 +565,135 @@ fn schema_enum_values<'a>(
     }
 }
 
-fn validate_local_refs<'a>(
+fn validate_forbidden_keywords(
     tool: &ToolDefinition,
-    root: &'a Value,
-    schema: &'a Value,
-    path: &mut SchemaPath<'a>,
+    object: &Map<String, Value>,
+    path: &SchemaPath<'_>,
+    keywords: &[&str],
     provider_name: &str,
 ) -> Result<(), LlmError> {
-    let Some(object) = schema.as_object() else {
-        return Ok(());
-    };
-    if let Some(reference) = object.get("$ref") {
-        let reference = reference.as_str().ok_or_else(|| {
-            schema_error(
-                tool,
-                path,
-                &[PathPart::Key("$ref")],
-                &format!("{provider_name} strict `$ref` must be a string"),
-            )
-        })?;
-        let Some(pointer) = reference
-            .strip_prefix('#')
-            .filter(|pointer| pointer.is_empty() || pointer.starts_with('/'))
-        else {
+    for &keyword in keywords {
+        if object.contains_key(keyword) {
             return Err(schema_error(
                 tool,
                 path,
-                &[PathPart::Key("$ref")],
-                &format!("{provider_name} strict schemas do not support external `$ref` values"),
-            ));
-        };
-        let target = root.pointer(pointer).ok_or_else(|| {
-            schema_error(
-                tool,
-                path,
-                &[PathPart::Key("$ref")],
-                &format!("local `$ref` target `{reference}` does not exist"),
-            )
-        })?;
-        if !target.is_object() {
-            return Err(schema_error(
-                tool,
-                path,
-                &[PathPart::Key("$ref")],
-                &format!("{provider_name} strict `$ref` targets must be schema objects"),
+                &[PathPart::Key(keyword)],
+                &format!("{provider_name} strict tool schemas do not support `{keyword}`"),
             ));
         }
     }
-    visit_child_schemas(object, path, |child, child_path| {
-        validate_local_refs(tool, root, child, child_path, provider_name)
-    })
+    Ok(())
+}
+
+fn validate_non_empty_schema_array(
+    tool: &ToolDefinition,
+    object: &Map<String, Value>,
+    path: &SchemaPath<'_>,
+    keyword: &str,
+    provider_name: &str,
+) -> Result<(), LlmError> {
+    match object.get(keyword) {
+        Some(Value::Array(branches)) if !branches.is_empty() => Ok(()),
+        Some(Value::Array(_)) => Err(schema_error(
+            tool,
+            path,
+            &[PathPart::Key(keyword)],
+            &format!("{provider_name} strict `{keyword}` must contain at least one schema"),
+        )),
+        Some(_) => Err(schema_error(
+            tool,
+            path,
+            &[PathPart::Key(keyword)],
+            &format!("{provider_name} strict `{keyword}` must be an array"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn validate_object_additional_properties_false(
+    tool: &ToolDefinition,
+    object: &Map<String, Value>,
+    path: &SchemaPath<'_>,
+    provider_name: &str,
+) -> Result<(), LlmError> {
+    if object.get("additionalProperties") != Some(&Value::Bool(false)) {
+        return Err(schema_error(
+            tool,
+            path,
+            &[PathPart::Key("additionalProperties")],
+            &format!(
+                "{provider_name} strict object schemas must set `additionalProperties` to false"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_required_in_properties(
+    tool: &ToolDefinition,
+    required: &HashSet<&str>,
+    properties: &Map<String, Value>,
+    path: &SchemaPath<'_>,
+) -> Result<(), LlmError> {
+    for &name in required {
+        if !properties.contains_key(name) {
+            return Err(schema_error(
+                tool,
+                path,
+                &[PathPart::Key("required")],
+                &format!("`required` references unknown property `{name}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_node_local_ref(
+    tool: &ToolDefinition,
+    root: &Value,
+    object: &Map<String, Value>,
+    path: &SchemaPath<'_>,
+    provider_name: &str,
+) -> Result<(), LlmError> {
+    let Some(reference) = object.get("$ref") else {
+        return Ok(());
+    };
+    let reference = reference.as_str().ok_or_else(|| {
+        schema_error(
+            tool,
+            path,
+            &[PathPart::Key("$ref")],
+            &format!("{provider_name} strict `$ref` must be a string"),
+        )
+    })?;
+    let Some(pointer) = reference
+        .strip_prefix('#')
+        .filter(|pointer| pointer.is_empty() || pointer.starts_with('/'))
+    else {
+        return Err(schema_error(
+            tool,
+            path,
+            &[PathPart::Key("$ref")],
+            &format!("{provider_name} strict schemas do not support external `$ref` values"),
+        ));
+    };
+    let target = root.pointer(pointer).ok_or_else(|| {
+        schema_error(
+            tool,
+            path,
+            &[PathPart::Key("$ref")],
+            &format!("local `$ref` target `{reference}` does not exist"),
+        )
+    })?;
+    if !target.is_object() {
+        return Err(schema_error(
+            tool,
+            path,
+            &[PathPart::Key("$ref")],
+            &format!("{provider_name} strict `$ref` targets must be schema objects"),
+        ));
+    }
+    Ok(())
 }
 
 fn detect_recursive_refs(tool: &ToolDefinition, root: &Value) -> Result<(), LlmError> {

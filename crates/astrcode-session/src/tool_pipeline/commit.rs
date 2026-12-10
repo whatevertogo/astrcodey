@@ -6,7 +6,7 @@ use std::{
 use astrcode_context::prompt_engine::discover_nested_rule_files;
 use astrcode_core::{
     event::DurableEventPayload,
-    hooks::{PostToolUseResult, runtime_post_tool_use_context},
+    hooks::{HookInput, PostToolUsePayload, PostToolUseResult},
     tool::read_image::ReadToolInlinePayload,
     types::ToolCallId,
 };
@@ -62,26 +62,28 @@ impl ToolCalls {
         state: &mut TurnState,
         publisher: &TurnEvents,
     ) -> Result<(), TurnError> {
+        let is_reuse = matches!(
+            &call.disposition,
+            PreparedToolDisposition::ReuseSameStep { .. }
+        );
         self.validate_discovered_tools(call, &mut outcome);
         self.apply_post_tool_use(call, &mut outcome).await?;
 
-        if let ToolExecutionOutcome::Completed(result) = &mut outcome {
+        if !is_reuse && let ToolExecutionOutcome::Completed(result) = &mut outcome {
             crate::session_blobs::externalize_image_tool_result(&self.session, result).await?;
             self.persist_large_tool_result(&call.name, &call.call_id, result)
                 .await?;
             self.append_nested_rule_reminders(call, result).await;
         }
 
-        if !matches!(&call.disposition, PreparedToolDisposition::ReuseSameStep) {
-            if call.mode == astrcode_core::tool::ExecutionMode::Parallel {
-                state
-                    .tool_deduplicator
-                    .finalize_outcome(&call.call_id, &outcome);
-            } else {
-                state
-                    .tool_deduplicator
-                    .record_step_call(&call.name, &call.tool_input);
-            }
+        if !is_reuse
+            && !state
+                .tool_deduplicator
+                .finalize_outcome(&call.call_id, &outcome)
+        {
+            state
+                .tool_deduplicator
+                .record_step_call(&call.name, &call.tool_input);
         }
 
         let discovered_tools = match &mut outcome {
@@ -90,16 +92,15 @@ impl ToolCalls {
             },
             _ => Vec::new(),
         };
-        let failure_hook_meta =
-            if matches!(call.disposition, PreparedToolDisposition::ReuseSameStep) {
-                None
-            } else {
-                match &outcome {
-                    ToolExecutionOutcome::Failed { error, .. } => Some((false, error.clone())),
-                    ToolExecutionOutcome::Cancelled { reason, .. } => Some((true, reason.clone())),
-                    ToolExecutionOutcome::Completed(_) => None,
-                }
-            };
+        let failure_hook_meta = if is_reuse {
+            None
+        } else {
+            match &outcome {
+                ToolExecutionOutcome::Failed { error, .. } => Some((false, error.clone())),
+                ToolExecutionOutcome::Cancelled { reason, .. } => Some((true, reason.clone())),
+                ToolExecutionOutcome::Completed(_) => None,
+            }
+        };
         finish_tool_call(publisher, &call.call_id, outcome).await?;
         uncommitted_calls.remove(&call.call_id);
         let newly_activated = state.activate_deferred_tools(discovered_tools);
@@ -142,7 +143,10 @@ impl ToolCalls {
         call: &PreparedToolInvocation,
         outcome: &mut ToolExecutionOutcome,
     ) -> Result<(), TurnError> {
-        if matches!(call.disposition, PreparedToolDisposition::ReuseSameStep) {
+        if matches!(
+            call.disposition,
+            PreparedToolDisposition::ReuseSameStep { .. }
+        ) {
             return Ok(());
         }
         let ToolExecutionOutcome::Completed(result) = outcome else {
@@ -154,12 +158,14 @@ impl ToolCalls {
         }
 
         let hook_call = self.turn.shared.hook_call_context();
-        let post_ctx = runtime_post_tool_use_context(
+        let post_ctx = HookInput::new(
             hook_call,
-            call.call_id.clone().into(),
-            call.name.clone(),
-            call.tool_input.clone(),
-            result.result().clone(),
+            PostToolUsePayload::new(
+                call.call_id.clone().into(),
+                call.name.clone(),
+                call.tool_input.clone(),
+                result.result().clone(),
+            ),
         );
 
         match self.extension_runner.emit_post_tool_use(post_ctx).await? {

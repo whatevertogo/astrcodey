@@ -27,12 +27,9 @@ use astrcode_extension_sdk::extension::{
         RuntimePostCompactContext, RuntimePostToolUseContext, RuntimePreCompactContext,
         RuntimePreToolUseContext, RuntimePromptBuildContext, RuntimeProviderContext,
         RuntimeProviderRequestErrorContext, RuntimeProviderSettlementContext,
-        RuntimeUserMessageEnvelopeContext, activate_extension_tasks, append_provider_messages,
-        append_user_message_text, author_hook_context, author_provider_settlement_context,
-        extension_config, extension_start_context, narrow_provider_tools, replace_post_tool_result,
-        replace_pre_tool_input, replace_provider_messages, replace_provider_tools,
-        replace_user_message_text, retain_call_cancellation, set_provider_max_output_tokens,
-        suspended_extension_tasks,
+        RuntimeUserMessageEnvelopeContext, activate_extension_tasks, author_hook_context,
+        author_provider_settlement_context, extension_config, extension_start_context,
+        narrow_provider_tools, retain_call_cancellation, suspended_extension_tasks,
     },
     *,
 };
@@ -49,7 +46,6 @@ pub use dependency::ServiceBlockReason;
 mod host_invoker;
 mod http;
 mod index;
-mod manifest;
 mod registration;
 mod retirement;
 pub(crate) mod service;
@@ -76,7 +72,6 @@ pub use http::{ExtensionHttpDispatchResult, ExtensionHttpSessionScope};
 use index::{
     ExtensionGenerationEntry, HandlerIndex, build_handler_index, log_handler_dispatch_order,
 };
-use manifest::ResolvedExtensionManifest;
 use registration::validate_registration_conflicts;
 use retirement::{
     ExtensionPublicationLease, PendingRegistrationResources, RetirementSupervisor, RetirementTicket,
@@ -279,6 +274,38 @@ impl Drop for RuntimePublicationGuard<'_> {
     }
 }
 
+struct ResolvedExtensionManifest {
+    author: ExtensionManifest,
+    registrations: ExtensionRegistrations,
+}
+
+impl ResolvedExtensionManifest {
+    fn service_declaration(&self) -> dependency::ServiceDeclaration {
+        dependency::ServiceDeclaration {
+            id: self.id().to_owned(),
+            services: self
+                .registrations
+                .services()
+                .iter()
+                .map(|s| s.key().clone())
+                .collect(),
+            dependencies: self.author.dependencies().to_vec(),
+        }
+    }
+
+    fn id(&self) -> &str {
+        self.author.id()
+    }
+
+    fn capabilities(&self) -> &[ExtensionCapability] {
+        self.author.capabilities()
+    }
+
+    fn required_transport_features(&self) -> &[TransportFeature] {
+        self.author.required_transport_features()
+    }
+}
+
 struct HostedExtension {
     extension: Arc<dyn Extension>,
     manifest: ResolvedExtensionManifest,
@@ -292,6 +319,27 @@ struct HostedExtension {
     generation_gate: ExtensionGenerationGate,
     public_http_dispatcher: Arc<GenerationPublicHttpDispatcher>,
     service_dispatcher: Arc<service::ServiceDispatcher>,
+}
+
+impl HostedExtension {
+    fn is_retained_by(&self, predicate: impl FnOnce(&str, &str, &str) -> bool) -> bool {
+        match &self.origin {
+            #[cfg(any(test, feature = "testing"))]
+            ExtensionOrigin::Direct => true,
+            ExtensionOrigin::Source { key, fingerprint } => {
+                predicate(self.manifest.id(), key, fingerprint)
+            },
+        }
+    }
+
+    fn is_retained_in(
+        &self,
+        retained: &std::collections::HashSet<(String, String, String)>,
+    ) -> bool {
+        self.is_retained_by(|id, key, fingerprint| {
+            retained.contains(&(id.to_owned(), key.to_owned(), fingerprint.to_owned()))
+        })
+    }
 }
 
 enum ExtensionOrigin {
@@ -416,15 +464,7 @@ impl PreparedExtensionGeneration {
         let entries = std::mem::take(&mut self.entries);
         let mut previous = std::mem::take(&mut *active);
         let mut next = previous
-            .extract_if(.., |hosted| match &hosted.origin {
-                #[cfg(any(test, feature = "testing"))]
-                ExtensionOrigin::Direct => true,
-                ExtensionOrigin::Source { key, fingerprint } => retained.contains(&(
-                    hosted.manifest.id().to_owned(),
-                    key.clone(),
-                    fingerprint.clone(),
-                )),
-            })
+            .extract_if(.., |hosted| hosted.is_retained_in(&retained))
             .collect::<Vec<_>>();
         let mut fresh_operation_guards = Vec::new();
         let desired_ids = entries
@@ -619,7 +659,6 @@ impl ExtensionRunner {
             ));
         }
         let id = manifest.id().to_owned();
-        let capabilities = manifest.capabilities().to_vec();
 
         if self
             .registry
@@ -681,121 +720,44 @@ impl ExtensionRunner {
             StageOutcome::Succeeded,
         );
 
-        let tasks = suspended_extension_tasks(id.clone());
-        let ext_config = serde_json::Value::Null;
-        let runtime_config = extension_config(&id, ext_config.clone());
-        let generation_gate = ExtensionGenerationGate::candidate();
-        let public_http_dispatcher = GenerationPublicHttpDispatcher::for_candidate(self);
-        let service_dispatcher = service::ServiceDispatcher::candidate(
-            self.extension_call_context_factory(),
-            self.operation_timeout,
-        );
-        let instance_id = ExtensionInstanceId::new();
-
-        self.record_stage_running(&id, DiagnosticStage::Start);
-        let start_started = std::time::Instant::now();
-        if let Err(error) = ext.validate_config(&runtime_config) {
-            self.record_stage_result(
-                &id,
-                DiagnosticStage::Start,
-                Some(start_started.elapsed()),
-                StageOutcome::Failed(error.to_string()),
-            );
-            return Err(error);
-        }
-
-        let startup_event_tx = self.bindings.read().startup_event_tx.clone();
-        let call = retain_call_cancellation(
-            self.extension_call_context_factory()
-                .make_extension_call_context(
-                    &id,
-                    instance_id,
-                    &capabilities,
-                    registrations.custom_event_declarations(),
-                    tasks.clone(),
-                    ExtensionCallContextInput {
-                        working_dir: startup_working_dir.map(std::path::PathBuf::from),
-                        event_tx: startup_event_tx,
-                        generation_gate: generation_gate.clone(),
-                        public_http_dispatcher: Some(public_http_dispatcher.clone()),
-                        service_dispatcher: Some(service_dispatcher.clone()),
-                        external_transport: ext.uses_external_transport(),
-                        ..ExtensionCallContextInput::unscoped(tasks.cancellation())
-                    },
-                ),
-        );
-        let ctx = extension_start_context(
-            call,
-            tasks.clone(),
-            runtime_config,
-            startup_working_dir.map(std::path::PathBuf::from),
-        );
-        let pending_registration = self.retirements.pending_registration(
-            PendingRegistrationResources {
-                extension_id: id.clone(),
-                instance_id,
-                extension: Arc::clone(&ext),
-                tasks: tasks.clone(),
-                generation_gate: generation_gate.clone(),
-                host_router: self.host_router(),
-            },
+        let resolved_manifest = ResolvedExtensionManifest {
+            author: manifest,
+            registrations,
+        };
+        let PreparedSourceExtension {
+            hosted,
             operation_guard,
-            self.operation_timeout,
-        );
-        let start_result = self.run_with_timeout(ext.start(ctx)).await;
-        if let Err(error) = start_result {
-            self.record_stage_result(
-                &id,
-                DiagnosticStage::Start,
-                Some(start_started.elapsed()),
-                StageOutcome::Failed(error.to_string()),
-            );
-            let retirement = match pending_registration.retire() {
-                Ok(retirement) => retirement,
-                Err(rollback_error) => {
-                    tracing::warn!(
-                        extension_id = %id,
-                        error = %rollback_error,
-                        "extension startup rollback handoff failed"
-                    );
-                    return Err(error);
-                },
-            };
-            return Ok(RegistrationPublication::StartupFailed {
-                extension_id: id,
-                error,
-                retirement,
-            });
-        }
-        self.record_stage_result(
-            &id,
-            DiagnosticStage::Start,
-            Some(start_started.elapsed()),
-            StageOutcome::Succeeded,
-        );
-        let operation_guard = pending_registration
-            .disarm()
-            .map_err(|error| ExtensionError::Internal(error.to_string()))?;
-
-        let supervisor = ExtensionSupervisor::spawn(id.clone());
+        } = match self
+            .start_candidate(
+                ext,
+                resolved_manifest,
+                ExtensionOrigin::Direct,
+                serde_json::Value::Null,
+                operation_gate,
+                operation_guard,
+                startup_working_dir,
+                true,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let (error, retirement) = *err;
+                if let Some(retirement) = retirement {
+                    return Ok(RegistrationPublication::StartupFailed {
+                        extension_id: id,
+                        error,
+                        retirement,
+                    });
+                }
+                return Err(error);
+            },
+        };
+        let tasks = hosted.tasks.clone();
+        let generation_gate = hosted.generation_gate.clone();
         {
             let mut extensions = self.registry.extensions.write().await;
-            extensions.push(HostedExtension {
-                extension: ext,
-                manifest: ResolvedExtensionManifest {
-                    author: manifest,
-                    registrations,
-                },
-                origin: ExtensionOrigin::Direct,
-                instance_id,
-                tasks: tasks.clone(),
-                operation_gate,
-                supervisor,
-                publication_lease: ExtensionPublicationLease::new(),
-                generation_gate: generation_gate.clone(),
-                public_http_dispatcher,
-                service_dispatcher,
-            });
+            extensions.push(hosted);
             self.rebuild_index_before_stable(&extensions, |_| {
                 generation_gate.activate();
                 activate_extension_tasks(&tasks);
@@ -1198,21 +1160,21 @@ impl ExtensionRunner {
             let extensions = self.registry.extensions.read().await;
             let mut accepted = extensions
                 .iter()
-                .filter(|hosted| match &hosted.origin {
-                    #[cfg(any(test, feature = "testing"))]
-                    ExtensionOrigin::Direct => true,
-                    ExtensionOrigin::Source { key, fingerprint } => resolved.iter().any(|entry| {
-                        matches!(
-                            entry,
-                            ResolvedSourceEntry::Retain {
-                                id,
-                                key: retained_key,
-                                fingerprint: retained_fingerprint,
-                            } if hosted.manifest.id() == id
-                                && key == retained_key
-                                && fingerprint == retained_fingerprint
-                        )
-                    }),
+                .filter(|hosted| {
+                    hosted.is_retained_by(|hosted_id, key, fingerprint| {
+                        resolved.iter().any(|entry| {
+                            matches!(
+                                entry,
+                                ResolvedSourceEntry::Retain {
+                                    id,
+                                    key: retained_key,
+                                    fingerprint: retained_fingerprint,
+                                } if hosted_id == id
+                                    && key == retained_key
+                                    && fingerprint == retained_fingerprint
+                            )
+                        })
+                    })
                 })
                 .map(|hosted| &hosted.manifest)
                 .collect::<Vec<_>>();
@@ -1295,20 +1257,8 @@ impl ExtensionRunner {
             .read()
             .await
             .iter()
-            .filter_map(|hosted| match &hosted.origin {
-                #[cfg(any(test, feature = "testing"))]
-                ExtensionOrigin::Direct => None,
-                ExtensionOrigin::Source { key, fingerprint }
-                    if retained.contains(&(
-                        hosted.manifest.id().to_owned(),
-                        key.clone(),
-                        fingerprint.clone(),
-                    )) =>
-                {
-                    None
-                },
-                ExtensionOrigin::Source { .. } => Some(Arc::clone(&hosted.operation_gate)),
-            })
+            .filter(|hosted| !hosted.is_retained_in(&retained))
+            .map(|hosted| Arc::clone(&hosted.operation_gate))
             .collect::<Vec<_>>();
         let mut prepared_generation = PreparedExtensionGeneration {
             index: self.registry.index.load_full(),
@@ -1346,15 +1296,9 @@ impl ExtensionRunner {
 
         if changed {
             let current = self.registry.extensions.read().await;
-            let kept = current.iter().filter(|hosted| match &hosted.origin {
-                #[cfg(any(test, feature = "testing"))]
-                ExtensionOrigin::Direct => true,
-                ExtensionOrigin::Source { key, fingerprint } => retained.contains(&(
-                    hosted.manifest.id().to_owned(),
-                    key.clone(),
-                    fingerprint.clone(),
-                )),
-            });
+            let kept = current
+                .iter()
+                .filter(|hosted| hosted.is_retained_in(&retained));
             let fresh = prepared_generation
                 .entries
                 .iter()
@@ -1370,18 +1314,18 @@ impl ExtensionRunner {
         Ok(prepared_generation)
     }
 
-    async fn start_source_candidate(
-        self: &Arc<Self>,
-        candidate: ResolvedSourceExtension,
+    #[allow(clippy::too_many_arguments)]
+    async fn start_candidate(
+        &self,
+        extension: Arc<dyn Extension>,
+        manifest: ResolvedExtensionManifest,
+        origin: ExtensionOrigin,
+        config: serde_json::Value,
+        operation_gate: Arc<AsyncMutex<()>>,
+        operation_guard: OwnedMutexGuard<()>,
         startup_working_dir: Option<&str>,
-    ) -> Result<PreparedSourceExtension, ExtensionError> {
-        let ResolvedSourceExtension {
-            extension,
-            manifest,
-            key,
-            fingerprint,
-            config,
-        } = candidate;
+        validate_config: bool,
+    ) -> Result<PreparedSourceExtension, Box<(ExtensionError, Option<RetirementTicket>)>> {
         let extension_id = manifest.id().to_owned();
         let capabilities = manifest.capabilities().to_vec();
         let tasks = suspended_extension_tasks(extension_id.clone());
@@ -1392,9 +1336,20 @@ impl ExtensionRunner {
             self.operation_timeout,
         );
         let instance_id = ExtensionInstanceId::new();
-        let operation_gate = Arc::new(AsyncMutex::new(()));
-        let operation_guard = Arc::clone(&operation_gate).lock_owned().await;
         let runtime_config = extension_config(&extension_id, config);
+
+        self.record_stage_running(&extension_id, DiagnosticStage::Start);
+        let started = std::time::Instant::now();
+        if validate_config && let Err(error) = extension.validate_config(&runtime_config) {
+            self.record_stage_result(
+                &extension_id,
+                DiagnosticStage::Start,
+                Some(started.elapsed()),
+                StageOutcome::Failed(error.to_string()),
+            );
+            return Err(Box::new((error, None)));
+        }
+
         let startup_event_tx = self.bindings.read().startup_event_tx.clone();
         let call = retain_call_cancellation(
             self.extension_call_context_factory()
@@ -1434,12 +1389,10 @@ impl ExtensionRunner {
             self.operation_timeout,
         );
 
-        self.record_stage_running(&extension_id, DiagnosticStage::Start);
-        let started = std::time::Instant::now();
-        let start_result = AssertUnwindSafe(self.run_with_timeout(extension.start(context)))
+        let start_error = match AssertUnwindSafe(self.run_with_timeout(extension.start(context)))
             .catch_unwind()
-            .await;
-        let start_error = match start_result {
+            .await
+        {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),
             Err(_) => Some(ExtensionError::Internal(format!(
@@ -1453,17 +1406,18 @@ impl ExtensionRunner {
                 Some(started.elapsed()),
                 StageOutcome::Failed(error.to_string()),
             );
-            match pending.retire() {
-                Ok(retirement) => {
-                    if let Err(rollback) = retirement.wait().await {
-                        tracing::warn!(extension_id, error = %rollback, "candidate startup rollback failed");
-                    }
-                },
+            let retirement = match pending.retire() {
+                Ok(retirement) => Some(retirement),
                 Err(rollback) => {
-                    tracing::warn!(extension_id, error = %rollback, "candidate startup rollback handoff failed");
+                    tracing::warn!(
+                        extension_id,
+                        error = %rollback,
+                        "candidate startup rollback handoff failed"
+                    );
+                    None
                 },
-            }
-            return Err(error);
+            };
+            return Err(Box::new((error, retirement)));
         }
         self.record_stage_result(
             &extension_id,
@@ -1473,20 +1427,13 @@ impl ExtensionRunner {
         );
         let operation_guard = pending
             .disarm()
-            .map_err(|error| ExtensionError::Internal(error.to_string()))?;
-        if let Some(failure) = extension.runtime_failure() {
-            self.observe_failure(
-                extension_id.clone(),
-                instance_id,
-                failure,
-                tasks.cancellation(),
-            );
-        }
+            .map_err(|error| Box::new((ExtensionError::Internal(error.to_string()), None)))?;
+
         Ok(PreparedSourceExtension {
             hosted: HostedExtension {
                 extension,
                 manifest,
-                origin: ExtensionOrigin::Source { key, fingerprint },
+                origin,
                 instance_id,
                 tasks,
                 operation_gate,
@@ -1498,6 +1445,60 @@ impl ExtensionRunner {
             },
             operation_guard,
         })
+    }
+
+    async fn start_source_candidate(
+        self: &Arc<Self>,
+        candidate: ResolvedSourceExtension,
+        startup_working_dir: Option<&str>,
+    ) -> Result<PreparedSourceExtension, ExtensionError> {
+        let ResolvedSourceExtension {
+            extension,
+            manifest,
+            key,
+            fingerprint,
+            config,
+        } = candidate;
+        let extension_id = manifest.id().to_owned();
+        let operation_gate = Arc::new(AsyncMutex::new(()));
+        let operation_guard = Arc::clone(&operation_gate).lock_owned().await;
+        let prepared = match self
+            .start_candidate(
+                extension,
+                manifest,
+                ExtensionOrigin::Source { key, fingerprint },
+                config,
+                operation_gate,
+                operation_guard,
+                startup_working_dir,
+                false,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let (error, retirement) = *err;
+                if let Some(retirement) = retirement
+                    && let Err(rollback) = retirement.wait().await
+                {
+                    tracing::warn!(
+                        extension_id,
+                        error = %rollback,
+                        "candidate startup rollback failed"
+                    );
+                }
+                return Err(error);
+            },
+        };
+        if let Some(failure) = prepared.hosted.extension.runtime_failure() {
+            self.observe_failure(
+                extension_id,
+                prepared.hosted.instance_id,
+                failure,
+                prepared.hosted.tasks.cancellation(),
+            );
+        }
+        Ok(prepared)
     }
 
     async fn abort_prepared_source_extensions(&self, prepared: Vec<PreparedSourceExtension>) {
@@ -1843,11 +1844,11 @@ fn apply_provider_effect_to_ctx_and_chain(
             chain.fold_effect(ProviderRequestEffect::Block { reason });
         },
         ProviderRequestEffect::ReplaceMessages { messages } => {
-            replace_provider_messages(ctx, messages.clone());
+            ctx.replace_messages(messages.clone());
             chain.fold_effect(ProviderRequestEffect::ReplaceMessages { messages });
         },
         ProviderRequestEffect::AppendMessages { messages } => {
-            append_provider_messages(ctx, messages.clone());
+            ctx.append_messages(messages.clone());
             chain.fold_effect(ProviderRequestEffect::AppendMessages { messages });
         },
         ProviderRequestEffect::OverrideModel {
@@ -1884,11 +1885,11 @@ fn apply_provider_effect_to_ctx_and_chain(
                      current visible_tools; ignoring"
                 );
             }
-            replace_provider_tools(ctx, narrowed.clone());
+            ctx.replace_tools(narrowed.clone());
             chain.fold_effect(ProviderRequestEffect::ReplaceTools { tools: narrowed });
         },
         ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens } => {
-            set_provider_max_output_tokens(ctx, max_output_tokens);
+            ctx.set_max_output_tokens(max_output_tokens);
             chain.fold_effect(ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens });
         },
         ProviderRequestEffect::Composite(effects) => {
@@ -1988,7 +1989,7 @@ impl TurnHooks for ExtensionView {
             {
                 ToolInputTransformResult::Unchanged => {},
                 ToolInputTransformResult::Replace { tool_input } => {
-                    replace_pre_tool_input(&mut ctx, tool_input);
+                    ctx.replace_tool_input(tool_input);
                 },
             }
         }
@@ -2074,7 +2075,7 @@ impl TurnHooks for ExtensionView {
                     return Ok(PostToolUseResult::Block { reason });
                 },
                 PostToolUseResult::ModifyResult { content } => {
-                    replace_post_tool_result(&mut ctx, content);
+                    ctx.replace_result_content(content);
                     modified = true;
                 },
                 PostToolUseResult::Allow => {},
@@ -2360,11 +2361,11 @@ impl TurnHooks for ExtensionView {
             {
                 UserMessageEnvelopeResult::Allow => {},
                 UserMessageEnvelopeResult::ReplaceText { text } => {
-                    replace_user_message_text(&mut ctx, text);
+                    ctx.replace_user_message_text(text);
                     modified = true;
                 },
                 UserMessageEnvelopeResult::AppendText { text } => {
-                    append_user_message_text(&mut ctx, &text);
+                    ctx.append_user_message_text(&text);
                     modified = true;
                 },
                 UserMessageEnvelopeResult::Block { reason } => {

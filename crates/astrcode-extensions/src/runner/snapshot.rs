@@ -87,7 +87,7 @@ impl ExtensionRunner {
 }
 
 pub(super) fn declaration_snapshot(
-    manifest: &super::manifest::ResolvedExtensionManifest,
+    manifest: &super::ResolvedExtensionManifest,
     generation: u64,
     runtime_state: ExtensionRuntimeState,
 ) -> ExtensionDeclarationSnapshot {

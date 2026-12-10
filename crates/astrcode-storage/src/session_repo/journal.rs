@@ -36,30 +36,75 @@ impl SessionEventJournal for FileSystemSessionRepository {
         let session_id = event.session_id.clone();
         let parent_session_id = started.parent.as_ref().map(|parent| &parent.session_id);
 
-        let dir = self
-            .new_session_dir(
-                &session_id,
-                &started.working_dir,
-                parent_session_id,
-                started.source_extension.as_deref(),
-            )
-            .await?;
-        tokio::fs::create_dir_all(&dir).await?;
-        let owner_lease = SessionOwnerLease::acquire(&dir, &self.owner).await?;
+        let stored_event = {
+            // Invariant: `_permit` drops before `evict_cold_sessions` below (see
+            // `session_repo/mod.rs`).
+            let lane = self.session_lifecycle_lane(&session_id);
+            let _permit = lane.lock().await;
 
-        let (log, stored_event, stamp) =
-            EventLog::create(Self::event_log_path(&dir, &session_id), event).await?;
+            if self.sessions.read().contains_key(&session_id)
+                || self.find_session_dir(&session_id).await.is_some()
+            {
+                return Err(StorageError::AlreadyExists(session_id));
+            }
 
-        let projection = replay(session_id.clone(), std::slice::from_ref(&stored_event))
-            .map_err(invalid_event)?;
+            let dir = self
+                .new_session_dir(
+                    &session_id,
+                    &started.working_dir,
+                    parent_session_id,
+                    started.source_extension.as_deref(),
+                )
+                .await?;
+            let created_dir = !tokio::fs::try_exists(&dir).await.unwrap_or(false);
+            tokio::fs::create_dir_all(&dir).await?;
 
-        let (tick, elapsed_ms) = self.next_access_stamp();
-        let meta = SessionMeta::new(dir, owner_lease, log, projection, false, tick, elapsed_ms);
-        meta.record_index_if_clean(&self.index, stamp).await;
-        self.sessions
-            .write()
-            .insert(session_id.clone(), Arc::new(meta));
-        self.cold_summaries.write().remove(&session_id);
+            let owner_lease = match SessionOwnerLease::acquire(&dir, &self.owner).await {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if created_dir {
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                    }
+                    return Err(error);
+                },
+            };
+
+            let (log, stored_event, stamp) =
+                match EventLog::create(Self::event_log_path(&dir, &session_id), event).await {
+                    Ok(created) => created,
+                    Err(error) => {
+                        drop(owner_lease);
+                        if created_dir && !matches!(error, StorageError::AlreadyExists(_)) {
+                            let _ = tokio::fs::remove_dir_all(&dir).await;
+                        }
+                        return Err(error);
+                    },
+                };
+
+            let projection = match replay(session_id.clone(), std::slice::from_ref(&stored_event))
+                .map_err(invalid_event)
+            {
+                Ok(projection) => projection,
+                Err(error) => {
+                    drop(log);
+                    drop(owner_lease);
+                    if created_dir {
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                    }
+                    return Err(error);
+                },
+            };
+
+            let (tick, elapsed_ms) = self.next_access_stamp();
+            let meta = SessionMeta::new(dir, owner_lease, log, projection, false, tick, elapsed_ms);
+            meta.record_index_if_clean(&self.index, stamp).await;
+            self.sessions
+                .write()
+                .insert(session_id.clone(), Arc::new(meta));
+            self.cold_summaries.write().remove(&session_id);
+            stored_event
+        };
+
         self.evict_cold_sessions(Some(&session_id)).await;
 
         Ok(stored_event)

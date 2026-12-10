@@ -5,14 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
-use astrcode_core::types::SessionId;
+use astrcode_core::{hostpaths::write_file_atomic_bytes, types::SessionId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::SessionMeta;
 use crate::{
     EventConsumerState, StorageError,
-    durable_write::{replace_durable_file, spawn_blocking_storage},
+    durable_write::spawn_blocking_storage,
     event_consumer::{ConsumerStateEdit, validate_consumer_seq_bound, validate_event_consumer_id},
 };
 
@@ -116,7 +116,7 @@ fn write_event_consumer_state_blocking(
         quarantined: &state.quarantined,
         skips: &state.skips,
     })?;
-    replace_durable_file(path, &bytes).map_err(StorageError::Io)
+    write_file_atomic_bytes(path, &bytes).map_err(StorageError::Io)
 }
 
 pub(super) async fn read_event_consumer_state(

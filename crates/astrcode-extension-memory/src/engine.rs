@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -43,9 +43,9 @@ struct SessionRecallTracker {
 
 /// Shared memory engine owned by one extension generation.
 pub(crate) struct MemoryEngine {
-    db: OnceLock<Arc<MemoryDb>>,
-    embeddings: OnceLock<Arc<EmbeddingHub>>,
-    host: OnceLock<ExtensionHost>,
+    db: RwLock<Option<Arc<MemoryDb>>>,
+    embeddings: RwLock<Option<Arc<EmbeddingHub>>>,
+    host: RwLock<Option<ExtensionHost>>,
     index_cache: Arc<MultiNamespaceIndexCache>,
     profile_cache: Arc<SessionProfileFreezeCache>,
     recall_tracker: Mutex<SessionRecallTracker>,
@@ -56,9 +56,9 @@ pub(crate) struct MemoryEngine {
 impl MemoryEngine {
     pub(crate) fn new(config: Arc<RwLock<MemoryConfig>>) -> Self {
         Self {
-            db: OnceLock::new(),
-            embeddings: OnceLock::new(),
-            host: OnceLock::new(),
+            db: RwLock::new(None),
+            embeddings: RwLock::new(None),
+            host: RwLock::new(None),
             index_cache: Arc::new(MultiNamespaceIndexCache::default()),
             profile_cache: Arc::new(SessionProfileFreezeCache::default()),
             recall_tracker: Mutex::new(SessionRecallTracker::default()),
@@ -73,35 +73,41 @@ impl MemoryEngine {
         host: Option<ExtensionHost>,
     ) -> Result<(), ExtensionError> {
         let db = Arc::new(MemoryDb::open(&data_root).map_err(db_err)?);
-        let _ = self.db.set(db);
+        *self.db.write() = Some(db);
 
         let embed_cfg = self.config.read().embedding.clone();
         let hub = Arc::new(EmbeddingHub::new(&data_root, &embed_cfg));
         let active_model_id = hub.active_backend().map(|b| b.model_id().to_owned());
         self.index_cache.set_active_model_id(active_model_id);
-        let _ = self.embeddings.set(hub);
+        *self.embeddings.write() = Some(hub);
 
-        if let Some(h) = host {
-            let _ = self.host.set(h);
-        }
+        *self.host.write() = host;
         Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.reset_runtime_caches();
+        *self.host.write() = None;
+        *self.embeddings.write() = None;
+        *self.db.write() = None;
     }
 
     pub(crate) fn db(&self) -> Result<Arc<MemoryDb>, ExtensionError> {
         self.db
-            .get()
+            .read()
+            .as_ref()
             .cloned()
             .ok_or_else(|| ExtensionError::Internal("memory database is not initialized".into()))
     }
 
     pub(crate) fn embeddings(&self) -> Result<Arc<EmbeddingHub>, ExtensionError> {
-        self.embeddings.get().cloned().ok_or_else(|| {
+        self.embeddings.read().as_ref().cloned().ok_or_else(|| {
             ExtensionError::Internal("memory embedding hub is not initialized".into())
         })
     }
 
     pub(crate) fn host(&self) -> Option<ExtensionHost> {
-        self.host.get().cloned()
+        self.host.read().clone()
     }
 
     pub(crate) fn config(&self) -> MemoryConfig {
@@ -112,12 +118,108 @@ impl MemoryEngine {
         &self.index_cache
     }
 
+    pub(crate) async fn run_blocking<T, F>(self: &Arc<Self>, f: F) -> Result<T, ExtensionError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self) -> Result<T, ExtensionError> + Send + 'static,
+    {
+        let eng = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&eng))
+            .await
+            .map_err(|e| ExtensionError::Internal(e.to_string()))?
+    }
+
+    pub(crate) async fn with_db<T, F>(&self, f: F) -> Result<T, ExtensionError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&MemoryDb) -> DbResult<T> + Send + 'static,
+    {
+        let db = self.db()?;
+        tokio::task::spawn_blocking(move || f(&db).map_err(db_err))
+            .await
+            .map_err(|e| ExtensionError::Internal(e.to_string()))?
+    }
+
+    pub(crate) fn resolve_deduped_scopes(
+        &self,
+        session_id: Option<&str>,
+        working_dir: Option<&str>,
+    ) -> Result<Vec<String>, ExtensionError> {
+        let (primary_ns, overlays, _) = self.resolve_session_scopes(session_id, working_dir)?;
+        let mut scopes = vec![primary_ns];
+        for overlay in overlays {
+            if !scopes.contains(&overlay) {
+                scopes.push(overlay);
+            }
+        }
+        Ok(scopes)
+    }
+
+    pub(crate) fn delete_memories(
+        &self,
+        namespace: &str,
+        ids: Option<&[String]>,
+        match_pattern: Option<&str>,
+        hard_delete: bool,
+    ) -> Result<(Option<String>, Vec<MemoryRecord>), ExtensionError> {
+        let res = self
+            .db()?
+            .soft_delete_memories(namespace, ids, match_pattern, hard_delete)
+            .map_err(db_err)?;
+        self.index_cache.invalidate(namespace);
+        Ok(res)
+    }
+
+    pub(crate) fn restore_batch(
+        &self,
+        namespace: &str,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ExtensionError> {
+        let ids = self
+            .db()?
+            .restore_deletion_batch(namespace, batch_id)
+            .map_err(db_err)?;
+        self.index_cache.invalidate(namespace);
+        Ok(ids)
+    }
+
+    pub(crate) fn set_memory_status(
+        &self,
+        namespace: &str,
+        id: &str,
+        status: crate::model::MemoryStatus,
+    ) -> Result<MemoryRecord, ExtensionError> {
+        let rec = self
+            .db()?
+            .set_memory_status(namespace, id, status)
+            .map_err(db_err)?;
+        self.index_cache.invalidate(namespace);
+        Ok(rec)
+    }
+
+    pub(crate) fn update_memory_content(
+        &self,
+        namespace: &str,
+        id: &str,
+        content: &str,
+        domain: Option<crate::model::MemoryDomain>,
+        importance: Option<u8>,
+    ) -> Result<MemoryRecord, ExtensionError> {
+        let rec = self
+            .db()?
+            .update_memory_content(namespace, id, content, domain, importance)
+            .map_err(db_err)?;
+        self.index_cache.invalidate(namespace);
+        Ok(rec)
+    }
+
     pub(crate) fn backfill_flag(&self) -> &Arc<std::sync::atomic::AtomicBool> {
         &self.backfill_running
     }
 
     pub(crate) fn reconfigure_embeddings(&self) {
-        if let Some(hub) = self.embeddings.get() {
+        let hub = self.embeddings.read().as_ref().cloned();
+        if let Some(hub) = hub {
             let embed_cfg = self.config.read().embedding.clone();
             hub.reconfigure(&embed_cfg);
             let active_id = hub.active_backend().map(|b| b.model_id().to_owned());
@@ -292,11 +394,11 @@ impl MemoryEngine {
         overlay_namespaces: &[String],
         budget_chars: usize,
     ) -> DbResult<CompiledProfile> {
-        let db = self.db.get().ok_or_else(|| {
+        let db = self.db.read().clone().ok_or_else(|| {
             MemoryDbError::InvalidInput("memory database is not initialized".to_owned())
         })?;
         compile_resident_profile(
-            db,
+            &db,
             &self.index_cache,
             primary_namespace,
             overlay_namespaces,

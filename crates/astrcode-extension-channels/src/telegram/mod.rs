@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     EXTENSION_ID,
     config::TelegramChannelConfig,
-    origin::ReplyTarget,
+    origin::{ChannelPlatform, ReplyTarget},
     router::{AccessPolicy, ChannelRouter, ChannelSink},
     status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
 };
@@ -89,7 +89,10 @@ impl ChannelSink for TelegramSink {
                 self.cfg.request_timeout_secs,
             )
             .await
-            .map_err(|error| ExtensionError::Internal(format!("telegram sendMessage: {error}")))
+            .map_err(|error| {
+                let detail = sanitize_secret(&error.to_string(), &self.bot_token);
+                ExtensionError::Internal(format!("telegram sendMessage: {detail}"))
+            })
     }
 
     async fn send_typing(&self, target: &ReplyTarget) -> Result<(), ExtensionError> {
@@ -104,7 +107,10 @@ impl ChannelSink for TelegramSink {
                 self.cfg.request_timeout_secs,
             )
             .await
-            .map_err(|error| ExtensionError::Internal(format!("telegram sendChatAction: {error}")))
+            .map_err(|error| {
+                let detail = sanitize_secret(&error.to_string(), &self.bot_token);
+                ExtensionError::Internal(format!("telegram sendChatAction: {detail}"))
+            })
     }
 }
 
@@ -165,8 +171,11 @@ async fn sync_bot_metadata(
                 state.bot_username = username;
                 state.bot_username_checked = true;
                 status.set_telegram_metadata(state.bot_username.clone(), state.commands_registered);
-                status.set_telegram_state(ChannelHealthStateDto::Polling);
-                status.set_telegram_error(None);
+                status.set_state_and_error(
+                    ChannelPlatform::Telegram,
+                    ChannelHealthStateDto::Polling,
+                    None,
+                );
             },
             Err(error) => {
                 let safe_error = sanitize_secret(&error.to_string(), bot_token);
@@ -217,18 +226,22 @@ pub(crate) async fn poll_telegram(
         let bot_token = match cfg.active_bot_token() {
             Ok(Some(token)) => token,
             Ok(None) => {
-                status.set_telegram_state(ChannelHealthStateDto::Error);
-                status.set_telegram_error(Some(
-                    "telegram botToken or botTokenEnv is not configured".to_owned(),
-                ));
+                status.set_state_and_error(
+                    ChannelPlatform::Telegram,
+                    ChannelHealthStateDto::Error,
+                    Some("telegram botToken or botTokenEnv is not configured".to_owned()),
+                );
                 if !wait_to_retry(&shutdown).await {
                     break;
                 }
                 continue;
             },
             Err(error) => {
-                status.set_telegram_state(ChannelHealthStateDto::Error);
-                status.set_telegram_error(Some(error.to_string()));
+                status.set_state_and_error(
+                    ChannelPlatform::Telegram,
+                    ChannelHealthStateDto::Error,
+                    Some(error.to_string()),
+                );
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
                     error = %error,
@@ -256,8 +269,11 @@ pub(crate) async fn poll_telegram(
 
         match updates {
             Ok(updates) => {
-                status.set_telegram_state(ChannelHealthStateDto::Polling);
-                status.set_telegram_error(None);
+                status.set_state_and_error(
+                    ChannelPlatform::Telegram,
+                    ChannelHealthStateDto::Polling,
+                    None,
+                );
                 let sink: Arc<dyn ChannelSink> =
                     Arc::new(TelegramSink::new(Arc::clone(&api), bot_token, cfg.clone()));
                 for update in updates {
@@ -276,8 +292,11 @@ pub(crate) async fn poll_telegram(
             },
             Err(error) => {
                 let safe_error = sanitize_secret(&error.to_string(), &bot_token);
-                status.set_telegram_state(ChannelHealthStateDto::Reconnecting);
-                status.set_telegram_error(Some(safe_error.clone()));
+                status.set_state_and_error(
+                    ChannelPlatform::Telegram,
+                    ChannelHealthStateDto::Reconnecting,
+                    Some(safe_error.clone()),
+                );
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
                     error = %safe_error,

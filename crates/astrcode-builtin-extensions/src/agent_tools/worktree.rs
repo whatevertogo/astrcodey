@@ -13,6 +13,7 @@ const GIT_CMD_TIMEOUT_MS: u64 = 15_000;
 pub(super) struct SubagentWorktree {
     repo_root: String,
     path: String,
+    base_commit: String,
 }
 
 /// Summary of worktree state collected after a synchronous subagent finishes.
@@ -59,6 +60,23 @@ impl SubagentWorktree {
             ));
         }
 
+        let head = process
+            .spawn(HostProcessRequest {
+                command: "git".into(),
+                args: vec!["rev-parse".into(), "HEAD".into()],
+                cwd: Some(repo_root.clone()),
+                stdin: None,
+                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
+            })
+            .await?;
+        let base_commit = head.stdout.trim().to_owned();
+        if !head.success || base_commit.is_empty() {
+            return Err(ExtensionError::Internal(format!(
+                "failed to resolve HEAD commit before creating git worktree: {}",
+                head.combined.trim()
+            )));
+        }
+
         let worktree_base = worktree_base_dir(ctx);
         let worktree_dir = worktree_base.join(format!("agent-{}", unique_worktree_suffix()));
         let worktree_path = worktree_dir.to_string_lossy().into_owned();
@@ -71,7 +89,7 @@ impl SubagentWorktree {
                     "add".into(),
                     "--detach".into(),
                     worktree_path.clone(),
-                    "HEAD".into(),
+                    base_commit.clone(),
                 ],
                 cwd: Some(repo_root.clone()),
                 stdin: None,
@@ -88,6 +106,7 @@ impl SubagentWorktree {
         Ok(Self {
             repo_root,
             path: worktree_path,
+            base_commit,
         })
     }
 
@@ -127,8 +146,33 @@ impl SubagentWorktree {
                 timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
             })
             .await?;
-        let status = status_out.stdout.trim().to_owned();
-        if status.is_empty() {
+        if !status_out.success {
+            return Err(ExtensionError::Internal(format!(
+                "git status failed in worktree {}: {}",
+                self.path,
+                status_out.combined.trim()
+            )));
+        }
+        let head_out = process
+            .spawn(HostProcessRequest {
+                command: "git".into(),
+                args: vec!["rev-parse".into(), "HEAD".into()],
+                cwd: Some(self.path.clone()),
+                stdin: None,
+                timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
+            })
+            .await?;
+        if !head_out.success {
+            return Err(ExtensionError::Internal(format!(
+                "git rev-parse HEAD failed in worktree {}: {}",
+                self.path,
+                head_out.combined.trim()
+            )));
+        }
+        let current_head = head_out.stdout.trim();
+        let has_new_commits = !current_head.is_empty() && current_head != self.base_commit;
+        let mut status = status_out.stdout.trim().to_owned();
+        if status.is_empty() && !has_new_commits {
             let remove = process
                 .spawn(HostProcessRequest {
                     command: "git".into(),
@@ -152,10 +196,46 @@ impl SubagentWorktree {
             });
         }
 
+        let range = format!("{}..HEAD", self.base_commit);
+        if has_new_commits {
+            let log_out = process
+                .spawn(HostProcessRequest {
+                    command: "git".into(),
+                    args: vec!["log".into(), "--oneline".into(), range.clone()],
+                    cwd: Some(self.path.clone()),
+                    stdin: None,
+                    timeout_ms: Some(GIT_CMD_TIMEOUT_MS),
+                })
+                .await;
+            let commits = log_out
+                .ok()
+                .filter(|out| out.success)
+                .map(|out| out.stdout.trim().to_owned())
+                .unwrap_or_default();
+            let header = if commits.is_empty() {
+                format!(
+                    "Detached HEAD moved from {} to {current_head}",
+                    self.base_commit
+                )
+            } else {
+                format!("Commits since {}:\n{commits}", self.base_commit)
+            };
+            status = if status.is_empty() {
+                header
+            } else {
+                format!("{header}\n{status}")
+            };
+        }
+
+        let diff_args = if has_new_commits {
+            vec!["diff".into(), "--stat".into(), self.base_commit]
+        } else {
+            vec!["diff".into(), "--stat".into()]
+        };
         let diff_out = process
             .spawn(HostProcessRequest {
                 command: "git".into(),
-                args: vec!["diff".into(), "--stat".into()],
+                args: diff_args,
                 cwd: Some(self.path.clone()),
                 stdin: None,
                 timeout_ms: Some(GIT_CMD_TIMEOUT_MS),

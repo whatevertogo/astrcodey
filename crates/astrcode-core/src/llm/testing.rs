@@ -116,3 +116,20 @@ impl LlmProvider for NeverLlm {
         }
     }
 }
+
+/// 永不返回的桩 provider；用于测试取消、排队、关闭等需要 in-flight turn 的场景。
+pub struct PendingLlm;
+
+#[async_trait::async_trait]
+impl LlmProvider for PendingLlm {
+    async fn generate_request(
+        &self,
+        _request: LlmRequest,
+    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
+        std::future::pending().await
+    }
+
+    fn model_limits(&self) -> ModelLimits {
+        ModelLimits::testing(1024)
+    }
+}

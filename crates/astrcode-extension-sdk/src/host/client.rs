@@ -1,27 +1,15 @@
-#[cfg(test)]
 use serde_json::json;
 
-use super::domain_client::{
-    ExtensionHttpClient as TypedExtensionHttpClient, ModelClient as TypedModelClient,
-    NetworkClient as TypedNetworkClient, ProcessClient as TypedProcessClient,
-    SessionControlClient as TypedSessionControlClient,
-    SessionHistoryClient as TypedSessionHistoryClient,
-    SessionInspectClient as TypedSessionInspectClient,
-    SessionStateClient as TypedSessionStateClient, StorageClient as TypedStorageClient,
-    ToolResultClient as TypedToolResultClient, WorkspaceClient as TypedWorkspaceClient,
-};
-use crate::host::{ExtensionHost, HostError, HostOperation};
-#[cfg(test)]
 use crate::{
     extension::ExtensionHttpDispatchRequest,
     host::{
-        HostConfigureSessionModelRequest, HostConfigureSessionToolsRequest, HostNetworkRequest,
-        HostProcessReadRequest, HostProcessRequest, HostProcessStartRequest,
-        HostProcessTargetRequest, HostSessionInputRequest, HostSessionStateReadRequest,
-        HostSessionStateWriteRequest, HostToolResultReadRequest, HostWorkspaceApplyPatchRequest,
-        HostWorkspaceEditRequest, HostWorkspaceGlobRequest, HostWorkspaceGrepMode,
-        HostWorkspaceGrepRequest, HostWorkspaceListRequest, HostWorkspaceReadRequest,
-        HostWorkspaceWriteRequest,
+        HostConfigureSessionModelRequest, HostConfigureSessionToolsRequest, HostError,
+        HostNetworkRequest, HostOperation, HostProcessReadRequest, HostProcessRequest,
+        HostProcessStartRequest, HostProcessTargetRequest, HostSessionInputRequest,
+        HostSessionStateReadRequest, HostSessionStateWriteRequest, HostToolResultReadRequest,
+        HostWorkspaceApplyPatchRequest, HostWorkspaceEditRequest, HostWorkspaceGlobRequest,
+        HostWorkspaceGrepMode, HostWorkspaceGrepRequest, HostWorkspaceListRequest,
+        HostWorkspaceReadRequest, HostWorkspaceWriteRequest,
     },
     llm::LlmMessage,
     wire::session::{
@@ -31,25 +19,6 @@ use crate::{
     },
 };
 
-pub type ModelClient = TypedModelClient<ExtensionHost>;
-pub type SessionControlClient = TypedSessionControlClient<ExtensionHost>;
-pub type SessionHistoryClient = TypedSessionHistoryClient<ExtensionHost>;
-pub type SessionStateClient = TypedSessionStateClient<ExtensionHost>;
-pub type StorageClient = TypedStorageClient<ExtensionHost>;
-pub type SessionInspectClient = TypedSessionInspectClient<ExtensionHost>;
-pub type ToolResultClient = TypedToolResultClient<ExtensionHost>;
-pub type WorkspaceClient = TypedWorkspaceClient<ExtensionHost>;
-pub type ProcessClient = TypedProcessClient<ExtensionHost>;
-pub type NetworkClient = TypedNetworkClient<ExtensionHost>;
-pub type ServiceClient = super::domain_client::ServiceClient<ExtensionHost>;
-pub type ExtensionHttpClient = TypedExtensionHttpClient<ExtensionHost>;
-
-impl TypedModelClient<ExtensionHost> {
-    pub fn available(&self) -> Result<bool, HostError> {
-        self.transport().operation_available(HostOperation::LlmChat)
-    }
-}
-#[cfg(test)]
 mod tests {
     use std::{
         collections::HashSet,

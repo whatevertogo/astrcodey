@@ -3,8 +3,7 @@
 //! 子模块按职责切分：
 //! - `args`: 工具参数 → 折叠摘要文本。
 //! - `blocks`: payload/message → ConversationBlockDto。
-//! - `live`: 实时 event → ConversationDeltaDto。
-//! - `replay`: 历史 event → ConversationDeltaDto。
+//! - `live`: 实时与历史重放 event → ConversationDeltaDto。
 //! - `snapshot`: session read model → ConversationSnapshotResponseDto。
 
 use std::collections::BTreeMap;
@@ -12,7 +11,6 @@ use std::collections::BTreeMap;
 pub(in crate::http) mod args;
 pub(in crate::http) mod blocks;
 pub(in crate::http) mod live;
-pub(in crate::http) mod replay;
 pub(in crate::http) mod snapshot;
 
 pub(in crate::http) fn session_title_from_working_dir(working_dir: &str) -> String {

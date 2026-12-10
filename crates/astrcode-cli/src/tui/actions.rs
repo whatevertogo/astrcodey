@@ -421,18 +421,62 @@ pub(crate) fn handle_mouse_event(mouse: MouseEvent, state: &mut AppState) -> Act
     ActionOutcome::default()
 }
 
+enum ListKeyStep {
+    Close,
+    Confirm,
+    Continue,
+}
+
+fn step_searchable_list(
+    key: KeyEvent,
+    query: &mut String,
+    selected: &mut usize,
+    item_count: impl FnOnce(&str) -> usize,
+) -> ListKeyStep {
+    match key.code {
+        KeyCode::Esc => ListKeyStep::Close,
+        KeyCode::Enter => ListKeyStep::Confirm,
+        KeyCode::Up => {
+            *selected = selected.saturating_sub(1);
+            ListKeyStep::Continue
+        },
+        KeyCode::Down => {
+            let count = item_count(query);
+            if count > 0 {
+                *selected = (*selected + 1).min(count - 1);
+            }
+            ListKeyStep::Continue
+        },
+        KeyCode::Backspace => {
+            query.pop();
+            *selected = 0;
+            ListKeyStep::Continue
+        },
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            query.push(ch);
+            *selected = 0;
+            ListKeyStep::Continue
+        },
+        _ => ListKeyStep::Continue,
+    }
+}
+
 async fn handle_modal_key(
     key: KeyEvent,
     state: &mut AppState,
     commands: &SessionCommandService,
 ) -> ActionOutcome {
     let mut outcome = ActionOutcome::default();
-    let Some(modal) = state.modal.clone() else {
+    let Some(mut modal) = state.modal.take() else {
         return outcome;
     };
+    let mut close = false;
 
-    match modal {
-        ActiveModal::Approval(mut approval) => {
+    match &mut modal {
+        ActiveModal::Approval(approval) => {
             let direct_decision = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::AllowOnce),
                 KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalDecision::AllowAlways),
@@ -441,13 +485,11 @@ async fn handle_modal_key(
                 KeyCode::Esc => Some(ApprovalDecision::DenyOnce),
                 KeyCode::Up | KeyCode::Left => {
                     approval.selected = approval.selected.saturating_sub(1);
-                    state.modal = Some(ActiveModal::Approval(approval));
-                    return outcome;
+                    None
                 },
                 KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
                     approval.selected = (approval.selected + 1) % 4;
-                    state.modal = Some(ActiveModal::Approval(approval));
-                    return outcome;
+                    None
                 },
                 KeyCode::Enter => Some(match approval.selected {
                     0 => ApprovalDecision::AllowOnce,
@@ -480,140 +522,76 @@ async fn handle_modal_key(
                         Err(err) => state.show_error(err.to_string()),
                     }
                 }
-                state.modal = None;
+                close = true;
             }
         },
-        ActiveModal::CommandPalette {
-            mut query,
-            mut selected,
-        } => match key.code {
-            KeyCode::Esc => {
-                state.modal = None;
-            },
-            KeyCode::Up => {
-                selected = selected.saturating_sub(1);
-                state.modal = Some(ActiveModal::CommandPalette { query, selected });
-            },
-            KeyCode::Down => {
-                let count = filter_commands(&query, &state.extension_commands).len();
-                if count > 0 {
-                    selected = (selected + 1).min(count - 1);
-                }
-                state.modal = Some(ActiveModal::CommandPalette { query, selected });
-            },
-            KeyCode::Backspace => {
-                query.pop();
-                state.modal = Some(ActiveModal::CommandPalette { query, selected: 0 });
-            },
-            KeyCode::Enter => {
-                let items = filter_commands(&query, &state.extension_commands);
-                let chosen = items
-                    .get(selected.min(items.len().saturating_sub(1)))
-                    .cloned();
-                state.modal = None;
-                if let Some(spec) = chosen {
-                    if spec.needs_argument {
-                        state.composer.set_text(format!("/{} ", spec.name));
-                        state.sync_slash_popup();
-                    } else if let Some(cmd) =
-                        parse_slash(&format!("/{}", spec.name), &state.extension_command_names)
-                    {
-                        outcome = execute_slash_command(cmd, state, commands).await;
+        ActiveModal::CommandPalette { query, selected } => {
+            match step_searchable_list(key, query, selected, |q| {
+                filter_commands(q, &state.extension_commands).len()
+            }) {
+                ListKeyStep::Close => close = true,
+                ListKeyStep::Confirm => {
+                    let items = filter_commands(query, &state.extension_commands);
+                    let chosen = items
+                        .get((*selected).min(items.len().saturating_sub(1)))
+                        .cloned();
+                    close = true;
+                    if let Some(spec) = chosen {
+                        if spec.needs_argument {
+                            state.composer.set_text(format!("/{} ", spec.name));
+                            state.sync_slash_popup();
+                        } else if let Some(cmd) =
+                            parse_slash(&format!("/{}", spec.name), &state.extension_command_names)
+                        {
+                            outcome = execute_slash_command(cmd, state, commands).await;
+                        }
                     }
-                }
-            },
-            KeyCode::Char(ch)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                query.push(ch);
-                state.modal = Some(ActiveModal::CommandPalette { query, selected: 0 });
-            },
-            _ => {},
+                },
+                ListKeyStep::Continue => {},
+            }
         },
         ActiveModal::SessionPicker {
-            mut query,
-            mut selected,
-            mut show_all_projects,
-        } => match key.code {
-            KeyCode::Esc => {
-                state.modal = None;
-            },
-            KeyCode::Tab => {
-                show_all_projects = !show_all_projects;
-                state.modal = Some(ActiveModal::SessionPicker {
-                    query,
-                    selected: 0,
-                    show_all_projects,
-                });
-            },
-            KeyCode::Up => {
-                selected = selected.saturating_sub(1);
-                state.modal = Some(ActiveModal::SessionPicker {
-                    query,
-                    selected,
-                    show_all_projects,
-                });
-            },
-            KeyCode::Down => {
-                let count = state.filtered_sessions(&query, show_all_projects).len();
-                if count > 0 {
-                    selected = (selected + 1).min(count - 1);
+            query,
+            selected,
+            show_all_projects,
+        } => {
+            if key.code == KeyCode::Tab {
+                *show_all_projects = !*show_all_projects;
+                *selected = 0;
+            } else {
+                let all_projects = *show_all_projects;
+                match step_searchable_list(key, query, selected, |q| {
+                    state.filtered_sessions(q, all_projects).len()
+                }) {
+                    ListKeyStep::Close => close = true,
+                    ListKeyStep::Confirm => {
+                        let chosen_id = {
+                            let list = state.filtered_sessions(query, all_projects);
+                            list.get((*selected).min(list.len().saturating_sub(1)))
+                                .map(|s| s.session_id.clone())
+                        };
+                        close = true;
+                        if let Some(sid) = chosen_id {
+                            if let Err(err) = commands.resume_session(&SessionId::from(sid)).await {
+                                state.show_error(err.to_string());
+                            } else {
+                                state.status_text = "Resuming session…".to_string();
+                                outcome.reset_recap_timer = true;
+                            }
+                        }
+                    },
+                    ListKeyStep::Continue => {},
                 }
-                state.modal = Some(ActiveModal::SessionPicker {
-                    query,
-                    selected,
-                    show_all_projects,
-                });
-            },
-            KeyCode::Backspace => {
-                query.pop();
-                state.modal = Some(ActiveModal::SessionPicker {
-                    query,
-                    selected: 0,
-                    show_all_projects,
-                });
-            },
-            KeyCode::Enter => {
-                let chosen_id = {
-                    let list = state.filtered_sessions(&query, show_all_projects);
-                    list.get(selected.min(list.len().saturating_sub(1)))
-                        .map(|s| s.session_id.clone())
-                };
-                state.modal = None;
-                if let Some(sid) = chosen_id {
-                    if let Err(err) = commands.resume_session(&SessionId::from(sid)).await {
-                        state.show_error(err.to_string());
-                    } else {
-                        state.status_text = "Resuming session…".to_string();
-                        outcome.reset_recap_timer = true;
-                    }
-                }
-            },
-            KeyCode::Char(ch)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                query.push(ch);
-                state.modal = Some(ActiveModal::SessionPicker {
-                    query,
-                    selected: 0,
-                    show_all_projects,
-                });
-            },
-            _ => {},
+            }
         },
         ActiveModal::ModelPicker(picker) => match picker {
-            ModelPickerState::SelectScope { mut selected } => match key.code {
-                KeyCode::Esc => state.modal = None,
+            ModelPickerState::SelectScope { selected } => match key.code {
+                KeyCode::Esc => close = true,
                 KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
-                    selected = 1 - selected.min(1);
-                    state.modal = Some(ActiveModal::ModelPicker(ModelPickerState::SelectScope {
-                        selected,
-                    }));
+                    *selected = 1 - (*selected).min(1);
                 },
                 KeyCode::Enter => {
-                    let scope = if selected == 0 {
+                    let scope = if *selected == 0 {
                         ModelScope::CurrentSession
                     } else {
                         ModelScope::GlobalDefault
@@ -621,27 +599,28 @@ async fn handle_modal_key(
                     if scope == ModelScope::CurrentSession
                         && ensure_session(state, commands).await.is_none()
                     {
-                        state.modal = None;
-                        return outcome;
-                    }
-                    match commands.available_models() {
-                        Ok(snapshot) => {
-                            let mut options = snapshot.models;
-                            if scope == ModelScope::CurrentSession {
-                                options.insert(0, FOLLOW_GLOBAL_DEFAULT_OPTION.to_string());
-                            }
-                            state.modal =
-                                Some(ActiveModal::ModelPicker(ModelPickerState::SelectModel {
-                                    scope,
-                                    options,
-                                    query: String::new(),
-                                    selected: 0,
-                                }));
-                        },
-                        Err(err) => {
-                            state.modal = None;
-                            state.show_error(err.to_string());
-                        },
+                        close = true;
+                    } else {
+                        match commands.available_models() {
+                            Ok(snapshot) => {
+                                let mut options = snapshot.models;
+                                if scope == ModelScope::CurrentSession {
+                                    options.insert(0, FOLLOW_GLOBAL_DEFAULT_OPTION.to_string());
+                                }
+                                state.modal =
+                                    Some(ActiveModal::ModelPicker(ModelPickerState::SelectModel {
+                                        scope,
+                                        options,
+                                        query: String::new(),
+                                        selected: 0,
+                                    }));
+                                close = true;
+                            },
+                            Err(err) => {
+                                close = true;
+                                state.show_error(err.to_string());
+                            },
+                        }
                     }
                 },
                 _ => {},
@@ -649,136 +628,92 @@ async fn handle_modal_key(
             ModelPickerState::SelectModel {
                 scope,
                 options,
-                mut query,
-                mut selected,
+                query,
+                selected,
             } => {
-                let filtered: Vec<String> = {
-                    let needle = query.trim().to_ascii_lowercase();
+                let matching_count = |q: &str| {
+                    let needle = q.trim().to_ascii_lowercase();
                     options
                         .iter()
                         .filter(|opt| {
                             needle.is_empty() || opt.to_ascii_lowercase().contains(&needle)
                         })
-                        .cloned()
-                        .collect()
+                        .count()
                 };
-                match key.code {
-                    KeyCode::Esc => state.modal = None,
-                    KeyCode::Up => {
-                        selected = selected.saturating_sub(1);
-                        state.modal =
-                            Some(ActiveModal::ModelPicker(ModelPickerState::SelectModel {
-                                scope,
-                                options,
-                                query,
-                                selected,
-                            }));
-                    },
-                    KeyCode::Down => {
-                        if !filtered.is_empty() {
-                            selected = (selected + 1).min(filtered.len() - 1);
-                        }
-                        state.modal =
-                            Some(ActiveModal::ModelPicker(ModelPickerState::SelectModel {
-                                scope,
-                                options,
-                                query,
-                                selected,
-                            }));
-                    },
-                    KeyCode::Backspace => {
-                        query.pop();
-                        state.modal =
-                            Some(ActiveModal::ModelPicker(ModelPickerState::SelectModel {
-                                scope,
-                                options,
-                                query,
-                                selected: 0,
-                            }));
-                    },
-                    KeyCode::Enter => {
+                match step_searchable_list(key, query, selected, matching_count) {
+                    ListKeyStep::Close => close = true,
+                    ListKeyStep::Confirm => {
+                        let needle = query.trim().to_ascii_lowercase();
+                        let filtered: Vec<&str> = options
+                            .iter()
+                            .filter(|opt| {
+                                needle.is_empty() || opt.to_ascii_lowercase().contains(&needle)
+                            })
+                            .map(String::as_str)
+                            .collect();
                         let chosen = filtered
-                            .get(selected.min(filtered.len().saturating_sub(1)))
-                            .cloned();
-                        state.modal = None;
+                            .get((*selected).min(filtered.len().saturating_sub(1)))
+                            .map(|s| (*s).to_string());
+                        let scope = *scope;
+                        close = true;
                         if let Some(choice) = chosen {
                             apply_model_selection(state, commands, scope, &choice).await;
                         }
                     },
-                    KeyCode::Char(ch)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !key.modifiers.contains(KeyModifiers::ALT) =>
-                    {
-                        query.push(ch);
-                        state.modal =
-                            Some(ActiveModal::ModelPicker(ModelPickerState::SelectModel {
-                                scope,
-                                options,
-                                query,
-                                selected: 0,
-                            }));
-                    },
-                    _ => {},
+                    ListKeyStep::Continue => {},
                 }
             },
         },
-        ActiveModal::Settings { mut selected } => match key.code {
-            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q') => {
-                state.modal = None;
-            },
-            KeyCode::Up => {
-                selected = selected.saturating_sub(1);
-                state.modal = Some(ActiveModal::Settings { selected });
-            },
-            KeyCode::Down => {
-                selected = (selected + 1).min(3);
-                state.modal = Some(ActiveModal::Settings { selected });
-            },
-            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                match selected {
-                    0 => {
-                        state.theme = state.theme.toggle();
-                        state.show_toast(
-                            format!("Theme: {}", state.theme.label()),
-                            NoticeTone::Info,
-                        );
-                    },
-                    1 => {
-                        state.tool_density = state.tool_density.cycle();
-                        state.show_toast(
-                            format!("Tool cards: {}", state.tool_density.label()),
-                            NoticeTone::Info,
-                        );
-                    },
-                    2 => {
-                        state.thinking_visibility = state.thinking_visibility.cycle();
-                        state.show_toast(
-                            format!("Thinking: {}", state.thinking_visibility.label()),
-                            NoticeTone::Info,
-                        );
-                    },
-                    _ => {
-                        state.mouse_capture = !state.mouse_capture;
-                        outcome.mouse_capture_changed = Some(state.mouse_capture);
-                        let msg = if state.mouse_capture {
-                            "Mouse capture: On (scroll & click cards)"
-                        } else {
-                            "Mouse capture: Off (native text selection)"
-                        };
-                        state.show_toast(msg, NoticeTone::Info);
-                    },
-                }
+        ActiveModal::Settings { selected } => match key.code {
+            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q') => close = true,
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(3),
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => match *selected
+            {
+                0 => {
+                    state.theme = state.theme.toggle();
+                    state.show_toast(format!("Theme: {}", state.theme.label()), NoticeTone::Info);
+                },
+                1 => {
+                    state.tool_density = state.tool_density.cycle();
+                    state.show_toast(
+                        format!("Tool cards: {}", state.tool_density.label()),
+                        NoticeTone::Info,
+                    );
+                },
+                2 => {
+                    state.thinking_visibility = state.thinking_visibility.cycle();
+                    state.show_toast(
+                        format!("Thinking: {}", state.thinking_visibility.label()),
+                        NoticeTone::Info,
+                    );
+                },
+                _ => {
+                    state.mouse_capture = !state.mouse_capture;
+                    outcome.mouse_capture_changed = Some(state.mouse_capture);
+                    let msg = if state.mouse_capture {
+                        "Mouse capture: On (scroll & click cards)"
+                    } else {
+                        "Mouse capture: Off (native text selection)"
+                    };
+                    state.show_toast(msg, NoticeTone::Info);
+                },
             },
             _ => {},
         },
-        ActiveModal::Help => match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
-                state.modal = None;
-            },
-            _ => {},
+        ActiveModal::Help => {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?')
+            ) {
+                close = true;
+            }
         },
     }
 
+    if !close && state.modal.is_none() {
+        state.modal = Some(modal);
+    }
     outcome
 }
 
@@ -1187,21 +1122,26 @@ async fn apply_model_selection(
 }
 
 fn parse_profile_model(selected: &str) -> Result<(String, String), String> {
-    let Some((profile, model)) = selected.split_once('/') else {
-        return Err(format!("Invalid model selection: {selected}"));
+    astrcode_core::config::parse_profile_model_spec(selected)
+        .map(|(profile, model)| (profile.to_string(), model.to_string()))
+        .ok_or_else(|| format!("Invalid model selection: {selected}"))
+}
+
+fn try_attach_clipboard_image(state: &mut AppState) -> bool {
+    let Some(attachment) = clipboard::read_image_attachment() else {
+        return false;
     };
-    if profile.is_empty() || model.is_empty() {
-        return Err(format!("Invalid model selection: {selected}"));
-    }
-    Ok((profile.to_string(), model.to_string()))
+    let name = attachment.filename.clone();
+    state.composer.push_attachment(attachment);
+    state.show_toast(format!("Attached {name}"), NoticeTone::Success);
+    true
 }
 
 fn try_paste_clipboard(state: &mut AppState) {
-    if let Some(attachment) = clipboard::read_image_attachment() {
-        let name = attachment.filename.clone();
-        state.composer.push_attachment(attachment);
-        state.show_toast(format!("Attached {name}"), NoticeTone::Success);
-    } else if let Some(text) = clipboard::read_text() {
+    if try_attach_clipboard_image(state) {
+        return;
+    }
+    if let Some(text) = clipboard::read_text() {
         state.composer.insert_str(&text);
         state.sync_slash_popup();
     } else {
@@ -1210,11 +1150,7 @@ fn try_paste_clipboard(state: &mut AppState) {
 }
 
 fn try_paste_clipboard_image(state: &mut AppState) {
-    if let Some(attachment) = clipboard::read_image_attachment() {
-        let name = attachment.filename.clone();
-        state.composer.push_attachment(attachment);
-        state.show_toast(format!("Attached {name}"), NoticeTone::Success);
-    } else {
+    if !try_attach_clipboard_image(state) {
         state.show_toast("No image found in clipboard", NoticeTone::Info);
     }
 }

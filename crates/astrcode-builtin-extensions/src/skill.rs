@@ -14,7 +14,8 @@ use std::{
 use astrcode_extension_sdk::extension::internal::command_discovery_context;
 use astrcode_extension_sdk::{
     builder::{ExtensionToolDefinition, manifest},
-    discovery::DiscoveryCache,
+    config::non_empty_trimmed,
+    discovery::{ConfigDirOrigin, DiscoveryCache, layered_config_dirs},
     extension::{
         CommandContext, CommandDiscovery, CommandDiscoveryContext, CommandDiscoveryHandler,
         CommandHandler, DiscoveredCommand, Extension, ExtensionCapability, ExtensionCommandResult,
@@ -376,48 +377,18 @@ fn discover_skills_with_home(working_dir: &Path, home_dir: Option<&Path>) -> Vec
 }
 
 fn skill_roots(working_dir: &Path, home_dir: Option<&Path>) -> Vec<SkillRoot> {
-    let mut roots = Vec::new();
-    let user_dirs = home_dir.map(user_skill_dirs).unwrap_or_default();
-
-    if let Some([claude, astrcode]) = user_dirs.get(0..2) {
-        roots.push(SkillRoot {
-            dir: claude.clone(),
-            source: SkillSource::UserClaude,
-        });
-        roots.push(SkillRoot {
-            dir: astrcode.clone(),
-            source: SkillSource::UserAstrcode,
-        });
-    }
-
-    let mut ancestors = working_dir.ancestors().collect::<Vec<_>>();
-    ancestors.reverse();
-    for ancestor in ancestors {
-        for (dir, source) in [
-            (
-                ancestor.join(".claude").join("skills"),
-                SkillSource::ProjectClaude,
-            ),
-            (
-                ancestor.join(".astrcode").join("skills"),
-                SkillSource::ProjectAstrcode,
-            ),
-        ] {
-            if user_dirs.iter().any(|user_dir| user_dir == &dir) {
-                continue;
-            }
-            roots.push(SkillRoot { dir, source });
-        }
-    }
-
-    roots
-}
-
-fn user_skill_dirs(home_dir: &Path) -> Vec<PathBuf> {
-    vec![
-        home_dir.join(".claude").join("skills"),
-        home_dir.join(".astrcode").join("skills"),
-    ]
+    layered_config_dirs("skills", Some(working_dir), home_dir)
+        .into_iter()
+        .map(|(dir, origin)| SkillRoot {
+            dir,
+            source: match origin {
+                ConfigDirOrigin::UserClaude => SkillSource::UserClaude,
+                ConfigDirOrigin::UserAstrcode => SkillSource::UserAstrcode,
+                ConfigDirOrigin::ProjectClaude => SkillSource::ProjectClaude,
+                ConfigDirOrigin::ProjectAstrcode => SkillSource::ProjectAstrcode,
+            },
+        })
+        .collect()
 }
 
 fn load_skills_from_root(root: &SkillRoot) -> Vec<SkillDefinition> {
@@ -460,7 +431,7 @@ fn parse_skill_md(
     skill_root: PathBuf,
     source: SkillSource,
 ) -> Option<SkillDefinition> {
-    let normalized = normalize_skill_content(content);
+    let normalized = frontmatter::normalize_markdown(content);
     let (frontmatter, body) = frontmatter::split_frontmatter(&normalized)?;
     let raw = yaml::from_str::<RawSkillFrontmatter>(frontmatter).ok()?;
     let guide = body.trim().to_string();
@@ -468,29 +439,19 @@ fn parse_skill_md(
         return None;
     }
 
-    let description =
-        trimmed_nonempty(raw.description).or_else(|| extract_description_from_markdown(&guide))?;
+    let description = non_empty_trimmed(raw.description.as_deref())
+        .or_else(|| extract_description_from_markdown(&guide))?;
 
     Some(SkillDefinition {
         id: id.to_string(),
-        display_name: trimmed_nonempty(raw.name).filter(|name| name != id),
+        display_name: non_empty_trimmed(raw.name.as_deref()).filter(|name| name != id),
         description,
-        when_to_use: trimmed_nonempty(raw.when_to_use),
+        when_to_use: non_empty_trimmed(raw.when_to_use.as_deref()),
         guide,
         asset_files: collect_asset_files(&skill_root),
         skill_root,
         source,
     })
-}
-
-fn trimmed_nonempty(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn normalize_skill_content(content: &str) -> String {
-    astrcode_extension_sdk::frontmatter::normalize_markdown(content)
 }
 
 fn extract_description_from_markdown(markdown: &str) -> Option<String> {

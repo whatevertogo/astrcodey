@@ -1474,20 +1474,34 @@ fn create_at_path(
     }
     let session_id = initial_event.session_id.clone();
     let stored_event = StoredEvent::new(0, initial_event);
+    let mut encoded = serde_json::to_vec(&stored_event)?;
+    encoded.push(b'\n');
     let mut writer = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(&path)
         .map_err(|e| {
-            StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(&path, e)))
+            if e.kind() == ErrorKind::AlreadyExists {
+                StorageError::AlreadyExists(session_id.clone())
+            } else {
+                StorageError::Io(std::io::Error::new(e.kind(), enhance_open_error(&path, e)))
+            }
         })?;
-    let mut encoded = serde_json::to_vec(&stored_event)?;
-    encoded.push(b'\n');
-    writer.write_all(&encoded)?;
-    writer.sync_all().map_err(|e| {
-        StorageError::Io(std::io::Error::new(e.kind(), enhance_sync_error(&path, e)))
-    })?;
+    if let Err(e) = writer.write_all(&encoded) {
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        return Err(StorageError::Io(e));
+    }
+    if let Err(e) = writer.sync_all() {
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        return Err(StorageError::Io(std::io::Error::new(
+            e.kind(),
+            enhance_sync_error(&path, e),
+        )));
+    }
+    astrcode_core::hostpaths::sync_directory(path.parent())?;
     let committed_len = encoded.len() as u64;
     #[cfg(windows)]
     let change_time_frozen = freeze_change_time_after_sync(&writer);
@@ -2031,7 +2045,7 @@ fn enhance_open_error(path: &Path, e: std::io::Error) -> String {
             "session file '{}' not found. The session may have been deleted.",
             path.display()
         ),
-        _ => format!("failed to open session file '{}'", path.display()),
+        _ => format!("failed to open session file '{}': {e}", path.display()),
     }
 }
 

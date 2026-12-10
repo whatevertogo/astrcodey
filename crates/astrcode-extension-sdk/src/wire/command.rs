@@ -1,6 +1,6 @@
 //! Command wire types shared by the host, bundled extensions, and S5R workers.
 
-pub use astrcode_core::command::normalize_slash_command_name;
+pub use astrcode_core::user_input::normalize_slash_command_name;
 use serde::{Deserialize, Serialize};
 
 /// Slash command declared by an extension.

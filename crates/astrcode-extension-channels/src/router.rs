@@ -555,6 +555,8 @@ impl ChannelRouter {
         self.sessions
             .persist_account(envelope.account_scope.clone())
             .await?;
+        self.bind_memory_scope_best_effort(&forked.session_id, envelope)
+            .await;
         Ok(format!(
             "Forked session {source_session_id} -> {}. Subsequent messages in this chat will \
              continue on the forked session.",
@@ -683,12 +685,30 @@ impl ChannelRouter {
             "primarySubject": primary_subject,
         });
         if let Err(error) = services.invoke(&key, payload).await {
-            tracing::debug!(
-                extension_id = EXTENSION_ID,
-                session_id,
-                %error,
-                "optional memory.session.bind@1 skipped"
+            let is_absent = matches!(
+                error.code_enum(),
+                Some(
+                    astrcode_extension_sdk::WireErrorCode::BackendUnavailable
+                        | astrcode_extension_sdk::WireErrorCode::ContextUnavailable
+                        | astrcode_extension_sdk::WireErrorCode::UnknownHandler
+                )
             );
+            if is_absent {
+                tracing::debug!(
+                    extension_id = EXTENSION_ID,
+                    session_id,
+                    %error,
+                    "optional memory.session.bind@1 skipped"
+                );
+            } else {
+                tracing::warn!(
+                    extension_id = EXTENSION_ID,
+                    session_id,
+                    namespace,
+                    %error,
+                    "memory.session.bind@1 failed"
+                );
+            }
         }
     }
 

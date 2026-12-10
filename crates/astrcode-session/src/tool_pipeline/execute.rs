@@ -112,8 +112,8 @@ impl ToolCalls {
                 PreparedToolDisposition::Rejected { error } => {
                     Some(ToolExecutionOutcome::failed(error.clone()))
                 },
-                PreparedToolDisposition::ReuseSameStep => {
-                    Some(state.tool_deduplicator.same_step_outcome(&call.call_id))
+                PreparedToolDisposition::ReuseSameStep { primary_call_id } => {
+                    Some(state.tool_deduplicator.same_step_outcome(primary_call_id))
                 },
                 PreparedToolDisposition::AwaitApprovals(approvals) => Some(
                     self.request_approvals_and_resolve(
@@ -417,26 +417,12 @@ impl ToolCalls {
     ) {
         let tool_registry = Arc::clone(&self.tool_registry);
         let ctx = self.make_runtime_context(tools);
-        let index = call.index;
-        let tool_name = call.name.clone();
-        join_set.spawn(async move {
-            match AssertUnwindSafe(execute_tool_call(tool_registry, ctx, call))
-                .catch_unwind()
-                .await
-            {
-                Ok(result) => result,
-                Err(panic_payload) => {
-                    let detail = panic_payload_message(panic_payload);
-                    tracing::error!(tool = %tool_name, panic = %detail, "parallel tool task panicked");
-                    (
-                        index,
-                        ToolExecutionOutcome::failed(format!(
-                            "tool `{tool_name}` panicked during execution: {detail}"
-                        )),
-                    )
-                },
-            }
-        });
+        join_set.spawn(run_tool_call_catch_unwind(
+            tool_registry,
+            ctx,
+            call,
+            "parallel",
+        ));
     }
 
     async fn execute_single_tool(
@@ -444,13 +430,44 @@ impl ToolCalls {
         call: ExecutableToolInvocation,
         tools: Arc<[ToolDefinition]>,
     ) -> ToolExecutionOutcome {
-        let (_index, outcome) = execute_tool_call(
+        run_tool_call_catch_unwind(
             Arc::clone(&self.tool_registry),
             self.make_runtime_context(tools),
             call,
+            "sequential",
         )
-        .await;
-        outcome
+        .await
+        .1
+    }
+}
+
+async fn run_tool_call_catch_unwind(
+    tool_registry: Arc<crate::tool_registry::ToolRegistry>,
+    ctx: crate::tool_exec::ToolCallRuntimeContext,
+    call: ExecutableToolInvocation,
+    mode_label: &'static str,
+) -> (usize, ToolExecutionOutcome) {
+    let index = call.index;
+    let tool_name = call.name.clone();
+    match AssertUnwindSafe(execute_tool_call(tool_registry, ctx, call))
+        .catch_unwind()
+        .await
+    {
+        Ok(result) => result,
+        Err(panic_payload) => {
+            let detail = panic_payload_message(panic_payload);
+            tracing::error!(
+                tool = %tool_name,
+                panic = %detail,
+                "{mode_label} tool task panicked"
+            );
+            (
+                index,
+                ToolExecutionOutcome::failed(format!(
+                    "tool `{tool_name}` panicked during execution: {detail}"
+                )),
+            )
+        },
     }
 }
 

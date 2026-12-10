@@ -83,6 +83,28 @@ pub mod config {
         result
     }
 
+    /// Merge a serializable partial patch struct into a raw config object map.
+    ///
+    /// Callers derive `Serialize` with `#[serde(skip_serializing_if = "Option::is_none")]` on
+    /// plain fields and `#[serde(skip_serializing)]` on fields handled specially (secrets,
+    /// trimmed/nullable strings, deduplicated lists, nested sections).
+    pub fn merge_serializable_patch(
+        map: &mut Map<String, Value>,
+        patch: &impl Serialize,
+    ) -> Result<(), serde_json::Error> {
+        match serde_json::to_value(patch)? {
+            Value::Object(entries) => {
+                for (key, value) in entries {
+                    map.insert(key, value);
+                }
+                Ok(())
+            },
+            other => Err(serde::ser::Error::custom(format!(
+                "expected patch struct to serialize as JSON object, got {other}"
+            ))),
+        }
+    }
+
     /// Insert each `(key, value)` whose value is `Some`, leaving `None` entries untouched.
     pub fn apply_optional_values(
         map: &mut Map<String, Value>,
@@ -238,8 +260,8 @@ pub mod config {
         use super::{
             apply_optional_string_field, apply_secret_field, apply_secret_pair,
             apply_string_list_field, apply_trimmed_string_field, apply_value_field,
-            mutate_object_section, non_empty_trimmed, redact_secret_in_object,
-            redact_secret_preview, resolve_secret_value, take_object_map,
+            merge_serializable_patch, mutate_object_section, non_empty_trimmed,
+            redact_secret_in_object, redact_secret_preview, resolve_secret_value, take_object_map,
         };
 
         #[test]
@@ -296,6 +318,28 @@ pub mod config {
             assert_eq!(non_empty_trimmed(Some("  ok  ")), Some("ok".into()));
             assert_eq!(non_empty_trimmed(Some("   ")), None);
             assert!(take_object_map(&mut serde_json::Value::Null).is_empty());
+
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SamplePatch {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                enabled: Option<bool>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                retries: Option<u32>,
+            }
+            let mut merged = serde_json::Map::new();
+            merged.insert("keep".into(), json!(1));
+            merge_serializable_patch(
+                &mut merged,
+                &SamplePatch {
+                    enabled: Some(true),
+                    retries: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(merged["keep"], 1);
+            assert_eq!(merged["enabled"], true);
+            assert!(merged.get("retries").is_none());
         }
 
         fn secret_env_lock() -> &'static Mutex<()> {
@@ -377,7 +421,9 @@ pub mod tool {
 }
 
 pub mod types {
-    pub use astrcode_core::types::{SessionId, ToolCallId, project_key_from_path, utf8_prefix};
+    pub use astrcode_core::types::{
+        SessionId, ToolCallId, encode_lower_hex, project_key_from_path, utf8_prefix,
+    };
 }
 
 /// Tool Gate permission types (extensions only read `PreToolUseContext::approval_mode`).
@@ -386,7 +432,7 @@ pub mod permission {
 }
 
 pub mod message_attachment {
-    pub use astrcode_core::message_attachment::MessageAttachment;
+    pub use astrcode_core::{blob::SessionBlobRef, message_attachment::MessageAttachment};
 }
 
 pub mod builder;

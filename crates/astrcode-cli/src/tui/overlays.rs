@@ -195,27 +195,47 @@ pub(crate) fn render_composer_popup(
     }
 }
 
+fn render_modal_frame(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    width: u16,
+    height: u16,
+    border_style: ratatui::style::Style,
+    title: Span<'_>,
+    palette: &GrokPalette,
+) -> Rect {
+    let rect = centered_rect(area, width, height);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.modal_surface())
+        .padding(Padding::horizontal(1))
+        .title(title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    inner
+}
+
 fn render_approval_modal(
     frame: &mut Frame<'_>,
     area: Rect,
     approval: &ApprovalModal,
     palette: &GrokPalette,
 ) {
-    let rect = centered_rect(area, 76, 18);
-    frame.render_widget(Clear, rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.warning())
-        .style(palette.modal_surface())
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(
+    let inner = render_modal_frame(
+        frame,
+        area,
+        76,
+        18,
+        palette.warning(),
+        Span::styled(
             format!(" ⚠ Tool Approval Required · {} ", approval.tool_name),
             palette.warning().add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+        ),
+        palette,
+    );
 
     let width = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -281,39 +301,47 @@ fn render_approval_modal(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_command_palette(
+struct PickerModalSpec<'a> {
+    width: u16,
+    height: u16,
+    title: String,
+    prompt_label: (&'a str, ratatui::style::Style),
+    placeholder: (&'a str, ratatui::style::Style),
+    empty_label: &'a str,
+    footer: &'a str,
+    query: &'a str,
+    selected: usize,
+}
+
+fn render_picker_modal<T>(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
-    query: &str,
-    selected: usize,
+    spec: PickerModalSpec<'_>,
+    items: &[T],
     palette: &GrokPalette,
+    render_row: impl Fn(&T, bool, usize) -> Line<'static>,
 ) {
-    let rect = centered_rect(area, 74, 18);
-    frame.render_widget(Clear, rect);
+    let inner = render_modal_frame(
+        frame,
+        area,
+        spec.width,
+        spec.height,
+        palette.accent(),
+        Span::styled(spec.title, palette.accent_bold()),
+        palette,
+    );
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.accent())
-        .style(palette.modal_surface())
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(" ⌘ Command Palette ", palette.accent_bold()));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-
-    let items = filter_commands(query, &state.extension_commands);
     let max_rows = (inner.height as usize).saturating_sub(4).max(1);
-    let sel = selected.min(items.len().saturating_sub(1));
+    let sel = spec.selected.min(items.len().saturating_sub(1));
     let (start, end) = sliding_window(items.len(), sel, max_rows);
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("› ", palette.accent_bold()),
-            if query.is_empty() {
-                Span::styled("Type to filter commands…", palette.muted())
+            Span::styled(spec.prompt_label.0.to_string(), spec.prompt_label.1),
+            if spec.query.is_empty() {
+                Span::styled(spec.placeholder.0.to_string(), spec.placeholder.1)
             } else {
-                Span::styled(query.to_string(), palette.primary())
+                Span::styled(spec.query.to_string(), palette.primary())
             },
         ]),
         Line::from(Span::styled(
@@ -324,42 +352,71 @@ fn render_command_palette(
 
     if items.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  No matching commands",
+            spec.empty_label.to_string(),
             palette.muted(),
         )));
     } else {
-        let desc_budget = (inner.width as usize).saturating_sub(30);
-        for (offset, cmd) in items[start..end].iter().enumerate() {
-            let abs = start + offset;
-            let is_sel = abs == sel;
-            let name = format!("/{:<14}", truncate_to_width(&cmd.name, 14));
-            let cat = format!("{:<10}", cmd.category);
-            let desc = truncate_to_width(&cmd.description, desc_budget);
-            if is_sel {
-                let row = format!("▸ {name} {desc} {cat}");
-                let pad = (inner.width as usize).saturating_sub(display_width(&row));
-                lines.push(Line::from(Span::styled(
-                    format!("{row}{}", " ".repeat(pad)),
-                    palette.selected_row(),
-                )));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::styled("  ", palette.muted()),
-                    Span::styled(name, palette.accent()),
-                    Span::styled(format!(" {desc} "), palette.primary()),
-                    Span::styled(cat, palette.muted()),
-                ]));
-            }
+        let width = inner.width as usize;
+        for (offset, item) in items[start..end].iter().enumerate() {
+            lines.push(render_row(item, start + offset == sel, width));
         }
     }
 
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
-        "↑↓ navigate · Enter run · Esc close",
+        spec.footer.to_string(),
         palette.muted(),
     )));
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_command_palette(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    query: &str,
+    selected: usize,
+    palette: &GrokPalette,
+) {
+    let items = filter_commands(query, &state.extension_commands);
+    render_picker_modal(
+        frame,
+        area,
+        PickerModalSpec {
+            width: 74,
+            height: 18,
+            title: " ⌘ Command Palette ".to_string(),
+            prompt_label: ("› ", palette.accent_bold()),
+            placeholder: ("Type to filter commands…", palette.muted()),
+            empty_label: "  No matching commands",
+            footer: "↑↓ navigate · Enter run · Esc close",
+            query,
+            selected,
+        },
+        &items,
+        palette,
+        |cmd, is_sel, width| {
+            let name = format!("/{:<14}", truncate_to_width(&cmd.name, 14));
+            let cat = format!("{:<10}", cmd.category);
+            let desc = truncate_to_width(&cmd.description, width.saturating_sub(30));
+            if is_sel {
+                let row = format!("▸ {name} {desc} {cat}");
+                let pad = width.saturating_sub(display_width(&row));
+                Line::from(Span::styled(
+                    format!("{row}{}", " ".repeat(pad)),
+                    palette.selected_row(),
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled("  ", palette.muted()),
+                    Span::styled(name, palette.accent()),
+                    Span::styled(format!(" {desc} "), palette.primary()),
+                    Span::styled(cat, palette.muted()),
+                ])
+            }
+        },
+    );
 }
 
 fn render_session_picker(
@@ -371,59 +428,31 @@ fn render_session_picker(
     show_all_projects: bool,
     palette: &GrokPalette,
 ) {
-    let rect = centered_rect(area, 82, 19);
-    frame.render_widget(Clear, rect);
-
     let scope_badge = if show_all_projects {
         "All Projects"
     } else {
         "Current Project"
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.accent())
-        .style(palette.modal_surface())
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(
-            format!(" ↺ Resume Session · {scope_badge} "),
-            palette.accent_bold(),
-        ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-
     let sessions = state.filtered_sessions(query, show_all_projects);
-    let max_rows = (inner.height as usize).saturating_sub(4).max(1);
-    let sel = selected.min(sessions.len().saturating_sub(1));
-    let (start, end) = sliding_window(sessions.len(), sel, max_rows);
-
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Search: ", palette.muted()),
-            if query.is_empty() {
-                Span::styled("filter by title or ID…", palette.subtle())
-            } else {
-                Span::styled(query.to_string(), palette.primary())
-            },
-        ]),
-        Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
-            palette.subtle(),
-        )),
-    ];
-
-    if sessions.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No sessions match (press Tab to toggle project scope)",
-            palette.muted(),
-        )));
-    } else {
-        let title_budget = (inner.width as usize).saturating_sub(28);
-        for (offset, entry) in sessions[start..end].iter().enumerate() {
-            let abs = start + offset;
-            let is_sel = abs == sel;
+    render_picker_modal(
+        frame,
+        area,
+        PickerModalSpec {
+            width: 82,
+            height: 19,
+            title: format!(" ↺ Resume Session · {scope_badge} "),
+            prompt_label: ("Search: ", palette.muted()),
+            placeholder: ("filter by title or ID…", palette.subtle()),
+            empty_label: "  No sessions match (press Tab to toggle project scope)",
+            footer: "↑↓ select · Enter resume · Tab toggle all projects · Esc close",
+            query,
+            selected,
+        },
+        &sessions,
+        palette,
+        |entry, is_sel, width| {
             let short = entry.session_id.get(..8).unwrap_or(&entry.session_id);
-            let title = truncate_to_width(&entry.title, title_budget);
+            let title = truncate_to_width(&entry.title, width.saturating_sub(28));
             let ts = entry
                 .last_active_at
                 .as_deref()
@@ -437,29 +466,21 @@ fn render_session_picker(
                 };
             if is_sel {
                 let row = format!("▸ {active_mark}{short}  {title}  {ts}");
-                let pad = (inner.width as usize).saturating_sub(display_width(&row));
-                lines.push(Line::from(Span::styled(
+                let pad = width.saturating_sub(display_width(&row));
+                Line::from(Span::styled(
                     format!("{row}{}", " ".repeat(pad)),
                     palette.selected_row(),
-                )));
+                ))
             } else {
-                lines.push(Line::from(vec![
+                Line::from(vec![
                     Span::styled(format!("  {active_mark}"), palette.accent()),
                     Span::styled(format!("{short}  "), palette.muted()),
                     Span::styled(format!("{title}  "), palette.primary()),
                     Span::styled(ts.to_string(), palette.subtle()),
-                ]));
+                ])
             }
-        }
-    }
-
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "↑↓ select · Enter resume · Tab toggle all projects · Esc close",
-        palette.muted(),
-    )));
-
-    frame.render_widget(Paragraph::new(lines), inner);
+        },
+    );
 }
 
 fn render_model_picker(
@@ -469,9 +490,6 @@ fn render_model_picker(
     picker: &ModelPickerState,
     palette: &GrokPalette,
 ) {
-    let rect = centered_rect(area, 72, 17);
-    frame.render_widget(Clear, rect);
-
     let title = match picker {
         ModelPickerState::SelectScope { .. } => " ◈ Model Configuration · Select Scope ",
         ModelPickerState::SelectModel {
@@ -484,15 +502,15 @@ fn render_model_picker(
         } => " ◈ Select Model · Global Default ",
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.accent())
-        .style(palette.modal_surface())
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(title, palette.accent_bold()));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = render_modal_frame(
+        frame,
+        area,
+        72,
+        17,
+        palette.accent(),
+        Span::styled(title, palette.accent_bold()),
+        palette,
+    );
 
     let mut lines = vec![Line::from(vec![
         Span::styled("Active model: ", palette.muted()),
@@ -606,21 +624,18 @@ fn render_settings_modal(
     selected: usize,
     palette: &GrokPalette,
 ) {
-    let rect = centered_rect(area, 64, 12);
-    frame.render_widget(Clear, rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.accent())
-        .style(palette.modal_surface())
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(
+    let inner = render_modal_frame(
+        frame,
+        area,
+        64,
+        12,
+        palette.accent(),
+        Span::styled(
             " ⚙ View & Interaction Settings (F2) ",
             palette.accent_bold(),
-        ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+        ),
+        palette,
+    );
 
     let rows = [
         ("Theme", state.theme.label()),
@@ -664,21 +679,15 @@ fn render_settings_modal(
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect, palette: &GrokPalette) {
-    let rect = centered_rect(area, 74, 21);
-    frame.render_widget(Clear, rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.accent())
-        .style(palette.modal_surface())
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(
-            " ? Keyboard Shortcuts & Commands ",
-            palette.accent_bold(),
-        ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = render_modal_frame(
+        frame,
+        area,
+        74,
+        21,
+        palette.accent(),
+        Span::styled(" ? Keyboard Shortcuts & Commands ", palette.accent_bold()),
+        palette,
+    );
 
     let shortcuts = [
         ("Enter / Shift+Enter", "Send prompt / insert newline"),

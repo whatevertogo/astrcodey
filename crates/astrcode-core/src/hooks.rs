@@ -274,46 +274,14 @@ impl CompactContributions {
     }
 }
 
-/// Host identity for one concrete provider request attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderRequestId(String);
-
-impl ProviderRequestId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+crate::types::id_newtype! {
+    /// Host identity for one concrete provider request attempt.
+    pub struct ProviderRequestId;
 }
 
-impl std::fmt::Display for ProviderRequestId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Extension-owned identity for the exact pending state represented by a provider contribution.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderContributionId(String);
-
-impl ProviderContributionId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ProviderContributionId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
+crate::types::id_newtype! {
+    /// Extension-owned identity for the exact pending state represented by a provider contribution.
+    pub struct ProviderContributionId;
 }
 
 /// Summary of the current user/assistant message exchange; only populated for TurnEnd.
@@ -728,13 +696,38 @@ impl<P> DerefMut for HookInput<P> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct PerHookCounter(Option<Arc<Mutex<HashMap<String, u32>>>>);
+
+impl PerHookCounter {
+    fn get_or(&self, extension_id: &str, fallback: u32) -> u32 {
+        self.0
+            .as_ref()
+            .and_then(|counts| {
+                counts
+                    .lock()
+                    .ok()
+                    .map(|map| map.get(extension_id).copied().unwrap_or(0))
+            })
+            .unwrap_or(fallback)
+    }
+
+    fn increment(&self, extension_id: &str) {
+        if let Some(counts) = &self.0
+            && let Ok(mut map) = counts.lock()
+        {
+            *map.entry(extension_id.to_owned()).or_insert(0) += 1;
+        }
+    }
+}
+
 /// Payload for the extension decision hook after the LLM ends naturally.
 #[derive(Clone, Debug)]
 pub struct ContinueAfterStopPayload {
     assistant_text: Arc<str>,
     finish_reason: Arc<str>,
     continuations_this_turn: u32,
-    hook_continuations: Option<Arc<Mutex<HashMap<String, u32>>>>,
+    hook_continuations: PerHookCounter,
 }
 
 impl ContinueAfterStopPayload {
@@ -747,13 +740,13 @@ impl ContinueAfterStopPayload {
             assistant_text: Arc::from(assistant_text.into()),
             finish_reason: Arc::from(finish_reason.into()),
             continuations_this_turn,
-            hook_continuations: None,
+            hook_continuations: PerHookCounter::default(),
         }
     }
 
     #[doc(hidden)]
     pub fn with_per_hook_continuations(mut self, counts: Arc<Mutex<HashMap<String, u32>>>) -> Self {
-        self.hook_continuations = Some(counts);
+        self.hook_continuations = PerHookCounter(Some(counts));
         self
     }
 
@@ -772,23 +765,12 @@ impl ContinueAfterStopPayload {
     #[doc(hidden)]
     pub fn continuations_for_hook(&self, extension_id: &str) -> u32 {
         self.hook_continuations
-            .as_ref()
-            .and_then(|counts| {
-                counts
-                    .lock()
-                    .ok()
-                    .map(|map| map.get(extension_id).copied().unwrap_or(0))
-            })
-            .unwrap_or(self.continuations_this_turn)
+            .get_or(extension_id, self.continuations_this_turn)
     }
 
     #[doc(hidden)]
     pub fn record_hook_continuation(&self, extension_id: &str) {
-        if let Some(counts) = &self.hook_continuations
-            && let Ok(mut map) = counts.lock()
-        {
-            *map.entry(extension_id.to_owned()).or_insert(0) += 1;
-        }
+        self.hook_continuations.increment(extension_id);
     }
 }
 
@@ -837,6 +819,16 @@ impl UserMessageEnvelopePayload {
 
 #[doc(hidden)]
 pub type RuntimeUserMessageEnvelopeContext = HookInput<UserMessageEnvelopePayload>;
+
+impl RuntimeUserMessageEnvelopeContext {
+    pub fn replace_user_message_text(&mut self, text: String) {
+        self.payload.replace_text(text);
+    }
+
+    pub fn append_user_message_text(&mut self, text: &str) {
+        self.payload.append_text(text);
+    }
+}
 
 /// PreToolUse hook payload.
 #[derive(Clone, Debug)]
@@ -908,6 +900,12 @@ impl PreToolUsePayload {
 #[doc(hidden)]
 pub type RuntimePreToolUseContext = HookInput<PreToolUsePayload>;
 
+impl RuntimePreToolUseContext {
+    pub fn replace_tool_input(&mut self, tool_input: serde_json::Value) {
+        self.payload.replace_tool_input(tool_input);
+    }
+}
+
 /// PostToolUse hook payload.
 #[derive(Clone, Debug)]
 pub struct PostToolUsePayload {
@@ -956,6 +954,12 @@ impl PostToolUsePayload {
 
 #[doc(hidden)]
 pub type RuntimePostToolUseContext = HookInput<PostToolUsePayload>;
+
+impl RuntimePostToolUseContext {
+    pub fn replace_result_content(&mut self, content: String) {
+        self.payload.replace_result_content(content);
+    }
+}
 
 /// Provider hook payload.
 #[derive(Clone, Debug)]
@@ -1057,6 +1061,20 @@ impl ProviderPayload {
 #[doc(hidden)]
 pub type RuntimeProviderContext = HookInput<ProviderPayload>;
 
+impl RuntimeProviderContext {
+    pub fn replace_messages(&mut self, messages: Vec<LlmMessage>) {
+        self.payload.replace_messages(messages);
+    }
+
+    pub fn replace_tools(&mut self, tools: Vec<ToolDefinition>) {
+        self.payload.replace_tools(tools);
+    }
+
+    pub fn set_max_output_tokens(&mut self, max_output_tokens: usize) {
+        self.payload.set_max_output_tokens(max_output_tokens);
+    }
+}
+
 /// Durable-success acknowledgement payload for one prepared provider contribution.
 #[derive(Clone, Debug)]
 pub struct ProviderSettlementPayload {
@@ -1083,23 +1101,11 @@ impl ProviderSettlementPayload {
 
 /// Runtime facts needed to attribute provider acknowledgements to their original handlers.
 #[doc(hidden)]
-#[derive(Clone)]
-pub struct RuntimeProviderSettlementContext {
-    call: RuntimeHookCallContext,
-    request_id: ProviderRequestId,
-}
+pub type RuntimeProviderSettlementContext = HookInput<ProviderRequestId>;
 
 impl RuntimeProviderSettlementContext {
-    pub fn new(call: RuntimeHookCallContext, request_id: ProviderRequestId) -> Self {
-        Self { call, request_id }
-    }
-
-    pub fn call(&self) -> &RuntimeHookCallContext {
-        &self.call
-    }
-
     pub fn request_id(&self) -> &ProviderRequestId {
-        &self.request_id
+        &self.payload
     }
 }
 
@@ -1326,95 +1332,6 @@ impl LifecyclePayload {
 #[doc(hidden)]
 pub type RuntimeLifecycleContext = HookInput<LifecyclePayload>;
 
-#[doc(hidden)]
-pub fn runtime_continue_after_stop_context(
-    call: RuntimeHookCallContext,
-    assistant_text: impl Into<String>,
-    finish_reason: impl Into<String>,
-    continuations_this_turn: u32,
-) -> RuntimeContinueAfterStopContext {
-    HookInput::new(
-        call,
-        ContinueAfterStopPayload::new(assistant_text, finish_reason, continuations_this_turn),
-    )
-}
-
-#[doc(hidden)]
-pub fn runtime_user_message_envelope_context(
-    call: RuntimeHookCallContext,
-    text: impl Into<String>,
-    attachments: Vec<MessageAttachment>,
-) -> RuntimeUserMessageEnvelopeContext {
-    HookInput::new(call, UserMessageEnvelopePayload::new(text, attachments))
-}
-
-#[doc(hidden)]
-pub fn replace_user_message_text(context: &mut RuntimeUserMessageEnvelopeContext, text: String) {
-    context.replace_text(text);
-}
-
-#[doc(hidden)]
-pub fn append_user_message_text(context: &mut RuntimeUserMessageEnvelopeContext, text: &str) {
-    context.append_text(text);
-}
-
-#[doc(hidden)]
-pub fn runtime_pre_tool_use_context(
-    call: RuntimeHookCallContext,
-    call_id: ToolCallId,
-    tool_name: impl Into<String>,
-    tool_input: serde_json::Value,
-    approval_mode: ApprovalMode,
-    available_tools: impl Into<Arc<[ToolDefinition]>>,
-) -> RuntimePreToolUseContext {
-    HookInput::new(
-        call,
-        PreToolUsePayload::new(
-            call_id,
-            tool_name,
-            tool_input,
-            approval_mode,
-            available_tools,
-        ),
-    )
-}
-
-#[doc(hidden)]
-pub fn replace_pre_tool_input(
-    context: &mut RuntimePreToolUseContext,
-    tool_input: serde_json::Value,
-) {
-    context.replace_tool_input(tool_input);
-}
-
-#[doc(hidden)]
-pub fn runtime_post_tool_use_context(
-    call: RuntimeHookCallContext,
-    call_id: ToolCallId,
-    tool_name: impl Into<String>,
-    tool_input: serde_json::Value,
-    tool_result: ToolResult,
-) -> RuntimePostToolUseContext {
-    HookInput::new(
-        call,
-        PostToolUsePayload::new(call_id, tool_name, tool_input, tool_result),
-    )
-}
-
-#[doc(hidden)]
-pub fn replace_post_tool_result(context: &mut RuntimePostToolUseContext, content: String) {
-    context.replace_result_content(content);
-}
-
-#[doc(hidden)]
-pub fn runtime_provider_context(
-    call: RuntimeHookCallContext,
-    request_id: ProviderRequestId,
-    messages: Vec<Arc<LlmMessage>>,
-) -> RuntimeProviderContext {
-    HookInput::new(call, ProviderPayload::new(request_id, messages))
-}
-
 /// Payload for `ProviderRequestError` hooks triggered on pre-stream `start_provider_stream` errors.
 #[derive(Clone, Debug)]
 pub struct ProviderRequestErrorPayload {
@@ -1424,7 +1341,7 @@ pub struct ProviderRequestErrorPayload {
     messages: Arc<[Arc<LlmMessage>]>,
     tools: Arc<[ToolDefinition]>,
     candidate_models: Arc<[ConfiguredModelInfo]>,
-    hook_retries: Option<Arc<Mutex<HashMap<String, u32>>>>,
+    hook_retries: PerHookCounter,
 }
 
 impl ProviderRequestErrorPayload {
@@ -1443,13 +1360,13 @@ impl ProviderRequestErrorPayload {
             messages: messages.into(),
             tools: tools.into(),
             candidate_models: candidate_models.into(),
-            hook_retries: None,
+            hook_retries: PerHookCounter::default(),
         }
     }
 
     #[doc(hidden)]
     pub fn with_per_hook_retries(mut self, counts: Arc<Mutex<HashMap<String, u32>>>) -> Self {
-        self.hook_retries = Some(counts);
+        self.hook_retries = PerHookCounter(Some(counts));
         self
     }
 
@@ -1480,82 +1397,17 @@ impl ProviderRequestErrorPayload {
     #[doc(hidden)]
     pub fn retries_for_hook(&self, extension_id: &str) -> u32 {
         self.hook_retries
-            .as_ref()
-            .and_then(|counts| {
-                counts
-                    .lock()
-                    .ok()
-                    .map(|map| map.get(extension_id).copied().unwrap_or(0))
-            })
-            .unwrap_or_else(|| self.attempt.saturating_sub(1))
+            .get_or(extension_id, self.attempt.saturating_sub(1))
     }
 
     #[doc(hidden)]
     pub fn record_hook_retry(&self, extension_id: &str) {
-        if let Some(counts) = &self.hook_retries
-            && let Ok(mut map) = counts.lock()
-        {
-            *map.entry(extension_id.to_owned()).or_insert(0) += 1;
-        }
+        self.hook_retries.increment(extension_id);
     }
 }
 
 #[doc(hidden)]
 pub type RuntimeProviderRequestErrorContext = HookInput<ProviderRequestErrorPayload>;
-
-#[doc(hidden)]
-pub fn runtime_provider_request_error_context(
-    call: RuntimeHookCallContext,
-    request_id: ProviderRequestId,
-    attempt: u32,
-    error: LlmErrorSummary,
-    messages: Vec<Arc<LlmMessage>>,
-    tools: impl Into<Arc<[ToolDefinition]>>,
-    candidate_models: Vec<ConfiguredModelInfo>,
-) -> RuntimeProviderRequestErrorContext {
-    HookInput::new(
-        call,
-        ProviderRequestErrorPayload::new(
-            request_id,
-            attempt,
-            error,
-            messages,
-            tools,
-            candidate_models,
-        ),
-    )
-}
-
-#[doc(hidden)]
-pub fn runtime_provider_settlement_context(
-    call: RuntimeHookCallContext,
-    request_id: ProviderRequestId,
-) -> RuntimeProviderSettlementContext {
-    RuntimeProviderSettlementContext::new(call, request_id)
-}
-
-#[doc(hidden)]
-pub fn replace_provider_messages(context: &mut RuntimeProviderContext, messages: Vec<LlmMessage>) {
-    context.replace_messages(messages);
-}
-
-#[doc(hidden)]
-pub fn append_provider_messages(context: &mut RuntimeProviderContext, messages: Vec<LlmMessage>) {
-    context.append_messages(messages);
-}
-
-#[doc(hidden)]
-pub fn replace_provider_tools(context: &mut RuntimeProviderContext, tools: Vec<ToolDefinition>) {
-    context.replace_tools(tools);
-}
-
-#[doc(hidden)]
-pub fn set_provider_max_output_tokens(
-    context: &mut RuntimeProviderContext,
-    max_output_tokens: usize,
-) {
-    context.set_max_output_tokens(max_output_tokens);
-}
 
 /// Monotonically narrow `allowed` to the tools named in `requested`, preserving the host's
 /// authoritative [`ToolDefinition`] (description, schema, strictness, and origin) and
@@ -1581,70 +1433,6 @@ pub fn narrow_provider_tools(
         }
     }
     (narrowed, rejected)
-}
-
-#[doc(hidden)]
-pub fn runtime_prompt_build_context(
-    call: RuntimeHookCallContext,
-    tools: Vec<ToolDefinition>,
-) -> RuntimePromptBuildContext {
-    HookInput::new(call, PromptBuildPayload::new(tools))
-}
-
-#[doc(hidden)]
-pub fn runtime_pre_compact_context(
-    call: RuntimeHookCallContext,
-    trigger: CompactTrigger,
-    source_messages: Vec<LlmMessage>,
-    retained_file_limit: usize,
-) -> RuntimePreCompactContext {
-    HookInput::new(
-        call,
-        PreCompactPayload::new(trigger, source_messages, retained_file_limit),
-    )
-}
-
-#[doc(hidden)]
-pub fn runtime_post_compact_context(
-    call: RuntimeHookCallContext,
-    trigger: CompactTrigger,
-    message_count: usize,
-    pre_tokens: usize,
-    post_tokens: usize,
-    summary: String,
-) -> RuntimePostCompactContext {
-    HookInput::new(
-        call,
-        PostCompactPayload::new(trigger, message_count, pre_tokens, post_tokens, summary),
-    )
-}
-
-#[doc(hidden)]
-pub fn runtime_lifecycle_context(
-    call: RuntimeHookCallContext,
-    last_exchange: Option<ExchangeSummary>,
-    mid_turn_user_messages_synced: u32,
-) -> RuntimeLifecycleContext {
-    HookInput::new(
-        call,
-        LifecyclePayload::new(last_exchange).for_step_start(mid_turn_user_messages_synced),
-    )
-}
-
-#[doc(hidden)]
-pub fn runtime_lifecycle_context_with_metadata(
-    call: RuntimeHookCallContext,
-    metadata: serde_json::Value,
-) -> RuntimeLifecycleContext {
-    HookInput::new(call, LifecyclePayload::new(None).with_metadata(metadata))
-}
-
-#[doc(hidden)]
-pub fn runtime_lifecycle_for_step_start(
-    context: RuntimeLifecycleContext,
-    mid_turn_user_messages_synced: u32,
-) -> RuntimeLifecycleContext {
-    context.map_payload(|payload| payload.for_step_start(mid_turn_user_messages_synced))
 }
 
 #[cfg(test)]

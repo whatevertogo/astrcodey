@@ -64,49 +64,44 @@ struct ResponsesTool<'a> {
     kind: &'static str,
 }
 
-pub(crate) struct ChatToolsWire<'a> {
+pub(crate) struct OpenAiToolsWire<'a> {
+    pub(crate) api_mode: OpenAiApiMode,
     pub(crate) tools: &'a [ToolDefinition],
     pub(crate) supports_strict_tool_use: bool,
     pub(crate) canonical: bool,
 }
 
-impl Serialize for ChatToolsWire<'_> {
+impl<'a> Serialize for OpenAiToolsWire<'a> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.tools.iter().map(|t| ChatTool {
-            function: ChatToolFunction {
-                description: &t.description,
-                name: &t.name,
-                parameters: if self.canonical {
-                    ToolParameters::Canonical(&t.parameters)
-                } else {
-                    ToolParameters::Raw(&t.parameters)
-                },
-                strict: (self.supports_strict_tool_use && t.strict).then_some(true),
-            },
-            kind: "function",
-        }))
-    }
-}
-
-pub(crate) struct ResponsesToolsWire<'a> {
-    pub(crate) tools: &'a [ToolDefinition],
-    pub(crate) supports_strict_tool_use: bool,
-    pub(crate) canonical: bool,
-}
-
-impl Serialize for ResponsesToolsWire<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.tools.iter().map(|t| ResponsesTool {
-            description: &t.description,
-            name: &t.name,
-            parameters: if self.canonical {
+        let parameters = |t: &'a ToolDefinition| {
+            if self.canonical {
                 ToolParameters::Canonical(&t.parameters)
             } else {
                 ToolParameters::Raw(&t.parameters)
+            }
+        };
+        match self.api_mode {
+            OpenAiApiMode::ChatCompletions => {
+                serializer.collect_seq(self.tools.iter().map(|t| ChatTool {
+                    function: ChatToolFunction {
+                        description: &t.description,
+                        name: &t.name,
+                        parameters: parameters(t),
+                        strict: (self.supports_strict_tool_use && t.strict).then_some(true),
+                    },
+                    kind: "function",
+                }))
             },
-            strict: self.supports_strict_tool_use && t.strict,
-            kind: "function",
-        }))
+            OpenAiApiMode::Responses => {
+                serializer.collect_seq(self.tools.iter().map(|t| ResponsesTool {
+                    description: &t.description,
+                    name: &t.name,
+                    parameters: parameters(t),
+                    strict: self.supports_strict_tool_use && t.strict,
+                    kind: "function",
+                }))
+            },
+        }
     }
 }
 
@@ -285,7 +280,7 @@ pub(crate) fn chat_message_wire<'a>(
                 return ChatMessage::Tool {
                     role: "tool",
                     tool_call_id: "",
-                    content: OpenAiChatToolResultContent::Text(""),
+                    content: openai_chat_tool_result_content(""),
                 };
             };
             let resolved_id = call_ids.resolve_tool_result(tool_call_id);
@@ -509,7 +504,7 @@ mod tests {
         tool::{ToolDefinition, ToolOrigin},
     };
 
-    use super::{ChatToolsWire, ResponsesToolsWire, chat_message_wire, push_responses_input_items};
+    use super::{OpenAiApiMode, OpenAiToolsWire, chat_message_wire, push_responses_input_items};
 
     fn strict_tool(strict: bool) -> ToolDefinition {
         ToolDefinition {
@@ -530,68 +525,57 @@ mod tests {
     fn serializes_strict_at_each_openai_wire_location() {
         let cases = [
             (
-                serde_json::to_value(ChatToolsWire {
-                    tools: &[strict_tool(true)],
-                    supports_strict_tool_use: true,
-                    canonical: false,
-                })
-                .unwrap(),
+                OpenAiApiMode::ChatCompletions,
+                true,
+                true,
                 "/0/function/strict",
                 Some(true),
             ),
             (
-                serde_json::to_value(ChatToolsWire {
-                    tools: &[strict_tool(true)],
-                    supports_strict_tool_use: false,
-                    canonical: false,
-                })
-                .unwrap(),
+                OpenAiApiMode::ChatCompletions,
+                true,
+                false,
                 "/0/function/strict",
                 None,
             ),
             (
-                serde_json::to_value(ChatToolsWire {
-                    tools: &[strict_tool(false)],
-                    supports_strict_tool_use: true,
-                    canonical: false,
-                })
-                .unwrap(),
+                OpenAiApiMode::ChatCompletions,
+                false,
+                true,
                 "/0/function/strict",
                 None,
             ),
             (
-                serde_json::to_value(ResponsesToolsWire {
-                    tools: &[strict_tool(true)],
-                    supports_strict_tool_use: true,
-                    canonical: false,
-                })
-                .unwrap(),
+                OpenAiApiMode::Responses,
+                true,
+                true,
                 "/0/strict",
                 Some(true),
             ),
             (
-                serde_json::to_value(ResponsesToolsWire {
-                    tools: &[strict_tool(true)],
-                    supports_strict_tool_use: false,
-                    canonical: false,
-                })
-                .unwrap(),
+                OpenAiApiMode::Responses,
+                true,
+                false,
                 "/0/strict",
                 Some(false),
             ),
             (
-                serde_json::to_value(ResponsesToolsWire {
-                    tools: &[strict_tool(false)],
-                    supports_strict_tool_use: true,
-                    canonical: false,
-                })
-                .unwrap(),
+                OpenAiApiMode::Responses,
+                false,
+                true,
                 "/0/strict",
                 Some(false),
             ),
         ];
 
-        for (serialized, pointer, expected) in cases {
+        for (api_mode, tool_strict, supports_strict_tool_use, pointer, expected) in cases {
+            let serialized = serde_json::to_value(OpenAiToolsWire {
+                api_mode,
+                tools: &[strict_tool(tool_strict)],
+                supports_strict_tool_use,
+                canonical: false,
+            })
+            .unwrap();
             assert_eq!(
                 serialized
                     .pointer(pointer)

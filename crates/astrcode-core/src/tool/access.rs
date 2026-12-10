@@ -4,10 +4,7 @@
 //! [`ResourceLease`]；真正的 Host 操作必须再次用 lease 校验实际访问。这里仅定义
 //! 领域原语，不包含审批、锁或 Host 实现。
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 /// 文件操作类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +175,9 @@ fn path_covers(
     required_recursive: bool,
 ) -> bool {
     let granted = path_to_access_string(Path::new(granted));
+    if granted.is_empty() {
+        return false;
+    }
     let required = path_to_access_string(Path::new(required));
     if granted == required {
         return granted_recursive || !required_recursive;
@@ -186,19 +186,26 @@ fn path_covers(
 }
 
 fn path_to_access_string(path: &Path) -> String {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            },
-            std::path::Component::CurDir => {},
-            other => normalized.push(other),
+    let normalized = crate::hostpaths::normalize_lexical_path(path);
+    let raw = normalized.display().to_string().replace('\\', "/");
+    let (prefix, rest) = if let Some(stripped) = raw.strip_prefix("//") {
+        ("//", stripped)
+    } else {
+        ("", raw.as_str())
+    };
+    let mut path = String::with_capacity(raw.len());
+    path.push_str(prefix);
+    let mut prev_slash = !prefix.is_empty();
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                path.push('/');
+            }
+            prev_slash = true;
+        } else {
+            path.push(ch);
+            prev_slash = false;
         }
-    }
-    let mut path = normalized.display().to_string().replace('\\', "/");
-    while path.contains("//") {
-        path = path.replace("//", "/");
     }
     if cfg!(windows) {
         path.make_ascii_lowercase();
@@ -261,5 +268,29 @@ mod tests {
         assert!(raw_lease.permits(&ResourceAccess::read_file(
             "/workspace/nested/dir/probe.txt"
         )));
+    }
+
+    #[test]
+    fn path_normalization_preserves_parent_dir_and_unc_and_rejects_empty_grants() {
+        assert_eq!(path_to_access_string(Path::new("../secret")), "../secret");
+        let secret_lease =
+            ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::read_file("secret")]));
+        assert!(!secret_lease.permits(&ResourceAccess::read_file("../secret")));
+
+        let unc = path_to_access_string(Path::new(r"\\server\share\dir"));
+        assert_eq!(unc, "//server/share/dir");
+        let unc_lease = ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::search_file(
+            r"\\server\share\dir",
+            true,
+        )]));
+        assert!(!unc_lease.permits(&ResourceAccess::search_file(
+            "/server/share/dir/file.txt",
+            false,
+        )));
+
+        let dot_lease =
+            ResourceLease::from_plan(&ToolPlan::new([ResourceAccess::search_file(".", true)]));
+        assert!(!dot_lease.permits(&ResourceAccess::search_file("/etc/passwd", false)));
+        assert!(!dot_lease.permits(&ResourceAccess::search_file("../outside", false)));
     }
 }

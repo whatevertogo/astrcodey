@@ -132,7 +132,8 @@ impl Extension for MemoryExtension {
     }
 
     async fn stop(&self, _ctx: ExtensionStopContext) -> Result<(), ExtensionError> {
-        self.engine.reset_runtime_caches();
+        self.workers.stop();
+        self.engine.shutdown();
         Ok(())
     }
 

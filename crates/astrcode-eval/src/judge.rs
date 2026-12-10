@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    case::JudgeConfig, git::isolated_git_command, metrics::Metrics, report::SweBenchPrediction,
+    case::JudgeConfig, metrics::Metrics, report::SweBenchPrediction, setup::isolated_git_command,
 };
 
 /// 判定上下文。
@@ -195,6 +195,27 @@ fn compare_usize(actual: usize, op: &str, expected: usize) -> Result<bool, Strin
     }
 }
 
+fn evaluate_metric_threshold(
+    actual: usize,
+    op: &str,
+    raw_expected: &str,
+    condition: &str,
+    format_failure: impl FnOnce(usize, &str, usize) -> String,
+) -> Verdict {
+    let Ok(expected) = raw_expected.parse::<usize>() else {
+        return Verdict::Fail {
+            reason: format!("invalid condition: {condition}"),
+        };
+    };
+    match compare_usize(actual, op, expected) {
+        Ok(true) => Verdict::Pass,
+        Ok(false) => Verdict::Fail {
+            reason: format_failure(actual, op, expected),
+        },
+        Err(reason) => Verdict::Fail { reason },
+    }
+}
+
 /// 简单条件表达式：
 /// - "errors < N" / "errors <= N" / "errors == 0"
 /// - "no_tool <name>"
@@ -214,24 +235,9 @@ fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
 
     match parts.as_slice() {
         ["errors", op, n] => {
-            let n: usize = match n.parse() {
-                Ok(v) => v,
-                Err(_) => {
-                    return Verdict::Fail {
-                        reason: format!("invalid condition: {condition}"),
-                    };
-                },
-            };
-            match compare_usize(metrics.errors, op, n) {
-                Ok(true) => Verdict::Pass,
-                Ok(false) => Verdict::Fail {
-                    reason: format!(
-                        "errors condition failed: {} errors, expected {op} {n}",
-                        metrics.errors
-                    ),
-                },
-                Err(reason) => Verdict::Fail { reason },
-            }
+            evaluate_metric_threshold(metrics.errors, op, n, condition, |actual, op, expected| {
+                format!("errors condition failed: {actual} errors, expected {op} {expected}")
+            })
         },
         ["no_tool", name] => {
             if metrics.tool_calls.contains_key(*name) {
@@ -243,25 +249,13 @@ fn evaluate_event_log(condition: &str, metrics: &Metrics) -> Verdict {
             }
         },
         ["tool_count", name, op, n] => {
-            let n: usize = match n.parse() {
-                Ok(v) => v,
-                Err(_) => {
-                    return Verdict::Fail {
-                        reason: format!("invalid condition: {condition}"),
-                    };
-                },
-            };
             let count = metrics.tool_calls.get(*name).copied().unwrap_or(0);
-            match compare_usize(count, op, n) {
-                Ok(true) => Verdict::Pass,
-                Ok(false) => Verdict::Fail {
-                    reason: format!(
-                        "tool_count condition failed: {name} called {count} times, expected {op} \
-                         {n}"
-                    ),
-                },
-                Err(reason) => Verdict::Fail { reason },
-            }
+            evaluate_metric_threshold(count, op, n, condition, |actual, op, expected| {
+                format!(
+                    "tool_count condition failed: {name} called {actual} times, expected {op} \
+                     {expected}"
+                )
+            })
         },
         _ => Verdict::Fail {
             reason: format!("unrecognized event_log condition: {condition}"),
@@ -307,76 +301,58 @@ async fn evaluate_swe_bench_patch(
 }
 
 async fn collect_model_patch(work_dir: &Path) -> Result<String, std::io::Error> {
-    let mut patch = run_git_capture(
+    let tracked = run_git_bytes(
         work_dir,
         &["diff", "--no-ext-diff", "--binary", "HEAD", "--"],
+        None,
+        false,
     )
     .await?;
+    let mut patch = String::from_utf8_lossy(&tracked).into_owned();
     for path in collect_untracked_paths(work_dir).await? {
-        let file_patch = run_git_capture_path(
+        let file_patch = run_git_bytes(
             work_dir,
             &["diff", "--binary", "--no-index", "--", "/dev/null"],
-            &path,
+            Some(&path),
+            true,
         )
         .await?;
-        patch.push_str(&file_patch);
+        patch.push_str(&String::from_utf8_lossy(&file_patch));
     }
     Ok(patch)
 }
 
 async fn collect_untracked_paths(work_dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let output = isolated_git_command()
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .current_dir(work_dir)
-        .output()
-        .await?;
-
-    if !output.status.success() {
-        return Err(std::io::Error::other(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
-    }
-
-    Ok(output
-        .stdout
+    let stdout = run_git_bytes(
+        work_dir,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        None,
+        false,
+    )
+    .await?;
+    Ok(stdout
         .split(|byte| *byte == 0)
         .filter(|raw| !raw.is_empty())
         .map(|raw| PathBuf::from(String::from_utf8_lossy(raw).into_owned()))
         .collect())
 }
 
-async fn run_git_capture(work_dir: &Path, args: &[&str]) -> Result<String, std::io::Error> {
-    let output = isolated_git_command()
-        .args(args)
-        .current_dir(work_dir)
-        .output()
-        .await?;
-
-    if !output.status.success() {
-        return Err(std::io::Error::other(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-async fn run_git_capture_path(
+async fn run_git_bytes(
     work_dir: &Path,
     args: &[&str],
-    path: &Path,
-) -> Result<String, std::io::Error> {
-    let output = isolated_git_command()
-        .args(args)
-        .arg(path)
-        .current_dir(work_dir)
-        .output()
-        .await?;
-
-    let code = output.status.code().unwrap_or(-1);
-    if output.status.success() || code == 1 {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    extra_path: Option<&Path>,
+    accept_diff_exit: bool,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut command = isolated_git_command();
+    command.args(args).current_dir(work_dir);
+    if let Some(path) = extra_path {
+        command.arg(path);
     }
-
+    let output = command.output().await?;
+    let code = output.status.code().unwrap_or(-1);
+    if output.status.success() || (accept_diff_exit && code == 1) {
+        return Ok(output.stdout);
+    }
     Err(std::io::Error::other(
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))

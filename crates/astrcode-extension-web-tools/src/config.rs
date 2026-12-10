@@ -1,7 +1,7 @@
 use astrcode_extension_sdk::{
     config::{
-        apply_secret_pair, apply_value_field, mutate_object_section, redact_secret_in_object,
-        take_object_map,
+        apply_secret_pair, merge_serializable_patch, mutate_object_section,
+        redact_secret_in_object, take_object_map,
     },
     extension::{ExtensionConfig, ExtensionConfigUpdate, ExtensionError},
 };
@@ -35,25 +35,22 @@ pub(crate) enum SearchProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SearchConfig {
-    #[serde(default)]
     pub(crate) provider: SearchProvider,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deepseek_api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deepseek_api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brave_api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brave_api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) serper_api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) serper_api_key_env: Option<String>,
-    #[serde(default = "default_max_results")]
     pub(crate) default_max_results: usize,
-    #[serde(default = "default_search_timeout_secs")]
     pub(crate) request_timeout_secs: u64,
 }
 
@@ -67,95 +64,42 @@ impl Default for SearchConfig {
             brave_api_key_env: None,
             serper_api_key: None,
             serper_api_key_env: None,
-            default_max_results: default_max_results(),
-            request_timeout_secs: default_search_timeout_secs(),
+            default_max_results: 5,
+            request_timeout_secs: 30,
         }
     }
 }
 
+pub(crate) const DEFAULT_USER_AGENT: &str = "AstrCode/1.0 (+https://github.com/astrcode/astrcode)";
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct FetchConfig {
-    #[serde(default = "default_fetch_timeout_secs")]
     pub(crate) request_timeout_secs: u64,
-    #[serde(default = "default_max_content_bytes")]
     pub(crate) max_content_bytes: usize,
-    #[serde(default = "default_max_output_chars")]
     pub(crate) max_output_chars: usize,
-    #[serde(default = "default_summarizer_max_output_tokens")]
     pub(crate) summarizer_max_output_tokens: usize,
-    #[serde(default = "default_user_agent")]
     pub(crate) user_agent: String,
-    #[serde(default = "default_cache_ttl_secs")]
     pub(crate) cache_ttl_secs: u64,
-    #[serde(default = "default_cache_max_entries")]
     pub(crate) cache_max_entries: usize,
-    #[serde(default = "default_cache_max_bytes")]
     pub(crate) cache_max_bytes: usize,
-    #[serde(default = "default_max_redirects")]
     pub(crate) max_redirects: usize,
 }
 
 impl Default for FetchConfig {
     fn default() -> Self {
         Self {
-            request_timeout_secs: default_fetch_timeout_secs(),
-            max_content_bytes: default_max_content_bytes(),
-            max_output_chars: default_max_output_chars(),
-            summarizer_max_output_tokens: default_summarizer_max_output_tokens(),
-            user_agent: default_user_agent(),
-            cache_ttl_secs: default_cache_ttl_secs(),
-            cache_max_entries: default_cache_max_entries(),
-            cache_max_bytes: default_cache_max_bytes(),
-            max_redirects: default_max_redirects(),
+            request_timeout_secs: 60,
+            max_content_bytes: 10 * 1024 * 1024,
+            max_output_chars: 100_000,
+            summarizer_max_output_tokens: 4_096,
+            user_agent: DEFAULT_USER_AGENT.into(),
+            cache_ttl_secs: 15 * 60,
+            cache_max_entries: 64,
+            cache_max_bytes: 50 * 1024 * 1024,
+            max_redirects: 10,
         }
     }
-}
-
-const fn default_max_results() -> usize {
-    5
-}
-
-const fn default_search_timeout_secs() -> u64 {
-    30
-}
-
-const fn default_fetch_timeout_secs() -> u64 {
-    60
-}
-
-const fn default_max_content_bytes() -> usize {
-    10 * 1024 * 1024
-}
-
-const fn default_max_output_chars() -> usize {
-    100_000
-}
-
-const fn default_summarizer_max_output_tokens() -> usize {
-    4_096
-}
-
-pub(crate) const DEFAULT_USER_AGENT: &str = "AstrCode/1.0 (+https://github.com/astrcode/astrcode)";
-
-fn default_user_agent() -> String {
-    DEFAULT_USER_AGENT.into()
-}
-
-const fn default_cache_ttl_secs() -> u64 {
-    15 * 60
-}
-
-const fn default_cache_max_entries() -> usize {
-    64
-}
-
-const fn default_cache_max_bytes() -> usize {
-    50 * 1024 * 1024
-}
-
-const fn default_max_redirects() -> usize {
-    10
 }
 
 pub(crate) fn load_config(config: &ExtensionConfig) -> Result<WebToolsConfig, ExtensionError> {
@@ -201,32 +145,32 @@ fn invalid_fetch_config(message: impl Into<String>) -> ExtensionError {
     )
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateWebSearchConfigPatch {
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<SearchProvider>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     deepseek_api_key: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_deepseek_api_key: bool,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     deepseek_api_key_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     brave_api_key: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_brave_api_key: bool,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     brave_api_key_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     serper_api_key: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_serper_api_key: bool,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     serper_api_key_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     default_max_results: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_timeout_secs: Option<u64>,
 }
 
@@ -293,9 +237,8 @@ pub(crate) fn apply_config_update(
         &mut web_tools_obj,
         "search",
         |search| -> Result<(), ExtensionError> {
-            apply_value_field(search, "provider", request.provider).map_err(|error| {
-                invalid_search_config(format!("invalid search provider: {error}"))
-            })?;
+            merge_serializable_patch(search, &request)
+                .map_err(|error| invalid_search_config(error.to_string()))?;
             apply_secret_pair(
                 search,
                 "deepseekApiKey",
@@ -320,10 +263,6 @@ pub(crate) fn apply_config_update(
                 request.clear_serper_api_key,
                 request.serper_api_key_env.as_deref(),
             );
-            apply_value_field(search, "defaultMaxResults", request.default_max_results)
-                .map_err(|error| invalid_search_config(error.to_string()))?;
-            apply_value_field(search, "requestTimeoutSecs", request.request_timeout_secs)
-                .map_err(|error| invalid_search_config(error.to_string()))?;
             Ok(())
         },
     )?;

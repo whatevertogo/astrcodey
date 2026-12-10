@@ -689,7 +689,9 @@ fn render_completed(output: ProcessPresentation, intent: Option<String>) -> Tool
     } = output;
     let status = state.status();
     let timed_out = matches!(state, HostProcessState::TimedOut { .. });
-    let semantic_error = !killed_by_request && sudo_authentication_failed(&combined);
+    let semantic_error = !killed_by_request
+        && !matches!(state, HostProcessState::Exited { status: Some(0) })
+        && sudo_authentication_failed(&combined);
     let execution_status = if killed_by_request {
         "killed"
     } else {

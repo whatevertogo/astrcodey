@@ -2,7 +2,7 @@
 
 use astrcode_extension_sdk::{
     config::{
-        apply_optional_string_field, apply_optional_values, apply_secret_pair, apply_value_field,
+        apply_optional_string_field, apply_secret_pair, merge_serializable_patch,
         mutate_object_section, non_empty_trimmed, redact_secret_preview, resolve_secret_value,
     },
     extension::{ExtensionConfig, ExtensionConfigUpdate, ExtensionError},
@@ -383,88 +383,88 @@ fn invalid_memory_config(message: impl Into<String>) -> ExtensionError {
     )
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateModelOverridePatch {
-    #[serde(default)]
+    #[serde(skip_serializing)]
     profile_name: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     model_id: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     fallback_to_session_model: Option<bool>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateEmbeddingPatch {
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<EmbeddingMode>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     api_base_url: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     api_key: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     clear_api_key: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     api_key_env: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     api_model: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     api_chunk_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     local_model_dir: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     local_download_base_url: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateMemoryConfigPatch {
-    #[serde(default)]
+    #[serde(skip_serializing)]
     enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_contexts: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     auto_extract: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     auto_extract_after_save: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_changed_sessions: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     min_conversation_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_context_age_days: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     inject_project_memories_per_turn: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_injected_project_memories: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     min_project_memory_score: Option<f64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_injected_memory_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     min_recall_query_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     consolidation_model: Option<UpdateModelOverridePatch>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     profile_model: Option<UpdateModelOverridePatch>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     embedding: Option<UpdateEmbeddingPatch>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     profile_budget_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     auto_recall_max_items: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     auto_recall_max_chars: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     consolidation_turn_threshold: Option<usize>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     consolidation_idle_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     include_channel_sessions: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     export_markdown_view: Option<bool>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     service_access_policy: Option<Vec<ServiceNamespaceRule>>,
 }
 
@@ -497,19 +497,15 @@ fn apply_model_override_patch(
 ) -> Result<(), ExtensionError> {
     apply_optional_string_field(section, "profileName", patch.profile_name.as_deref());
     apply_optional_string_field(section, "modelId", patch.model_id.as_deref());
-    apply_value_field(
-        section,
-        "fallbackToSessionModel",
-        patch.fallback_to_session_model,
-    )
-    .map_err(|error| invalid_memory_config(error.to_string()))
+    merge_serializable_patch(section, &patch)
+        .map_err(|error| invalid_memory_config(error.to_string()))
 }
 
 fn apply_embedding_patch(
     section: &mut Map<String, Value>,
     patch: UpdateEmbeddingPatch,
 ) -> Result<(), ExtensionError> {
-    apply_value_field(section, "mode", patch.mode)
+    merge_serializable_patch(section, &patch)
         .map_err(|error| invalid_memory_config(error.to_string()))?;
     apply_optional_string_field(section, "apiBaseUrl", patch.api_base_url.as_deref());
     apply_secret_pair(
@@ -521,8 +517,6 @@ fn apply_embedding_patch(
         patch.api_key_env.as_deref(),
     );
     apply_optional_string_field(section, "apiModel", patch.api_model.as_deref());
-    apply_value_field(section, "apiChunkChars", patch.api_chunk_chars)
-        .map_err(|error| invalid_memory_config(error.to_string()))?;
     apply_optional_string_field(section, "localModelDir", patch.local_model_dir.as_deref());
     if let Some(trimmed) = non_empty_trimmed(patch.local_download_base_url.as_deref()) {
         section.insert("localDownloadBaseUrl".to_owned(), Value::String(trimmed));
@@ -539,85 +533,8 @@ pub(crate) fn apply_config_update(
         .map_err(|error| invalid_memory_config(error.to_string()))?;
 
     let mut root = current.as_object().cloned().unwrap_or_default();
-    apply_optional_values(
-        &mut root,
-        [
-            ("maxContexts", request.max_contexts.map(Into::into)),
-            ("autoExtract", request.auto_extract.map(Into::into)),
-            (
-                "autoExtractAfterSave",
-                request.auto_extract_after_save.map(Into::into),
-            ),
-            (
-                "maxChangedSessions",
-                request.max_changed_sessions.map(Into::into),
-            ),
-            (
-                "minConversationChars",
-                request.min_conversation_chars.map(Into::into),
-            ),
-            (
-                "maxContextAgeDays",
-                request.max_context_age_days.map(Into::into),
-            ),
-            (
-                "injectProjectMemoriesPerTurn",
-                request.inject_project_memories_per_turn.map(Into::into),
-            ),
-            (
-                "maxInjectedProjectMemories",
-                request.max_injected_project_memories.map(Into::into),
-            ),
-            (
-                "maxInjectedMemoryChars",
-                request.max_injected_memory_chars.map(Into::into),
-            ),
-            (
-                "minRecallQueryChars",
-                request.min_recall_query_chars.map(Into::into),
-            ),
-            (
-                "profileBudgetChars",
-                request.profile_budget_chars.map(Into::into),
-            ),
-            (
-                "autoRecallMaxItems",
-                request.auto_recall_max_items.map(Into::into),
-            ),
-            (
-                "autoRecallMaxChars",
-                request.auto_recall_max_chars.map(Into::into),
-            ),
-            (
-                "consolidationTurnThreshold",
-                request.consolidation_turn_threshold.map(Into::into),
-            ),
-            (
-                "consolidationIdleSecs",
-                request.consolidation_idle_secs.map(Into::into),
-            ),
-            (
-                "includeChannelSessions",
-                request.include_channel_sessions.map(Into::into),
-            ),
-            (
-                "exportMarkdownView",
-                request.export_markdown_view.map(Into::into),
-            ),
-        ],
-    );
-    apply_value_field(
-        &mut root,
-        "minProjectMemoryScore",
-        request.min_project_memory_score,
-    )
-    .map_err(|error| invalid_memory_config(error.to_string()))?;
-    apply_value_field(
-        &mut root,
-        "serviceAccessPolicy",
-        request.service_access_policy,
-    )
-    .map_err(|error| invalid_memory_config(error.to_string()))?;
+    merge_serializable_patch(&mut root, &request)
+        .map_err(|error| invalid_memory_config(error.to_string()))?;
 
     if let Some(model_patch) = request.consolidation_model {
         mutate_object_section(&mut root, "consolidationModel", |section| {

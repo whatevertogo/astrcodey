@@ -3,7 +3,7 @@ use astrcode_extension_sdk::extension::{
     internal::extension_http_route_patterns_conflict,
 };
 
-use super::manifest::ResolvedExtensionManifest;
+use super::ResolvedExtensionManifest;
 
 pub(super) fn validate_registration_conflicts(
     extension_id: &str,

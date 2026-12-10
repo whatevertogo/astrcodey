@@ -62,6 +62,7 @@ pub(crate) struct SessionClosure {
     gates: Arc<SessionDeliveryGates>,
     session_id: SessionId,
     gate: Arc<SessionDeliveryGate>,
+    finished: bool,
 }
 
 impl SessionClosure {
@@ -69,8 +70,17 @@ impl SessionClosure {
         self.gate.wait_for_starts().await;
     }
 
-    pub(crate) fn finish(self) {
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
         self.gates.remove_if_current(&self.session_id, &self.gate);
+    }
+}
+
+impl Drop for SessionClosure {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.gates.remove_if_current(&self.session_id, &self.gate);
+        }
     }
 }
 
@@ -161,6 +171,7 @@ impl SessionDeliveryGates {
             gates: Arc::clone(self),
             session_id: operation.session_id.clone(),
             gate: operation.mark_closing(),
+            finished: false,
         }
     }
 
@@ -210,6 +221,7 @@ mod tests {
 
         let abandoned = gates.close(&session_id).await.unwrap();
         drop(abandoned);
-        assert!(gates.begin(&session_id).await.is_err());
+        assert!(gates.gates.lock().is_empty());
+        assert!(gates.begin(&session_id).await.is_ok());
     }
 }

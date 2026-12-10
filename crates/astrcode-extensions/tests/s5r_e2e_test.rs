@@ -26,8 +26,8 @@ use astrcode_extension_sdk::{
         ExtensionHttpResponse, ExtensionHttpRoute, ExtensionManifest, ExtensionPackageManifest,
         HttpContext, PreToolUseAdmission, Registrar, StopReason,
         internal::{
-            RuntimeHookCallContext, RuntimePreToolUseContext, extension_stop_context,
-            runtime_pre_tool_use_context,
+            HookInput, PreToolUsePayload, RuntimeHookCallContext, RuntimePreToolUseContext,
+            extension_stop_context,
         },
     },
 };
@@ -291,13 +291,15 @@ fn runtime_hook_call() -> RuntimeHookCallContext {
 }
 
 fn pre_tool_use_ctx(tool_name: &str, tool_input: serde_json::Value) -> RuntimePreToolUseContext {
-    runtime_pre_tool_use_context(
+    HookInput::new(
         runtime_hook_call(),
-        "call-1".into(),
-        tool_name,
-        tool_input,
-        astrcode_core::permission::ApprovalMode::Manual,
-        Vec::new(),
+        PreToolUsePayload::new(
+            "call-1".into(),
+            tool_name,
+            tool_input,
+            astrcode_core::permission::ApprovalMode::Manual,
+            Vec::new(),
+        ),
     )
 }
 
@@ -540,13 +542,15 @@ async fn s5r_pre_tool_use_blocks_and_emits_event() {
     let runner = runner_with_s5r(mock_router()).await;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let ctx = runtime_pre_tool_use_context(
+    let ctx = HookInput::new(
         runtime_hook_call().with_event_tx(Some(tx.into())),
-        "call-1".into(),
-        "emit_hook_probe",
-        serde_json::json!({}),
-        astrcode_core::permission::ApprovalMode::Manual,
-        Vec::new(),
+        PreToolUsePayload::new(
+            "call-1".into(),
+            "emit_hook_probe",
+            serde_json::json!({}),
+            astrcode_core::permission::ApprovalMode::Manual,
+            Vec::new(),
+        ),
     );
     let result = runner
         .turn_hooks()

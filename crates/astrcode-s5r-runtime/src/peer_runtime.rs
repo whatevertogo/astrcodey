@@ -83,7 +83,9 @@ impl CancelledRequests {
     }
 
     fn remove(&mut self, id: &str) {
-        self.ids.remove(id);
+        if self.ids.remove(id) {
+            self.order.retain(|existing| existing != id);
+        }
     }
 }
 
@@ -2457,5 +2459,25 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn cancelled_requests_remove_prunes_order_queue_and_allows_reinsert() {
+        let mut cancelled = CancelledRequests::default();
+        for idx in 0..512 {
+            let id = format!("req-{idx}");
+            cancelled.insert(id.clone());
+            assert!(cancelled.contains(&id));
+            cancelled.remove(&id);
+            assert!(!cancelled.contains(&id));
+        }
+        assert!(cancelled.ids.is_empty());
+        assert!(cancelled.order.is_empty());
+
+        cancelled.insert("reused".into());
+        cancelled.remove("reused");
+        cancelled.insert("reused".into());
+        assert_eq!(cancelled.order.len(), 1);
+        assert!(cancelled.contains("reused"));
     }
 }

@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use astrcode_core::{
     event::{DurableEventPayload, LiveEventPayload, Phase, ToolCallOutcome, TurnEndReason},
     hooks::{
-        RuntimeHookCallContext, UserMessageEnvelopeResult, runtime_user_message_envelope_context,
+        HookInput, RuntimeHookCallContext, UserMessageEnvelopePayload, UserMessageEnvelopeResult,
     },
     llm::{LlmRole, TranscriptMessageOrigin},
     message_attachment::MessageAttachment,
@@ -375,7 +375,10 @@ pub(crate) async fn apply_user_message_envelope(
     call: RuntimeHookCallContext,
 ) -> Result<String, TurnError> {
     let original_text = text.clone();
-    let ctx = runtime_user_message_envelope_context(call, text, attachments.to_vec());
+    let ctx = HookInput::new(
+        call,
+        UserMessageEnvelopePayload::new(text, attachments.to_vec()),
+    );
     match turn_hooks.emit_user_message_envelope(ctx).await? {
         UserMessageEnvelopeResult::Allow => Ok(original_text),
         UserMessageEnvelopeResult::ReplaceText { text } => Ok(text),

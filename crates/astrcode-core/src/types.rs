@@ -7,13 +7,7 @@
 //! - ID 生成函数 [`new_session_id`]、[`new_event_id`] 等
 //! - 项目标识符派生函数 [`project_key_from_path`]
 
-use std::{
-    borrow::Borrow,
-    convert::Infallible,
-    fmt,
-    path::{Path, PathBuf},
-    str::FromStr,
-};
+use std::path::{Path, PathBuf};
 
 pub use astrcode_infra::encode_lower_hex;
 use serde::{Deserialize, Serialize};
@@ -42,8 +36,8 @@ macro_rules! id_newtype {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(&self.0)
             }
         }
@@ -66,14 +60,14 @@ macro_rules! id_newtype {
             }
         }
 
-        impl Borrow<str> for $name {
+        impl ::std::borrow::Borrow<str> for $name {
             fn borrow(&self) -> &str {
                 self.as_str()
             }
         }
 
-        impl FromStr for $name {
-            type Err = Infallible;
+        impl ::std::str::FromStr for $name {
+            type Err = ::std::convert::Infallible;
 
             fn from_str(value: &str) -> Result<Self, Self::Err> {
                 Ok(Self::from(value))
@@ -81,6 +75,8 @@ macro_rules! id_newtype {
         }
     };
 }
+
+pub(crate) use id_newtype;
 
 id_newtype! {
     /// 会话的唯一标识符。

@@ -34,15 +34,19 @@ pub(crate) enum ChannelHealthStateDto {
     Error,
 }
 
-#[derive(Debug, Clone)]
-struct ChannelMetrics {
-    state: ChannelHealthStateDto,
-    inbound_count: u64,
-    outbound_count: u64,
-    rejected_count: u64,
-    last_inbound_at_ms: Option<u64>,
-    last_outbound_at_ms: Option<u64>,
-    last_error: Option<String>,
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChannelMetrics {
+    pub(crate) state: ChannelHealthStateDto,
+    pub(crate) inbound_count: u64,
+    pub(crate) outbound_count: u64,
+    pub(crate) rejected_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_inbound_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_outbound_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<String>,
 }
 
 impl ChannelMetrics {
@@ -120,47 +124,30 @@ pub(crate) struct ChannelsRuntimeStatusDto {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TelegramRuntimeStatusDto {
     pub(crate) enabled: bool,
-    pub(crate) state: ChannelHealthStateDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bot_username: Option<String>,
     pub(crate) commands_registered: bool,
-    pub(crate) inbound_count: u64,
-    pub(crate) outbound_count: u64,
-    pub(crate) rejected_count: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_inbound_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_outbound_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_error: Option<String>,
+    #[serde(flatten)]
+    pub(crate) metrics: ChannelMetrics,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QqRuntimeStatusDto {
     pub(crate) enabled: bool,
-    pub(crate) state: ChannelHealthStateDto,
     pub(crate) instance_id: String,
     pub(crate) mode: &'static str,
     pub(crate) endpoint: String,
     pub(crate) active_connections: usize,
     pub(crate) connected_self_ids: Vec<String>,
-    pub(crate) inbound_count: u64,
-    pub(crate) outbound_count: u64,
-    pub(crate) rejected_count: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_inbound_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_outbound_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_error: Option<String>,
+    #[serde(flatten)]
+    pub(crate) metrics: ChannelMetrics,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QqOfficialRuntimeStatusDto {
     pub(crate) enabled: bool,
-    pub(crate) state: ChannelHealthStateDto,
     pub(crate) instance_id: String,
     pub(crate) mode: &'static str,
     pub(crate) sandbox: bool,
@@ -168,15 +155,8 @@ pub(crate) struct QqOfficialRuntimeStatusDto {
     pub(crate) webhook_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bot_id: Option<String>,
-    pub(crate) inbound_count: u64,
-    pub(crate) outbound_count: u64,
-    pub(crate) rejected_count: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_inbound_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_outbound_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) last_error: Option<String>,
+    #[serde(flatten)]
+    pub(crate) metrics: ChannelMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -258,8 +238,28 @@ impl ChannelStatusTracker {
         }
     }
 
-    pub(crate) fn set_telegram_state(&self, state: ChannelHealthStateDto) {
-        self.telegram.lock().metrics.state = state;
+    fn with_metrics(&self, platform: ChannelPlatform, f: impl FnOnce(&mut ChannelMetrics)) {
+        match platform {
+            ChannelPlatform::Telegram => f(&mut self.telegram.lock().metrics),
+            ChannelPlatform::Qq => f(&mut self.qq.lock().metrics),
+            ChannelPlatform::QqOfficial => f(&mut self.qq_official.lock().metrics),
+        }
+    }
+
+    pub(crate) fn set_state(&self, platform: ChannelPlatform, state: ChannelHealthStateDto) {
+        self.with_metrics(platform, |m| m.state = state);
+    }
+
+    pub(crate) fn set_state_and_error(
+        &self,
+        platform: ChannelPlatform,
+        state: ChannelHealthStateDto,
+        error: Option<String>,
+    ) {
+        self.with_metrics(platform, |m| {
+            m.state = state;
+            m.last_error = error;
+        });
     }
 
     pub(crate) fn set_telegram_metadata(
@@ -274,52 +274,20 @@ impl ChannelStatusTracker {
         guard.commands_registered = commands_registered;
     }
 
-    pub(crate) fn set_telegram_error(&self, error: Option<String>) {
-        self.telegram.lock().metrics.last_error = error;
-    }
-
-    pub(crate) fn set_qq_state(&self, state: ChannelHealthStateDto) {
-        self.qq.lock().metrics.state = state;
-    }
-
-    pub(crate) fn set_qq_error(&self, error: Option<String>) {
-        self.qq.lock().metrics.last_error = error;
-    }
-
-    pub(crate) fn set_qq_official_state(&self, state: ChannelHealthStateDto) {
-        self.qq_official.lock().metrics.state = state;
-    }
-
     pub(crate) fn set_qq_official_bot_id(&self, bot_id: String) {
         self.qq_official.lock().bot_id = Some(bot_id);
     }
 
-    pub(crate) fn set_qq_official_error(&self, error: Option<String>) {
-        self.qq_official.lock().metrics.last_error = error;
-    }
-
     pub(crate) fn record_inbound(&self, platform: ChannelPlatform) {
-        match platform {
-            ChannelPlatform::Telegram => self.telegram.lock().metrics.record_inbound(),
-            ChannelPlatform::Qq => self.qq.lock().metrics.record_inbound(),
-            ChannelPlatform::QqOfficial => self.qq_official.lock().metrics.record_inbound(),
-        }
+        self.with_metrics(platform, ChannelMetrics::record_inbound);
     }
 
     pub(crate) fn record_outbound(&self, platform: ChannelPlatform) {
-        match platform {
-            ChannelPlatform::Telegram => self.telegram.lock().metrics.record_outbound(),
-            ChannelPlatform::Qq => self.qq.lock().metrics.record_outbound(),
-            ChannelPlatform::QqOfficial => self.qq_official.lock().metrics.record_outbound(),
-        }
+        self.with_metrics(platform, ChannelMetrics::record_outbound);
     }
 
     pub(crate) fn record_rejected(&self, envelope: &InboundEnvelope) {
-        match envelope.origin.platform {
-            ChannelPlatform::Telegram => self.telegram.lock().metrics.record_rejected(),
-            ChannelPlatform::Qq => self.qq.lock().metrics.record_rejected(),
-            ChannelPlatform::QqOfficial => self.qq_official.lock().metrics.record_rejected(),
-        }
+        self.with_metrics(envelope.origin.platform, ChannelMetrics::record_rejected);
 
         let umo = envelope.origin.umo();
         let entry_preview = truncate_preview(&envelope.text, MAX_REJECTED_PREVIEW_CHARS);
@@ -372,14 +340,13 @@ impl ChannelStatusTracker {
         let rejected_count = self.rejected.lock().len();
         let (active_connections, connected_self_ids) = qq_hub.connection_snapshot();
 
-        let qq_state = if qq.mode == "reverseWs"
-            && qq.metrics.state == ChannelHealthStateDto::Listening
+        let mut qq_metrics = qq.metrics;
+        if qq.mode == "reverseWs"
+            && qq_metrics.state == ChannelHealthStateDto::Listening
             && active_connections > 0
         {
-            ChannelHealthStateDto::Connected
-        } else {
-            qq.metrics.state
-        };
+            qq_metrics.state = ChannelHealthStateDto::Connected;
+        }
 
         ChannelsRuntimeStatusDto {
             enabled: true,
@@ -387,45 +354,75 @@ impl ChannelStatusTracker {
             rejected_count,
             telegram: TelegramRuntimeStatusDto {
                 enabled: telegram.enabled,
-                state: telegram.metrics.state,
                 bot_username: telegram.bot_username,
                 commands_registered: telegram.commands_registered,
-                inbound_count: telegram.metrics.inbound_count,
-                outbound_count: telegram.metrics.outbound_count,
-                rejected_count: telegram.metrics.rejected_count,
-                last_inbound_at_ms: telegram.metrics.last_inbound_at_ms,
-                last_outbound_at_ms: telegram.metrics.last_outbound_at_ms,
-                last_error: telegram.metrics.last_error,
+                metrics: telegram.metrics,
             },
             qq: QqRuntimeStatusDto {
                 enabled: qq.enabled,
-                state: qq_state,
                 instance_id: qq.instance_id,
                 mode: qq.mode,
                 endpoint: qq.endpoint,
                 active_connections,
                 connected_self_ids,
-                inbound_count: qq.metrics.inbound_count,
-                outbound_count: qq.metrics.outbound_count,
-                rejected_count: qq.metrics.rejected_count,
-                last_inbound_at_ms: qq.metrics.last_inbound_at_ms,
-                last_outbound_at_ms: qq.metrics.last_outbound_at_ms,
-                last_error: qq.metrics.last_error,
+                metrics: qq_metrics,
             },
             qq_official: QqOfficialRuntimeStatusDto {
                 enabled: qq_official.enabled,
-                state: qq_official.metrics.state,
                 instance_id: qq_official.instance_id,
                 mode: qq_official.mode,
                 sandbox: qq_official.sandbox,
                 webhook_endpoint: qq_official.webhook_endpoint,
                 bot_id: qq_official.bot_id,
-                inbound_count: qq_official.metrics.inbound_count,
-                outbound_count: qq_official.metrics.outbound_count,
-                rejected_count: qq_official.metrics.rejected_count,
-                last_inbound_at_ms: qq_official.metrics.last_inbound_at_ms,
-                last_outbound_at_ms: qq_official.metrics.last_outbound_at_ms,
-                last_error: qq_official.metrics.last_error,
+                metrics: qq_official.metrics,
+            },
+        }
+    }
+
+    pub(crate) async fn bind_channel_listener(
+        &self,
+        platform: ChannelPlatform,
+        label: &str,
+        host: &str,
+        port: u16,
+        retry_secs: u64,
+        shutdown: &CancellationToken,
+    ) -> Option<(TcpListener, String)> {
+        let bind_addr = format_host_port(host, port);
+        match bind_tcp_listener_with_retry(host, port, retry_secs, shutdown, |error| {
+            self.set_state_and_error(
+                platform,
+                ChannelHealthStateDto::Reconnecting,
+                Some(format!("bind {bind_addr}: {error}")),
+            );
+            tracing::warn!(
+                extension_id = crate::EXTENSION_ID,
+                bind_addr = %bind_addr,
+                error = %error,
+                "{label} bind address in use; retrying"
+            );
+        })
+        .await
+        {
+            Ok(listener) => {
+                self.set_state_and_error(platform, ChannelHealthStateDto::Listening, None);
+                Some((listener, bind_addr))
+            },
+            Err(error) => {
+                if !shutdown.is_cancelled() {
+                    self.set_state_and_error(
+                        platform,
+                        ChannelHealthStateDto::Error,
+                        Some(format!("bind {bind_addr}: {error}")),
+                    );
+                    tracing::error!(
+                        extension_id = crate::EXTENSION_ID,
+                        bind_addr = %bind_addr,
+                        error = %error,
+                        "{label} bind failed"
+                    );
+                }
+                None
             },
         }
     }

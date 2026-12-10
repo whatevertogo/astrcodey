@@ -2,7 +2,20 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{EvalError, case::Setup, git::isolated_git_command};
+use crate::{EvalError, case::Setup};
+
+/// 创建不读取宿主全局/系统配置、也不交互请求凭据的 Git 命令。
+pub(crate) fn isolated_git_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
 
 /// 根据 setup 配置创建临时工作目录，返回路径。
 pub async fn setup_workspace(setup: &Setup, cases_base_dir: &Path) -> Result<PathBuf, EvalError> {

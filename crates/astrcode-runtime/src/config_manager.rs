@@ -10,10 +10,7 @@ use std::{
     future::Future,
     panic::AssertUnwindSafe,
     path::PathBuf,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Weak},
 };
 
 use astrcode_ai::{RemoteModelInfo, create_provider, fetch_remote_models};
@@ -23,10 +20,7 @@ use astrcode_core::{
         ModelSelection, ProviderWireFormat, ResolveError, SessionModelOverride, defaults,
         resolve_llm_settings_for_profile_model, resolve_profile_connection_api_key,
     },
-    llm::{
-        ConfiguredModelInfo, LlmClientConfig, LlmProvider, ModelProviderResolver, ProviderExtras,
-        thinking::ThinkingConfig,
-    },
+    llm::{ConfiguredModelInfo, LlmClientConfig, LlmProvider, ModelProviderResolver},
 };
 use astrcode_extension_sdk::transport::TransportProfile;
 use astrcode_extensions::{
@@ -36,8 +30,8 @@ use astrcode_extensions::{
 use astrcode_session::{SessionExtensionPorts, SessionRuntimeServices};
 use futures_util::FutureExt;
 use parking_lot::RwLock;
-use tokio::sync::{Notify, oneshot};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::oneshot;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument;
 
 use crate::runtime_event_bus::RuntimeEventBus;
@@ -126,8 +120,9 @@ pub struct ConfigManager {
     remote_model_limits: Arc<RwLock<RemoteModelLimitsCache>>,
     /// 运行时停机令牌；仅在非测试引导路径绑定，用于托管后台远端 `/models` 发现任务生命周期。
     remote_refresh_shutdown: Arc<RwLock<Option<CancellationToken>>>,
+    remote_refresh_tasks: Arc<crate::task_utils::OwnedTaskSet>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
-    transactions: ConfigTransactionTasks,
+    transactions: TaskTracker,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -157,6 +152,8 @@ pub enum ConfigTransactionError {
         "config publication task stopped before reporting its result; runtime state is unknown"
     )]
     RuntimeStopped,
+    #[error("config publication task panicked; runtime state may be inconsistent")]
+    PublicationPanicked,
 }
 
 #[derive(Clone, Copy)]
@@ -173,56 +170,8 @@ enum ConfigPublicationError {
     ExtensionCandidate(String),
     #[error("config store: {0}")]
     Store(ConfigStoreError),
-}
-
-#[derive(Default)]
-struct ConfigTransactionTasks {
-    state: Arc<ConfigTransactionState>,
-}
-
-#[derive(Default)]
-struct ConfigTransactionState {
-    pending: AtomicUsize,
-    completed: Notify,
-}
-
-struct ConfigTransactionCompletion {
-    state: Arc<ConfigTransactionState>,
-}
-
-impl Drop for ConfigTransactionCompletion {
-    fn drop(&mut self) {
-        self.state.pending.fetch_sub(1, Ordering::AcqRel);
-        self.state.completed.notify_waiters();
-    }
-}
-
-impl ConfigTransactionTasks {
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.state.pending.fetch_add(1, Ordering::AcqRel);
-        let completion = ConfigTransactionCompletion {
-            state: Arc::clone(&self.state),
-        };
-        tokio::spawn(
-            async move {
-                let _completion = completion;
-                task.await;
-            }
-            .instrument(tracing::info_span!("config.publication")),
-        );
-    }
-
-    async fn drain(&self) {
-        loop {
-            let completed = self.state.completed.notified();
-            tokio::pin!(completed);
-            completed.as_mut().enable();
-            if self.state.pending.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            completed.await;
-        }
-    }
+    #[error("config publication panicked")]
+    Panicked,
 }
 
 /// 单次查询/变更后返回给调用方的会话模型详情。
@@ -479,8 +428,9 @@ impl ConfigManager {
             event_bus: Arc::new(RwLock::new(Weak::new())),
             remote_model_limits,
             remote_refresh_shutdown: Arc::new(RwLock::new(None)),
+            remote_refresh_tasks: crate::task_utils::OwnedTaskSet::new(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
-            transactions: ConfigTransactionTasks::default(),
+            transactions: TaskTracker::new(),
         };
         Ok((manager, runtime_services))
     }
@@ -504,8 +454,9 @@ impl ConfigManager {
             event_bus: Arc::new(RwLock::new(Weak::new())),
             remote_model_limits: Arc::new(RwLock::new(RemoteModelLimitsCache::default())),
             remote_refresh_shutdown: Arc::new(RwLock::new(None)),
+            remote_refresh_tasks: crate::task_utils::OwnedTaskSet::new(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
-            transactions: ConfigTransactionTasks::default(),
+            transactions: TaskTracker::new(),
         }
     }
 
@@ -655,11 +606,7 @@ impl ConfigManager {
                 .capabilities
                 .supports_strict_tool_use
                 .unwrap_or(false),
-            extras: ProviderExtras::None,
-            extra_headers: std::collections::HashMap::new(),
-            thinking: ThinkingConfig::default(),
-            thinking_capability: None,
-            thinking_configured: false,
+            ..LlmClientConfig::default()
         };
         let provider_kind = profile.provider_kind.clone();
         let wire_format = profile.wire_format;
@@ -739,7 +686,8 @@ impl ConfigManager {
         }
 
         let manager = Arc::downgrade(self);
-        tokio::spawn(
+        let _ = self.remote_refresh_tasks.spawn_named(
+            "config.remote_model_limits",
             async move {
                 for profile_name in profile_names {
                     let Some(manager) = manager.upgrade() else {
@@ -831,62 +779,92 @@ impl ConfigManager {
         let extension_working_dir = self.extension_working_dir.clone();
         let transport_profile = self.transport_profile.clone();
         let (result_tx, result_rx) = oneshot::channel();
-        self.transactions.spawn(async move {
-            let _update = update;
-            let extension_candidate = AssertUnwindSafe(Self::prepare_extension_candidate(
-                &extension_runner,
-                &extension_working_dir,
-                &transport_profile,
-                &prepared,
-            ))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| {
-                Err(ConfigPublicationError::ExtensionCandidate(
-                    "extension candidate preparation panicked".into(),
+        self.transactions.spawn(
+            async move {
+                let _update = update;
+                let extension_candidate = AssertUnwindSafe(Self::prepare_extension_candidate(
+                    &extension_runner,
+                    &extension_working_dir,
+                    &transport_profile,
+                    &prepared,
                 ))
-            });
-            let extension_candidate = match extension_candidate {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    Self::report_publication_result(result_tx, Err(error));
-                    return;
-                },
-            };
-            let publication = AssertUnwindSafe(async move {
-                if matches!(persistence, ConfigPersistence::Save)
-                    && let Err(error) = config_store.save(&prepared.raw).await
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ConfigPublicationError::ExtensionCandidate(
+                        "extension candidate preparation panicked".into(),
+                    ))
+                });
+                let extension_candidate = match extension_candidate {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        Self::report_publication_result(result_tx, Err(error));
+                        return;
+                    },
+                };
+                if matches!(persistence, ConfigPersistence::Save) {
+                    let save_result = AssertUnwindSafe(config_store.save(&prepared.raw))
+                        .catch_unwind()
+                        .await;
+                    match save_result {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => {
+                            extension_candidate.abort().await;
+                            Self::report_publication_result(
+                                result_tx,
+                                Err(ConfigPublicationError::Store(error)),
+                            );
+                            return;
+                        },
+                        Err(_) => {
+                            tracing::error!("config store save panicked before publication commit");
+                            extension_candidate.abort().await;
+                            Self::report_publication_result(
+                                result_tx,
+                                Err(ConfigPublicationError::Panicked),
+                            );
+                            return;
+                        },
+                    }
+                }
+                let publication = AssertUnwindSafe(async move {
+                    extension_candidate
+                        .commit_with(|extension_generation| {
+                            Self::publish_to(
+                                &raw_config,
+                                &runtime_services,
+                                &remote_model_limits,
+                                prepared,
+                                extension_generation,
+                            );
+                        })
+                        .await;
+                    Ok(())
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::error!(
+                        "config publication panicked during commit; returning error without \
+                         aborting process"
+                    );
+                    Err(ConfigPublicationError::Panicked)
+                });
+                if publication.is_ok()
+                    && let Some(event_bus) = event_bus.upgrade()
+                    && std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        event_bus.notify_extension_registry_changed();
+                    }))
+                    .is_err()
                 {
-                    extension_candidate.abort().await;
-                    return Err(ConfigPublicationError::Store(error));
+                    tracing::error!(
+                        "extension registry listener panicked after config publication succeeded"
+                    );
                 }
-                extension_candidate
-                    .commit_with(|extension_generation| {
-                        Self::publish_to(
-                            &raw_config,
-                            &runtime_services,
-                            &remote_model_limits,
-                            prepared,
-                            extension_generation,
-                        );
-                    })
-                    .await;
-                if let Some(event_bus) = event_bus.upgrade() {
-                    event_bus.notify_extension_registry_changed();
-                }
-                Ok(())
-            })
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| {
-                tracing::error!(
-                    "config publication panicked after ownership transfer; aborting to avoid \
-                     mixed generations"
-                );
-                std::process::abort();
-            });
-            Self::report_publication_result(result_tx, publication);
-        });
+                Self::report_publication_result(result_tx, publication);
+            }
+            .instrument(tracing::info_span!("config.publication")),
+        );
         result_rx
     }
 
@@ -917,6 +895,9 @@ impl ConfigManager {
                 Err(ConfigUpdateError::ExtensionCandidate(error))
             },
             Ok(Err(ConfigPublicationError::Store(error))) => Err(ConfigUpdateError::Store(error)),
+            Ok(Err(ConfigPublicationError::Panicked)) => Err(ConfigUpdateError::Transaction(
+                ConfigTransactionError::PublicationPanicked,
+            )),
             Err(_) => Err(ConfigUpdateError::Transaction(
                 ConfigTransactionError::RuntimeStopped,
             )),
@@ -1038,8 +1019,18 @@ impl ConfigManager {
     }
 
     pub(crate) async fn drain_transactions(&self) {
+        // Drain remote refresh tasks before acquiring `update_lock` to avoid deadlocking with
+        // `refresh_runtime_providers_from_remote_limits`, which locks `update_lock`.
+        self.remote_refresh_tasks.stop_accepting();
+        if let Some(shutdown) = self.remote_refresh_shutdown.read().as_ref() {
+            shutdown.cancel();
+        }
+        self.remote_refresh_tasks.wait_for_admissions().await;
+        self.remote_refresh_tasks.close_and_wait().await;
+
         let _update = Arc::clone(&self.update_lock).lock_owned().await;
-        self.transactions.drain().await;
+        self.transactions.close();
+        self.transactions.wait().await;
     }
 }
 

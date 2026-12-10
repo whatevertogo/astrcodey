@@ -345,92 +345,46 @@ pub(super) fn log_handler_dispatch_order(index: &HandlerIndex) {
         return;
     }
 
-    if !index.tool_input_transform.is_empty() {
-        let order = index
-            .tool_input_transform
-            .iter()
-            .map(|(id, target, _)| (id.as_str(), target))
-            .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "tool_input_transform dispatch order");
+    fn log_order<'a, T, D: std::fmt::Debug>(name: &str, items: &'a [T], fmt: impl Fn(&'a T) -> D) {
+        if !items.is_empty() {
+            let order: Vec<D> = items.iter().map(fmt).collect();
+            tracing::debug!(target: "astrcode_extensions", ?order, "{name} dispatch order");
+        }
     }
-    if !index.pre_tool_use.is_empty() {
-        let order = index
-            .pre_tool_use
-            .iter()
-            .map(|(id, target, _)| (id.as_str(), target))
-            .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "pre_tool_use dispatch order");
-    }
-    if !index.post_tool_use.is_empty() {
-        let order = index
-            .post_tool_use
-            .iter()
-            .map(|(id, mode, target, _)| (id.as_str(), *mode, target))
-            .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "post_tool_use dispatch order");
-    }
-    if !index.before_provider_request.is_empty() {
-        let order = index
-            .before_provider_request
-            .iter()
-            .map(|(id, mode, _)| (id.as_str(), *mode))
-            .collect::<Vec<_>>();
-        tracing::debug!(
-            target: "astrcode_extensions",
-            ?order,
-            "before_provider_request dispatch order"
-        );
-    }
-    if !index.after_provider_response.is_empty() {
-        let order = index
-            .after_provider_response
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>();
-        tracing::debug!(
-            target: "astrcode_extensions",
-            ?order,
-            "after_provider_response dispatch order"
-        );
-    }
-    if !index.provider_request_error.is_empty() {
-        let order = index
-            .provider_request_error
-            .iter()
-            .map(|(id, options, _)| (id.as_str(), options.max_retries))
-            .collect::<Vec<_>>();
-        tracing::debug!(
-            target: "astrcode_extensions",
-            ?order,
-            "provider_request_error dispatch order"
-        );
-    }
-    if !index.prompt_build.is_empty() {
-        let order = index
-            .prompt_build
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "prompt_build dispatch order");
-    }
-    if !index.pre_compact.is_empty() {
-        let order = index
-            .pre_compact
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "pre_compact dispatch order");
-    }
-    if !index.post_compact.is_empty() {
-        let order = index
-            .post_compact
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>();
-        tracing::debug!(target: "astrcode_extensions", ?order, "post_compact dispatch order");
-    }
+
+    log_order(
+        "tool_input_transform",
+        &index.tool_input_transform,
+        |(id, target, _)| (id.as_str(), target),
+    );
+    log_order("pre_tool_use", &index.pre_tool_use, |(id, target, _)| {
+        (id.as_str(), target)
+    });
+    log_order(
+        "post_tool_use",
+        &index.post_tool_use,
+        |(id, mode, target, _)| (id.as_str(), *mode, target),
+    );
+    log_order(
+        "before_provider_request",
+        &index.before_provider_request,
+        |(id, mode, _)| (id.as_str(), *mode),
+    );
+    log_order(
+        "after_provider_response",
+        &index.after_provider_response,
+        |(id, _)| id.as_str(),
+    );
+    log_order(
+        "provider_request_error",
+        &index.provider_request_error,
+        |(id, opts, _)| (id.as_str(), opts.max_retries),
+    );
+    log_order("prompt_build", &index.prompt_build, |(id, _)| id.as_str());
+    log_order("pre_compact", &index.pre_compact, |(id, _)| id.as_str());
+    log_order("post_compact", &index.post_compact, |(id, _)| id.as_str());
     if !index.lifecycle.is_empty() {
-        let order = index
+        let order: Vec<_> = index
             .lifecycle
             .iter()
             .flat_map(|(event, handlers)| {
@@ -438,7 +392,7 @@ pub(super) fn log_handler_dispatch_order(index: &HandlerIndex) {
                     .iter()
                     .map(move |(id, mode, _)| (event, id.as_str(), *mode))
             })
-            .collect::<Vec<_>>();
+            .collect();
         tracing::debug!(target: "astrcode_extensions", ?order, "lifecycle dispatch order");
     }
 }

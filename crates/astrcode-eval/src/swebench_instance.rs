@@ -431,24 +431,20 @@ async fn sanitize_repository_for_session(
         },
     };
     let base_revision = format!("{configured_base_commit}^{{commit}}");
-    let base_commit = git_capture(container_name, &["rev-parse", &base_revision], false)
+    let base_commit = git_capture(container_name, &["rev-parse", &base_revision])
         .await?
         .trim()
         .to_string();
-    let original_head = git_capture(container_name, &["rev-parse", "HEAD"], false)
+    let original_head = git_capture(container_name, &["rev-parse", "HEAD"])
         .await?
         .trim()
         .to_string();
     verify_base_is_ancestor(container_name, &base_commit).await?;
 
-    let tracked_status = git_capture_output(
-        container_name,
-        &["status", "--porcelain=v1", "-uno", "-z"],
-        false,
-    )
-    .await?;
-    git_capture(container_name, &["add", "--update"], false).await?;
-    let baseline_tree = git_capture(container_name, &["write-tree"], false)
+    let tracked_status =
+        git_capture_output(container_name, &["status", "--porcelain=v1", "-uno", "-z"]).await?;
+    git_capture(container_name, &["add", "--update"]).await?;
+    let baseline_tree = git_capture(container_name, &["write-tree"])
         .await?
         .trim()
         .to_string();
@@ -464,46 +460,30 @@ async fn sanitize_repository_for_session(
             "-m",
             "Astrcode SWE-bench clean session baseline",
         ],
-        false,
     )
     .await?
     .trim()
     .to_string();
-    git_capture(
-        container_name,
-        &["checkout", "--detach", &baseline_head],
-        false,
-    )
-    .await?;
+    git_capture(container_name, &["checkout", "--detach", &baseline_head]).await?;
 
-    let refs = git_capture(
-        container_name,
-        &["for-each-ref", "--format=%(refname)"],
-        false,
-    )
-    .await?;
+    let refs = git_capture(container_name, &["for-each-ref", "--format=%(refname)"]).await?;
     let refs = refs.lines().filter(|reference| !reference.is_empty());
     let mut removed_ref_count = 0_usize;
     for reference in refs {
-        git_capture(container_name, &["update-ref", "-d", reference], false).await?;
+        git_capture(container_name, &["update-ref", "-d", reference]).await?;
         removed_ref_count += 1;
     }
     git_capture(
         container_name,
         &["reflog", "expire", "--expire=now", "--all"],
-        false,
     )
     .await?;
-    git_capture(container_name, &["repack", "-Ad"], false).await?;
-    git_capture(container_name, &["prune-packed"], false).await?;
-    git_capture(container_name, &["prune", "--expire=now"], false).await?;
+    git_capture(container_name, &["repack", "-Ad"]).await?;
+    git_capture(container_name, &["prune-packed"]).await?;
+    git_capture(container_name, &["prune", "--expire=now"]).await?;
 
-    let remaining_refs = git_capture(
-        container_name,
-        &["for-each-ref", "--format=%(refname)"],
-        false,
-    )
-    .await?;
+    let remaining_refs =
+        git_capture(container_name, &["for-each-ref", "--format=%(refname)"]).await?;
     if !remaining_refs.trim().is_empty() {
         return Err(EvalError::Setup(format!(
             "{}: repository isolation left reachable refs: {}",
@@ -511,12 +491,8 @@ async fn sanitize_repository_for_session(
             remaining_refs.lines().collect::<Vec<_>>().join(", ")
         )));
     }
-    let unreachable = git_capture(
-        container_name,
-        &["fsck", "--unreachable", "--no-reflogs"],
-        false,
-    )
-    .await?;
+    let unreachable =
+        git_capture(container_name, &["fsck", "--unreachable", "--no-reflogs"]).await?;
     if !unreachable.trim().is_empty() {
         return Err(EvalError::Setup(format!(
             "{}: repository isolation left unreachable Git objects",
@@ -544,8 +520,7 @@ async fn sanitize_repository_for_session(
 }
 
 async fn verify_base_is_ancestor(container_name: &str, base_commit: &str) -> Result<(), EvalError> {
-    let merge_base =
-        git_capture(container_name, &["merge-base", base_commit, "HEAD"], false).await?;
+    let merge_base = git_capture(container_name, &["merge-base", base_commit, "HEAD"]).await?;
     if merge_base.trim() != base_commit {
         return Err(EvalError::Setup(format!(
             "official instance HEAD does not descend from base commit {base_commit}"
@@ -558,7 +533,7 @@ async fn verify_single_commit_history(
     container_name: &str,
     baseline_head: &str,
 ) -> Result<(), EvalError> {
-    let history = git_capture(container_name, &["rev-list", "--parents", "HEAD"], false).await?;
+    let history = git_capture(container_name, &["rev-list", "--parents", "HEAD"]).await?;
     let commits = history.lines().collect::<Vec<_>>();
     let fields = commits
         .first()
@@ -740,7 +715,6 @@ async fn collect_model_patch(
     git_capture(
         container_name,
         &["diff", "--no-ext-diff", "--binary", "HEAD", "--"],
-        false,
     )
     .await
 }
@@ -749,7 +723,6 @@ async fn list_untracked_paths(container_name: &str) -> Result<HashSet<String>, E
     let bytes = git_capture_output(
         container_name,
         &["ls-files", "--others", "--exclude-standard", "-z"],
-        false,
     )
     .await?;
     parse_untracked_paths(&bytes)
@@ -815,25 +788,26 @@ async fn git_with_paths(
         let mut args = Vec::with_capacity(prefix.len() + chunk.len());
         args.extend_from_slice(prefix);
         args.extend_from_slice(chunk);
-        git_capture(container_name, &args, false).await?;
+        git_capture(container_name, &args).await?;
     }
     Ok(())
 }
 
-async fn git_capture(
-    container_name: &str,
-    args: &[&str],
-    accept_diff_exit: bool,
-) -> Result<String, EvalError> {
-    let bytes = git_capture_output(container_name, args, accept_diff_exit).await?;
+async fn git_capture(container_name: &str, args: &[&str]) -> Result<String, EvalError> {
+    let bytes = git_capture_output(container_name, args).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn git_capture_output(
-    container_name: &str,
-    args: &[&str],
-    accept_diff_exit: bool,
-) -> Result<Vec<u8>, EvalError> {
+async fn abort_git_child<T>(
+    child: &mut tokio::process::Child,
+    other_task: &tokio::task::JoinHandle<T>,
+) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    other_task.abort();
+}
+
+async fn git_capture_output(container_name: &str, args: &[&str]) -> Result<Vec<u8>, EvalError> {
     let mut command = Command::new("docker");
     command.args([
         "exec",
@@ -868,9 +842,7 @@ async fn git_capture_output(
             let stdout = match join_capture(stdout) {
                 Ok(stdout) => stdout,
                 Err(error) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    stderr_task.abort();
+                    abort_git_child(&mut child, &stderr_task).await;
                     return Err(error);
                 },
             };
@@ -882,9 +854,7 @@ async fn git_capture_output(
             let stderr = match join_capture(stderr) {
                 Ok(stderr) => stderr,
                 Err(error) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    stdout_task.abort();
+                    abort_git_child(&mut child, &stdout_task).await;
                     return Err(error);
                 },
             };
@@ -899,10 +869,10 @@ async fn git_capture_output(
             (status, stdout, stderr)
         },
     };
-    let code = status.code().unwrap_or(-1);
-    if status.success() || (accept_diff_exit && code == 1) {
+    if status.success() {
         Ok(stdout)
     } else {
+        let code = status.code().unwrap_or(-1);
         Err(EvalError::Other(format!(
             "git command in instance failed ({code}): {}",
             String::from_utf8_lossy(&stderr)

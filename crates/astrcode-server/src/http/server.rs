@@ -1,16 +1,13 @@
 //! 服务器组装：路由注册、TCP 启动、`run.json` 写入。
 
-use std::{
-    io::{self, Write},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use astrcode_protocol::http::RunInfoDto;
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::{Method, header},
+    extract::{DefaultBodyLimit, State},
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{any, delete, get, post, put},
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -23,8 +20,7 @@ use super::{
         sqlite::SqliteConversationTimeline,
     },
     routes::{
-        acp, config, event_consumers, extensions, filesystem, lifecycle, models, sessions, ui_kit,
-        workspace,
+        acp, config, event_consumers, extensions, filesystem, models, sessions, ui_kit, workspace,
     },
     stream,
 };
@@ -35,7 +31,6 @@ pub(in crate::http) const MAX_PROMPT_HTTP_BODY_BYTES: usize =
         + astrcode_core::message_attachment::MAX_ATTACHMENTS
             * astrcode_core::message_attachment::MAX_ATTACHMENT_WIRE_CONTENT_BYTES
         + 64 * 1024;
-const RUN_INFO_TEMPFILE_PREFIX: &str = ".run.json.";
 
 /// HTTP server startup and runtime errors.
 #[derive(Debug, thiserror::Error)]
@@ -244,7 +239,7 @@ fn router_parts(server_app: Arc<ServerApp>) -> Router {
         .route("/api/models/current", get(models::get_current_model))
         .route("/api/models", get(models::list_models))
         .route("/api/models/test", post(models::test_model))
-        .route("/api/shutdown", post(lifecycle::shutdown));
+        .route("/api/shutdown", post(shutdown));
 
     let public_extension_http = Router::new()
         .fallback(extensions::dispatch_public_http)
@@ -310,33 +305,19 @@ fn write_run_info_at(path: &Path, port: u16) {
         tracing::error!("failed to serialize run.json");
         return;
     };
-    if let Err(e) = replace_run_info(path, content.as_bytes()) {
+    if let Err(e) = astrcode_core::hostpaths::write_file_atomic_bytes_with_mode(
+        path,
+        content.as_bytes(),
+        Some(0o600),
+    ) {
         tracing::warn!(path = %path.display(), error = %e, "failed to write run.json");
     }
 }
 
-fn replace_run_info(path: &Path, content: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "run.json path must have a parent directory",
-        )
-    })?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(RUN_INFO_TEMPFILE_PREFIX);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o600));
-    }
-
-    let mut temporary = builder.tempfile_in(parent)?;
-    temporary.write_all(content)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map(|_| ())
-        .map_err(|error| error.error)
+async fn shutdown(State(state): State<HttpState>) -> Response {
+    tracing::info!("shutdown requested via HTTP");
+    state.app.request_shutdown();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// 退出时清理 `run.json`。
@@ -363,10 +344,7 @@ mod tests {
 
     use astrcode_protocol::http::RunInfoDto;
 
-    use super::{
-        RUN_INFO_TEMPFILE_PREFIX, remove_run_info_if_current_at, replace_run_info,
-        write_run_info_at,
-    };
+    use super::{remove_run_info_if_current_at, write_run_info_at};
 
     #[test]
     fn run_info_is_replaced_completely_and_removed_only_by_current_server() {
@@ -396,15 +374,16 @@ mod tests {
         let blocked_path = root.path().join("occupied");
         fs::create_dir(&blocked_path).unwrap();
         fs::write(blocked_path.join("old"), "old").unwrap();
-        assert!(replace_run_info(&blocked_path, b"new").is_err());
+        assert!(
+            astrcode_core::hostpaths::write_file_atomic_bytes_with_mode(
+                &blocked_path,
+                b"new",
+                Some(0o600)
+            )
+            .is_err()
+        );
         assert_eq!(fs::read_to_string(blocked_path.join("old")).unwrap(), "old");
-        assert!(fs::read_dir(root.path()).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(RUN_INFO_TEMPFILE_PREFIX)
-        }));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 
         remove_run_info_if_current_at(&path, 1111);
         assert!(path.exists());

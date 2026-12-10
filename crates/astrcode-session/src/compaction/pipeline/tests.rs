@@ -511,3 +511,133 @@ async fn request_compact_summary_forwards_tools_and_native_deferred_then_drops_o
     assert!(captured[1].deferred_tools.is_empty());
     assert_eq!(captured[1].cache_policy, LlmCachePolicy::FullConversation);
 }
+
+#[tokio::test]
+async fn reactive_micro_compact_watermark_does_not_corrupt_subsequent_compaction_persistence() {
+    struct EmptyHooks;
+
+    #[async_trait::async_trait]
+    impl TurnHooks for EmptyHooks {}
+
+    let store = Arc::new(InMemoryEventStore::new());
+    let hooks: Arc<dyn TurnHooks> = Arc::new(EmptyHooks);
+    let services = test_runtime_services_with_hooks(Arc::clone(&hooks));
+    let session_id = new_session_id();
+    let store_port: Arc<dyn SessionStore> = store.clone();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let event_sink = Arc::new(SessionEventSink::new(ChannelObserver::new(event_tx)));
+    let runtime = Arc::new(SessionRuntimeState::new_with_event_sink(
+        session_id, store_port, event_sink,
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let session = Session::create_with_params(SessionCreateParams {
+        working_dir: working_dir.path().to_string_lossy().into_owned(),
+        model_id: "mock-model".into(),
+        model_override: None,
+        parent_session_id: None,
+        tool_selection: None,
+        source_extension: None,
+        extra_system_prompt: None,
+        initial_system_prompt: None,
+        runtime,
+        runtime_services: services,
+    })
+    .await
+    .unwrap();
+
+    for index in 0..3 {
+        let call_id = format!("call-{index}");
+        session
+            .emit_durable(
+                None,
+                DurableEventPayload::UserMessage {
+                    message_id: new_message_id(),
+                    text: format!("user turn {index}"),
+                    attachments: Vec::new(),
+                    accepted_seq: None,
+                },
+            )
+            .await
+            .unwrap();
+        session
+            .emit_durable(
+                None,
+                DurableEventPayload::ToolCallRequested {
+                    call_id: call_id.clone().into(),
+                    provider_call_id: call_id.clone(),
+                    tool_name: "read".into(),
+                    arguments: serde_json::json!({ "path": "big.txt" }).to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        session
+            .emit_durable(
+                None,
+                DurableEventPayload::ToolCallSettled {
+                    call_id: call_id.into(),
+                    outcome: astrcode_core::event::ToolCallOutcome::Completed,
+                    result: astrcode_core::tool::ToolResult::success("x".repeat(4096)),
+                },
+            )
+            .await
+            .unwrap();
+        session
+            .emit_durable(
+                None,
+                DurableEventPayload::AssistantMessage {
+                    message_id: new_message_id(),
+                    text: format!("assistant turn {index}"),
+                    reasoning_content: None,
+                    thinking_blocks: Vec::new(),
+                    outcome: astrcode_core::event::AssistantAttemptOutcome::Completed,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Simulate reactive micro-compact advancing the sticky watermark to the end of the transcript,
+    // including the oversized tool result inside the most recent retained turn.
+    let model = session.read_model().await.unwrap();
+    let total_messages = model.model_context.messages.len();
+    session
+        .runtime()
+        .advance_micro_compact_watermark(total_messages);
+
+    let hook_call = hook_call_context_for_read_model(
+        session.id(),
+        &model,
+        session.session_store_dir().await.unwrap(),
+    );
+    let pre_hook_messages = crate::projection_context::context_snapshot(&model).into_messages();
+    let (runtime_generation, _) = session
+        .runtime_services()
+        .pin_turn_generation()
+        .await
+        .unwrap();
+    let outcome = CompactionPipeline {
+        session: &session,
+        llm: session.runtime_services().llm(),
+        extension_runner: hooks.as_ref(),
+        context_settings: &runtime_generation.effective().context,
+        hook_call,
+        pre_hook_messages,
+        tools: Arc::from([]),
+        deferred_catalog: Arc::from([]),
+        strategy: CompactStrategy::Manual {
+            keep_recent_turns: Some(1),
+        },
+        keep_recent_turns_override: None,
+        use_llm: false,
+        pre_tokens_hint: None,
+    }
+    .run()
+    .await;
+
+    assert!(
+        matches!(outcome, CompactionPipelineOutcome::Compacted { .. }),
+        "compaction with keep_recent_turns=1 must succeed after reactive micro-compact, got \
+         {outcome:?}"
+    );
+}

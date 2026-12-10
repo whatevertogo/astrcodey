@@ -20,10 +20,10 @@ use astrcode_core::{
         TurnEndReason,
     },
     hooks::{
-        ContinueAfterStopResult, LifecycleEvent, LlmErrorSummary, MessagesRewrite,
-        ProviderRequestChain, ProviderRequestErrorEffect, ProviderRequestId,
-        RuntimeLifecycleContext, narrow_provider_tools, runtime_continue_after_stop_context,
-        runtime_lifecycle_for_step_start, runtime_provider_settlement_context,
+        ContinueAfterStopPayload, ContinueAfterStopResult, HookInput, LifecycleEvent,
+        LlmErrorSummary, MessagesRewrite, ProviderRequestChain, ProviderRequestErrorEffect,
+        ProviderRequestId, RuntimeLifecycleContext, RuntimeProviderSettlementContext,
+        narrow_provider_tools,
     },
     llm::{
         ConfiguredModelInfo, LlmCachePolicy, LlmError, LlmEvent, LlmMessage, LlmProvider,
@@ -344,8 +344,11 @@ impl TurnLoop {
         step_started_hook_emitted: &mut bool,
     ) -> Result<StepOutcome, TurnError> {
         let mid_turn_synced = self.sync_mid_turn_user_messages(publisher).await?;
-        let step_ctx = runtime_lifecycle_for_step_start(lifecycle_ctx.clone(), mid_turn_synced)
-            .map_payload(|payload| payload.with_step(step_index, attempt));
+        let step_ctx = lifecycle_ctx.clone().map_payload(|payload| {
+            payload
+                .for_step_start(mid_turn_synced)
+                .with_step(step_index, attempt)
+        });
 
         self.extension_hooks
             .emit_lifecycle(LifecycleEvent::StepStart, step_ctx)
@@ -802,7 +805,7 @@ impl TurnLoop {
             return Ok(());
         }
         publisher.sync_durable_events().await?;
-        let context = runtime_provider_settlement_context(
+        let context = RuntimeProviderSettlementContext::new(
             self.shared()
                 .hook_call_context()
                 .with_model(effective_model.clone()),
@@ -1226,15 +1229,15 @@ impl TurnLoop {
         state: &mut TurnState,
     ) -> Result<bool, TurnError> {
         let call = self.shared().hook_call_context();
-        let ctx = runtime_continue_after_stop_context(
+        let ctx = HookInput::new(
             call,
-            assistant_text,
-            finish_reason,
-            state.continue_after_stop_count(),
-        )
-        .map_payload(|payload| {
-            payload.with_per_hook_continuations(state.continue_after_stop_by_hook())
-        });
+            ContinueAfterStopPayload::new(
+                assistant_text,
+                finish_reason,
+                state.continue_after_stop_count(),
+            )
+            .with_per_hook_continuations(state.continue_after_stop_by_hook()),
+        );
         let decision = self.extension_hooks.emit_continue_after_stop(ctx).await?;
         if decision == ContinueAfterStopResult::ContinueOneStep {
             state.record_continue_after_stop();

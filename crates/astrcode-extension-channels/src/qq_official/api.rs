@@ -93,10 +93,11 @@ impl HttpQqOfficialApi {
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
+            let safe_text = crate::status::sanitize_secret(&text, &self.client_secret);
             return Err(QqOfficialError::Auth(format!(
                 "getAppAccessToken returned HTTP {}: {}",
                 status.as_u16(),
-                text
+                safe_text
             )));
         }
 
@@ -104,7 +105,10 @@ impl HttpQqOfficialApi {
             .map_err(|error| QqOfficialError::Auth(format!("invalid token response: {error}")))?;
         let expires_secs = parsed.expires_in_secs().unwrap_or(7200);
         let Some(token) = parsed.access_token.filter(|value| !value.is_empty()) else {
-            let reason = parsed.message.unwrap_or(text);
+            let reason = crate::status::sanitize_secret(
+                &parsed.message.unwrap_or(text),
+                &self.client_secret,
+            );
             return Err(QqOfficialError::Auth(format!(
                 "missing access_token (code={:?}): {reason}",
                 parsed.code

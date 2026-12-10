@@ -397,12 +397,12 @@ fn parse_model_config_target(raw: &str) -> Result<SessionModelTarget, Error> {
     if trimmed == MODEL_DEFAULT_VALUE {
         return Ok(SessionModelTarget::InheritDefault);
     }
-    if let Some((profile_name, model_id)) = trimmed.split_once('/') {
-        let profile_name = profile_name.trim();
-        let model_id = model_id.trim();
-        if profile_name.is_empty() || model_id.is_empty() {
+    if trimmed.contains('/') {
+        let Some((profile_name, model_id)) =
+            astrcode_core::config::parse_profile_model_spec(trimmed)
+        else {
             return Err(Error::invalid_params().data(format!("invalid model selector '{raw}'")));
-        }
+        };
         return Ok(SessionModelTarget::Explicit(SessionModelOverride {
             profile_name: profile_name.to_owned(),
             model_id: model_id.to_owned(),

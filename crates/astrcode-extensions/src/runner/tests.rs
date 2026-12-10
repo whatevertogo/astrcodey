@@ -53,10 +53,10 @@ use astrcode_extension_sdk::{
         ToolInputTransformResult, ToolPlanContext, UserMessageEnvelopeContext,
         UserMessageEnvelopeHandler, UserMessageEnvelopeResult,
         internal::{
-            RuntimeContinueAfterStopContext, RuntimeHookCallContext, RuntimePreToolUseContext,
-            RuntimeProviderSettlementContext, RuntimeUserMessageEnvelopeContext,
-            runtime_continue_after_stop_context, runtime_pre_tool_use_context,
-            runtime_provider_context, runtime_user_message_envelope_context, wait_extension_tasks,
+            ContinueAfterStopPayload, HookInput, PostCompactPayload, PreToolUsePayload,
+            ProviderPayload, ProviderRequestErrorPayload, RuntimeContinueAfterStopContext,
+            RuntimeHookCallContext, RuntimePreToolUseContext, RuntimeProviderSettlementContext,
+            RuntimeUserMessageEnvelopeContext, UserMessageEnvelopePayload, wait_extension_tasks,
         },
     },
     host::{ExtensionHost, HostSessionStateReadRequest, HostSessionStateWriteRequest},
@@ -1229,26 +1229,29 @@ fn runtime_hook_call() -> RuntimeHookCallContext {
 }
 
 fn continue_after_stop_ctx(continuations_this_turn: u32) -> RuntimeContinueAfterStopContext {
-    runtime_continue_after_stop_context(
+    HookInput::new(
         runtime_hook_call(),
-        "done",
-        "stop",
-        continuations_this_turn,
+        ContinueAfterStopPayload::new("done", "stop", continuations_this_turn),
     )
 }
 
 fn user_message_envelope_ctx(text: &str) -> RuntimeUserMessageEnvelopeContext {
-    runtime_user_message_envelope_context(runtime_hook_call(), text, Vec::new())
+    HookInput::new(
+        runtime_hook_call(),
+        UserMessageEnvelopePayload::new(text, Vec::new()),
+    )
 }
 
 fn pre_tool_use_ctx(tool_name: &str, tool_input: serde_json::Value) -> RuntimePreToolUseContext {
-    runtime_pre_tool_use_context(
+    HookInput::new(
         runtime_hook_call(),
-        "call-1".into(),
-        tool_name,
-        tool_input,
-        astrcode_core::permission::ApprovalMode::Manual,
-        Vec::new(),
+        PreToolUsePayload::new(
+            "call-1".into(),
+            tool_name,
+            tool_input,
+            astrcode_core::permission::ApprovalMode::Manual,
+            Vec::new(),
+        ),
     )
 }
 
@@ -2583,10 +2586,9 @@ async fn operation_timeout_bounds_advisory_hooks_and_stop() {
     runner
         .turn_hooks()
         .await
-        .notify_after_provider_response(runtime_provider_context(
+        .notify_after_provider_response(HookInput::new(
             runtime_hook_call(),
-            ProviderRequestId::new("operation-timeout"),
-            Vec::new(),
+            ProviderPayload::new(ProviderRequestId::new("operation-timeout"), Vec::new()),
         ))
         .await
         .unwrap();
@@ -2642,10 +2644,9 @@ async fn provider_response_hook_observes_without_blocking() {
     runner
         .turn_hooks()
         .await
-        .notify_after_provider_response(runtime_provider_context(
+        .notify_after_provider_response(HookInput::new(
             runtime_hook_call(),
-            ProviderRequestId::new("provider-response"),
-            Vec::new(),
+            ProviderPayload::new(ProviderRequestId::new("provider-response"), Vec::new()),
         ))
         .await
         .unwrap();
@@ -4224,13 +4225,15 @@ async fn post_compact_isolates_handler_errors_so_sibling_extensions_still_run() 
         .await
         .unwrap();
 
-    let ctx = astrcode_core::hooks::runtime_post_compact_context(
+    let ctx = HookInput::new(
         runtime_hook_call(),
-        astrcode_core::compaction::CompactTrigger::ManualCommand,
-        2,
-        100,
-        20,
-        "summary".into(),
+        PostCompactPayload::new(
+            astrcode_core::compaction::CompactTrigger::ManualCommand,
+            2,
+            100,
+            20,
+            "summary".into(),
+        ),
     );
     let err = TurnExtensionViewProvider::turn_extension_view(&runner)
         .turn_hooks()
@@ -4293,10 +4296,9 @@ async fn before_provider_request_returns_append_delta_without_copying_base_messa
     let (chain, _) = runner
         .turn_hooks()
         .await
-        .prepare_provider_request(runtime_provider_context(
+        .prepare_provider_request(HookInput::new(
             runtime_hook_call(),
-            ProviderRequestId::new("req-append"),
-            base_messages,
+            ProviderPayload::new(ProviderRequestId::new("req-append"), base_messages),
         ))
         .await
         .unwrap()
@@ -4496,10 +4498,12 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
         .await
         .unwrap();
 
-    let ctx = runtime_provider_context(
+    let ctx = HookInput::new(
         runtime_hook_call(),
-        ProviderRequestId::new("req-chain"),
-        vec![Arc::new(astrcode_core::llm::LlmMessage::user("hi"))],
+        ProviderPayload::new(
+            ProviderRequestId::new("req-chain"),
+            vec![Arc::new(astrcode_core::llm::LlmMessage::user("hi"))],
+        ),
     )
     .map_payload(|p| {
         p.with_tools(vec![
@@ -4563,16 +4567,18 @@ async fn before_provider_request_chain_updates_downstream_context_and_error_hook
     };
     let retry_counts = Arc::new(Mutex::new(std::collections::HashMap::<String, u32>::new()));
     let make_err_ctx = |attempt| {
-        astrcode_core::hooks::runtime_provider_request_error_context(
+        HookInput::new(
             runtime_hook_call(),
-            ProviderRequestId::new("req-err"),
-            attempt,
-            err_summary.clone(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+            ProviderRequestErrorPayload::new(
+                ProviderRequestId::new("req-err"),
+                attempt,
+                err_summary.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_per_hook_retries(Arc::clone(&retry_counts)),
         )
-        .map_payload(|p| p.with_per_hook_retries(Arc::clone(&retry_counts)))
     };
 
     assert!(matches!(
@@ -4733,10 +4739,9 @@ async fn nonblocking_lifecycle_hook_does_not_block_dispatch() {
     .await
     .unwrap();
 
-    let ctx = astrcode_extension_sdk::extension::internal::runtime_lifecycle_context(
+    let ctx = HookInput::new(
         runtime_hook_call(),
-        None,
-        0,
+        astrcode_extension_sdk::extension::internal::LifecyclePayload::new(None),
     );
     let hooks = runner.turn_hooks().await;
 

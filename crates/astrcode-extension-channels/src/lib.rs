@@ -2084,10 +2084,19 @@ mod tests {
             },
         };
         let status = Arc::new(ChannelStatusTracker::new(&cfg));
-        status.set_telegram_state(crate::status::ChannelHealthStateDto::Polling);
+        status.set_state(
+            ChannelPlatform::Telegram,
+            crate::status::ChannelHealthStateDto::Polling,
+        );
         status.set_telegram_metadata(Some("astr_bot".into()), true);
-        status.set_qq_state(crate::status::ChannelHealthStateDto::Listening);
-        status.set_qq_official_state(crate::status::ChannelHealthStateDto::Listening);
+        status.set_state(
+            ChannelPlatform::Qq,
+            crate::status::ChannelHealthStateDto::Listening,
+        );
+        status.set_state(
+            ChannelPlatform::QqOfficial,
+            crate::status::ChannelHealthStateDto::Listening,
+        );
 
         let qq_hub = Arc::new(OneBotConnectionHub::default());
         let (conn_id, _rx) = qq_hub.allocate_connection(Some("20000".into()));
@@ -2499,7 +2508,10 @@ mod tests {
             ..Default::default()
         };
         let status = Arc::new(ChannelStatusTracker::new(&cfg));
-        status.set_qq_state(crate::status::ChannelHealthStateDto::Listening);
+        status.set_state(
+            ChannelPlatform::Qq,
+            crate::status::ChannelHealthStateDto::Listening,
+        );
         let qq_hub = Arc::new(OneBotConnectionHub::default());
         let runtime_slot = Arc::new(ParkingMutex::new(Some(Arc::new(ChannelsRuntime {
             config: cfg,

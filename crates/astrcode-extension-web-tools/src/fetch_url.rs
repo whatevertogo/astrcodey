@@ -177,17 +177,19 @@ pub(crate) async fn run_fetch_url(
             bytes,
             markdown,
         } => {
-            cache.lock().insert(
-                cache_key,
-                FetchCacheEntry {
-                    content: markdown.clone(),
-                    final_url: final_url.clone(),
-                    content_type: content_type.clone(),
-                    status_code,
-                    bytes,
-                    cached_at: Instant::now(),
-                },
-            );
+            if (200..400).contains(&status_code) {
+                cache.lock().insert(
+                    cache_key,
+                    FetchCacheEntry {
+                        content: markdown.clone(),
+                        final_url: final_url.clone(),
+                        content_type: content_type.clone(),
+                        status_code,
+                        bytes,
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
             let result = finalize_result(FinalizeInput {
                 prompt: &args.prompt,
                 original_url: &original_url,

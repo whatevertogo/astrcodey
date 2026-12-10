@@ -30,8 +30,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use rusqlite::{Connection, params};
 
 use super::{
+    super::TimelinePosition,
     ConversationTimelineError, ConversationTimelineReader, EventLogConversationTimeline,
-    PageBudget, SqliteConversationTimeline, TimelineCursor, TimelinePosition,
+    PageBudget, SqliteConversationTimeline, TimelineCursor,
     db::{FILE_NAME, remove_db_files},
 };
 use crate::http::conversation_timeline::{DEFAULT_PAGE_ITEMS, EVENT_CHUNK, MAX_PAGE_BYTES};

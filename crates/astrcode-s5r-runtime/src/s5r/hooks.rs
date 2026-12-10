@@ -10,14 +10,14 @@ use astrcode_extension_sdk::{
     config::ModelSelection,
     event::{StepEndReason, TurnCompletionReason, TurnEndReason},
     extension::{
-        CompactContributions, CompactTrigger, ContinueAfterStopResult, ExchangeSummary,
-        ExtensionError, HookResult, LlmErrorSummary, PostToolUseResult, PreCompactResult,
-        PreToolUseResult, PreparedProviderContribution, PreparedProviderEffect,
-        PromptContributions, ProviderContributionId, ProviderRequestEffect,
-        ProviderRequestErrorEffect, ToolInputTransformResult, UserMessageEnvelopeResult,
+        CompactTrigger, ContinueAfterStopResult, ExchangeSummary, ExtensionError, HookResult,
+        LlmErrorSummary, PostToolUseResult, PreCompactResult, PreToolUseResult,
+        PreparedProviderContribution, PreparedProviderEffect, PromptContributions,
+        ProviderContributionId, ProviderRequestEffect, ProviderRequestErrorEffect,
+        ToolInputTransformResult, UserMessageEnvelopeResult,
     },
     llm::{ConfiguredModelInfo, LlmMessage, LlmTokenUsage},
-    message_attachment::MessageAttachment,
+    message_attachment::{MessageAttachment, SessionBlobRef},
     permission::ApprovalMode,
     tool::{ToolDefinition, ToolResult},
 };
@@ -230,28 +230,58 @@ impl From<ExchangeSummaryDto> for ExchangeSummary {
     }
 }
 
+/// Wire blob reference DTO (`snake_case`, strict) for externalized attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBlobRefDto {
+    pub blob_id: String,
+    pub byte_len: u64,
+}
+
 /// Wire attachment DTO (`snake_case`, strict) for `user_message_envelope`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageAttachmentDto {
     pub filename: String,
+    #[serde(default)]
     pub content: String,
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<SessionBlobRefDto>,
 }
 
 impl From<&MessageAttachment> for MessageAttachmentDto {
     fn from(attachment: &MessageAttachment) -> Self {
+        let blob_ref = attachment.blob_ref().map(|blob| SessionBlobRefDto {
+            blob_id: blob.blob_id.clone(),
+            byte_len: blob.byte_len,
+        });
         Self {
             filename: attachment.filename.clone(),
-            content: attachment.inline_content().unwrap_or_default().to_owned(),
+            content: if blob_ref.is_some() {
+                String::new()
+            } else {
+                attachment.inline_content().unwrap_or_default().to_owned()
+            },
             media_type: attachment.media_type.clone(),
+            blob_ref,
         }
     }
 }
 
 impl From<MessageAttachmentDto> for MessageAttachment {
     fn from(dto: MessageAttachmentDto) -> Self {
-        Self::inline(dto.filename, dto.content, dto.media_type)
+        match dto.blob_ref {
+            Some(blob) => Self::from_blob(
+                dto.filename,
+                dto.media_type,
+                SessionBlobRef {
+                    blob_id: blob.blob_id,
+                    byte_len: blob.byte_len,
+                },
+            ),
+            None => Self::inline(dto.filename, dto.content, dto.media_type),
+        }
     }
 }
 
@@ -291,40 +321,40 @@ pub struct LifecycleHookInput {
     pub turn_step_count: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct BlockEffectData {
     reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct AskEffectData {
     prompt: String,
     #[serde(default)]
     rule_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ReplaceToolInputData {
     tool_input: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ModifyToolOutcomeData {
     content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TextEffectData {
     text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ProviderMessagesData {
     messages: Vec<LlmMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverrideModelData {
     #[serde(default)]
@@ -332,25 +362,25 @@ struct OverrideModelData {
     model_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplaceToolsData {
     tools: Vec<ToolDefinition>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverrideMaxOutputTokensData {
     max_output_tokens: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompositeEffectsData {
     effects: Vec<HandlerResult>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryWithEffectData {
     effect: HandlerResult,
@@ -360,6 +390,28 @@ fn unexpected_effect(handler: &str, effect: HandlerEffect) -> ExtensionError {
     ExtensionError::Internal(format!(
         "unexpected {effect:?} effect from {handler} handler"
     ))
+}
+
+fn block_effect(reason: String) -> HandlerResult {
+    HandlerResult::effect(HandlerEffect::Block, json!({ "reason": reason }))
+}
+
+fn decode_block(result: &HandlerResult) -> Result<String, ExtensionError> {
+    Ok(decode_effect_data::<BlockEffectData>(result, "block payload")?.reason)
+}
+
+fn encode_effect_data<T: Serialize>(
+    effect: HandlerEffect,
+    data: T,
+    label: &str,
+) -> Result<HandlerResult, ErrorPayload> {
+    let value = serde_json::to_value(data).map_err(|error| {
+        ErrorPayload::new(
+            WireErrorCode::SerializationFailed,
+            format!("serialize {label}: {error}"),
+        )
+    })?;
+    Ok(HandlerResult::effect(effect, value))
 }
 
 fn decode_effect_data<T: DeserializeOwned>(
@@ -375,9 +427,7 @@ impl From<HookResult> for HandlerResult {
     fn from(result: HookResult) -> Self {
         match result {
             HookResult::Allow => Self::ok(),
-            HookResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
-            },
+            HookResult::Block { reason } => block_effect(reason),
         }
     }
 }
@@ -389,7 +439,7 @@ impl TryFrom<&HandlerResult> for HookResult {
         match result.effect {
             HandlerEffect::Ok => Ok(Self::Allow),
             HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+                reason: decode_block(result)?,
             }),
             effect => Err(unexpected_effect("lifecycle", effect)),
         }
@@ -400,12 +450,10 @@ impl From<PreToolUseResult> for HandlerResult {
     fn from(result: PreToolUseResult) -> Self {
         match result {
             PreToolUseResult::Allow => Self::ok(),
-            PreToolUseResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
-            },
+            PreToolUseResult::Block { reason } => block_effect(reason),
             PreToolUseResult::Ask { prompt, rule_key } => Self::effect(
                 HandlerEffect::Ask,
-                json!(AskEffectData { prompt, rule_key }),
+                json!({ "prompt": prompt, "rule_key": rule_key }),
             ),
         }
     }
@@ -418,10 +466,10 @@ impl TryFrom<&HandlerResult> for PreToolUseResult {
         match result.effect {
             HandlerEffect::Ok => Ok(Self::Allow),
             HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+                reason: decode_block(result)?,
             }),
             HandlerEffect::Ask => {
-                let ask = decode_effect_data::<AskEffectData>(result, "ask payload")?;
+                let ask: AskEffectData = decode_effect_data(result, "ask payload")?;
                 Ok(Self::Ask {
                     prompt: ask.prompt,
                     rule_key: ask.rule_key,
@@ -438,7 +486,7 @@ impl From<ToolInputTransformResult> for HandlerResult {
             ToolInputTransformResult::Unchanged => Self::ok(),
             ToolInputTransformResult::Replace { tool_input } => Self::effect(
                 HandlerEffect::ReplaceToolInput,
-                json!(ReplaceToolInputData { tool_input }),
+                json!({ "tool_input": tool_input }),
             ),
         }
     }
@@ -466,15 +514,12 @@ impl From<PostToolUseResult> for HandlerResult {
     fn from(result: PostToolUseResult) -> Self {
         match result {
             PostToolUseResult::Allow => Self::ok(),
-            PostToolUseResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
-            },
+            PostToolUseResult::Block { reason } => block_effect(reason),
             // The host only reads `data.content`; structured fields such as `is_error` are
             // preserved by the host and cannot be overridden by the hook.
-            PostToolUseResult::ModifyResult { content } => Self::effect(
-                HandlerEffect::ToolOutcome,
-                json!(ModifyToolOutcomeData { content }),
-            ),
+            PostToolUseResult::ModifyResult { content } => {
+                Self::effect(HandlerEffect::ToolOutcome, json!({ "content": content }))
+            },
         }
     }
 }
@@ -486,7 +531,7 @@ impl TryFrom<&HandlerResult> for PostToolUseResult {
         match result.effect {
             HandlerEffect::Ok => Ok(Self::Allow),
             HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+                reason: decode_block(result)?,
             }),
             HandlerEffect::ToolOutcome => Ok(Self::ModifyResult {
                 content: decode_effect_data::<ModifyToolOutcomeData>(
@@ -519,14 +564,12 @@ impl From<UserMessageEnvelopeResult> for HandlerResult {
         match result {
             UserMessageEnvelopeResult::Allow => Self::ok(),
             UserMessageEnvelopeResult::ReplaceText { text } => {
-                Self::effect(HandlerEffect::ReplaceText, json!(TextEffectData { text }))
+                Self::effect(HandlerEffect::ReplaceText, json!({ "text": text }))
             },
             UserMessageEnvelopeResult::AppendText { text } => {
-                Self::effect(HandlerEffect::AppendText, json!(TextEffectData { text }))
+                Self::effect(HandlerEffect::AppendText, json!({ "text": text }))
             },
-            UserMessageEnvelopeResult::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
-            },
+            UserMessageEnvelopeResult::Block { reason } => block_effect(reason),
         }
     }
 }
@@ -544,7 +587,7 @@ impl TryFrom<&HandlerResult> for UserMessageEnvelopeResult {
                 text: decode_effect_data::<TextEffectData>(result, "append_text payload")?.text,
             }),
             HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+                reason: decode_block(result)?,
             }),
             effect => Err(unexpected_effect("user_message_envelope", effect)),
         }
@@ -552,56 +595,45 @@ impl TryFrom<&HandlerResult> for UserMessageEnvelopeResult {
 }
 
 pub fn provider_request_effect_requires_rewrite_feature(effect: &ProviderRequestEffect) -> bool {
-    match effect {
-        ProviderRequestEffect::Allow
-        | ProviderRequestEffect::Block { .. }
-        | ProviderRequestEffect::ReplaceMessages { .. }
-        | ProviderRequestEffect::AppendMessages { .. } => false,
+    matches!(
+        effect,
         ProviderRequestEffect::OverrideModel { .. }
-        | ProviderRequestEffect::ReplaceTools { .. }
-        | ProviderRequestEffect::OverrideMaxOutputTokens { .. }
-        | ProviderRequestEffect::Composite(_) => true,
-    }
+            | ProviderRequestEffect::ReplaceTools { .. }
+            | ProviderRequestEffect::OverrideMaxOutputTokens { .. }
+            | ProviderRequestEffect::Composite(_)
+    )
 }
 
 impl From<ProviderRequestEffect> for HandlerResult {
     fn from(effect: ProviderRequestEffect) -> Self {
         match effect {
             ProviderRequestEffect::Allow => Self::ok(),
-            ProviderRequestEffect::Block { reason } => {
-                Self::effect(HandlerEffect::Block, json!(BlockEffectData { reason }))
-            },
+            ProviderRequestEffect::Block { reason } => block_effect(reason),
             ProviderRequestEffect::ReplaceMessages { messages } => Self::effect(
                 HandlerEffect::ReplaceMessages,
-                json!(ProviderMessagesData { messages }),
+                json!({ "messages": messages }),
             ),
             ProviderRequestEffect::AppendMessages { messages } => Self::effect(
                 HandlerEffect::AppendMessages,
-                json!(ProviderMessagesData { messages }),
+                json!({ "messages": messages }),
             ),
             ProviderRequestEffect::OverrideModel {
                 profile_name,
                 model_id,
             } => Self::effect(
                 HandlerEffect::OverrideModel,
-                json!(OverrideModelData {
-                    profile_name,
-                    model_id,
-                }),
+                json!({ "profile_name": profile_name, "model_id": model_id }),
             ),
-            ProviderRequestEffect::ReplaceTools { tools } => Self::effect(
-                HandlerEffect::ReplaceTools,
-                json!(ReplaceToolsData { tools }),
-            ),
+            ProviderRequestEffect::ReplaceTools { tools } => {
+                Self::effect(HandlerEffect::ReplaceTools, json!({ "tools": tools }))
+            },
             ProviderRequestEffect::OverrideMaxOutputTokens { max_output_tokens } => Self::effect(
                 HandlerEffect::OverrideMaxOutputTokens,
-                json!(OverrideMaxOutputTokensData { max_output_tokens }),
+                json!({ "max_output_tokens": max_output_tokens }),
             ),
             ProviderRequestEffect::Composite(effects) => Self::effect(
                 HandlerEffect::Composite,
-                json!(CompositeEffectsData {
-                    effects: effects.into_iter().map(HandlerResult::from).collect(),
-                }),
+                json!({ "effects": effects.into_iter().map(HandlerResult::from).collect::<Vec<_>>() }),
             ),
         }
     }
@@ -614,7 +646,7 @@ impl TryFrom<&HandlerResult> for ProviderRequestEffect {
         match result.effect {
             HandlerEffect::Ok => Ok(Self::Allow),
             HandlerEffect::Block => Ok(Self::Block {
-                reason: decode_effect_data::<BlockEffectData>(result, "block payload")?.reason,
+                reason: decode_block(result)?,
             }),
             HandlerEffect::ReplaceMessages => Ok(Self::ReplaceMessages {
                 messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
@@ -623,8 +655,7 @@ impl TryFrom<&HandlerResult> for ProviderRequestEffect {
                 messages: decode_effect_data::<ProviderMessagesData>(result, "messages")?.messages,
             }),
             HandlerEffect::OverrideModel => {
-                let data =
-                    decode_effect_data::<OverrideModelData>(result, "override_model payload")?;
+                let data: OverrideModelData = decode_effect_data(result, "override_model payload")?;
                 Ok(Self::OverrideModel {
                     profile_name: data.profile_name,
                     model_id: data.model_id,
@@ -642,7 +673,7 @@ impl TryFrom<&HandlerResult> for ProviderRequestEffect {
                 .max_output_tokens,
             }),
             HandlerEffect::Composite => {
-                let data = decode_effect_data::<CompositeEffectsData>(result, "composite payload")?;
+                let data: CompositeEffectsData = decode_effect_data(result, "composite payload")?;
                 let effects = data
                     .effects
                     .iter()
@@ -662,9 +693,7 @@ impl From<ProviderRequestErrorEffect> for HandlerResult {
             ProviderRequestErrorEffect::Retry => Self::effect(HandlerEffect::Retry, Value::Null),
             ProviderRequestErrorEffect::RetryWithEffect(effect) => Self::effect(
                 HandlerEffect::RetryWithEffect,
-                json!(RetryWithEffectData {
-                    effect: HandlerResult::from(effect),
-                }),
+                json!({ "effect": HandlerResult::from(effect) }),
             ),
         }
     }
@@ -685,8 +714,8 @@ impl TryFrom<&HandlerResult> for ProviderRequestErrorEffect {
                 Ok(Self::Retry)
             },
             HandlerEffect::RetryWithEffect => {
-                let data =
-                    decode_effect_data::<RetryWithEffectData>(result, "retry_with_effect payload")?;
+                let data: RetryWithEffectData =
+                    decode_effect_data(result, "retry_with_effect payload")?;
                 Ok(Self::RetryWithEffect(ProviderRequestEffect::try_from(
                     &data.effect,
                 )?))
@@ -740,15 +769,11 @@ impl TryFrom<PreCompactResult> for HandlerResult {
     fn try_from(result: PreCompactResult) -> Result<Self, Self::Error> {
         match result {
             PreCompactResult::Allow => Ok(Self::ok()),
-            PreCompactResult::Contributions(contributions) => {
-                let data = serde_json::to_value(contributions).map_err(|error| {
-                    ErrorPayload::new(
-                        WireErrorCode::SerializationFailed,
-                        format!("serialize compact contributions: {error}"),
-                    )
-                })?;
-                Ok(Self::effect(HandlerEffect::CompactContributions, data))
-            },
+            PreCompactResult::Contributions(contributions) => encode_effect_data(
+                HandlerEffect::CompactContributions,
+                contributions,
+                "compact contributions",
+            ),
             PreCompactResult::Block { .. } => Err(ErrorPayload::new(
                 WireErrorCode::Unsupported,
                 "pre_compact block is not supported over S5R",
@@ -766,11 +791,10 @@ impl TryFrom<&HandlerResult> for PreCompactResult {
             HandlerEffect::Ok => Err(ExtensionError::Internal(
                 "pre_compact allow result must return no data".into(),
             )),
-            HandlerEffect::CompactContributions => {
-                let contributions: CompactContributions =
-                    decode_effect_data(result, "CompactContributions")?;
-                Ok(Self::Contributions(contributions))
-            },
+            HandlerEffect::CompactContributions => Ok(Self::Contributions(decode_effect_data(
+                result,
+                "CompactContributions",
+            )?)),
             effect => Err(unexpected_effect("pre_compact", effect)),
         }
     }
@@ -836,16 +860,11 @@ pub fn prompt_contributions_to_wire(
     {
         return Ok(HandlerResult::ok());
     }
-    let data = serde_json::to_value(contributions).map_err(|error| {
-        ErrorPayload::new(
-            WireErrorCode::SerializationFailed,
-            format!("serialize prompt contributions: {error}"),
-        )
-    })?;
-    Ok(HandlerResult::effect(
+    encode_effect_data(
         HandlerEffect::PromptContributions,
-        data,
-    ))
+        contributions,
+        "prompt contributions",
+    )
 }
 
 /// Wire mapping for `provider_contribution` prepare results; the `acknowledge` phase always
@@ -855,18 +874,11 @@ pub fn provider_contribution_to_wire(
 ) -> Result<HandlerResult, ErrorPayload> {
     match contribution {
         None => Ok(HandlerResult::ok()),
-        Some(data) => {
-            let data = serde_json::to_value(data).map_err(|error| {
-                ErrorPayload::new(
-                    WireErrorCode::SerializationFailed,
-                    format!("serialize provider contribution: {error}"),
-                )
-            })?;
-            Ok(HandlerResult::effect(
-                HandlerEffect::ProviderContribution,
-                data,
-            ))
-        },
+        Some(data) => encode_effect_data(
+            HandlerEffect::ProviderContribution,
+            data,
+            "provider contribution",
+        ),
     }
 }
 
@@ -1129,6 +1141,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(envelope_input.attachments.len(), 1);
+        let blob_attachment = MessageAttachment::from_blob(
+            "shot.png",
+            "image/png",
+            SessionBlobRef {
+                blob_id: format!("sha256-{}", "a".repeat(64)),
+                byte_len: 1234,
+            },
+        );
+        let blob_dto: MessageAttachmentDto = serde_json::from_value(
+            serde_json::to_value(MessageAttachmentDto::from(&blob_attachment)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(MessageAttachment::from(blob_dto), blob_attachment);
         let replace_text = HandlerResult::from(UserMessageEnvelopeResult::ReplaceText {
             text: "wrapped".into(),
         });

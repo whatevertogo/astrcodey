@@ -884,3 +884,10 @@ async fn writes_never_block_on_active_readers_and_close_drains_reader_handles() 
         .expect("close must complete once active reader handles are reclaimed")
         .unwrap();
 }
+
+#[test]
+fn enhance_open_error_preserves_underlying_io_message() {
+    let err = std::io::Error::other("custom-open-failure");
+    let msg = super::enhance_open_error(std::path::Path::new("/tmp/s.jsonl"), err);
+    assert!(msg.contains("custom-open-failure"), "{msg}");
+}

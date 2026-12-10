@@ -14,7 +14,13 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::paths::{instance_info_path, instance_lock_path};
+fn instance_lock_path() -> std::path::PathBuf {
+    astrcode_infra::astrcode_dir().join("desktop.lock")
+}
+
+fn instance_info_path() -> std::path::PathBuf {
+    astrcode_infra::astrcode_dir().join("desktop-instance.json")
+}
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -74,21 +80,17 @@ impl InstanceCoordinator {
 
         match lock_file.try_lock() {
             Ok(()) => Self::start_primary(lock_file).map(InstanceBootstrap::Primary),
-            Err(TryLockError::WouldBlock) => {
-                Self::notify_existing()?;
-                Ok(InstanceBootstrap::ActivatedExisting)
-            },
             Err(TryLockError::Error(e))
-                if matches!(
+                if !matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::PermissionDenied
                 ) =>
             {
+                Err(e).with_context(|| format!("获取实例锁失败: {}", lock_path.display()))
+            },
+            Err(_) => {
                 Self::notify_existing()?;
                 Ok(InstanceBootstrap::ActivatedExisting)
-            },
-            Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("获取实例锁失败: {}", lock_path.display()))
             },
         }
     }
@@ -254,9 +256,6 @@ fn run_listener(
                     trigger_focus(app_handle, main_window_ready, pending_focus);
                 }
             },
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(RETRY_INTERVAL);
-            },
             Err(_) => {
                 std::thread::sleep(RETRY_INTERVAL);
             },
@@ -274,13 +273,7 @@ fn trigger_focus(
         return;
     }
 
-    let handle = match app_handle.lock() {
-        Ok(slot) => slot.clone(),
-        Err(e) => {
-            let slot = e.into_inner();
-            slot.clone()
-        },
-    };
+    let handle = app_handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(handle) = handle else {
         pending_focus.store(true, Ordering::SeqCst);
         return;

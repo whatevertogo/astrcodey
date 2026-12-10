@@ -525,13 +525,7 @@ fn compute_profile_fingerprint(
         hasher.update(m.title.as_bytes());
         hasher.update(m.status.as_str().as_bytes());
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    astrcode_extension_sdk::types::encode_lower_hex(&hasher.finalize())
 }
 
 #[cfg(test)]

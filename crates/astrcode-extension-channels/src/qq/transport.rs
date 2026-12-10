@@ -34,10 +34,7 @@ use crate::{
     EXTENSION_ID,
     config::QqChannelConfig,
     router::{AccessPolicy, ChannelRouter, ChannelSink},
-    status::{
-        ChannelHealthStateDto, ChannelStatusTracker, bind_tcp_listener_with_retry,
-        format_host_port, sanitize_secret,
-    },
+    status::{ChannelHealthStateDto, ChannelStatusTracker, sanitize_secret},
 };
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
@@ -314,44 +311,20 @@ pub(crate) async fn run_reverse_ws(
     access_token: Option<String>,
     shutdown: CancellationToken,
 ) {
-    let bind_addr = format_host_port(&ctx.cfg.listen_host, ctx.cfg.listen_port);
-    let listener = match bind_tcp_listener_with_retry(
-        &ctx.cfg.listen_host,
-        ctx.cfg.listen_port,
-        ctx.cfg.reconnect_interval_secs,
-        &shutdown,
-        |error| {
-            ctx.status.set_qq_state(ChannelHealthStateDto::Reconnecting);
-            ctx.status
-                .set_qq_error(Some(format!("bind {bind_addr}: {error}")));
-            tracing::warn!(
-                extension_id = EXTENSION_ID,
-                bind_addr = %bind_addr,
-                error = %error,
-                "qq reverse websocket bind address in use; retrying"
-            );
-        },
-    )
-    .await
-    {
-        Ok(listener) => listener,
-        Err(error) => {
-            if !shutdown.is_cancelled() {
-                ctx.status.set_qq_state(ChannelHealthStateDto::Error);
-                ctx.status
-                    .set_qq_error(Some(format!("bind {bind_addr}: {error}")));
-                tracing::error!(
-                    extension_id = EXTENSION_ID,
-                    bind_addr = %bind_addr,
-                    error = %error,
-                    "qq reverse websocket bind failed"
-                );
-            }
-            return;
-        },
+    let Some((listener, bind_addr)) = ctx
+        .status
+        .bind_channel_listener(
+            crate::origin::ChannelPlatform::Qq,
+            "qq reverse websocket",
+            &ctx.cfg.listen_host,
+            ctx.cfg.listen_port,
+            ctx.cfg.reconnect_interval_secs,
+            &shutdown,
+        )
+        .await
+    else {
+        return;
     };
-    ctx.status.set_qq_state(ChannelHealthStateDto::Listening);
-    ctx.status.set_qq_error(None);
     tracing::info!(
         extension_id = EXTENSION_ID,
         bind_addr = %bind_addr,
@@ -462,13 +435,19 @@ pub(crate) async fn run_forward_ws(
         let outcome = run_forward_ws_once(&ctx, &ws_url, access_token.as_deref(), &shutdown).await;
         match outcome {
             Ok(()) if !shutdown.is_cancelled() => {
-                ctx.status.set_qq_state(ChannelHealthStateDto::Reconnecting);
+                ctx.status.set_state(
+                    crate::origin::ChannelPlatform::Qq,
+                    ChannelHealthStateDto::Reconnecting,
+                );
             },
             Ok(()) => {},
             Err(error) => {
                 let safe_error = sanitize_secret(&error, access_token.as_deref().unwrap_or(""));
-                ctx.status.set_qq_state(ChannelHealthStateDto::Reconnecting);
-                ctx.status.set_qq_error(Some(safe_error.clone()));
+                ctx.status.set_state_and_error(
+                    crate::origin::ChannelPlatform::Qq,
+                    ChannelHealthStateDto::Reconnecting,
+                    Some(safe_error.clone()),
+                );
                 tracing::warn!(
                     extension_id = EXTENSION_ID,
                     ws_url = %ws_url,
@@ -503,8 +482,11 @@ pub(crate) async fn run_forward_ws_once(
         result = connect_async(builder) => result.map_err(|error| error.to_string())?,
     };
 
-    ctx.status.set_qq_state(ChannelHealthStateDto::Connected);
-    ctx.status.set_qq_error(None);
+    ctx.status.set_state_and_error(
+        crate::origin::ChannelPlatform::Qq,
+        ChannelHealthStateDto::Connected,
+        None,
+    );
     tracing::info!(
         extension_id = EXTENSION_ID,
         ws_url = %ws_url,

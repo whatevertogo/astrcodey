@@ -3,9 +3,14 @@
 //! 扫描优先级（从低到高）：内置 → 用户级 → 项目级。
 //! 项目级从根到当前目录依次扫描，最近的目录覆盖最远的。
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
-use astrcode_extension_sdk::{extension::SessionToolSelection, frontmatter, hostpaths};
+use astrcode_extension_sdk::{
+    discovery::layered_config_dirs, extension::SessionToolSelection, frontmatter, hostpaths,
+};
 use noyalib::compat::serde_yaml as yaml;
 
 /// 解析后的 Agent 配置（兼容 Claude 格式）。
@@ -63,45 +68,9 @@ fn discover_agents_with_home(
     home: Option<&std::path::Path>,
 ) -> Vec<AgentConfig> {
     let mut agents = builtin_agents();
-
-    // 扫描用户主目录下的 Agent（允许覆盖同名内置 Agent）
-    let user_dirs = home
-        .map(|home| {
-            vec![
-                home.join(".claude").join("agents"),
-                home.join(".astrcode").join("agents"),
-            ]
-        })
-        .unwrap_or_default();
-    for d in &user_dirs {
-        merge_dir(&mut agents, d, true);
+    for (dir, _) in layered_config_dirs("agents", working_dir.map(Path::new), home) {
+        merge_dir(&mut agents, &dir, true);
     }
-
-    // 扫描项目目录及其所有祖先目录下的 Agent（项目级可覆盖用户级，跳过已扫描主目录）
-    if let Some(wd) = working_dir {
-        let wd = PathBuf::from(wd);
-        // 收集从根到当前目录的所有祖先路径
-        let mut ancestors: Vec<PathBuf> = Vec::new();
-        let mut cur = Some(wd.as_path());
-        while let Some(d) = cur {
-            ancestors.push(d.to_path_buf());
-            cur = d.parent();
-        }
-        // 反转：从根目录开始扫描，确保更近的目录优先级更高
-        ancestors.reverse();
-        for a in &ancestors {
-            for d in &[
-                a.join(".claude").join("agents"),
-                a.join(".astrcode").join("agents"),
-            ] {
-                if user_dirs.iter().any(|user_dir| user_dir == d) {
-                    continue;
-                }
-                merge_dir(&mut agents, d, true);
-            }
-        }
-    }
-
     agents
 }
 

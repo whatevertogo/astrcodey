@@ -322,9 +322,6 @@ async fn run_compaction(
     if let Some(attempt) = breaker_attempt {
         attempt.finish(outcome.llm_attempt());
     }
-    if host.hook_call.cancellation().is_cancelled() {
-        return Err(TurnError::Aborted);
-    }
     let outcome = match outcome {
         CompactionPipelineOutcome::Failed { error, .. }
             if error.uncertain_through_seq().is_some() =>
@@ -333,6 +330,9 @@ async fn run_compaction(
         },
         outcome => outcome,
     };
+    if host.hook_call.cancellation().is_cancelled() {
+        return Err(TurnError::Aborted);
+    }
     let fallback_snapshot = match &outcome {
         CompactionPipelineOutcome::Failed {
             source_snapshot: Some(snapshot),

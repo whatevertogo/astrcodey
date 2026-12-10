@@ -14,7 +14,8 @@ use astrcode_core::{
     },
     event::{DurableEvent, DurableEventPayload, StoredEvent},
     llm::{
-        LlmContent, LlmError, LlmEvent, LlmProvider, LlmRole, ModelLimits, testing::ScriptedLlm,
+        LlmContent, LlmError, LlmEvent, LlmProvider, LlmRole, ModelLimits,
+        testing::{PendingLlm, ScriptedLlm},
     },
     types::{SessionId, ToolCallId, new_message_id, new_session_id, new_turn_id},
 };
@@ -54,7 +55,6 @@ impl UntrackedStartForTest for TurnScheduler {
     }
 }
 
-struct PendingLlm;
 struct GateFirstLlm {
     calls: Arc<AtomicUsize>,
     release: Arc<Semaphore>,
@@ -73,23 +73,6 @@ fn static_text_llm() -> ScriptedLlm {
             finish_reason: "stop".into(),
         },
     ])
-}
-
-#[async_trait::async_trait]
-impl LlmProvider for PendingLlm {
-    async fn generate_request(
-        &self,
-        _request: astrcode_core::llm::LlmRequest,
-    ) -> Result<mpsc::UnboundedReceiver<LlmEvent>, LlmError> {
-        std::future::pending().await
-    }
-
-    fn model_limits(&self) -> ModelLimits {
-        ModelLimits {
-            max_input_tokens: 200000,
-            max_output_tokens: 1024,
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -914,6 +897,18 @@ async fn shutdown_rejects_new_turns_and_durably_settles_active_owners() {
         vec!["aborted"]
     );
     assert_eq!(scheduler.owned_task_count(), 0);
+}
+
+#[tokio::test]
+async fn idle_shutdown_completes_without_waiting_full_force_kill_grace() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryEventStore::new());
+    let scheduler = build_scheduler_with_llm(Arc::clone(&store), Arc::new(PendingLlm));
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        scheduler.shutdown_background_tasks(),
+    )
+    .await
+    .expect("idle shutdown should not stall on FORCE_KILL_GRACE_MS");
 }
 
 #[tokio::test]
